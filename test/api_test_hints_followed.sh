@@ -9,9 +9,9 @@
 # the text no longer has.
 #
 # Of the texts of src/ with something in backticks, those are counted that stand on a line which names a hint or
-# a fix, or in a function named for one, but for a text that begins with its code; those that no row brings are
-# NOT_FOLLOWED, neither more nor fewer. Advice that is written anywhere else is not looked at, and neither is
-# one in words alone. The conversions of E_ARG_TYPE and E_INT_CONVERT are api_test_advice_followed.sh's.
+# a fix, in a function named for one, or as the hint that a call of codegen's passes, but for a text that begins
+# with its code; those that no row brings are NOT_FOLLOWED, neither more nor fewer. Advice that is written
+# anywhere else is not looked at, and neither is one in words alone. The conversions of E_ARG_TYPE and E_INT_CONVERT are api_test_advice_followed.sh's.
 #
 # Receives the compiler binary as $1 (same harness contract as api_test_*.sh).
 set -uo pipefail
@@ -326,7 +326,26 @@ for decls, forms in followed.items():
         fail(f'{len(forms)} forms compile one by one and not together, so one disturbs another: give it a program of its own (the third part of a row)')
 
 # The hints of src/ that have something in backticks, each by its longest text between two values: what a line
-# puts in a hint, and every text of a function that is named for the fix or the hint it writes.
+# puts in a hint, every text of a function that is named for the fix or the hint it writes, and the hint that a
+# call of codegen's passes, its last argument: nothing on that line has to say that it is one.
+def hint_passed(code):
+    call = re.search(r'\bCodeGen_(?:error(?:_as_is)?|tell)\(', code)
+    if not call or code.startswith('fn '):
+        return ''
+    depth, start = 0, call.end()
+    for token in re.finditer(r'"(?:[^"\\]|\\.)*"|[(,)]', code[call.end():]):
+        at = call.end() + token.start()
+        if token[0] == '(':
+            depth += 1
+        elif token[0] == ')' and depth == 0:
+            return code[start:at]
+        elif token[0] == ')':
+            depth -= 1
+        elif token[0] == ',' and depth == 0:
+            start = at + 1
+    return ''
+
+
 hints = []
 for path in sorted(glob.glob(REPO + '/src/*.blz')):
     inside = ''
@@ -334,8 +353,10 @@ for path in sorted(glob.glob(REPO + '/src/*.blz')):
         code = line.strip()
         if re.match(r'(pub )?(generic )?fn ', line):
             inside = line.split('(')[0]
-        if code.startswith(('//', 'purpose:', 'why:')) or not re.search(r'\bexpl\b|hint|Hint|_with_fix', code + re.sub('_fix', '_with_fix', inside)):
+        if code.startswith(('//', 'purpose:', 'why:')):
             continue
+        if not re.search(r'\bexpl\b|hint|Hint|_with_fix', code + re.sub('_fix', '_with_fix', inside)):
+            code = hint_passed(code)
         for text in re.findall(r'"((?:[^"\\]|\\.)*)"', code):
             if '`' in text and not re.match(r'[A-Z]\w*: ', text):
                 plain = text.replace('\\"', '"').replace('\\\\', '\\')

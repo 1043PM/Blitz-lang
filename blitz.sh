@@ -1368,6 +1368,8 @@ if $IS_LINT_DOCS; then
     # diagnostic the compiler prints starts with its code:
     # tools/lint_diag_codes.sh follows each reporting call's message (through
     # locals, parameters and union payloads) and fails on one that does not.
+    # tools/lint_codegen_hints.sh holds a hint that codegen reports to its bare
+    # sentence: CodeGen_tell writes the `hint:` label, in prose alone.
     # tools/lint_src_headers.sh keeps a src/ file's header from carrying a
     # second, unchecked copy of its import list, and its Defines summary from
     # naming a function the file no longer declares. tools/lint_llms_txt.sh
@@ -1395,7 +1397,7 @@ if $IS_LINT_DOCS; then
     # declares `allocs`, the form IDIOMS.md calls canonical.
     # lint_gate_workflows.sh first: it is the longest of all these steps, and the last
     # one to end is what the phase waits for.
-    for gate in lint_gate_workflows.sh lint_construct_forms.sh lint_diag_codes.sh diag_codes.py lint_src_headers.sh lint_pub_doc.sh lint_research_boundary.sh lint_compiler_name.sh lint_llms_txt.sh lint_blz_help.sh escape_ledger.py lint_program_text.py lint_arena_passed.py; do
+    for gate in lint_gate_workflows.sh lint_construct_forms.sh lint_diag_codes.sh lint_codegen_hints.sh diag_codes.py lint_src_headers.sh lint_pub_doc.sh lint_research_boundary.sh lint_compiler_name.sh lint_llms_txt.sh lint_blz_help.sh escape_ledger.py lint_program_text.py lint_arena_passed.py; do
         if [ ! -x "$SCRIPT_DIR/tools/$gate" ]; then
             echo -e "\033[31m✗ tools/$gate is missing or not executable\033[0m"
             FOUND=1

@@ -614,6 +614,8 @@ entry points can never drift:
 >   carries the version. `tool` is never null.
 > - **Compact** — one line, no space after any `:` or `,`. The examples in this file are
 >   wrapped and spaced so they can be read; they are not byte-exact.
+> - **Escaped** — a path, a word of the command line or a name may hold any byte: the quote, the
+>   backslash and every control character in it are escaped, so the document always parses.
 > - **Match by parsing, not by grepping literal text**: `jq -e '.errors[0].code ==
 >   "T044"'` holds across formatting, `grep '"code": "T044"'` does not.
 >
