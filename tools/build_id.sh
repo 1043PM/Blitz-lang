@@ -11,7 +11,7 @@
 # them, and the identity is a fact of the LINK. `blitz.sh rebuild` passes what
 # this prints as -DBLITZ_BUILD_ID="…"; the runtime holds it (lib/preamble.h,
 # OS_buildId), and `blz --version` prints the line plus it:
-# `blitz 0.13.1+442.gf7d9bf48.dirty`.
+# `blitz 0.13.2+442.gf7d9bf48.dirty`.
 #
 # WHAT, for the tree at <dir> (default: this script's repository):
 #   <n>.g<short>          n commits past the last release tag (v<x.y.z>), at <short>

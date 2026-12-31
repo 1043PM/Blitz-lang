@@ -45,7 +45,7 @@ below comes before any other mention of it.
 
 ## Current state
 
-The compiler is at `0.13.1` (`Blitz_version()`, `src/pkg.blz`). Line 0.13 is frozen since the `v0.13.0`
+The compiler is at `0.13.2` (`Blitz_version()`, `src/pkg.blz`). Line 0.13 is frozen since the `v0.13.0`
 release (2026-12-29; opened 2026-12-28, #2042): `std/surface.txt` reads `baseline 0.13`, 457 entries.
 From here a removed or changed entry is a break that only line 0.14 may carry, and so is the refusal of a
 right form. A wrong one is mended in this line, even where a program with it ran
@@ -91,6 +91,10 @@ right form. A wrong one is mended in this line, even where a program with it ran
   (#2092): each gave an `Error` with no text and no kind.
 - **`result` in an `ensure` is the returned value in every module** (#2174). In a module with a private
   `const result` of its own it was that constant, so a false clause passed there and stops now.
+
+**`0.13.2` is the first version released from this repository.** Its language is that of `0.13.1`: a program means the
+same in both. `v0.13.1` is a tag with no release, because its check failed on GitHub's machine, in a test that took the
+order of a folder's names for granted. A release tag is never moved ([09_github.md](skills/09_github.md)).
 
 **What `0.13.1` mends,** each a form that is wrong by the language's rules. Some programs with one ran right, and are
 refused too: what is judged is the form.

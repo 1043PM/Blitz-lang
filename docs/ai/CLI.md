@@ -73,7 +73,7 @@ needed. `./blitz.sh <cmd>` remains a valid equivalent everywhere (back-compat).
 
 ### `--version` — Print the compiler version
 ```bash
-blz --version        # → blitz 0.13.1+442.gf7d9bf48  (`blz version` also works)
+blz --version        # → blitz 0.13.2+442.gf7d9bf48  (`blz version` also works)
 ```
 
 Two parts. Before `+` is the **language line**, `Blitz_version()` in
@@ -85,7 +85,7 @@ alters a `pub` declaration of `std/`, or takes a name that a program could have,
 
 After `+` is the **build identity**: what this compiler was built from — commits past the
 last release tag, the commit, and `.dirty` when tracked files were uncommitted
-(`0.13.1+442.gf7d9bf48.dirty`). It is never typed and never in the tree: `blitz.sh rebuild`
+(`0.13.2+442.gf7d9bf48.dirty`). It is never typed and never in the tree: `blitz.sh rebuild`
 reads it off git when it links the binary ([`tools/build_id.sh`](../../tools/build_id.sh),
 `-DBLITZ_BUILD_ID`) and the runtime holds it (`OS.buildId()`). A compiler built outside
 git, rebuilt from a release's `output.c` with plain gcc, or at a clean release tag prints
@@ -97,7 +97,7 @@ certificates do not differ by who built the compiler.
 
 ### `home` — Print where this `blz` runs from
 ```bash
-blz home             # → /home/you/.local/share/blitz/0.13.1  (or the checkout it is linked from)
+blz home             # → /home/you/.local/share/blitz/0.13.2  (or the checkout it is linked from)
 ```
 
 Prints `BLITZ_HOME`, which the launcher resolves by following its own symlink: the checkout
@@ -957,7 +957,7 @@ Under `--json` the error is one document, whichever side of the bad argument
 `--json` was written on:
 
 ```json
-{"tool":"blitz","version":"0.13.1","success":false,
+{"tool":"blitz","version":"0.13.2","success":false,
  "error":{"type":"UsageError","code":"E_UNKNOWN_FLAG","message":"E_UNKNOWN_FLAG: '--bogus' is not a blitzc flag. The flags are: …"}}
 ```
 

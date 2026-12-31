@@ -479,7 +479,7 @@ needs the network.
   At a clean release tag the identity is empty, so the compiler the Release workflow publishes
   prints `blitz <version>` exactly — the workflow asserts it. A compiler rebuilt from a
   release's `output.c` with plain gcc answers the same. `blz --version` prints
-  `blitz 0.13.1+442.gf7d9bf48[.dirty]` between releases and `blitz 0.13.1` at one (`Blitz_build_id`,
+  `blitz 0.13.2+442.gf7d9bf48[.dirty]` between releases and `blitz 0.13.2` at one (`Blitz_build_id`,
   `src/pkg.blz`; CLI.md "`--version`"). The leaf landed in two checkpoints, the shape of #242.
 
 ### The language line, and the gate that holds it
