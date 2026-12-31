@@ -9,7 +9,7 @@
 # $BLITZ_PREFIX/share/blitz/<version>, links $BLITZ_PREFIX/bin/blz to it, runs a
 # program by it, and ends by running `blz --version`.
 #
-#   BLITZ_VERSION   a release to install, e.g. 0.13.1 (default: the latest)
+#   BLITZ_VERSION   a release to install, e.g. 0.13.2 (default: the latest)
 #   BLITZ_PREFIX    where to install (default: $HOME/.local)
 #   BLITZ_REPO      the repository whose releases are read
 #                   (default: https://github.com/1043PM/Blitz-lang; any URL curl
@@ -63,10 +63,10 @@ blitz_install() (
         version="${BLITZ_VERSION#v}"
         case "$version" in
             [0-9]*) ;;
-            *) die "BLITZ_VERSION=$BLITZ_VERSION is not a version (e.g. 0.13.1)" ;;
+            *) die "BLITZ_VERSION=$BLITZ_VERSION is not a version (e.g. 0.13.2)" ;;
         esac
         case "$version" in
-            *[!0-9A-Za-z.+-]*) die "BLITZ_VERSION=$BLITZ_VERSION is not a version (e.g. 0.13.1)" ;;
+            *[!0-9A-Za-z.+-]*) die "BLITZ_VERSION=$BLITZ_VERSION is not a version (e.g. 0.13.2)" ;;
         esac
         fetch "$repo/releases/download/v$version/SHA256SUMS" "$tmp/SHA256SUMS"
     else

@@ -8,7 +8,7 @@ curl -fsSL https://raw.githubusercontent.com/1043PM/Blitz-lang/master/install.sh
 [`install.sh`](../../install.sh) downloads the latest release for your platform (Linux x86_64),
 refuses it unless it matches the release's `SHA256SUMS`, unpacks the compiler with its
 launcher, `std/`, `lib/` and the documents [`llms.txt`](../../llms.txt) links under `~/.local/share/blitz/<version>` (`blz home`), links `~/.local/bin/blz`,
-and ends by running `blz --version`.<!-- CLAIM(install-verified) --> Set `BLITZ_VERSION=0.13.1` on `sh` (`… | BLITZ_VERSION=0.13.1 sh`)
+and ends by running `blz --version`.<!-- CLAIM(install-verified) --> Set `BLITZ_VERSION=0.13.2` on `sh` (`… | BLITZ_VERSION=0.13.2 sh`)
 to install a given release, `BLITZ_PREFIX=/opt/blitz` for another prefix.<!-- CLAIM(install-choose) --> `blz run` and `blz test` compile the C that Blitz emits with clang where it is on your
 `PATH` and with **gcc** otherwise, and a `--release` build is gcc's, so install gcc.<!-- CLAIM(install-needs-gcc) --> To remove the install, delete `~/.local/share/blitz`, `~/.local/bin/blz` and `~/.cache/blitz`, where `blz` keeps compiled C.<!-- CLAIM(install-uninstall) -->
 

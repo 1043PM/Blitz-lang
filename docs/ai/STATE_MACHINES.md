@@ -232,7 +232,7 @@ blz testgen app.blz tests.blz --json
 ```
 
 ```json
-{"tool":"blitz","version":"0.13.1","test_generation":{"state_machine_path_tests":2,"invalid_transition_tests":8,"cycle_tests":0,"contract_boundary_tests":0,"union_variant_tests":0,"total_generated":10,"files":["tests.blz"],"left_out":[]}}
+{"tool":"blitz","version":"0.13.2","test_generation":{"state_machine_path_tests":2,"invalid_transition_tests":8,"cycle_tests":0,"contract_boundary_tests":0,"union_variant_tests":0,"total_generated":10,"files":["tests.blz"],"left_out":[]}}
 ```
 
 ### Contract boundary tests
