@@ -445,7 +445,11 @@ and one walk judges the pair.
 because 255 fits, and `const b: u8 = 300` is **`E_CONST_RANGE`**. A constant
 expression that overflows is `E_CONST_RANGE` wherever it is — a local
 `const x: i64 = 9223372036854775807 + 1` included. An untyped constant expression is evaluated exactly and only its
-result has to fit (the rule Go uses for constants).
+result has to fit (the rule Go uses for constants). An operation on a const
+that has a type is performed in it: after `const N: u8 = 200`, `N * 2` is
+`E_CONST_RANGE`, into an `i64` too. Two that have types are computed in the wider
+one, the unsigned one where they are as wide, and one that it doesn't hold, as -5
+in a `u64`, is **`E_MIXED_SIGN`**.
 
 **Mixed signedness.** An arithmetic, bitwise or comparison operator whose
 integer operands meet in a type that cannot hold both is **`E_MIXED_SIGN`**: a
@@ -2782,6 +2786,23 @@ The underscore spelling `Color_Red` is the emitted C name, not Blitz: it is
 **`E_MEMBER_SPELLING`**, naming `Color.Red`. A member the enum does not declare
 (`Color.Nope`) is **`E_UNKNOWN_MEMBER`**.
 
+An enum flows into an integer's slot and compares with an integer. The other way, a constant
+that is no member's value is **`E_INT_CONVERT`** in every slot of the enum's type, a template's `T`
+among them. `checked(n)`, a Result, compares an integer with the members and is
+an Error where it is none of them: an integer that nothing asked still flows in, and line 0.14
+refuses it (#2055).
+
+```blitz
+enum Volume
+    Low
+    High
+end
+
+fn volume_of(n: i64) -> Volume
+    return checked(n) ?? Volume.Low
+end
+```
+
 ---
 
 ## 10. Tagged Unions
@@ -3039,7 +3060,7 @@ Exhaustiveness rules:
 - Struct patterns that compare a field, at any depth, cover the struct between them only by the members of its enum fields and the states of its machines: `case Lamp { mode: Mode.Off } =>` with `case Lamp { mode: Mode.On } =>`, or an arm for each combination of two fields. A machine's value, and a composition's, are matched and covered in the same way: `case Door { state: Door.Open } =>` with an arm for each other state. Where the arms name members of so many fields that their combinations are too many to look through, the message says so, and the `match` needs its `case _`. A number or a string compared leaves the rest open. A pattern that only binds (`case Point { x, y } =>`) takes every value, as `case _` does; a field given `_` is not asked.
 - What the other arms leave out and needs nothing done is an empty last arm, `case _ =>`. A null check is an `if`: `if p == null … end`.
 
-A pattern holds values and names, and nothing that runs: a call, an f-string, `?`, an element `v[i]` in a field is **`E_PATTERN_CALL`**. Bind the field and ask in the guard: `case Point { x } if x == least() =>`.
+A pattern holds values and names, and nothing that runs: a call, an f-string, `?`, an element `v[i]`, in an arm or a field, is **`E_PATTERN_CALL`**. Bind the field and ask in the guard: `case Point { x } if x == least() =>`.
 
 What an arm binds is made once, before its guard: the guard and the body read the same names. The match is on the value it was given: a guard that writes the scrutinee changes neither what its arm bound nor what the arms after it are asked of.
 
@@ -3054,6 +3075,21 @@ Codegen shape:
 - Struct bindings → emitted as `__auto_type <name> = scrutinee.<field>;` after the `if {` opens.
 
 Rest `..`, `@` binding, and string/f64 range patterns are **by design, not gaps**: a struct pattern already ignores unlisted fields (`case Point { x: 0 }` matches a 3-field Point without testing `y`/`z` — Blitz patterns are non-exhaustive, so `..` is never required), and to name the whole scrutinee you bind it before the match (`const p = expr` then `match p`). Adding either would be a redundant second way (Golden Rule #6). **Range patterns stay integer-only**: Rust *removed* float patterns (NaN/precision footgun) and no mainstream language has string-range patterns. The canonical form is a **guarded wildcard arm** — `case _ if String_cmp(s, "a") >= 0 and String_cmp(s, "n") < 0 =>` for strings (`String_cmp`: lexicographic memcmp semantics, `std/string.blz`), `case _ if score >= 0.9 =>` for floats. See [test/test_string_cmp.blz](../../test/test_string_cmp.blz).
+
+What a value pattern may be, in an arm and in a struct pattern's field:
+
+| Pattern | Stands on a value of |
+|---|---|
+| a whole number, a const that is one | an integer that can hold it; an enum; a float |
+| a fraction, a const that is one | a number (beside an integer it is no equal, as with `==`) |
+| `K.A`, a member | the enum `K`; a number |
+| `M.On`, a state | the machine `M`'s state; a number |
+| `"text"`, a string const | `string` |
+| `true`, `false`, a bool const | `bool` |
+| `null` | a pointer |
+| `lo ..= hi` (an arm alone) | an integer |
+
+A pattern is judged as the right operand of the `==` that its arm makes: **`T044`** for a type that never equals the value's or that `==` isn't defined on (**`T055`** where an arm's value is a pointer or a struct), **`E_CONST_RANGE`** and **`E_MIXED_SIGN`** as for any two integers. A range's bounds are asked the same of `>=` and `<=`. In a field a bare name is a binding, a top-level const's name too (as in `Ok(MAX)`), and it takes every value: ask in the guard, which reads every name that the arm binds, `case Point { x } if x == MAX =>`. A name alone in parentheses, `{ a: (n) }`, is refused: it is no comparison, and no plainer binding. `U.X(v)`, `Ok(v)` and `Error(e)` are arms, not a field's test: **`E_PATTERN_CALL`**; bind the field and `match` it.
 
 A range written with an operator Blitz's patterns do not have — `case 400 ... 499` (Swift, Ruby, GCC), Rust's exclusive `case 400 .. 500`, Pascal's `case 400 to 499` — is **`E_RANGE_PATTERN`**, naming `case 400 ..= 499 =>`.
 

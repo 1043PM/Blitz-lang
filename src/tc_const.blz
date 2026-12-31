@@ -18,10 +18,12 @@
 // Returns kind string ("i64"|"f64"|"bool"|"string") and sets value_out.
 // On error emits a diagnostic, returns "".
 
+import "src/contract_verifier.blz"
 import "src/decl_index.blz"
 import "src/lexer.blz"
 import "src/parser.blz"
 import "src/scope.blz"
+import "src/tc_intconv.blz"
 import "src/tc_operators.blz"
 import "src/tc_registries.blz"
 import "src/tc_typeresolve.blz"
@@ -69,7 +71,7 @@ fn TypeChecker_int_limit(ctype: string, neg: bool) -> string
     if ctype.eq("u16") return "65535" end
     if ctype.eq("u32") return "4294967295" end
     if ctype.eq("u64") return "18446744073709551615" end
-    if ctype.eq("i8")
+    if ctype.eq("i8") or ctype.eq("char")
         if neg return "128" end
         return "127"
     end
@@ -247,6 +249,8 @@ fn TypeChecker_const_eval_node(tc: *TypeChecker, node: *ASTNode, tree: *ASTNode,
     // The kinds and values of what is folded, waiting for what takes them.
     mut kinds: Vec<string> = Vec.new(tc.arena, 4)
     mut values: Vec<string> = Vec.new(tc.arena, 4)
+    // The integer type that each is computed in, "" for an untyped constant and for what is no integer.
+    mut types: Vec<string> = Vec.new(tc.arena, 4)
     todo.push(ConstStep { node: node, def: null, line: line, signed_ctx: signed_ctx, then: false })
     loop
         if todo.length == 0 break end
@@ -255,6 +259,7 @@ fn TypeChecker_const_eval_node(tc: *TypeChecker, node: *ASTNode, tree: *ASTNode,
         const n: *ASTNode = step.node
         mut kind: string = ""
         mut value: string = ""
+        mut in_type: string = ""
 
         if step.then and step.def != null
             // The const @field(n) names is folded: register it.
@@ -262,6 +267,7 @@ fn TypeChecker_const_eval_node(tc: *TypeChecker, node: *ASTNode, tree: *ASTNode,
             const rv: string = values[values.length - 1]
             kinds.truncate(kinds.length - 1)
             values.truncate(values.length - 1)
+            types.truncate(types.length - 1)
             open.insert(n.lexeme, false)
             if rk.length == 0
                 // Reported where it failed; recorded so it is reported once.
@@ -269,23 +275,57 @@ fn TypeChecker_const_eval_node(tc: *TypeChecker, node: *ASTNode, tree: *ASTNode,
             elif TypeChecker_const_register(tc, step.def, tree, rk, rv)
                 kind = GlobalConstRegistry_kind(tc.global_consts, n.lexeme)
                 value = GlobalConstRegistry_value(tc.global_consts, n.lexeme)
+                in_type = TypeChecker_const_int_type(tc, n)
             end
         elif step.then
             const rk: string = kinds[kinds.length - 1]
             const rv: string = values[values.length - 1]
             kinds.truncate(kinds.length - 1)
             values.truncate(values.length - 1)
+            in_type = types[types.length - 1]
+            types.truncate(types.length - 1)
             if n.type == NodeType.UnaryOp
                 TypeChecker_const_unary(tc, n, rk, rv, &kind, &value, step.line)
             else
+                const lt: string = types[types.length - 1]
+                const rt: string = in_type
+                in_type = TypeChecker_const_op_type(n.lexeme, lt, rt)
+                types.truncate(types.length - 1)
+                // (Only untyped operands take the sign of what they are declared as, where that holds them.)
+                mut as_signed: bool = step.signed_ctx
+                if in_type.length > 0 as_signed = Ty_is_unsigned(in_type) == false end
                 const lk: string = kinds[kinds.length - 1]
                 const lv: string = values[values.length - 1]
                 kinds.truncate(kinds.length - 1)
                 values.truncate(values.length - 1)
-                TypeChecker_const_binary(tc, n, lk, lv, rk, rv, &kind, &value, step.line, step.signed_ctx)
+                mut meet: bool = true
+                if lk.eq("i64") and rk.eq("i64")
+                    if in_type.length > 0
+                        meet = TC_d4_sign_op(n.lexeme) == false or TypeChecker_const_operands_meet(tc, n, lv, lt, rv, rt, in_type, step.line)
+                    elif lv.startsWith("-") or rv.startsWith("-")
+                        // Two untyped numbers are computed where both are: with a negative one in an i64.
+                        as_signed = true
+                        const fit: bool = TypeChecker_const_fits(tc, lv, "i64") and TypeChecker_const_fits(tc, rv, "i64")
+                        meet = fit or TypeChecker_const_operands_meet(tc, n, lv, "", rv, "", "u64", step.line)
+                    elif TypeChecker_const_fits(tc, lv, "i64") == false or TypeChecker_const_fits(tc, rv, "i64") == false
+                        as_signed = false
+                    end
+                end
+                if meet TypeChecker_const_binary(tc, n, lk, lv, rk, rv, &kind, &value, step.line, as_signed) end
+                if TC_is_comparison_op(n.lexeme) in_type = "" end
+            end
+            // An operation is performed in the type of its operands, whatever the slot it flows into (#2055).
+            if (n.lexeme.eq("<<") or n.lexeme.eq(">>")) and kind.eq("i64") and in_type.length > 0 and TypeChecker_dec_le(String.fromInt(tc.arena, Ty_int_width(in_type)), rv)
+                TypeChecker_error(tc, "E_CONST_RANGE: shift amount must be less than ".concat(tc.arena, String.fromInt(tc.arena, Ty_int_width(in_type))).concat(tc.arena, ", the width of ").concat(tc.arena, in_type).concat(tc.arena, ", in a const expression."), step.line)
+                kind = ""
+                value = ""
+            elif kind.eq("i64") and in_type.length > 0 and TypeChecker_const_fits(tc, value, in_type) == false
+                TypeChecker_const_op_range_error(tc, n, value, in_type, step.line)
+                kind = ""
+                value = ""
             end
         elif TypeChecker_const_leaf(tc, n, &kind, &value)
-            // Answered.
+            in_type = TypeChecker_const_int_type(tc, n)
         elif n.type == NodeType.Identifier
             // Reference to another global const
             const ref_name: string = n.lexeme
@@ -330,9 +370,76 @@ fn TypeChecker_const_eval_node(tc: *TypeChecker, node: *ASTNode, tree: *ASTNode,
 
         kinds.push(kind)
         values.push(value)
+        types.push(in_type)
     end
     raw(kind_out[0]) = kinds[0]
     raw(value_out[0]) = values[0]
+end
+
+// The integer type of the leaf @field(n) of a constant: that of the const it names, an i64 for an enum's and for a member, else "".
+fn TypeChecker_const_int_type(tc: *TypeChecker, n: *ASTNode) -> string
+    if n != null and tc.folds_members and TC_member_number(tc, n) >= 0 return "i64" end
+    if n == null or n.type != NodeType.Identifier return "" end
+    const of: string = TypeChecker_const_typed(tc, n)
+    if TC_is_enumerated(tc, of) return "i64" end
+    if Ty_int_width(of) > 0 return of end
+    return ""
+end
+
+// The integer type that `@field(op)` on a @field(lt) and a @field(rt) is computed in, "" being an untyped constant's.
+fn TypeChecker_const_op_type(op: string, lt: string, rt: string) -> string
+    if op.eq("<<") or op.eq(">>") or rt.length == 0 return lt end
+    if lt.length == 0 return rt end
+    return TC_usual_arith_type(lt, rt)
+end
+
+@doc(
+    purpose: "Do the folded operands @field(lv) and @field(rv) of @field(n) both fit @field(meet), the type that they meet in? Reports the one that doesn't: E_MIXED_SIGN where both have a type (@field(lt), @field(rt)), E_CONST_RANGE for an untyped one."
+    why: "The operation is performed in that type, and an operand outside it is another number there: with an `i64` of -5 and a `u64` of 10, `OFF >= LEN` folded to true. In a body the two are refused by their types; a constant is judged by its value, so two that fit are computed."
+)
+fn TypeChecker_const_operands_meet(tc: *TypeChecker, n: *ASTNode, lv: string, lt: string, rv: string, rt: string, meet: string, line: i64) -> bool
+    const l_fits: bool = TypeChecker_const_fits(tc, lv, meet)
+    if l_fits and TypeChecker_const_fits(tc, rv, meet) return true end
+    mut bad: *ASTNode = n.left
+    mut value: string = lv
+    if l_fits
+        bad = n.right
+        value = rv
+    end
+    if lt.length == 0 or rt.length == 0
+        mut u: string = "E_CONST_RANGE: the constant `".concat(tc.arena, ContractVerifier_expr_str(tc.arena, bad)).concat(tc.arena, "`")
+        u = u.concat(tc.arena, " does not fit ").concat(tc.arena, meet).concat(tc.arena, ", the type ")
+        if lt.length == 0 and rt.length == 0 u = u.concat(tc.arena, "that holds") else u = u.concat(tc.arena, "of") end
+        u = u.concat(tc.arena, " the other operand of `").concat(tc.arena, n.lexeme).concat(tc.arena, "`")
+        if value.startsWith("-") and Ty_is_unsigned(meet)
+            u = u.concat(tc.arena, ": an unsigned type holds no negative values.")
+        else
+            u = u.concat(tc.arena, " (max magnitude ").concat(tc.arena, TypeChecker_int_limit(meet, value.startsWith("-"))).concat(tc.arena, ").")
+        end
+        TypeChecker_error(tc, u, line)
+        return false
+    end
+    mut m: string = "E_MIXED_SIGN: `".concat(tc.arena, ContractVerifier_expr_str(tc.arena, n)).concat(tc.arena, "` mixes ").concat(tc.arena, lt).concat(tc.arena, " and ").concat(tc.arena, rt)
+    m = m.concat(tc.arena, ", which meet in ").concat(tc.arena, meet).concat(tc.arena, ", and `").concat(tc.arena, ContractVerifier_expr_str(tc.arena, bad)).concat(tc.arena, "` is ").concat(tc.arena, value)
+    if TypeChecker_const_fits(tc, lv, "i64") and TypeChecker_const_fits(tc, rv, "i64")
+        m = m.concat(tc.arena, ". Declare the consts that it reads as `i64`, which holds both.")
+    else
+        m = m.concat(tc.arena, ". No integer type holds both.")
+    end
+    TypeChecker_error(tc, m, line)
+    return false
+end
+
+fn TypeChecker_const_op_range_error(tc: *TypeChecker, n: *ASTNode, value: string, of: string, line: i64)
+    const src: string = ContractVerifier_expr_str(tc.arena, n)
+    mut m: string = "E_CONST_RANGE: the constant `".concat(tc.arena, src).concat(tc.arena, "` is ").concat(tc.arena, value)
+    m = m.concat(tc.arena, ", which does not fit ").concat(tc.arena, of).concat(tc.arena, ", the type of its operands, in which it is performed")
+    if value.startsWith("-") and Ty_is_unsigned(of)
+        m = m.concat(tc.arena, " — an unsigned type holds no negative values")
+    else
+        m = m.concat(tc.arena, " (max magnitude ").concat(tc.arena, TypeChecker_int_limit(of, value.startsWith("-"))).concat(tc.arena, ")")
+    end
+    TypeChecker_error(tc, m.concat(tc.arena, ". Declare the const it reads with a type that holds the result."), line)
 end
 
 // The kind and value of @field(node) where nothing has to be folded for them —
@@ -363,6 +470,9 @@ fn TypeChecker_const_leaf(tc: *TypeChecker, node: *ASTNode, kind_out: *string, v
         if idx < 0 return false end
         raw(kind_out[0]) = tc.global_consts.fold_kind[idx]
         raw(value_out[0]) = tc.global_consts.value_strs[idx]
+    elif tc.folds_members and TC_member_number(tc, node) >= 0
+        raw(kind_out[0]) = "i64"
+        raw(value_out[0]) = String.fromInt(tc.arena, TC_member_number(tc, node))
     else
         return false
     end
@@ -683,12 +793,29 @@ fn TypeChecker_const_typed(tc: *TypeChecker, n: *ASTNode) -> string
         if ct == null return "" end
         return ct.base
     end
-    if n.type == NodeType.UnaryOp and n.lexeme.eq("-") return TypeChecker_const_typed(tc, n.right) end
+    if n.type == NodeType.UnaryOp and n.lexeme.eq("-")
+        const of: string = TypeChecker_const_typed(tc, n.right)
+        if TC_is_enumerated(tc, of) return "i64" end
+        return of
+    end
     if n.type != NodeType.BinaryOp return "" end
     if TC_is_comparison_op(n.lexeme) return "bool" end
+    // (A shift has the type of what it shifts: its count only says how far.)
+    if n.lexeme.eq("<<") or n.lexeme.eq(">>")
+        const of: string = TypeChecker_const_typed(tc, n.left)
+        if TC_is_enumerated(tc, of) return "i64" end
+        return of
+    end
     if TC_is_arith_op(n.lexeme) == false return "" end
-    const lt: string = TypeChecker_const_typed(tc, n.left)
-    const rt: string = TypeChecker_const_typed(tc, n.right)
+    return TypeChecker_const_meet(tc, n)
+end
+
+// The type that the two operands of @field(n) meet in, "" when both are untyped constants. An enum's member is an i64 there.
+fn TypeChecker_const_meet(tc: *TypeChecker, n: *ASTNode) -> string
+    mut lt: string = TypeChecker_const_typed(tc, n.left)
+    mut rt: string = TypeChecker_const_typed(tc, n.right)
+    if TC_is_enumerated(tc, lt) lt = "i64" end
+    if TC_is_enumerated(tc, rt) rt = "i64" end
     if lt.length == 0 and rt.length == 0 return "" end
     if lt.length == 0
         if TypeChecker_const_holds_float(tc, n.left) and Ty_is_float(rt) == false return "f64" end
@@ -745,18 +872,7 @@ end
 // in — "" when both operands are untyped constants (they adapt to the context).
 fn TypeChecker_const_operand_type(tc: *TypeChecker, n: *ASTNode) -> string
     if TC_is_comparison_op(n.lexeme) == false return TypeChecker_const_typed(tc, n) end
-    const lt: string = TypeChecker_const_typed(tc, n.left)
-    const rt: string = TypeChecker_const_typed(tc, n.right)
-    if lt.length == 0 and rt.length == 0 return "" end
-    if lt.length == 0
-        if TypeChecker_const_holds_float(tc, n.left) and Ty_is_float(rt) == false return "f64" end
-        return rt
-    end
-    if rt.length == 0
-        if TypeChecker_const_holds_float(tc, n.right) and Ty_is_float(lt) == false return "f64" end
-        return lt
-    end
-    return TC_usual_arith_type(lt, rt)
+    return TypeChecker_const_meet(tc, n)
 end
 
 // The folder's own text for the const-initializer node @field(n) — what
@@ -804,9 +920,7 @@ fn TypeChecker_const_register(tc: *TypeChecker, decl: *ASTNode, tree: *ASTNode, 
     if decl.condition != null
         const dt: string = Ty_plain_name(TC_denotes(tc, decl.condition))
         mut accepts: bool = true
-        // `char` is an integer the folder has never typed a const as: it
-        // keeps the folding kind, as every annotation outside these does.
-        if Ty_int_width(dt) > 0 and dt.eq("char") == false
+        if Ty_int_width(dt) > 0
             accepts = kind.eq("i64") or kind.eq("bool")
             resolved_kind = "i64"
             ctype = dt
@@ -814,6 +928,16 @@ fn TypeChecker_const_register(tc: *TypeChecker, decl: *ASTNode, tree: *ASTNode, 
             accepts = kind.eq("i64") or kind.eq("f64")
             resolved_kind = "f64"
             ctype = dt
+        elif TC_is_enumerated(tc, dt)
+            // A member is no constant expression (E_CONST_NOT_COMPTIME), so this is an integer.
+            accepts = kind.eq("i64")
+            ctype = dt
+            const def: *ASTNode = TC_enum_lookup(tc, dt)
+            if accepts and def != null and TC_names_member(def, value) == false
+                TC_enum_const_refused(tc, ContractVerifier_expr_str(tc.arena, decl.right), value, dt, decl.line, "")
+                TypeChecker_const_failed(tc, cname)
+                return false
+            end
         elif dt.eq("bool") or dt.eq("string")
             accepts = kind.eq(dt)
             resolved_kind = dt
@@ -834,7 +958,7 @@ fn TypeChecker_const_register(tc: *TypeChecker, decl: *ASTNode, tree: *ASTNode, 
         // (a typed const it reads decides, as in a body); an untyped constant
         // keeps the folding kind.
         const it: string = TypeChecker_const_typed(tc, decl.right)
-        if (Ty_int_width(it) > 0 and it.eq("char") == false and kind.eq("i64")) or (Ty_is_float(it) and kind.eq("f64")) ctype = it end
+        if ((Ty_int_width(it) > 0 or TC_is_enumerated(tc, it)) and kind.eq("i64")) or (Ty_is_float(it) and kind.eq("f64")) ctype = it end
     end
     if resolved_kind.eq("i64") and TypeChecker_const_fits(tc, value, ctype) == false
         TypeChecker_const_range_error(tc, cname, value, ctype, decl.line)
@@ -863,6 +987,11 @@ end
 fn TypeChecker_const_failed(tc: *TypeChecker, cname: string)
     if GlobalConstRegistry_find(tc.global_consts, cname) >= 0 return end
     GlobalConstRegistry_add(tc.arena, tc.global_consts, cname, "", null, "")
+end
+
+fn TC_const_has_failed(tc: *TypeChecker, cname: string) -> bool
+    const at: i64 = GlobalConstRegistry_find(tc.global_consts, cname)
+    return at >= 0 and tc.global_consts.fold_kind[at].length == 0
 end
 
 // The folded text @field(text) of a const of type @field(ctype) as a C

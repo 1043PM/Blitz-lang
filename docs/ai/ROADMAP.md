@@ -225,11 +225,37 @@ refused too: what is judged is the form.
   is its letter, and a `u64` above the greatest `i64` was negative and is itself. The compile says nothing
   of it, so look where a program compares or parses such a text.
 
+**What the patch after `0.13.2` mends.** As in `0.13.1`, some of these programs ran right, and what is judged is the form.
+
+- **A constant that no member has goes into no enum's slot** (`E_INT_CONVERT`, #2055): `const k: Kind = 7`
+  held 7, and `-1` held 4294967295. Write the member. A float is `T047` there, as in an integer's slot: `1.9`
+  was cut to the member 1.
+- **A top-level const has the type that it is declared with** (#2055): `const FIRST: Kind = 1` was an `i64`, and
+  printed `1` where one in a body prints the member. A `char` was one too, and what is made of either, and
+  `const Y = X << 1` on a `u8`. `const C: char = 200` is `E_CONST_RANGE`, at the top and in a body: a `char`
+  holds -128 to 127, and 200 was -56. A `char` const beside a `u8` is `E_MIXED_SIGN`, as in a body: declare it `u8`.
+- **An operation on a top-level const is performed in the type of its operands** (`E_CONST_RANGE`, #2055), as one on a
+  local is, which stops: after `const N: u8 = 200`, `const M: i64 = N * 2` was 400. Declare `N` an `i64`. A `u64`
+  was read as signed there where the new const had no annotation, so of the greatest one `W / 2` was 0. And
+  `wrapping(N + 100)` and `checked(N + 100)`, which were refused, are what they are on a local.
+- **Two constants meet in a type that holds both** (`E_MIXED_SIGN`, or `E_CONST_RANGE` for a number without a
+  type; #2055): with `OFF: i64 = -5` and `LEN: u64 = 10`, `const HIT: bool = OFF >= LEN` was true, and `OFF / LEN`
+  1844674407370955161. Declare the two as `i64`. The operation is refused also where its result was right.
+- **A pattern is judged as the right operand of a `==`** (`T044`, `E_CONST_RANGE`, `E_MIXED_SIGN`,
+  #2056): another enum's member is refused, in an arm and in a struct pattern's field.
+  What `==` takes compiles: `case 3` on a `u64` or an `f64`, which was refused.
+  `true`, `false` and `null` in a field are compared (#2250), and a name alone in parentheses there,
+  `H { f: (n) }`, is refused: `case (n)` compares, and that one bound `n`.
+- **An arm's own pattern holds nothing that runs** (`E_PATTERN_CALL`): the end of a range, `case 1 ..= most() =>`,
+  and an element, `case (v[0]) =>`, ran, where `case (most()) =>` and a field's `(v[0])` were refused. Ask in a guard.
+
 What is wrong is mended in this line's patches (`09_github.md`, "The language line"). Line 0.14 is
 opened by the first right form that is retired, or the first mend that has to change a frozen entry of
-`std/`. Three wait for it, since each asks another form of programs that are right: one release of each
-handle of a program's own types (#1954), writes judged by the place that they reach (#1892), and an
-enum's value that is always written as one of its members (#2055), where `const k: K = 1` runs today.
+`std/`. Four wait for it, since each asks another form of programs that are right: one release of each
+handle of a program's own types (#1954); writes judged by the place that they reach (#1892); an
+enum's value that is always written as one of its members (#2055), where `const k: K = 1` runs today;
+and a top-level const's name in a field or in `Ok(…)` of a pattern (#2056), where `H { f: MAX }` binds a
+new `MAX`, which takes every value.
 
 Line 0.12 was frozen for the `v0.12.0` release (2026-12-27; opened 2026-12-11, #1161). **What
 0.12 broke:**
@@ -277,10 +303,10 @@ entry to "Closed slugs" below in the same commit.
   train's image has no 32-bit C library until its gate installs one, so the units cannot be compared
   there by hand. Closing it: give the image the multilib package, let the two calls in the lint be
   asked like the others (drop the empty `BLZ_PCH_USED=` and `BLZ_PCH_UNITS=`), and record its rows.
-- `DEBT(hints-not-followed)` (`test/api_test_hints_followed.sh`): 79 refusals have their text read, and
+- `DEBT(hints-not-followed)` (`test/api_test_hints_followed.sh`): 90 refusals have their text read, and
   each form that it names written and compiled. The test looks at the texts of `src/` with a form in
-  backticks that stand on a line which names a hint or a fix, or in a function named for one: 268, of which
-  210 have no such row, so one of them may name what the compiler refuses. It doesn't look at every
+  backticks that stand on a line which names a hint or a fix, or in a function named for one: 267, of which
+  209 have no such row, so one of them may name what the compiler refuses. It doesn't look at every
   advice: about 1,960 other texts have something in backticks, and at least 330 of those say what to
   write. Closing it: every text with a form in backticks has a row, or gives no advice, and the count goes.
 - `DEBT(owner-marks-unjudged)` (`src/parser.blz`, `ASTAnnex`): `@owner`, `@owner(noclone)`,
