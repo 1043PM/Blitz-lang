@@ -636,7 +636,7 @@ broken compiler invariant rather than a mistake in the program.
 | `verify` | state-machine, arena-lifetime and contract violations, merged into one array | `V00*` / `L00*` / `E_CONTRACT_VACUOUS` |
 | `spec` | a pinned specification item that changed | `E_SPEC_LOCK` |
 | `codegen` | hard emission errors (e.g. an f-string with no ambient arena) | the diagnostic's own (`E_FSTRING_ARENA`, `E_MAP_KEY`, …); `CG01` when the C could not be written |
-| `gcc` | C backend failure — adds `raw` with the untouched compiler output | `B001` (the message is GCC's, which carries no Blitz code) |
+| `gcc` | C backend failure — adds `raw` with the untouched compiler output | `B001` (the message is GCC's, which carries no Blitz code); `E_EXTERN_SIGNATURE` where the C compiler answers a question that Blitz put to it |
 
 Every failing stage exits **non-zero**. `gcc`-phase errors are located in the `.blz`
 source (not the generated C) because codegen emits `#line` directives; the backend log is

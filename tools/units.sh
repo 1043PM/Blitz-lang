@@ -633,8 +633,13 @@ blz_units_bindings() {
     blz_units_here -DBLITZ_UNIT_PROGRAM -include-pch "$U_RT/pch" -x c -c - -o "${U_OBJ[U_BINDS]}" < "$BLZ_UNITS_DIR/u$U_BINDS.c" 2> /dev/null & U_BOUND=$!
     U_RUN+=("$U_BOUND"); U_MADE+=("$U_BINDS")
 }
-# blz_units_here <flags...>: the C compiler as the one unit has it, in place of this shell.
-blz_units_here() { exec "$U_CC" "${U_FLAGS[@]}" "$@"; }
+# blz_units_here <flags...>: the C compiler as the one unit has it, in place of this shell. (But for `-w`, under
+# which it doesn't answer what the C asks about the bindings: blz_cc_program in tools/cflags.sh.)
+blz_units_here() {
+    local f flags=()
+    for f in "${U_FLAGS[@]}"; do [ "$f" = -w ] || flags+=("$f"); done
+    exec "$U_CC" "${flags[@]}" "$@"
+}
 
 # blz_units_over <process>: wait for a compile, and note whose failed.
 blz_units_over() {

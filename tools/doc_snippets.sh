@@ -185,7 +185,7 @@ if [ "${1:-}" = "--worker" ]; then
         fi
     fi
     if [ "$do_gcc" = "1" ]; then
-        if ! gcc $BLZ_CSEM $BLZ_CSIZE -I lib "$WORK/c/$id.c" -o "$WORK/bin/$id" -O0 -lm $(blz_extern_libs "$WORK/c/$id.c") -w > "$errf" 2>&1; then
+        if ! blz_cc_program "" gcc "$WORK/c/$id.c" "$WORK/bin/$id" $BLZ_CSEM $BLZ_CSIZE -I lib -O0 > "$errf" 2>&1; then
             printf 'gcc' > "$WORK/res/$id.stage"; printf 'FAIL' > "$WORK/res/$id.status"; exit 0
         fi
     fi

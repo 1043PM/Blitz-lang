@@ -67,6 +67,62 @@ blz_extern_libs() {
 }
 export -f blz_extern_libs
 
+# blz_cc_program <pch> <cc> <file.c> <out> <flags...>: compile and link a program's
+# C under `-w`, by <pch> where there is one (blz_pch_compile in tools/pch.sh), with
+# the libraries it needs; <flags> are the rest of the line, $BLZ_CSEM among them.
+# The C of a program that calls C functions asks by a `#pragma GCC diagnostic error`
+# whether C would convert a number of theirs in silence (E_EXTERN_SIGNATURE,
+# src/codegen_extern_numbers.blz), and `-w` takes that error with the warning it
+# was. So such C is compiled without it, and what the compiler says is shown only if
+# it fails: then `-w` says what else is wrong, with the question left out
+# (`__BLZ_UNASKED`). Where nothing is, the question refuses the program, or if it is
+# not among the errors nothing does (a header may ask for one that `-w` takes). The
+# link is a command of its own there, since what a linker warns of is always shown
+# (GNU ld says a part of it on stdout, which is the program's). No flag does this in
+# one compile: clang's `-Wno-everything` leaves the question, and takes the error of
+# a wrong pointer too. EXPORTED, as above.
+blz_cc_program() {
+    local pch="$1" cc="$2" src="$3" out="$4" said rc=0; shift 4
+    local line=("$cc" "$@") libs object
+    read -ra libs <<< "-lm $(blz_extern_libs "$src")"
+    [ -z "$pch" ] || line=(blz_pch_compile "$pch" "${line[@]}")
+    if grep -q 'E_EXTERN_SIGNATURE__' "$src"; then
+        object="${src##*/}"
+        object="$(dirname -- "$out")/${object%%.*}-$BASHPID.o"
+        if said=$("${line[@]}" -c "$src" -o "$object" 2>&1); then
+            "$cc" "$@" "$object" -o "$out" "${libs[@]}" >&2 || rc=$?   # cflags: not Blitz-emitted C (its object; <flags> has them)
+            rm -f -- "$object"
+            return $rc
+        fi
+        rm -f -- "$object"
+        line+=(-D__BLZ_UNASKED)
+    fi
+    "${line[@]}" "$src" -o "$out" "${libs[@]}" -w || rc=$?
+    if [ $rc = 0 ] && [[ "${said:-}" == *"E_EXTERN_SIGNATURE__"* ]]; then
+        # Each error of the question's, without the line under it and the place in that line, which are the C's.
+        sed -nE '/error: .*E_EXTERN_SIGNATURE__/ s/^(.*:[0-9]+):[0-9]+: error: /\1: error: /p' <<< "$said" >&2
+        sed -n 's|^// blitz-asks: ||p' "$src" >&2
+        rm -f -- "$out"
+        rc=1
+    fi
+    return $rc
+}
+export -f blz_cc_program
+
+# blz_cc_told <cc> <arguments...>: a compile whose warnings are a report's (`--json`), so
+# the question of blz_cc_program is in it. One that the question refuses is asked again
+# without it: what is wrong besides is told once, and first. EXPORTED, as above.
+blz_cc_told() {
+    local said rest rc=0
+    said=$("$@" 2>&1) || rc=$?
+    if [ $rc != 0 ] && [[ "$said" == *"E_EXTERN_SIGNATURE__"* ]]; then
+        rest=$("$@" -D__BLZ_UNASKED -fsyntax-only 2>&1) || said="$rest"
+    fi
+    [ -z "$said" ] || printf '%s\n' "$said" >&2
+    return $rc
+}
+export -f blz_cc_told
+
 # blz_lto_flags <cc>: the flags that make ONE compile+link of a whole emitted
 # unit use every core, or nothing when <cc> cannot (an older clang reads
 # `-flto=auto` as an error; a gcc without the LTO plugin fails the probe link).

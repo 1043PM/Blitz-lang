@@ -3602,14 +3602,13 @@ blz_cc() {                      # blz_cc <src.c> <out-bin>
     if [ -z "${BLZ_CCACHE:-}" ] && declare -F blz_pch_args > /dev/null; then
         pch=$(BLZ_PCH_USED= BLZ_PCH_UNITS= blz_pch_args "$BLZ_EDIT_CC" "$LIB_DIR" "$BUILD_DIR" "$src" $BLZ_CSEM $BLZ_CSIZE -O0 $BLZ_CCHAIN $BLZ_CRETIRE)
     fi
-    if [ -n "${BLZ_CCACHE:-}" ]; then
+    if [ -n "${BLZ_CCACHE:-}" ] && ! grep -q 'E_EXTERN_SIGNATURE__' "$src"; then
         "$BLZ_CCACHE" "$BLZ_EDIT_CC" ${BLZ_CSEM:?tools/cflags.sh was not sourced} $BLZ_CSIZE -I "$LIB_DIR" -c "$src" -o "$out.o" -O0 $BLZ_CCHAIN $BLZ_CRETIRE -pipe -w || return 1
         "$BLZ_EDIT_CC" $BLZ_CSEM $BLZ_CSIZE "$out.o" -o "$out" -lm $(blz_extern_libs "$src") || { rm -f "$out.o"; return 1; }
         rm -f "$out.o"
         return 0
     fi
-    local cc=("$BLZ_EDIT_CC" ${BLZ_CSEM:?tools/cflags.sh was not sourced} $BLZ_CSIZE -I "$LIB_DIR" "$src" -o "$out" -O0 $BLZ_CCHAIN $BLZ_CRETIRE -pipe -lm $(blz_extern_libs "$src") -w)
-    if [ -z "$pch" ]; then "${cc[@]}"; else blz_pch_compile "$pch" "${cc[@]}"; fi
+    blz_cc_program "$pch" "$BLZ_EDIT_CC" "$src" "$out" ${BLZ_CSEM:?tools/cflags.sh was not sourced} $BLZ_CSIZE -I "$LIB_DIR" -O0 $BLZ_CCHAIN $BLZ_CRETIRE -pipe
 }
 
 # blz_trace_file_begin: the trace file starts empty for this run. The compiler
@@ -4789,14 +4788,13 @@ else
     elif declare -F blz_pch_args > /dev/null; then
         BLZ_PCH=$(BLZ_PCH_USED= BLZ_PCH_UNITS= blz_pch_args "${BLZ_CC[0]}" "$LIB_DIR" "$BUILD_DIR" "$C_WORK" $BLZ_CSEM $BLZ_CSIZE "$OPT_LEVEL" $BLZ_CDEBUG)
     fi
-    BLZ_CC_LINE=("${BLZ_CC[@]}" $BLZ_CSEM $BLZ_CSIZE -I "$LIB_DIR" "$C_WORK" -o "$BIN_WORK" "$OPT_LEVEL" $BLZ_CDEBUG -lm $(blz_extern_libs "$C_WORK"))
-    if $HAS_JSON; then BLZ_CC_LINE+=($BLZ_CWARN); else BLZ_CC_LINE+=(-w); fi
-    [ -z "$BLZ_PCH" ] || BLZ_CC_LINE=(blz_pch_compile "$BLZ_PCH" "${BLZ_CC_LINE[@]}")
     if $HAS_JSON; then
+        BLZ_CC_LINE=("${BLZ_CC[@]}" $BLZ_CSEM $BLZ_CSIZE -I "$LIB_DIR" "$C_WORK" -o "$BIN_WORK" "$OPT_LEVEL" $BLZ_CDEBUG -lm $(blz_extern_libs "$C_WORK") $BLZ_CWARN)
+        [ -z "$BLZ_PCH" ] || BLZ_CC_LINE=(blz_pch_compile "$BLZ_PCH" "${BLZ_CC_LINE[@]}")
         GCC_LOG="$BUILD_DIR/user_gcc.$$.log"
-        "${BLZ_CC_LINE[@]}" > "$GCC_LOG" 2>&1 || GCC_RC=$?
+        blz_cc_told "${BLZ_CC_LINE[@]}" > "$GCC_LOG" 2>&1 || GCC_RC=$?
     else
-        "${BLZ_CC_LINE[@]}" || GCC_RC=$?
+        blz_cc_program "$BLZ_PCH" "${BLZ_CC[0]}" "$C_WORK" "$BIN_WORK" "${BLZ_CC[@]:1}" $BLZ_CSEM $BLZ_CSIZE -I "$LIB_DIR" "$OPT_LEVEL" $BLZ_CDEBUG || GCC_RC=$?
     fi
 fi
 # What a module is handed is read off this run's own C, before the shared name
