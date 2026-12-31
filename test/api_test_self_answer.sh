@@ -16,6 +16,7 @@
 #   5. with no folder for answers each asker compiles, and nothing is left.
 set -uo pipefail
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+export BLITZ_HOME="$REPO"
 BLITZC="$(realpath "${1:-$REPO/build/blitzc}")"
 fail() { echo "FAIL: $1"; [ $# -gt 1 ] && head -12 <<< "$2"; exit 1; }
 . "$REPO/tools/self_emit.sh"

@@ -3937,8 +3937,8 @@ implements exactly one line, the `0.MINOR` of its version (`blz --version`): a
 line is a promise about `std/`'s surface as well, and the next line is free to
 break the last one's. So a project whose manifest names any other line — the
 previous one included — is **`E_PRELUDE_LINE`**, naming the line this compiler
-implements; a compiler that cannot find `std/` at all (no `std/` in
-the working directory and no `$BLITZ_HOME`) is **`E_PRELUDE_MISSING`**. Either
+implements; a compiler that cannot find its `std/` (a `$BLITZ_HOME` that holds
+none, or none in the tree it lies in) is **`E_PRELUDE_MISSING`**. Either
 is an environment error and is reported alone: the file's own text is not
 parsed against a prelude that did not load.
 
@@ -3975,12 +3975,28 @@ re-export, if Blitz ever wants one, will be an explicit declaration, not an
 accident of which file imported what.
 
 ### Path resolution
-`import "X"` tries four roots in order, taking the first that exists on disk ([src/parser.blz](../../src/parser.blz), `Parser_parseImport`):
+**`import "std/X"` is the library's module**, where the library has one of that
+name. The library is the compiler's: `$BLITZ_HOME/std` (`blz` sets the variable), or,
+where that is unset, the `std/` of the tree that the compiler lies in, a folder with
+`std/` and `lib/`: its own (`<tree>/blitzc`), else the one around it (`<tree>/build/`). The working
+directory has no say in it, so a program is checked against the same library wherever
+it is compiled, and a folder that a project calls `std` stands in for no part of it.
+Where the program has a file of that name too, beside the importing file or under the
+working directory that holds it, the line has two meanings and is
+**`E_IMPORT_TWO_FILES`**: `import "./std/X"` is the program's.
+
+- **In an installed package** the file beside the importing one is the package's own, and the
+  line is no error: a package can't be mended where it is installed, and means the same when the
+  library gains a module of that name. The file has no right of the library's.
+- **A copy is the module.** A file `std/X` with the same bytes as the library's is the library's,
+  by whatever path it is written, so a program that reaches both has each declaration once.
+
+Any other path tries four roots in order, taking the first that exists on disk ([src/parser.blz](../../src/parser.blz), `Parser_import_resolution`):
 
 1. **Source-relative** — `<dir(importing-file)>/X`. Lets a project lay out helpers next to the importing module without depending on CWD. From `<project>/src/main.blz`, `import "helpers.blz"` resolves to `<project>/src/helpers.blz`.
 2. **Package root** — when `X`'s first segment names a package in `blitz.lock`, resolves to `.blitz/pkg/<name>-<locked-version>/<rest>`. A locked package name beats an incidental CWD directory of the same name (dependency-confusion guard). Fires only inside a project (a `blitz.toml` found by walking up from the importing file); emits `N003`–`N006` for a declared-but-uninstalled dep, a stale cache, an undeclared import, or a `..` sub-path escaping the package.
 3. **CWD-relative** — `X` as written. Matches the Blitz repo's own self-imports (`import "src/lexer.blz"` from `src/parser.blz` resolves to `<repo>/src/lexer.blz` when invoked from the repo root).
-4. **`$BLITZ_HOME`-relative** — `<$BLITZ_HOME>/X` when the env var is set. Lets stdlib imports work from any user project (e.g. blitzgrep (R10)) without `cd`-ing into the Blitz checkout.
+4. **`$BLITZ_HOME`-relative** — `<$BLITZ_HOME>/X` when the env var is set. Not for an `X` with a `.` or `..` in it: it is the program's, or `E_IMPORT_NOT_FOUND`, whose message gives `import "std/X"` where the library has that module.
 
 If all four miss, the import is **`E_IMPORT_NOT_FOUND`**, and the fix is read off
 the disk: a path one `.blz` away is `E_IMPORT_EXT`, and a path written as another
@@ -3990,16 +4006,14 @@ file (`std/io.blz`) and as the NAME of a declaration (std/hashmap.blz declares
 when that file is in the prelude. The same reading answers an unquoted path,
 `import std.collections.HashMap`, which is **`E_IMPORT_UNQUOTED`**: it never
 quotes the foreign path back as though it were a file.
-The prelude itself resolves only in the std/ directory (the working directory's
-`std/`, else `$BLITZ_HOME/std`), never source-relative — a user file named
-`std/io.blz` next to the program cannot stand in for the standard library.
+The prelude itself resolves only in the library's std/.
 
 ### One parse per file, one scope per file
 
 The parser keeps a shared `parsed_files` set keyed on the file's **canonical**
 path, the root file included. A file two others import is parsed once — there
 is no "circular import error", and two spellings of one file (`import
-"std/math.blz"` from the repo root vs. `import "../std/math.blz"` from a
+"src/a.blz"` from the repo root vs. `import "../src/a.blz"` from a
 sub-directory) collapse to one parse. What is shared is the PARSE, never the
 scope: every `import` still leaves an edge in the importing file's own
 declaration stream, and the typechecker reads a file's scope off its own edges.

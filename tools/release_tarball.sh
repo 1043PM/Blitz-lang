@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# own tree: it copies the binary, and compiles nothing.
 #
 # THE INSTALLABLE RELEASE — one tarball per platform, the unit install.sh lays down.
 #

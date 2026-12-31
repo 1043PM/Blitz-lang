@@ -38,6 +38,7 @@
 
 set -u
 SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+export BLITZ_HOME="$SCRIPT_DIR"
 . "$SCRIPT_DIR/tools/cflags.sh"
 . "$SCRIPT_DIR/tools/wasi_toolchain.sh"
 . "$SCRIPT_DIR/tools/unchecked.sh"

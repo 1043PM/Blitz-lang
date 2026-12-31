@@ -12,6 +12,7 @@
 # EVIDENCE(src-std-named): what a program does not name of std/ is in it for no pass
 set -uo pipefail
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+export BLITZ_HOME="$REPO"
 BLITZC="$(realpath "${1:-$REPO/build/blitzc}")"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/blitz_std_named.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT

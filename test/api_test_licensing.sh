@@ -17,6 +17,7 @@
 set -euo pipefail
 BLITZC=$(realpath "$1")
 REPO=$(cd "$(dirname "$0")/.." && pwd)
+export BLITZ_HOME="$REPO"
 DIR=$(mktemp -d "${TMPDIR:-/tmp}/blitz_licensing.XXXXXX")
 trap 'rm -rf "${DIR:?}"' EXIT
 . "$REPO/tools/cflags.sh"

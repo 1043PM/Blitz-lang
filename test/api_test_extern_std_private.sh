@@ -15,6 +15,7 @@
 #      defined, is the runtime's, and one it marks `blitz:public` is a header's.
 set -euo pipefail
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+export BLITZ_HOME="$REPO"
 BLITZC="$(realpath "${1:-$REPO/build/blitzc}")"
 . "$REPO/tools/cflags.sh"
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/blitz_extern_private.XXXXXX")
@@ -84,20 +85,19 @@ done
 printf '@extern(header: "bound.h")\nfn footprint() -> i64 performs unsafe\nend\n\nfn main() performs unsafe\n    println(footprint())\nend\n' > "$WORK/main.blz"
 
 # --- 3. The set is std/'s declarations ------------------------------------
-# The same header, under a std/ that declares the function `pub`. The compiler
-# reads ./std first.
+# The same header, under a BLITZ_HOME whose std/ declares the function `pub`.
 printf 'static inline int64_t footprint(void) { return blitz_channel_slab_footprint(0); }\n' > "$WORK/bound.h"
 if OUT=$(blitz); then fail "the header compiled under std/ as it is" "$OUT"; fi
-cp -r "$REPO/std" "$WORK/std"
-grep -q '^fn blitz_channel_slab_footprint(' "$WORK/std/concurrency.blz" \
+HOME_DIR="$WORK/open"; mkdir -p "$HOME_DIR"
+cp -r "$REPO/std" "$REPO/lib" "$HOME_DIR/"
+grep -q '^fn blitz_channel_slab_footprint(' "$HOME_DIR/std/concurrency.blz" \
     || fail "std/concurrency.blz no longer declares blitz_channel_slab_footprint without pub; name another function here"
-sed -i 's/^fn blitz_channel_slab_footprint(/pub &/' "$WORK/std/concurrency.blz"
+sed -i 's/^fn blitz_channel_slab_footprint(/pub &/' "$HOME_DIR/std/concurrency.blz"
 OUT=$(blitz) || fail "a function std/ declares pub is still one a header may not name" "$OUT"
 OUT=$(cc) || fail "a function std/ declares pub is still guarded in the emitted C" "$OUT"
 
 # --- 4. The set is lib/'s definitions -------------------------------------
 # A copy of lib/ that defines one name more of each shape a definition has.
-rm -rf "$WORK/std"
 HOME_DIR="$WORK/home"; mkdir -p "$HOME_DIR"
 cp -r "$REPO/std" "$REPO/lib" "$HOME_DIR/"
 cat > "$HOME_DIR/lib/preamble_more.h" <<'H'

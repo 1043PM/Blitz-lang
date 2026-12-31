@@ -92,6 +92,16 @@ right form. A wrong one is mended in this line, even where a program with it ran
 - **`result` in an `ensure` is the returned value in every module** (#2174). In a module with a private
   `const result` of its own it was that constant, so a false clause passed there and stops now.
 
+**What `0.13.3` mends:**
+
+- **The library is the compiler's own, from any working directory** (#2278). A folder `std/` where a
+  program was compiled stood in for it: an empty one refused every program, and a changed one was compiled
+  with the rights that only the library has. A program with a file that a module of the library is named
+  like, `std/math.blz`, imports it as `./std/math.blz` (`E_IMPORT_TWO_FILES`), and a path with a
+  `.` or `..` in it is never looked for under `$BLITZ_HOME`. In an installed package the file beside the
+  importing one is the package's own. A checkout's own `./blitz.sh` works on that checkout's `std/`,
+  whatever `BLITZ_HOME` says, and so does each of its scripts (`tools/lint_own_tree.py`).
+
 **`0.13.2` is the first version released from this repository.** Its language is that of `0.13.1`: a program means the
 same in both. `v0.13.1` is a tag with no release, because its check failed on GitHub's machine, in a test that took the
 order of a folder's names for granted. A release tag is never moved ([09_github.md](skills/09_github.md)).
@@ -230,6 +240,8 @@ opened by the first right form that is retired, or the first mend that has to ch
 `std/`. Three wait for it, since each asks another form of programs that are right: one release of each
 handle of a program's own types (#1954), writes judged by the place that they reach (#1892), and an
 enum's value that is always written as one of its members (#2055), where `const k: K = 1` runs today.
+On it `import "std/…"` names the library alone (#2278), so that no later module takes a path that a
+program uses.
 
 Line 0.12 was frozen for the `v0.12.0` release (2026-12-27; opened 2026-12-11, #1161). **What
 0.12 broke:**

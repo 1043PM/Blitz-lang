@@ -5,7 +5,7 @@
 #
 # The defect this pins (2026-09-29): the compiler resolves an import against the
 # importing file's directory, then the WORKING directory, then $BLITZ_HOME, and
-# takes the prelude from the working directory's std/ first. `rebuild`
+# took the prelude from the working directory's std/ first. `rebuild`
 # self-compiled "$SCRIPT_DIR/src/main.blz" without entering $SCRIPT_DIR, so from
 # a working directory that was another checkout (a worktree under
 # .claude/worktrees/) main.blz's `import "src/lexer.blz"` took THAT checkout's
@@ -17,7 +17,8 @@
 # laid out as another checkout whose src/ and std/ still COMPILE but differ —
 #   std/  a constant planted in both (1 in TREE, 2 in DECOY), in a prelude module
 #         and in an imported one, so reading DECOY's is a wrong value at run
-#         time, not a compile error.
+#         time, not a compile error. std/ is the compiler's, from any directory,
+#         so TREE's is read for the caller's file too.
 #   src/  DECOY's Blitz_version() reports a different string, so a self-compile
 #         that read it emits different C from the reference TREE emits alone.
 # TREE's lib/*.h are replaced before the self-compiling commands run by an
@@ -99,12 +100,16 @@ test "the suite compiles against its own checkout's std/"
 end
 EOF
 done
+# planted/ is no library's: a file of that name in each, found from the working directory.
+mkdir "$TREE/planted" "$DECOY/planted"
+printf 'pub const PLANTED: i64 = 1\n' > "$TREE/planted/probe.blz"
+printf 'pub const PLANTED: i64 = 2\n' > "$DECOY/planted/probe.blz"
 cat > "$DECOY/app/probe.blz" <<'EOF'
-import "std/math.blz"
+import "planted/probe.blz"
 
 fn main()
     println(TREE_PROBE_PRELUDE)
-    println(TREE_PROBE_IMPORT)
+    println(PLANTED)
 end
 EOF
 
@@ -131,8 +136,7 @@ for probe in test_tree_probe.blz tree_probe_test.blz; do
 done
 entered suite test
 
-# $BLITZ_HOME is a root too — the last, asked when the tree has no such file. An
-# inherited one (a shell that exports it, a `blz` from another checkout further
+# std/ is $BLITZ_HOME's. An inherited one (a shell that exports it, a `blz` from another checkout further
 # up the process tree) must not lend that checkout's modules to this tree's suite.
 printf 'pub const DECOY_ONLY: i64 = 2\n' > "$DECOY/std/decoy_only.blz"
 cat > "$TREE/test/test_tree_home_probe.blz" <<'EOF'
@@ -150,14 +154,19 @@ grep -qF "FAIL test_tree_home_probe.blz (blitzc)" "$TMP/home.out" \
 rm -f "$TREE/test/test_tree_home_probe.blz"
 
 # ── the caller's commands keep the caller's directory ────────────────────────
-# app/probe.blz is a path relative to DECOY, and its `import "std/math.blz"`
-# and its prelude resolve through DECOY — both are the caller's.
+# app/probe.blz is a path relative to DECOY, and so is the module it imports from
+# the working directory. std/ is TREE's, whose blitz.sh it is, and a line that names
+# a module DECOY's std/ has too is refused.
 drive run run app/probe.blz
 [ "$(cat "$TMP/run.rc")" = 0 ] || fail "'run app/probe.blz' from the caller's directory failed" "$(show run)"
-[ "$(cat "$TMP/run.out")" = "$(printf '2\n2')" ] \
-    || fail "'run' did not resolve the caller's CWD-relative imports against the caller's directory" "$(show run)"
+[ "$(cat "$TMP/run.out")" = "$(printf '1\n2')" ] \
+    || fail "'run' did not take the prelude from its own tree and the caller's CWD-relative import from the caller's directory" "$(show run)"
 drive verify verify app/probe.blz
 [ "$(cat "$TMP/verify.rc")" = 0 ] || fail "'verify app/probe.blz' from the caller's directory failed" "$(show verify)"
+printf 'import "std/math.blz"\n\nfn main()\n    println(TREE_PROBE_IMPORT)\nend\n' > "$DECOY/app/two.blz"
+drive two run app/two.blz
+[ "$(cat "$TMP/two.rc")" != 0 ] && grep -qh "two.blz:1: E_IMPORT_TWO_FILES" "$TMP/two.err" "$TMP/two.out" \
+    || fail "a line that names a module of the library and a file of the program was given one of the two in silence" "$(show two)"
 for c in run verify; do
     ! grep -qF "operates on the checkout" "$TMP/$c.err" || fail "'$c' takes the caller's file, yet reported entering the checkout" "$(show "$c")"
 done

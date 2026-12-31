@@ -10,6 +10,7 @@
 #   `body` verb without also closing that gap would have doubled an untested
 #   surface. So this covers the new verb AND the five that were already there.
 set -euo pipefail
+BLITZ_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"; export BLITZ_HOME
 
 export BLITZC="$1"
 DIR=$(mktemp -d "${TMPDIR:-/tmp}/blitz_graph_query_test.XXXXXX")

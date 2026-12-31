@@ -8,6 +8,7 @@
 # (a `performs`-pure root calling it compiled) and by `graph query effects`.
 # Both orders, at depths well past the old cap, must give the same answer.
 set -euo pipefail
+BLITZ_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"; export BLITZ_HOME
 BLITZC="$1"
 DIR=$(mktemp -d "${TMPDIR:-/tmp}/blitz_effect_chain.XXXXXX")
 trap 'rm -rf "$DIR"' EXIT

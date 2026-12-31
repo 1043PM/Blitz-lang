@@ -45,6 +45,7 @@
 # Receives the compiler binary as $1 (same harness contract as api_test_*.sh).
 set -uo pipefail
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+export BLITZ_HOME="$REPO"
 BLITZC="${1:-$REPO/build/blitzc}"
 [ -f "$REPO/build/blitzc.exe" ] && [ ! -f "$BLITZC" ] && BLITZC="$REPO/build/blitzc.exe"
 case "$BLITZC" in /*) ;; *) BLITZC="$PWD/$BLITZC" ;; esac

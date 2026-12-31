@@ -30,6 +30,7 @@
 set -euo pipefail
 BLITZC="$1"
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+export BLITZ_HOME="$REPO"
 . "$REPO/tools/cflags.sh"     # BLZ_CSEM: flags every compile of emitted C carries
 
 LINKS=200

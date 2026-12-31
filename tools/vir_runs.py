@@ -73,6 +73,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(REPO, "tools"))
 import changed_here  # noqa: E402
 import vir_addr as addr  # noqa: E402
+# own tree: every compile's environment is vir_addr.py's clean_env, which names it.
 
 FIXTURES = "tools/vir_runs"
 FAULTS, IN = FIXTURES + "/branches.blz", "walk"

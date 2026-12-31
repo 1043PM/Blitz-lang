@@ -41,10 +41,12 @@ without its name in both `verbs:` lists, fails `blz check`.
 `rebuild`, `check`, `recover`, `test` with no file, `lint-docs`, `lint-preamble`,
 `lint-stdlib` and `rosetta` — run inside the checkout their `blitz.sh` belongs to, with
 `BLITZ_HOME` pointing at it, whatever the working directory. The compiler resolves an
-import against the working directory before `$BLITZ_HOME`, so a working directory that is
-another checkout would otherwise lend its `src/` and `std/` to this one's self-compile and
-suite. Every other command keeps the caller's directory: its paths, and the CWD-relative
-imports of the program it compiles, are the caller's. So `blz check` inside a worktree
+import against the working directory, so one that is another checkout would otherwise lend
+its `src/` to this one's self-compile. Every other command keeps the caller's directory:
+its paths, and the CWD-relative imports of the program it compiles, are the caller's. The
+library is the checkout's that `blitz.sh` belongs to under every command, and a
+`BLITZ_HOME` in the caller's environment doesn't change it: to work on another
+checkout's `std/`, run that one's `./blitz.sh`. So `blz check` inside a worktree
 checks the checkout `blz` is linked from, and says so on stderr; the worktree's own
 `./blitz.sh check` checks the worktree. `test/api_test_tree_cwd.sh` pins both halves and
 fails on a command `blitz.sh` accepts that neither half names.

@@ -37,6 +37,7 @@
 set -uo pipefail
 BLITZC="${1:?usage: api_test_pch.sh <blitzc>}"
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+export BLITZ_HOME="$REPO"
 . "$REPO/tools/cflags.sh"
 # The one unit's header: a program built from units has another (tools/units.sh).
 export BLITZ_UNITS=0

@@ -44,7 +44,6 @@
 #
 # Environment:
 #   BLITZC             the compiler to ask (default <repo-root>/build/blitzc)
-#   BLITZ_HOME         where the prelude is read from (default <repo-root>)
 #   BLITZ_CERT_BASE    the ref whose src/cert.json is compared (default origin/master;
 #                      empty skips the comparison)
 #
@@ -61,6 +60,7 @@ case "${1:-}" in
     --check) MODE=check; shift ;;
 esac
 REPO="${1:-$(cd "$(dirname "$0")/.." && pwd)}"
+export BLITZ_HOME="$REPO"
 REL="src/cert.json"
 OUT="$REPO/$REL"
 ROOT_BLZ="src/main.blz"
@@ -78,7 +78,7 @@ TMP="$(mktemp -d "${TMPDIR:-/tmp}/blitz_src_cert.XXXXXX")" || exit 1
 trap 'rm -rf "$TMP"' EXIT
 
 # ── What the compiler certifies now ─────────────────────────────────────────
-if ! (cd "$REPO" && BLITZ_HOME="${BLITZ_HOME:-$REPO}" "$(cd "$(dirname "$0")" && pwd)/blzc.sh" "$BLITZC" cert "$ROOT_BLZ") > "$TMP/raw" 2> "$TMP/err"; then
+if ! (cd "$REPO" && "$(cd "$(dirname "$0")" && pwd)/blzc.sh" "$BLITZC" cert "$ROOT_BLZ") > "$TMP/raw" 2> "$TMP/err"; then
     cat "$TMP/err" >&2
     [ -s "$TMP/raw" ] && head -c 600 "$TMP/raw" >&2
     die "\`blitzc cert $ROOT_BLZ\` failed — the compiler program has no certificate to commit"

@@ -16,6 +16,7 @@
 # EVIDENCE(arch-ffi-registry): a listed name with a Blitz body keeps its body, and the empty declaration is left to the runtime
 set -uo pipefail
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+export BLITZ_HOME="$REPO"
 # EVIDENCE(arch-ffi-places): codegen emits nothing for an empty-bodied declaration under a listed name
 . "$REPO/tools/cflags.sh"
 BLITZC="${1:-$REPO/build/blitzc}"

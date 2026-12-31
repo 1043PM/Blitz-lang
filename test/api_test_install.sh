@@ -21,6 +21,7 @@ set -euo pipefail
 
 BLITZC=$(realpath "$1")
 REPO=$(cd "$(dirname "$0")/.." && pwd)
+export BLITZ_HOME="$REPO"
 S=$(mktemp -d "${TMPDIR:-/tmp}/blitz_install.XXXXXX")
 trap 'rm -rf "$S"' EXIT
 fail() { echo "FAIL: $1"; if [ $# -gt 1 ]; then echo "$2"; fi; exit 1; }

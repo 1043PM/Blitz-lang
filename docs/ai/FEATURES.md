@@ -414,7 +414,9 @@ its AST into the current program. A shared `parsed_files` set, keyed on the
 no separate cycle-error pass — while every `import` still leaves an edge in the
 importing file's own declaration stream, which is what its scope is read from.
 
-**Path resolution.** `import "X"` tries four roots in order, first hit wins:
+**Path resolution.** `import "std/X"` is the library's module of that name
+(`Parser_std_import`; [SYNTAX.md §16](SYNTAX.md) has its rules for a program with a file of that
+name). Any other `import "X"` tries four roots in order, first hit wins:
 
 1. **Source-relative** — `<dir(importing-file)>/X`. Default for project-local
    helpers; no CWD dependency.
@@ -424,11 +426,11 @@ importing file's own declaration stream, which is what its scope is read from.
    (dependency-confusion guard).
 3. **CWD-relative** — `X` as written. Matches the Blitz repo's own self-imports
    when invoked from the repo root.
-4. **`$BLITZ_HOME`-relative** — `<$BLITZ_HOME>/X` when the env var is set. Lets
-   stdlib imports work from any user project without `cd`-ing into the Blitz
-   checkout.
+4. **`$BLITZ_HOME`-relative** — `<$BLITZ_HOME>/X` when the env var is set and `X`
+   has no `.` or `..` in it.
 
-Roots 1/3/4 are `Parser_resolve_import_path`; the package root is
+`Parser_import_resolution` is the one place that decides, and a copy of a module of the
+library is the library's file by any root (`Parser_module_itself`). The package root is
 `Pkg_resolve_import` ([src/pkg.blz](../../src/pkg.blz)), which walks up from the
 importing file to the nearest `blitz.toml` (CWD-free project-root discovery) and
 emits `N003`/`N004`/`N005`/`N006` for a declared-but-uninstalled dep, a stale

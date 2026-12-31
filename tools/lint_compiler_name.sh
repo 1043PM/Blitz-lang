@@ -10,6 +10,7 @@
 # The old name is read there, so this file does not hold it either; when that function goes, so does this lint.
 #
 # Usage: tools/lint_compiler_name.sh [<checkout>] | --self-test
+# own tree: it reads names, and compiles nothing.
 set -uo pipefail
 
 lint() {    # <checkout>

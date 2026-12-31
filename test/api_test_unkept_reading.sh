@@ -23,6 +23,7 @@
 # Receives the compiler binary as $1 (same harness contract as api_test_*.sh).
 set -uo pipefail
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+export BLITZ_HOME="$REPO"
 BLITZC="${1:-$REPO/build/blitzc}"
 BLITZC="$(cd "$(dirname "$BLITZC")" && pwd)/$(basename "$BLITZC")"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/blitz_unkept_reading.XXXXXX")"
@@ -93,16 +94,16 @@ mkdir -p "$TMP/tree/src"
 cp -R "$REPO/std" "$TMP/tree/std"
 write_unsafe "$TMP/tree/src/main.blz"
 : > "$TMP/tree/src/lc_unkept.blz"
-out=$( (cd "$TMP/tree" && "$REPO/tools/blzc.sh" "$BLITZC" run src/main.blz "$TMP/tree/out.c") 2>&1 ); rc=$?
+out=$( (cd "$TMP/tree" && BLITZ_HOME="$TMP/tree" "$REPO/tools/blzc.sh" "$BLITZC" run src/main.blz "$TMP/tree/out.c") 2>&1 ); rc=$?
 [ "$rc" -eq 0 ] || fail "a tree whose std/ the compile reads: not compiled under the widened reading" "$out"
 grep -q '^note: unkept-reading: ' <<< "$out" || fail "a tree whose std/ the compile reads: the compile is silent about the widened reading" "$out"
-out=$( (cd "$TMP/tree" && "$REPO/tools/blzc.sh" "$BLITZC" verify src/main.blz) 2>/dev/null ); rc=$?
+out=$( (cd "$TMP/tree" && BLITZ_HOME="$TMP/tree" "$REPO/tools/blzc.sh" "$BLITZC" verify src/main.blz) 2>/dev/null ); rc=$?
 grep -q 'no lifetime errors under the widened unkept reading' <<< "$out" || fail "verify's verdict does not name the widened reading" "$out"
 grep -qE 'no lifetime errors$' <<< "$out" && fail "verify says 'no lifetime errors' unqualified under the widened reading" "$out"
-out=$( (cd "$TMP/tree" && "$REPO/tools/blzc.sh" "$BLITZC" verify src/main.blz --json) 2>/dev/null )
+out=$( (cd "$TMP/tree" && BLITZ_HOME="$TMP/tree" "$REPO/tools/blzc.sh" "$BLITZC" verify src/main.blz --json) 2>/dev/null )
 grep -q '"No arena lifetime violations detected"' <<< "$out" && fail "verify --json's certificate states no lifetime violations unqualified" "$out"
 grep -q 'No arena lifetime violations detected under the widened unkept reading' <<< "$out" || fail "verify --json's certificate does not name the widened reading" "$out"
-out=$( (cd "$TMP/tree" && "$REPO/tools/blzc.sh" "$BLITZC" cert src/main.blz) 2>/dev/null )
+out=$( (cd "$TMP/tree" && BLITZ_HOME="$TMP/tree" "$REPO/tools/blzc.sh" "$BLITZC" cert src/main.blz) 2>/dev/null )
 grep -q '"No arena lifetime violations detected"' <<< "$out" && fail "the certificate states no lifetime violations unqualified" "$out"
 grep -q 'No arena lifetime violations detected under the widened unkept reading' <<< "$out" || fail "the certificate's guarantee does not name the widened reading" "$out"
 grep -q 'unkept reading: the word answers' <<< "$out" || fail "the certificate does not list the widened reading under not_checked" "$out"
@@ -115,13 +116,13 @@ fn main()
     println("x".concat(&s, "y"))
 end
 EOF
-out=$( (cd "$TMP/tree" && "$REPO/tools/blzc.sh" "$BLITZC" run src/main.blz "$TMP/tree/out.c") 2>&1 ); rc=$?
+out=$( (cd "$TMP/tree" && BLITZ_HOME="$TMP/tree" "$REPO/tools/blzc.sh" "$BLITZC" run src/main.blz "$TMP/tree/out.c") 2>&1 ); rc=$?
 [ "$rc" -ne 0 ] && grep -q 'E_UNKEPT_NOOP: `unkept(s.destroy())` answers for nothing' <<< "$out" || fail "a word that answers for nothing in the compiler's source is not E_UNKEPT_NOOP" "$out"
 
 # ── 4. A copy of the compiler's tree builds ─────────────────────────────────
 mkdir -p "$TMP/copy"
 cp -R "$REPO/src" "$REPO/std" "$TMP/copy/"
-out=$( (cd "$TMP/copy" && "$REPO/tools/blzc.sh" "$BLITZC" run src/main.blz "$TMP/copy/out.c") 2>&1 ); rc=$?
+out=$( (cd "$TMP/copy" && BLITZ_HOME="$TMP/copy" "$REPO/tools/blzc.sh" "$BLITZC" run src/main.blz "$TMP/copy/out.c") 2>&1 ); rc=$?
 [ "$rc" -eq 0 ] && [ -s "$TMP/copy/out.c" ] || fail "a copy of the compiler's tree does not build through tools/blzc.sh" "$out"
 grep -q '^note: unkept-reading: ' <<< "$out" || fail "the compiler's self-compile is silent about the widened reading" "$out"
 

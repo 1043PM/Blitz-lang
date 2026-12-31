@@ -24,6 +24,7 @@
 # Needs the api_test shape: the subject is the verifier's verdict, which a
 # `test` block never sees (a runtime guard is emitted either way).
 set -uo pipefail
+BLITZ_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"; export BLITZ_HOME
 BLITZC="${1:?usage: api_test_contract_exact.sh <blitzc>}"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT

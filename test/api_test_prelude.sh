@@ -2,7 +2,7 @@
 # The prelude's edges — the cases an in-repo `test/*.blz` cannot reach, because
 # every one of them depends on WHERE the compiler finds std/ or on a manifest:
 #
-#   1. E_PRELUDE_MISSING — no std/ in the working directory and no $BLITZ_HOME:
+#   1. E_PRELUDE_MISSING — no std/ under $BLITZ_HOME:
 #      the prelude cannot be loaded, and saying so beats a wall of E_UNKNOWN_FN
 #      for `println`.
 #   2. E_PRELUDE_LINE — a project whose blitz.toml names a language line this
@@ -20,6 +20,7 @@
 #      std/ module that DOES import std/string.blz is accepted.
 set -uo pipefail
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+export BLITZ_HOME="$REPO"
 BLITZC="${1:-$REPO/build/blitzc}"
 [ -f "$REPO/build/blitzc.exe" ] && [ ! -f "$BLITZC" ] && BLITZC="$REPO/build/blitzc.exe"
 TMP="$(mktemp -d)"
@@ -34,7 +35,7 @@ EOF
 
 # ── 1. no std/ anywhere ──────────────────────────────────────────────────────
 mkdir -p "$TMP/nowhere"
-OUT=$(cd "$TMP/nowhere" && env -u BLITZ_HOME "$BLITZC" run "$TMP/hello.blz" "$TMP/h.c" 2>&1) \
+OUT=$(cd "$TMP/nowhere" && BLITZ_HOME="$TMP/nowhere" "$BLITZC" run "$TMP/hello.blz" "$TMP/h.c" 2>&1) \
     && fail "a compiler with no std/ to read compiled a program that needs the prelude"
 grep -q "E_PRELUDE_MISSING" <<< "$OUT" || fail "expected E_PRELUDE_MISSING, got: $OUT"
 # …and the SAME program compiles once BLITZ_HOME points at the checkout.
