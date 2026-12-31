@@ -1,0 +1,1260 @@
+// =========================================================================
+// tc_effects.blz — performs / allow / capability subsystem
+// =========================================================================
+// Defines: TypeChecker_register_module, TypeChecker_get_module_allow,
+//          TypeChecker_register_effects, TypeChecker_get_effects,
+//          TypeChecker_has_effect, TypeChecker_check_effect_subset,
+//          TypeChecker_register_capability, TypeChecker_glob_match,
+//          TC_register_grants (the marks a declaration carries; their
+//          inference and the per-call grant check are src/tc_marks.blz),
+//          TC_operand_param, TC_param_assigned, TC_compile_time_string,
+//          TC_grant_allows, TC_pattern_refusal, TC_grant_refusal,
+//          TC_grant_pattern, TC_file_has_grant,
+//          TC_check_declared_allow, TC_check_module_allows,
+//          TC_check_target_effects,
+//          TC_unit_callees (the call-graph edges of one body; src/grant.blz too)
+// Inbound: TypeChecker_extract_globals (registration), _check_expr,
+//          _visit_FunctionDef. has_effect + glob_match are internal-only.
+// =========================================================================
+
+import "src/error_kinds.blz"
+import "src/lexer.blz"
+import "src/parser.blz"
+import "src/scope.blz"
+import "src/tc_held.blz"
+import "src/tc_arena_cleanups.blz"
+import "src/tc_call.blz"
+import "src/tc_cnames.blz"
+import "src/tc_emitted.blz"
+import "src/tc_hints.blz"
+import "src/tc_inferred.blz"
+import "src/tc_inst_effects.blz"
+import "src/tc_registries.blz"
+import "src/tc_unknown_fn.blz"
+import "src/typechecker.blz"
+import "src/ffi_registry.blz"
+import "src/tc_imports.blz"
+import "src/effect_kinds.blz"
+import "src/decl_index.blz"
+import "src/grant.blz"
+import "src/tc_marks.blz"
+import "src/tc_typeresolve.blz"
+import "src/ty.blz"
+
+fn TypeChecker_register_module(tc: *TypeChecker, file: string, allows: string, has_allow: bool)
+    ModuleRegistry_register(tc.arena, tc.modules, file, allows, has_allow)
+end
+
+fn TypeChecker_get_module_allow(tc: *TypeChecker, file: string, out_has_allow: *i64) -> string
+    return ModuleRegistry_get_allow(tc.modules, file, out_has_allow)
+end
+
+fn TypeChecker_register_effects(tc: *TypeChecker, name: string, effects: string, file: string)
+    EffectRegistry_add(tc.arena, tc.effects_reg, name, effects, file)
+end
+
+@doc(
+    purpose: "Record a top-level declaration's declaring file and `pub` flag."
+    why: "Takes the NODE rather than a name so the one caller in the collect pass "
+         "needs no per-NodeType knowledge: a GenericDef carries its type parameters "
+         "in `lexeme` and the real declaration in `body`, and that is the only shape "
+         "where the name is not the node's own lexeme. @field(decl)"
+    why: "A node with no name is skipped rather than registered under \"\" — Import "
+         "and FileBoundary carry a PATH in lexeme, and registering those would make "
+         "a path shadow a declaration in the flat name table."
+)
+fn TypeChecker_register_visibility(tc: *TypeChecker, decl: *ASTNode)
+    if decl == null return end
+    mut named: *ASTNode = decl
+    if decl.type == NodeType.GenericDef and decl.body != null
+        named = decl.body
+    end
+    if named.lexeme.length == 0 return end
+    if decl.type == NodeType.Import return end
+    if decl.type == NodeType.FileBoundary return end
+    if decl.type == NodeType.AllowDecl return end
+    // A name C or the runtime has already claimed is rejected where it is
+    // declared (T045/T046) and keeps meaning the runtime's symbol — so it is not
+    // registered as this declaration. A user `struct Result` registered here made
+    // every stdlib signature returning a `Result` look like it leaked a private
+    // type (E_PRIV_LEAK at stdlib lines), all follow-ons of the one rejection.
+    if TypeChecker_is_c_reserved(named.lexeme) or TypeChecker_is_preamble_name(named.lexeme) return end
+    // So is an FFI name declared outside std/: the C function it names is the
+    // runtime's, bound by std/ or the language (tc_ffi.blz judges the
+    // declaration), and belongs to no module of the program.
+    if decl.type == NodeType.FunctionDef and TC_imports_cur_is_std(tc) == false and CodeGen_is_ffi_builtin(named.lexeme) return end
+    VisibilityRegistry_add(tc.arena, tc.visibility, named.lexeme, tc.current_module, decl.is_pub)
+end
+
+// The module a file belongs to: its DIRECTORY. Two declarations are in the same
+// module iff their files share a directory — the unit Go and Odin both use, and
+// the only one that is defined for `src/`, `std/` and `test/` alike (the repo
+// has no blitz.toml, so the package unit does not exist for them).
+//
+// The path is CANONICALIZED first, because module identity is file identity and
+// the same directory reaches this function under more than one spelling: the
+// entry file arrives as typed on the command line while its imports arrive as
+// the parser resolved them, so an absolute `…/blitz/src/main.blz` and a
+// CWD-relative `src/codegen.blz` are one module that raw dirnames call two.
+// Parser_parseImport learned this for its parse cache (`Path_canonical`, and
+// its comment "realpath answers file identity"); the same answer is the right
+// one here, one layer over.
+@path(path)
+fn TC_module_of(arena: *Arena, path: string) -> string
+    return TC_module_dir(arena, Path_canonical(arena, path) ?? path)
+end
+
+// The directory of the file whose canonical path is @field(canon).
+fn TC_module_dir(arena: *Arena, canon: string) -> string
+    mut last: i64 = -1
+    for i in 0 .. canon.length
+        const c: i64 = canon[i]
+        if c == 47 or c == 92
+            last = i
+        end
+    end
+    if last < 0 return "" end
+    return canon.slice(arena, 0, last)
+end
+
+@doc(
+    purpose: "TC_module_of for the checker: the module of the file a FileBoundary spells @field(path), resolved once per spelling."
+    why: "Every pass of the checker re-reads the module at every FileBoundary it crosses — some 6,000 times in the self-compile, a system call and two copies of the absolute path each — for the same few hundred files. The answer is a property of the spelling, so it is computed once and kept (ImportScope.modules). @field(tc)"
+)
+@path(path)
+fn TC_module_of_file(tc: *TypeChecker, path: string) -> string
+    if tc.imports == null return TC_module_of(tc.arena, path) end
+    const hit: Result<string> = tc.imports.modules.get(path)
+    if hit.ok return hit.value end
+    const m: string = TC_module_dir(tc.arena, TC_imports_canon(tc, path))
+    tc.imports.modules.insert(path, m)
+    return m
+end
+
+fn TypeChecker_get_effects(tc: *TypeChecker, name: string) -> string
+    return EffectRegistry_get(tc.effects_reg, name)
+end
+
+@doc(
+    purpose: "The name the EffectRegistry has the row of @field(name) under, a name that the emission composed: a generated body's, a cleanup's, or that of an instance, whose row is its template's."
+    why: "`Channel_i64_send` performs what `Channel_send` declares. A name that a row was registered under is that function's own, though it begins as a template's does and though its row is empty: `load_config`, which performs nothing, was read as an instance of a `load<A, B>` that takes the network, so its callers were refused and `main` was granted it (#2080)."
+    why: "A call that the program writes asks nothing here: its callee is recorded as the declaration it names (TC_call_declaration), which is the key as it is."
+)
+fn TC_effect_key(tc: *TypeChecker, name: string) -> string
+    if name.length == 0 or EffectRegistry_has(tc.effects_reg, name) return name end
+    const gi: i64 = TC_generic_index_for_call(tc, name)
+    if gi < 0 return name end
+    return tc.generics.names[gi]
+end
+
+// Check if effect_set contains a specific effect
+fn TypeChecker_has_effect(effects: string, effect: string) -> bool
+    if effects.eq(effect) return true end
+    // Check for comma-separated: "io,net" contains "io"?
+    // Simple: check if effect appears as substring bounded by commas or string edges
+    mut elen: i64 = effects.length
+    mut tlen: i64 = effect.length
+    if elen == 0 return false end
+    if tlen == 0 return true end
+    // Split by comma and compare each
+    mut start: i64 = 0
+    for i in 0 .. elen
+        mut ch: i64 = effects[i]
+        if ch == 44  // ','
+            if (i - start) == tlen
+                // Can't use String.eq on slice without arena, but we do have the TC
+                // Use a direct character compare loop
+                mut found: bool = true
+                for j in 0 .. tlen
+                    if effects[start + j] != effect[j]
+                        found = false
+                    end
+                end
+                if found return true end
+            end
+            start = i + 1
+        end
+    end
+    // Check last segment
+    if (elen - start) == tlen
+        mut match2: bool = true
+        for j in 0 .. tlen
+            if effects[start + j] != effect[j]
+                match2 = false
+            end
+        end
+        if match2 return true end
+    end
+    return false
+end
+
+// ── Effect inference ───────────────────────────────────────────────────────
+// The declared-effect check compares a call's callee against the CALLER's
+// declared set, so it was sound only for a DIRECT call: one undeclared
+// intermediary hid any effect behind it. A function declared `performs`
+// (explicitly pure) could call an unannotated helper that read a file, and the
+// compiler said nothing — which is exactly the guarantee the effect system
+// exists to make.
+//
+// Inference closes it without asking anyone to annotate: a function with NO
+// `performs` clause gets the union of the effects of everything it calls,
+// propagated to a fixpoint. Nothing else changes — the existing call-site check
+// then rejects the indirect case for free, because the intermediary now truly
+// carries the effect.
+//
+// Functions that DO declare a clause are left alone: their declaration is the
+// contract, their own violation is reported at their own call site, and
+// widening them would cascade one author's mistake onto every caller.
+
+// Union of two comma-separated effect sets, allocated in the TC arena.
+fn TypeChecker_union_effects(tc: *TypeChecker, a: string, b: string) -> string
+    const blen: i64 = b.length
+    if blen == 0 return a end
+    mut out: string = a
+    mut start: i64 = 0
+    for i in 0 .. blen + 1
+        mut boundary: bool = i == blen
+        if boundary == false
+            if b[i] == 44 boundary = true end
+        end
+        if boundary
+            if i > start
+                const seg: string = b.slice(tc.arena, start, i)
+                if TypeChecker_has_effect(out, seg) == false
+                    if out.length == 0
+                        out = seg
+                    else
+                        out = out.concat(tc.arena, ",")
+                        out = out.concat(tc.arena, seg)
+                    end
+                end
+            end
+            start = i + 1
+        end
+    end
+    return out
+end
+
+// Which functions each inferable top-level function calls. `names[starts[f] ..
+// starts[f + 1])` are the callees found anywhere under function `f`'s body, in
+// traversal order and with duplicates kept (the union below is idempotent, so
+// deduplicating would cost a scan and buy nothing).
+//
+// `starts` is exact-size (one slot per function, plus the end marker) and
+// indexed by function number rather than appended to, so it stays a plain array
+// while `names` — which grows as the walk finds calls — is a Vec.
+//
+// `by_inst` reads the bodies one at a time, each as it is emitted: a call that
+// makes an instance of a generic is that instance (TC_inst_unit), and what
+// depends on a type parameter is read for the instance whose key is `key`,
+// whose walk is `walk` — or not at all, with no key: the body as written.
+// `takes` is of a reader whose answer the effect checks use: a cleanup it is
+// handed is taken (CleanupRun.edge). A trace takes none. `bind` is what the type
+// parameters of the instance read are, null for a body as written. `of_all` is of
+// one that reads, by name, what every instance does as one.
+struct CalleeIndex
+    names: Vec<string>
+    starts: Vec<i64>
+    by_inst: bool = false
+    key: string = ""
+    walk: i64 = 0
+    takes: bool = false
+    bind: *TyBindings
+    of_all: bool = false
+end
+
+@doc(
+    purpose: "The un-annotated FunctionDef a top-level node contributes to effect inference, or null."
+    why: "A `generic fn` is a GenericDef WRAPPING a FunctionDef, so selecting on FunctionDef alone skipped every generic: its body was never widened, and a generic that reached an effect reported `pure` to the call-site check, to E_UNUSED_RESULT and to `graph query effects` alike. Reading through the wrapper covers both spellings from one rule instead of one arm per node type. @field(node)"
+    why: "A declared `performs` row (is_store) is still never widened — the author's clause is a contract, and widening it would report one author's mistake at every caller instead of at the mistake."
+)
+fn TC_inferable_fn(node: *ASTNode) -> *ASTNode
+    if node == null return null end
+    if node.type == NodeType.FunctionDef
+        if node.is_store return null end
+        return node
+    end
+    if node.type == NodeType.GenericDef and node.body != null
+        if node.body.type != NodeType.FunctionDef return null end
+        if node.body.is_store return null end
+        return node.body
+    end
+    return null
+end
+
+// Append the callees of every call under `node` — the ones the walks resolved
+// and recorded (ASTNode_callees_n), so a receiver call reaches its declaration
+// whatever its receiver is: a binding, a field, an element, a call result, or
+// a type parameter (one declaration per instance of the generic body).
+// Called once per function; the fixpoint then re-reads this list instead of
+// re-walking the AST each round.
+fn TypeChecker_collect_callees(tc: *TypeChecker, root: *ASTNode, idx: *CalleeIndex)
+    tc.every.from(root)
+    loop
+        const node: *ASTNode = tc.every.next()
+        if node == null return end
+        if idx.by_inst
+            TC_collect_inst_callees(tc, node, idx)
+        else
+            for c in 0 .. ASTNode_callees_n(node)
+                idx.names.push(ASTNode_callees_at(node, c))
+            end
+            // A call the emitted program makes here that no call node spells.
+            for e in 0 .. ASTNode_emitted_n(node)
+                idx.names.push(TC_effect_key(tc, ASTNode_emitted_at(tc.arena, node, e)))
+            end
+        end
+    end
+end
+
+@doc(
+    purpose: "Append to @field(idx) every callee one body makes on the emitted program's behalf: the calls under @field(root), the cleanups its frees run (CleanupRun; @field(name) is the unit's, \"\" where @field(root) says it), and @field(edge_list) — the calls a generated body makes that no subtree spells (comma-separated, \"\" for none)."
+    why: "The edges of the call graph, said once. Effect inference reads them to widen rows, and the grant (src/grant.blz) reads them to find what an entry point reaches; two copies of this list would let a lowering that adds a call reach one reader and not the other — the #96 shape, a call the program makes that an analysis does not see."
+)
+fn TC_unit_callees(tc: *TypeChecker, name: string, root: *ASTNode, edge_list: string, idx: *CalleeIndex)
+    TypeChecker_collect_callees(tc, root, idx)
+    if tc.cleanup_runs.length > 0
+        mut unit: string = name
+        if unit.length == 0 or (root != null and root.type == NodeType.TestDef) unit = TC_run_unit(tc, root) end
+        const of: Vec<i64> = TC_cleanup_runs_of(tc, unit)
+        for i in 0 .. of.length
+            const run: CleanupRun = tc.cleanup_runs[of[i]]
+            if idx.by_inst and run.walk != idx.walk continue end
+            if idx.takes and (idx.of_all or run.walk == idx.walk) tc.cleanup_runs[of[i]].edge = true end
+            idx.names.push(TC_effect_key(tc, run.callee))
+        end
+    end
+    if edge_list.length > 0
+        const extra: Vec<string> = edge_list.split(tc.arena, ",")
+        for e in 0 .. extra.length
+            idx.names.push(TC_edge_callee(tc, extra[e], idx.by_inst))
+        end
+    end
+end
+
+@doc(
+    purpose: "Append every inference unit a declaration of @field(tree) contributes: each function without a declared row — a top-level `fn`, a `generic fn`'s body, an `implement` method — read from its whole declaration, and each machine event."
+    why: "A function's calls are its body's AND its contract's: a `require` runs at entry and an `ensure` at every return, in the function's own emitted body, so the declaration node is the root rather than its Block. An `implement` method is emitted exactly as a top-level fn is (AST_function_likes), so it is a unit like one; leaving it out made `d.save()` an edge to a row nothing ever widened. @field(names) @field(roots)"
+)
+fn TC_effect_units(tc: *TypeChecker, tree: *ASTNode, names: *Vec<string>, roots: *Vec<*ASTNode>)
+    for i in 0 .. tree.children.length
+        mut node: *ASTNode = tree.children[i]
+        if node == null continue end
+        mut child: *ASTNode = TC_inferable_fn(node)
+        if child != null
+            names.push(child.lexeme)
+            roots.push(child)
+        end
+        if node.type == NodeType.ImplementDef
+            for k in 0 .. node.children.length
+                mut m: *ASTNode = TC_inferable_fn(node.children[k])
+                if m != null
+                    names.push(m.lexeme)
+                    roots.push(m)
+                end
+            end
+        end
+        TC_event_units(tc, node, names, roots)
+    end
+end
+
+@doc(
+    purpose: "Append the inference units a MachineDef @field(node) contributes: one per event, named `<Machine>_<event>` like the function emitted for it, read from its transition node — its `require`/`ensure` predicates are its only calls."
+    why: "An event is a callable with a signature (`t.go()` is `Light_go(&t)`) and an edge in the call graph, so `graph query effects` and E001 must answer for it as for any function: its effect is what its declaration reaches — a state change on its receiver, plus whatever its predicates call. Both arm shapes count: a contracted or parameterised arm is a TransitionDef, a plain `on e: A -> B` (multi-origin included) a BinaryOp with nothing to call. @field(names) @field(roots)"
+)
+fn TC_event_units(tc: *TypeChecker, node: *ASTNode, names: *Vec<string>, roots: *Vec<*ASTNode>)
+    if node == null or node.type != NodeType.MachineDef return end
+    for i in 0 .. node.children.length
+        mut t: *ASTNode = node.children[i]
+        if t == null continue end
+        if t.type != NodeType.TransitionDef and t.type != NodeType.BinaryOp continue end
+        names.push(node.lexeme.concat(tc.arena, "_").concat(tc.arena, t.lexeme))
+        if t.type == NodeType.TransitionDef
+            roots.push(t)
+        else
+            roots.push(null)
+        end
+    end
+end
+
+@doc(
+    purpose: "Give every machine event an effect row, unless one is already registered under its name."
+    why: "The effect registry is where every reader — E001, E_UNUSED_RESULT, `graph query effects`, the API certificate — asks what a callee performs, and an event had no row, so `effects Light_go` answered `unknown` as if no such callable existed. The row starts empty (an event declares no `performs`) and inference widens it from the event's own predicates. Adding only when absent keeps one row per name whoever registers the event first. @field(node)"
+)
+fn TC_register_event_effects(tc: *TypeChecker, node: *ASTNode)
+    mut names: Vec<string> = Vec.new(tc.arena, 8)
+    mut roots: Vec<*ASTNode> = Vec.new(tc.arena, 8)
+    TC_event_units(tc, node, &names, &roots)
+    for i in 0 .. names.length
+        mut known: bool = false
+        for e in 0 .. tc.effects_reg.names.length
+            if tc.effects_reg.names[e].eq(names[i]) known = true end
+        end
+        if known == false TypeChecker_register_effects(tc, names[i], "", tc.current_file) end
+    end
+end
+
+@doc(
+    purpose: "Propagate callee effects into every un-annotated function, to a fixpoint, once the body pass has recorded every callee."
+    why: "Runs after the as-written walk of the bodies (TC_infer_from_bodies), because an edge is the callee that walk resolved — a receiver call's callee is read off the receiver's type, which only the walk can type — and before the held call-site checks, so E001 sees the widened sets. Propagation is a worklist over the reverse call edges: a unit whose row grows re-enqueues its callers, so an effect reaches the top of a call chain of any length and in any declaration order. The union is monotone over a finite effect set, so every re-enqueue follows a strict growth and the work is bounded by the input (units + effect kinds × edges). A fixed round cap used to stand here, and it was a semantic limit: a chain deeper than 32 in caller-before-callee order kept the bottom's effect away from the top. Skips any function whose parsed `performs` marker is set: a declared clause is the author's contract and widening it would report one author's mistake at every caller instead of at the mistake. @field(tc) @field(tree)"
+    why: "Collects each function's callee names in ONE pass and iterates over that, because the AST does not change between rounds — re-walking it per round cost 1.87 M node visits on the compiler's own source to re-read the same ~10 k call sites. @field(tree)"
+)
+fn TypeChecker_infer_effects(tc: *TypeChecker, tree: *ASTNode)
+    if tree == null return end
+
+    // The inference units: every body the emitted program contains whose row
+    // is not declared — each un-annotated function (an `implement` method
+    // included), every machine event, and every function the compiler
+    // generates for a declaration (TC_generated_units). Each unit is a name,
+    // the subtree its calls are read from, and the calls a generated body
+    // makes that no subtree spells.
+    mut unit_names: Vec<string> = Vec.new(tc.arena, 256)
+    mut unit_roots: Vec<*ASTNode> = Vec.new(tc.arena, 256)
+    TC_effect_units(tc, tree, &unit_names, &unit_roots)
+    mut unit_edges: Vec<string> = Vec.filled(tc.arena, unit_names.length, "")
+    mut declared: HashMap<string, i64> = HashMap.new(tc.arena, 256)
+    for i in 0 .. tree.children.length
+        mut d: *ASTNode = tree.children[i]
+        if d != null and d.type == NodeType.FunctionDef declared.insert(d.lexeme, i) end
+    end
+    TC_generated_units(tc, tree, &declared, &unit_names, &unit_roots, &unit_edges)
+    tc.effects_reg.generated = unit_edges
+    for f in 0 .. unit_names.length
+        if EffectRegistry_has(tc.effects_reg, unit_names[f]) == false
+            TypeChecker_register_effects(tc, unit_names[f], "", "")
+        end
+    end
+    const fn_count: i64 = unit_names.length
+    if fn_count == 0 return end
+    TC_effect_rows_anew(tc)
+
+    // Pass 1 — one traversal of the whole program.
+    mut fn_names: Vec<string> = unit_names
+    mut idx: CalleeIndex = CalleeIndex {
+        names: Vec.new(tc.arena, 256),
+        starts: Vec.filled(tc.arena, fn_count + 1, 0),
+        takes: true,
+        of_all: true
+    }
+    for f in 0 .. fn_count
+        idx.starts[f] = idx.names.length
+        TC_unit_callees(tc, unit_names[f], unit_roots[f], unit_edges[f], &idx)
+    end
+    idx.starts[fn_count] = idx.names.length
+    TC_trace_effect_edges(tc, tree, &fn_names, &idx)
+
+    // Pass 2 — the least fixpoint over the call edges (TC_effect_solve).
+    //
+    // Edges are keyed by NAME, because a row is: two units that share a name
+    // (an FFI function declared in two std/ files) share one row, so a growth
+    // found through either one must reach the callers of both. `unit_of` maps
+    // a name to the first unit carrying it, and every caller of that name is
+    // filed under that unit.
+    mut unit_of: HashMap<string, i64> = HashMap.new(tc.arena, fn_count * 2 + 1)
+    for f in 0 .. fn_count
+        if unit_of.has(fn_names[f]) == false unit_of.insert(fn_names[f], f) end
+    end
+    // The edges stay readable after the fixpoint: the grant walks this graph
+    // again (src/grant.blz, GrantGraph_callees), and reads them here rather
+    // than walking every body a second time.
+    tc.effects_reg.unit_edges = idx.names
+    tc.effects_reg.unit_starts = idx.starts
+    tc.effects_reg.unit_index = unit_of
+    // The rows, by unit; a name several units carry is solved in the first.
+    mut own: Vec<i64> = Vec.new(tc.arena, fn_count)
+    mut rows: Vec<string> = Vec.new(tc.arena, fn_count + 64)
+    for f in 0 .. fn_count
+        own.push(unit_of.get(fn_names[f]) ?? f)
+        rows.push(TypeChecker_get_effects(tc, fn_names[f]))
+    end
+    // What each unit's row is before any call is read.
+    const seeds: Vec<string> = rows.slice(tc.arena, 0, fn_count)
+    const to: Vec<i64> = TC_effect_targets(tc, &idx.names, &unit_of, fn_count, &rows)
+    TC_effect_solve(tc, &own, &idx.starts, &to, &rows)
+    for f in 0 .. fn_count
+        if own[f] == f and rows[f].length > 0 EffectRegistry_set(tc.effects_reg, fn_names[f], rows[f]) end
+    end
+    TC_infer_instance_effects(tc, &fn_names, &unit_roots, &unit_edges, &own, &seeds)
+end
+
+// Before any call is read, the rows as they were the first time: kept then, where the
+// program can register a cleanup, since only such a program is inferred again.
+// A row only grows, so by name the second time would end the same from the first one's rows.
+// An instance would not: it starts from its generic's row before any call (`seeds`), and the
+// first one gave the generic what each of its instances performs. `say<i64>` would perform
+// what a `Show` of `say<Pt>` does (test/test_instance_effects_ok.blz notices).
+fn TC_effect_rows_anew(tc: *TypeChecker)
+    TC_cleanup_table(tc)
+    if tc.cleanup_all.length == 0 return end
+    if tc.effect_seeds.length == 0
+        tc.effect_seeds = tc.effects_reg.effects.slice(tc.arena, 0, tc.effects_reg.effects.length)
+        return
+    end
+    for i in 0 .. tc.effect_seeds.length
+        tc.effects_reg.effects[i] = tc.effect_seeds[i]
+    end
+end
+
+@doc(
+    purpose: "Per call of @field(names), the position in @field(rows) of what it calls: a unit's own (@field(unit_of)), an instance's (TC_inst_unit, after the @field(units) named ones), or for any other function with a row — a declared one, a binding of C — one appended here, which no call changes; -1 for a callee that performs nothing."
+    why: "A callee is looked up once, not each time a unit that calls it is recomputed. @field(tc)"
+)
+fn TC_effect_targets(tc: *TypeChecker, names: *Vec<string>, unit_of: *HashMap<string, i64>, units: i64, rows: *Vec<string>) -> Vec<i64>
+    mut to: Vec<i64> = Vec.new(tc.arena, names.length)
+    mut fixed: HashMap<string, i64> = HashMap.new(tc.arena, 64)
+    for k in 0 .. names.length
+        const name: string = names[k]
+        const inst: i64 = TC_inst_unit_of(name)
+        if inst >= 0
+            to.push(units + inst)
+            continue
+        end
+        const u: Result<i64> = unit_of.get(name)
+        if u.ok
+            to.push(u.value)
+            continue
+        end
+        const f: Result<i64> = fixed.get(name)
+        if f.ok
+            to.push(f.value)
+            continue
+        end
+        const row: string = TypeChecker_get_effects(tc, name)
+        mut at: i64 = -1
+        if row.length > 0
+            at = rows.length
+            rows.push(row)
+        end
+        fixed.insert(name, at)
+        to.push(at)
+    end
+    return to
+end
+
+@doc(
+    purpose: "Widen each row of @field(rows) by the rows of what its units call, until none grows: unit i's calls are @field(to)[@field(starts)[i] .. @field(starts)[i + 1]] (TC_effect_targets), and its row is @field(rows)[@field(own)[i]]."
+    why: "The least fixpoint, by a worklist over the reverse call edges. A unit is recomputed only when one of its callees' rows grew, and a row that grows re-enqueues exactly the units that call it. Each re-enqueue follows a strict growth of some row over a finite effect set, so the work is bounded by the input — units + effect kinds × edges — and the loop ends when the queue does: there is no round count to run out of. @field(tc)"
+)
+fn TC_effect_solve(tc: *TypeChecker, own: *Vec<i64>, starts: *Vec<i64>, to: *Vec<i64>, rows: *Vec<string>)
+    const n: i64 = own.length
+    // Reverse edges in compressed form: callers of row r are
+    // rlist[rstart[r] .. rstart[r + 1]].
+    mut rstart: Vec<i64> = Vec.filled(tc.arena, rows.length + 1, 0)
+    for k in 0 .. to.length
+        if to[k] >= 0 rstart[to[k] + 1] = rstart[to[k] + 1] + 1 end
+    end
+    for r in 0 .. rows.length
+        rstart[r + 1] = rstart[r + 1] + rstart[r]
+    end
+    mut rfill: Vec<i64> = Vec.filled(tc.arena, rows.length, 0)
+    mut rlist: Vec<i64> = Vec.filled(tc.arena, rstart[rows.length] + 1, 0)
+    for i in 0 .. n
+        for k in starts[i] .. starts[i + 1]
+            const r: i64 = to[k]
+            if r < 0 continue end
+            rlist[rstart[r] + rfill[r]] = i
+            rfill[r] = rfill[r] + 1
+        end
+    end
+    mut queue: Vec<i64> = Vec.new(tc.arena, n + 1)
+    mut queued: Vec<bool> = Vec.filled(tc.arena, n, true)
+    for i in 0 .. n
+        queue.push(i)
+    end
+    mut head: i64 = 0
+    loop
+        if head >= queue.length break end
+        const i: i64 = queue[head]
+        head = head + 1
+        queued[i] = false
+        const cur: string = rows[own[i]]
+        mut widened: string = cur
+        for k in starts[i] .. starts[i + 1]
+            if to[k] >= 0 widened = TypeChecker_union_effects(tc, widened, rows[to[k]]) end
+        end
+        if widened.eq(cur) continue end
+        rows[own[i]] = widened
+        for r in rstart[own[i]] .. rstart[own[i] + 1]
+            const c: i64 = rlist[r]
+            if queued[c] == false
+                queued[c] = true
+                queue.push(c)
+            end
+        end
+    end
+end
+
+// Helper: check that every effect in `effects` is present in `allowed`.
+// For each missing effect, emits: msg_prefix + effect_name + msg_suffix
+@doc(
+    purpose: "Enforce, for ONE call, that the callee's effects fit the caller's declared set and that every compile-time argument its declaration marks `@path` / `@host` fits the file's grant."
+    why: "It takes the callee's SYMBOL rather than reading it off the node, because the two call spellings carry it in different places: a plain call in `node.lexeme`, a dot call in its receiver plus its method name. Keeping it a parameter is what lets one body serve both — the alternative, duplicating the block in the MethodCall arm, is how the two spellings drifted apart in the first place. @field(node) @field(callee_name)"
+)
+fn TypeChecker_check_call_effects(tc: *TypeChecker, node: *ASTNode, callee_name: string)
+    if callee_name.length == 0 return end
+    TC_emit_instance_alloc(tc, node, callee_name)
+    TC_check_alloc_zero(tc, node, callee_name)
+    // Effect enforcement: the callee's effects must be a subset of the caller's.
+    // Only enforced when the caller has a performs clause (opted in). The
+    // callee's row may be one inference widens, so during the as-written walk
+    // the check is held until the rows are final (tc_inferred.blz).
+    // It is asked of the declaration that the call names.
+    if tc.current_func_has_performs
+        const declared: string = TC_call_declaration(tc, node, callee_name)
+        if tc.inferred
+            TC_check_effect_row(tc, node, declared)
+        else
+            TC_hold(tc, HeldKind.Effect, node, declared, "", "", 0)
+        end
+    end
+    TC_check_call_grants(tc, node, callee_name)
+end
+
+@doc(
+    purpose: "Record which parameters of the function @field(fdef) its declaration marks with a grant kind (`@path(...)`, `@host(...)`), as one kind per declared slot — and whether it marks one of them `@writes(...)`."
+    why: "The grant check reads what a callee TAKES off its declaration, so a std/ function that opens a path is constrained because it says so, not because its name is on a list. Stored per slot — `,path` for File_read(arena, path) — so the check maps the slot to the operand however the call is spelled."
+    why: "The write mark is read off the same declaration (the parser put it on the parameter, E_WRITES_PARAM refused it anywhere else), so the grant's access kind and R73 D1's check (E_GRANT_REQUIRED) know a leaf writes because it says so — a leaf added tomorrow is judged by its own mark."
+    why: "Called once per declaration at registration, with the marks as written, and again for each function the mark inference widened (TC_infer_marks), so the row the grant check and src/grant.blz read is the final one. The declarations a release mark's parameter type names are collected too: a parameter of one of them is the only kind a release mark can be inferred onto (TC_marks_slots)."
+)
+fn TC_register_grants(tc: *TypeChecker, fdef: *ASTNode)
+    if fdef == null or fdef.type != NodeType.FunctionDef return end
+    mut any: bool = false
+    mut writes: bool = false
+    mut row: string = ""
+    for i in 0 .. fdef.children.length
+        mut prm: *ASTNode = fdef.children[i]
+        if i > 0 row = row.concat(tc.arena, ",") end
+        if prm != null and ASTNode_grant(prm).length > 0
+            row = row.concat(tc.arena, ASTNode_grant(prm))
+            any = true
+            if ASTNode_writes(prm) writes = true end
+        end
+    end
+    if any tc.capabilities.grants.insert(fdef.lexeme, row) end
+    if writes tc.capabilities.writes.insert(fdef.lexeme, true) end
+    for i in 0 .. fdef.children.length
+        const rp: *ASTNode = fdef.children[i]
+        if rp != null and ASTNode_releases(rp)
+            const rt: *Ty = TC_denotes(tc, rp.condition)
+            if rt != null and tc.capabilities.release_decls.has(rt.base) == false
+                tc.capabilities.release_decls.insert(rt.base, fdef.lexeme)
+            end
+        end
+    end
+end
+
+@doc(
+    purpose: "The parameter declaration of the function being checked that @field(operand) names, or null when it names none."
+    why: "An identifier is that parameter when the binding it resolves to is the one the parameter introduced — the same name, declared on the parameter's own line — so a local, a pattern binding or a closure's own parameter of the same name answers null, and a closure that captures the parameter answers the parameter. @field(tc)"
+)
+fn TC_operand_param(tc: *TypeChecker, operand: *ASTNode) -> *ASTNode
+    if operand == null or operand.type != NodeType.Identifier return null end
+    const f: *ASTNode = tc.current_fn_node
+    if f == null return null end
+    const sym: *Symbol = Scope_lookup(tc.current_scope, operand.lexeme)
+    if sym == null return null end
+    for i in 0 .. f.children.length
+        const p: *ASTNode = f.children[i]
+        if p != null and p.lexeme.eq(operand.lexeme) and p.line == sym.line return p end
+    end
+    return null
+end
+
+// Whether the body `node` assigns the name `name` anywhere — the parameter of
+// that name then carries a value of the body's, not its caller's.
+fn TC_param_assigned(node: *ASTNode, name: string) -> bool
+    if node == null return false end
+    if node.type == NodeType.Assignment and node.left != null and node.left.type == NodeType.Identifier and node.left.lexeme.eq(name)
+        return true
+    end
+    if TC_param_assigned(node.left, name) or TC_param_assigned(node.right, name) return true end
+    if TC_param_assigned(node.condition, name) or TC_param_assigned(node.body, name) return true end
+    if TC_param_assigned(node.alt_body, name) return true end
+    for i in 0 .. node.children.length
+        if TC_param_assigned(node.children[i], name) return true end
+    end
+    return false
+end
+
+// Whether the file `file` has a grant of kind `kind`.
+fn TC_file_has_grant(tc: *TypeChecker, file: string, kind: string) -> bool
+    for i in 0 .. tc.capabilities.files.length
+        if tc.capabilities.files[i].eq(file) and tc.capabilities.grant_kinds[i].eq(kind) return true end
+    end
+    return false
+end
+
+@doc(
+    purpose: "The text of @field(node) when it is known at compile time — a string literal, or an identifier naming a top-level string const no local shadows — else an Error."
+    why: "A grant can only be judged on a value the compiler knows. A top-level const is folded before any body is walked, so `const DATA = \"/etc/passwd\"` passed as a path is as known as the literal it names; reading only literals let the same value through under a name."
+)
+fn TC_compile_time_string(tc: *TypeChecker, node: *ASTNode) -> Result<string>
+    if node == null return Error(ConstError.NotKnown, "no operand") end
+    if node.type == NodeType.StringLiteral
+        return Ok(Lexer_literalValue(tc.arena, node.lexeme))
+    end
+    if node.type == NodeType.Identifier
+        if GlobalConstRegistry_kind(tc.global_consts, node.lexeme).eq("string") == false return Error(ConstError.NotKnown, "not a string const") end
+        if TC_binds_outermost(tc.current_scope, node.lexeme) == false return Error(ConstError.NotKnown, "shadowed") end
+        const v: string = GlobalConstRegistry_value(tc.global_consts, node.lexeme)
+        if v.length >= 2 and v[0] == 34 and v[v.length - 1] == 34 return Ok(Lexer_literalValue(tc.arena, v)) end
+        return Error(ConstError.NotKnown, "not a plain literal")
+    end
+    return Error(ConstError.NotKnown, "computed at run time")
+end
+
+@doc(
+    purpose: "E001 for one call: every effect the callee performs must be in the enclosing function's declared set. @field(eff_key) is the name that its row is registered under."
+    why: "Read off the FINAL rows — an un-annotated callee's row is the union inference widened it to — which is why the body pass holds this check until inference has run."
+)
+fn TC_check_effect_row(tc: *TypeChecker, node: *ASTNode, eff_key: string)
+    const callee_effects: string = TC_call_row(tc, node, eff_key)
+    if callee_effects.length == 0 return end
+    mut prefix: string = "E001: Function '".concat(tc.arena, tc.current_func)
+    prefix = prefix.concat(tc.arena, "' calls '")
+    prefix = prefix.concat(tc.arena, eff_key)
+    prefix = prefix.concat(tc.arena, "' which performs '")
+    mut suffix: string = "', but '".concat(tc.arena, tc.current_func)
+    suffix = suffix.concat(tc.arena, "' does not declare this effect")
+    TypeChecker_check_effect_subset(tc, callee_effects, tc.current_func_effects, prefix, suffix, node.line)
+end
+
+fn TypeChecker_check_effect_subset(tc: *TypeChecker, effects: string, allowed: string, msg_prefix: string, msg_suffix: string, line: i64)
+    mut elen: i64 = effects.length
+    mut seg_start: i64 = 0
+    for i in 0 .. elen
+        mut ch: i64 = effects[i]
+        if ch == 44
+            mut seg: string = effects.slice(tc.arena, seg_start, i)
+            if TypeChecker_has_effect(allowed, seg) == false
+                mut emsg: string = msg_prefix.concat(tc.arena, seg)
+                emsg = emsg.concat(tc.arena, msg_suffix)
+                TCHint_effect_not_allowed(tc, emsg, allowed, seg, line)
+            end
+            seg_start = i + 1
+        end
+    end
+    mut last: string = effects.slice(tc.arena, seg_start, elen)
+    if last.length > 0
+        if TypeChecker_has_effect(allowed, last) == false
+            mut emsg2: string = msg_prefix.concat(tc.arena, last)
+            emsg2 = emsg2.concat(tc.arena, msg_suffix)
+            TCHint_effect_not_allowed(tc, emsg2, allowed, last, line)
+        end
+    end
+end
+
+@doc(
+    purpose: "E002 at the declaration for each effect of the declared row @field(row) that the `allow` line of the file being checked lacks; @field(subject) names the declaration — `Function 'f'` or `test \"name\"` — and @field(line) is where it is written."
+    why: "A declared row is a claim E001 holds every call to, so the claim is what the file's `allow` line is compared with, where the author wrote it. One function for a `fn` (`main` included) and a `test` block, so the two read the line the same way. A file with no `allow` line restricts nothing."
+)
+fn TC_check_declared_allow(tc: *TypeChecker, subject: string, row: string, line: i64)
+    if row.length == 0 return end
+    mut has_allow: i64 = 0
+    const allowed: string = TypeChecker_get_module_allow(tc, tc.current_file, &has_allow)
+    if has_allow != 1 return end
+    const arena: *Arena = tc.arena
+    const prefix: string = f"E002: {subject} declares effect '"
+    const suffix: string = f"' not allowed by module (allow {allowed})"
+    TypeChecker_check_effect_subset(tc, row, allowed, prefix, suffix, line)
+end
+
+@doc(
+    purpose: "E002 for every declaration a file's `allow` set does not cover by its EFFECTIVE row: after inference, each un-annotated function and machine event of a file with an `allow` line is held to that line by the row inference gave it, and each `test` block with no row by the effects it reaches."
+    why: "A declared row is checked where it is declared (TC_check_declared_allow); a row that is inferred did not exist until inference ran, so leaving out `performs` used to step outside the module restriction — an `allow fs` file could call Net.bind from an un-annotated function while `graph query effects` reported it as net. This reads the row every other reader reads (TypeChecker_get_effects, the registry `graph query` and `blz doc` answer from), so the module check and the reported row cannot disagree. @field(tree)"
+    why: "The entry points are declarations like any other (issue #301): `main` is an inference unit, and a `test` block with no row — no inference unit — is held by Grant_entry_effects, the set its printed grant and E_GRANT_REQUIRED read, so the three cannot disagree about what an entry reaches either. An entry's reach is the program's, which is why the `allow` line of the file that declares it is the one that has to say so."
+)
+fn TC_check_module_allows(tc: *TypeChecker, tree: *ASTNode)
+    if tree == null return end
+    const prev_file: string = tc.current_file
+    const prev_module: string = tc.current_module
+    const arena: *Arena = tc.arena
+    const main_fn: *ASTNode = DeclIndex_for(tc).fns.get("main") ?? null
+    for i in 0 .. tree.children.length
+        mut child: *ASTNode = tree.children[i]
+        if TC_enter_file(tc, child) continue end
+        if child == null continue end
+        mut has_allow: i64 = 0
+        const allowed: string = TypeChecker_get_module_allow(tc, tc.current_file, &has_allow)
+        if has_allow != 1 continue end
+        if child.type == NodeType.TestDef
+            if child.is_store == false
+                TC_check_inferred_allow(tc, TestDef_label(arena, child.lexeme), Grant_entry_effects(tc, child), child, allowed, child.line, true)
+            end
+            continue
+        end
+        // The same units the inference widens, read one declaration at a time
+        // so each is held to the `allow` of the file that declares it.
+        mut one: *ASTNode = ASTNode.new(tc.arena, NodeType.Program, "", child.line)
+        ASTNode_addChild(one, child)
+        mut names: Vec<string> = Vec.new(tc.arena, 4)
+        mut roots: Vec<*ASTNode> = Vec.new(tc.arena, 4)
+        TC_effect_units(tc, one, &names, &roots)
+        for k in 0 .. names.length
+            mut at: i64 = child.line
+            if roots[k] != null at = roots[k].line end
+            const entry: bool = main_fn != null and roots[k] == main_fn
+            TC_check_inferred_allow(tc, f"Function '{names[k]}'", TypeChecker_get_effects(tc, names[k]), roots[k], allowed, at, entry)
+        end
+    end
+    tc.current_file = prev_file
+    tc.current_module = prev_module
+end
+
+@doc(
+    purpose: "E002 for each effect in the inferred row @field(row) of the declaration @field(subject) names that the module's @field(allowed) set lacks, reported at the call that brings it in (or @field(line) when none is found under @field(root)); @field(entry) when the declaration is an entry point."
+    why: "An inferred effect has no clause to point at; the call whose callee performs it is where the author can see it and act — mark the function, or route the effect through a file allowed to perform it. An entry point has neither way out: its reach is the program's, and a row on it would only move the error to its declaration, so its fix is the file's `allow` line or the call."
+)
+fn TC_check_inferred_allow(tc: *TypeChecker, subject: string, row: string, root: *ASTNode, allowed: string, line: i64, entry: bool)
+    if row.length == 0 return end
+    const arena: *Arena = tc.arena
+    const effects: Vec<string> = row.split(tc.arena, ",")
+    for e in 0 .. effects.length
+        const eff: string = effects[e]
+        if eff.length == 0 or TypeChecker_has_effect(allowed, eff) continue end
+        mut msg: string = f"E002: {subject} performs '{eff}"
+        mut at: i64 = line
+        mut witness: *ASTNode = TC_body_witness(tc, root, eff)
+        if witness != null
+            at = witness.line
+            msg = msg.concat(tc.arena, "' (inferred: it calls '").concat(tc.arena, TC_witness_callee(tc, witness, eff))
+            msg = msg.concat(tc.arena, "', which performs it)")
+        else
+            msg = msg.concat(tc.arena, "' (inferred)")
+        end
+        msg = msg.concat(tc.arena, ", not allowed by module (allow ").concat(tc.arena, allowed)
+        if entry
+            msg = msg.concat(tc.arena, ") — an entry point performs what it reaches: grant the effect on this file's `allow` line, or remove the call")
+        else
+            msg = msg.concat(tc.arena, ") — declare its row with `performs`, or move the call to a file allowed to perform it")
+        end
+        TCHint_effect_not_allowed(tc, msg, allowed, eff, at)
+    end
+end
+
+@doc(
+    purpose: "E_TARGET_EFFECT for each effect the build target (tc.target) lacks that an entry point of @field(tree) — `main`, or a `test` block — reaches, reported at the call that brings it in and naming the chain of calls down to the function that performs it."
+    why: "An entry point's reach is the program's: whatever `main` can call is in the module, and a module for a target that lacks the effect cannot be built, or would be built against a runtime that leaves that function out. The question is the one `allow` asks of a file (TC_check_inferred_allow), asked of the whole program by the target, so it reads the same rows and the same witness. Only the entry points are held to it, so a library function that opens a socket is no error until something the target runs reaches it."
+    why: "The chain is followed through every declaration with a body (the inference units and DeclIndex's callables), each visited once, so it ends at the leaf the runtime implements, and a recursive cycle cannot loop it."
+)
+fn TC_check_target_effects(tc: *TypeChecker, tree: *ASTNode)
+    if tree == null or tc.target.length == 0 return end
+    const lacks: string = Target_lacks(tc.target)
+    if lacks.length == 0 return end
+    const effects: Vec<string> = lacks.split(tc.arena, ",")
+    mut names: Vec<string> = Vec.new(tc.arena, 64)
+    mut roots: Vec<*ASTNode> = Vec.new(tc.arena, 64)
+    TC_effect_units(tc, tree, &names, &roots)
+    // The inference units by key: machine events are among them, and no
+    // DeclIndex map holds an event. Every other body is read from the index.
+    mut unit_of: HashMap<string, *ASTNode> = HashMap.new(tc.arena, 64)
+    for k in 0 .. names.length
+        unit_of.insert(names[k], roots[k])
+    end
+    const arena: *Arena = tc.arena
+    // `main` is the index's; the walk visits every declaration to keep the
+    // file each one is reported in, and to find the `test` blocks.
+    const main_fn: *ASTNode = DeclIndex_for(tc).fns.get("main") ?? null
+    const prev_file: string = tc.current_file
+    const prev_module: string = tc.current_module
+    for i in 0 .. tree.children.length
+        mut child: *ASTNode = tree.children[i]
+        if TC_enter_file(tc, child) continue end
+        if child == null continue end
+        mut entry: string = ""
+        if main_fn != null and child == main_fn
+            entry = "main"
+        elif child.type == NodeType.TestDef
+            entry = TestDef_label(arena, child.lexeme)
+        end
+        if entry.length == 0 continue end
+        for e in 0 .. effects.length
+            TC_target_effect_chain(tc, child, entry, effects[e], &unit_of)
+        end
+    end
+    tc.current_file = prev_file
+    tc.current_module = prev_module
+end
+
+// One E_TARGET_EFFECT: entry point `entry` (declared at `root`) reaches `eff`.
+fn TC_target_effect_chain(tc: *TypeChecker, root: *ASTNode, entry: string, eff: string, unit_of: *HashMap<string, *ASTNode>)
+    const first: *ASTNode = TC_body_witness(tc, root, eff)
+    if first == null return end
+    const arena: *Arena = tc.arena
+    mut chain = StringBuilder.new(tc.arena, 64)
+    chain.append(entry)
+    mut seen: HashMap<string, bool> = HashMap.new(tc.arena, 16)
+    mut at: *ASTNode = first
+    loop
+        const callee: string = TC_witness_callee(tc, at, eff)
+        if callee.length == 0 break end
+        chain.append(" → ")
+        chain.append(callee)
+        if seen.has(callee) break end
+        seen.insert(callee, true)
+        // The next body to descend into: an inference unit, or any function,
+        // generic body or method, a declared row included — inference never
+        // widens one of those, but its calls are still the path.
+        mut body: *ASTNode = unit_of.get(callee) ?? null
+        if body == null body = DeclIndex_for(tc).callables.get(callee) ?? null end
+        if body == null break end
+        at = TC_body_witness(tc, body, eff)
+        if at == null break end
+    end
+    const msg: string = f"E_TARGET_EFFECT: {entry} performs '{eff}', which the {tc.target} target does not provide: {chain.build()}"
+    const expl: string = f"Build it without --target={tc.target}, or remove the call: {tc.target} provides every effect except {Target_lacks(tc.target)}."
+    TypeChecker_error_with_fix(tc, msg, first.line, TCHintAction_hint(), first.line, "", "", expl)
+end
+
+// The callee of call `node` whose row includes `eff`: the one it spells, or a call
+// the emitted program makes there on its behalf. "" when neither performs it.
+fn TC_witness_callee(tc: *TypeChecker, node: *ASTNode, eff: string) -> string
+    if node == null return "" end
+    for c in 0 .. ASTNode_callees_n(node)
+        const key: string = ASTNode_callees_at(node, c)
+        if TypeChecker_has_effect(TC_call_row(tc, node, key), eff) return key end
+    end
+    for e in 0 .. ASTNode_emitted_n(node)
+        const key: string = TC_effect_key(tc, ASTNode_emitted_at(tc.arena, node, e))
+        if TypeChecker_has_effect(TypeChecker_get_effects(tc, key), eff) return key end
+    end
+    return ""
+end
+
+// The first call of the body @field(root) whose callee's row includes @field(eff):
+// under it, or a cleanup its frees run; null for none.
+fn TC_body_witness(tc: *TypeChecker, root: *ASTNode, eff: string) -> *ASTNode
+    const w: *ASTNode = TC_effect_witness(tc, root, eff)
+    if w != null return w end
+    const of: Vec<i64> = TC_cleanup_runs_of(tc, TC_run_unit(tc, root))
+    for i in 0 .. of.length
+        const run: CleanupRun = tc.cleanup_runs[of[i]]
+        if TypeChecker_has_effect(TypeChecker_get_effects(tc, TC_effect_key(tc, run.callee)), eff) return run.site end
+    end
+    return null
+end
+
+// The first call under `node` whose callee's row includes `eff`, or null.
+fn TC_effect_witness(tc: *TypeChecker, node: *ASTNode, eff: string) -> *ASTNode
+    if node == null return null end
+    for c in 0 .. ASTNode_callees_n(node)
+        if TypeChecker_has_effect(TC_call_row(tc, node, ASTNode_callees_at(node, c)), eff) return node end
+    end
+    for e in 0 .. ASTNode_emitted_n(node)
+        if TypeChecker_has_effect(TypeChecker_get_effects(tc, TC_effect_key(tc, ASTNode_emitted_at(tc.arena, node, e))), eff) return node end
+    end
+    mut w: *ASTNode = TC_effect_witness(tc, node.left, eff)
+    if w == null w = TC_effect_witness(tc, node.right, eff) end
+    if w == null w = TC_effect_witness(tc, node.condition, eff) end
+    if w == null w = TC_effect_witness(tc, node.body, eff) end
+    if w == null w = TC_effect_witness(tc, node.alt_body, eff) end
+    for i in 0 .. node.children.length
+        if w != null return w end
+        w = TC_effect_witness(tc, node.children[i], eff)
+    end
+    return w
+end
+
+// Capability constraint registration and checking.
+
+fn TypeChecker_register_capability(tc: *TypeChecker, file: string, cap_type: string, pattern: string)
+    CapabilityRegistry_add(tc.arena, tc.capabilities, file, cap_type, pattern)
+end
+
+@doc(
+    purpose: "Whether the grant pattern @field(pattern) admits @field(text): `*` matches any run of characters except `/`, `**` any run including `/`, every other character itself."
+    why: "Exactly the run-time matcher's rule (__blitz_glob_match, lib/preamble.h; test/api_test_grant_matchers.sh pins the two agreeing). `*` confines a value to one directory and is inert in a host name; `**` is the pattern that can say a whole subtree, or with nothing before it any path at all — what a program that writes wherever its invoker names (the compiler's own `-o`) has to be able to declare."
+)
+fn TypeChecker_glob_match(pattern: string, text: string) -> bool
+    return TC_glob_from(pattern, 0, text, 0)
+end
+
+@doc(
+    purpose: "Whether @field(pattern) from byte @field(pi) admits @field(text) from byte @field(ti)."
+    why: "A wildcard tries every run it may cover, shortest first, and asks the rest of the pattern of what follows: a `*` stops at the first `/`, a `**` at the end of the text. Recursion goes one level per wildcard of the pattern, so its depth is bounded by the pattern the author wrote."
+)
+fn TC_glob_from(pattern: string, pi: i64, text: string, ti: i64) -> bool
+    mut p: i64 = pi
+    mut t: i64 = ti
+    loop
+        if p == pattern.length return t == text.length end
+        if pattern[p] == 42
+            const crosses: bool = p + 1 < pattern.length and pattern[p + 1] == 42
+            mut rest: i64 = p + 1
+            if crosses rest = p + 2 end
+            mut k: i64 = t
+            loop
+                if TC_glob_from(pattern, rest, text, k) return true end
+                if k == text.length return false end
+                if crosses == false and text[k] == 47 return false end
+                k = k + 1
+            end
+        end
+        if t < text.length and pattern[p] == text[t]
+            p = p + 1
+            t = t + 1
+        else
+            return false
+        end
+    end
+end
+
+// Whether the binding `name` resolves to in `scope` is the outermost scope's —
+// a top-level declaration rather than a local or parameter shadowing it.
+fn TC_binds_outermost(scope: *Scope, name: string) -> bool
+    mut curr: *Scope = scope
+    loop
+        if curr == null return false end
+        for i in 0 .. curr.symbols.length
+            if curr.symbols[i].name.eq(name) return curr.parent == null end
+        end
+        curr = curr.parent
+    end
+end
+
+@doc(
+    purpose: "Whether @field(value) fits the file @field(file)'s grants of kind @field(kind): true when the file has none of that kind, else when any of them admits it (TC_pattern_refusal)."
+    why: "One glob for every kind. `*` stops at `/`, which confines a path to one directory and is inert in a host name, so `host(\"*.internal\")` admits `db.internal` and `host(\"localhost\")` only itself. A path is matched as it resolves, not as it is spelled, which is the leaf's rule at run time — so a literal and the same text computed are judged alike."
+)
+fn TC_grant_allows(tc: *TypeChecker, file: string, kind: string, value: string) -> bool
+    mut has_kind: bool = false
+    for i in 0 .. tc.capabilities.files.length
+        if tc.capabilities.files[i].eq(file) and tc.capabilities.grant_kinds[i].eq(kind)
+            has_kind = true
+            if TC_pattern_refusal(tc.arena, kind, tc.capabilities.patterns[i], value).length == 0 return true end
+        end
+    end
+    return has_kind == false
+end
+
+@doc(
+    purpose: "Why the grant `<@field(kind)>(@field(pattern))` refuses @field(value), as a phrase that follows the grant; \"\" when it admits it: a path by TC_path_refusal, a program by TC_exec_refusal, a host by the glob."
+    why: "One matcher per kind, asked by everything that judges a value against a grant — the check (TC_grant_allows), what E003 says of each pattern it tried, and the pattern a fix proposes (TC_grant_pattern), which is tested here before it is printed. @field(arena)"
+)
+fn TC_pattern_refusal(arena: *Arena, kind: string, pattern: string, value: string) -> string
+    if kind.eq("path") return TC_path_refusal(arena, pattern, value) end
+    if kind.eq("exec") return TC_exec_refusal(arena, pattern, value) end
+    if TypeChecker_glob_match(pattern, value) return "" end
+    if pattern.contains("*") == false return f"names only {pattern}" end
+    return f"does not match '{value}'"
+end
+
+@doc(
+    purpose: "What E003 says of the grants of kind @field(kind) in the file @field(file) that refused @field(value): each `allow` line it tried, then, for each, why it refuses the value (TC_pattern_refusal)."
+    why: "`path 'out' not allowed by module's path capability` named neither the pattern nor the reason, so an author who had written `path(\"out/*\")` could not see that it admits the entries under out/ and not out itself. The grant is spelled as the running program's refusal spells it (`allow fs path(\"data/*\")`, lib/preamble.h __blitz_contain_describe), and the reason is the matcher's own. @field(tc)"
+)
+fn TC_grant_refusal(tc: *TypeChecker, file: string, kind: string, value: string) -> string
+    const arena: *Arena = tc.arena
+    const effect: string = Cap_effect(kind)
+    mut lines: string = ""
+    mut why: string = ""
+    for i in 0 .. tc.capabilities.files.length
+        if tc.capabilities.files[i].eq(file) and tc.capabilities.grant_kinds[i].eq(kind)
+            const pattern: string = tc.capabilities.patterns[i]
+            if lines.length > 0
+                lines = lines.concat(arena, "; ")
+                why = why.concat(arena, "; ")
+            end
+            lines = lines.concat(arena, f"allow {effect} {kind}(\"{pattern}\")")
+            why = why.concat(arena, f"{kind}(\"{pattern}\") ").concat(arena, TC_pattern_refusal(arena, kind, pattern, value))
+        end
+    end
+    return f"({lines}) — {why}"
+end
+
+@doc(
+    purpose: "The pattern a fix proposes for granting the value @field(value) of kind @field(kind), or \"\" when none does: for a path, the directory it is in (`out/*` for `out/report.txt`) when @field(at_dir) and that admits it, else the path itself; for a program, its absolute path (TC_grant_fix_value); for a host, the host itself."
+    why: "A fix that names a pattern names one the grant matcher admits for the argument the call passes, so following it makes the next compile pass that call. `Dir.create(\"out\")` is granted by `path(\"out\")`, never by `path(\"out/*\")`: the path it passes IS the directory, not an entry under it. So every candidate is tested by the matcher (TC_pattern_refusal) before it is offered — and a path pattern must also name its directory (Cap_path_unrooted) and must not be the whole filesystem — and a value no candidate admits (a NUL, a program named by no absolute path) gets none. @field(arena)"
+)
+fn TC_grant_pattern(arena: *Arena, kind: string, value: string, at_dir: bool) -> string
+    mut candidates: Vec<string> = Vec.new(arena, 2)
+    if kind.eq("path")
+        const vn: string = TC_path_normal(arena, value)
+        const cut: i64 = vn.lastIndexOf("/")
+        if at_dir and cut > 0 candidates.push(vn.slice(arena, 0, cut).concat(arena, "/*")) end
+        if vn.length > 0 candidates.push(vn) end
+    else
+        candidates.push(TC_grant_fix_value(arena, kind, value))
+    end
+    for i in 0 .. candidates.length
+        const c: string = candidates[i]
+        if TC_pattern_refusal(arena, kind, c, value).length > 0 continue end
+        if kind.eq("path") and (Cap_path_unrooted(c) or Cap_path_everywhere(c)) continue end
+        if kind.eq("exec") and Cap_exec_named(c) == false continue end
+        return c
+    end
+    return ""
+end
+
+@doc(
+    purpose: "The lexical normal form of the path @field(s): its components with every empty one and `.` dropped and each `..` taking back the component before it — kept at the front of a relative path, dropped at the root of an absolute one."
+    why: "The components the kernel resolves when no link is followed, which is how the leaf opens a path a grant narrows (lib/preamble.h, __blitz_path_normal — the same rule, byte for byte). @field(arena)"
+)
+fn TC_path_normal(arena: *Arena, s: string) -> string
+    const anchored: bool = s.length > 0 and s[0] == 47
+    const parts: Vec<string> = s.split(arena, "/")
+    mut out: Vec<string> = Vec.new(arena, parts.length)
+    for i in 0 .. parts.length
+        const c: string = parts[i]
+        if c.length == 0 or c.eq(".") continue end
+        if c.eq("..")
+            if out.length > 0 and out[out.length - 1].eq("..") == false
+                out.truncate(out.length - 1)
+                continue
+            end
+            if anchored continue end
+        end
+        out.push(c)
+    end
+    const body: string = String.join(arena, out, "/")
+    if anchored return "/".concat(arena, body) end
+    return body
+end
+
+@doc(
+    purpose: "The components of the path @field(s) as written, every empty one and `.` dropped, `..` kept."
+    why: "What the leaf compares with a grant's directory and counts the depth of (TC_path_admits). @field(arena)"
+)
+fn TC_path_parts(arena: *Arena, s: string) -> Vec<string>
+    const parts: Vec<string> = s.split(arena, "/")
+    mut out: Vec<string> = Vec.new(arena, parts.length)
+    for i in 0 .. parts.length
+        if parts[i].length > 0 and parts[i].eq(".") == false out.push(parts[i]) end
+    end
+    return out
+end
+
+@doc(
+    purpose: "Whether the `path(...)` pattern @field(pattern) admits the path @field(value): no NUL in it, its lexical normal form matched by the pattern's, and — unless the pattern admits every path (`**`, `/**`) — the pattern's directory reached as written and never climbed above."
+    why: "Exactly the run-time leaf check (__blitz_path_admits, lib/preamble.h; test/api_test_grant_matchers.sh pins the two agreeing), so a literal is refused here when the same text computed would be refused there. Matched on the components as resolved, `data/../secret.txt` is outside `path(\"data/**\")`. The directory a pattern narrows a path to is its components before the first holding a `*`, or all but the last of a pattern with none; the leaf opens the path beneath it through no link, so the path must name it component by component — `x/../data/f` does not — and a `..` beneath it may not leave it, even to come back: the kernel's RESOLVE_BENEATH refuses that too. A NUL is admitted by nothing: the system call would stop at it. @field(arena)"
+)
+fn TC_path_admits(arena: *Arena, pattern: string, value: string) -> bool
+    return TC_path_refusal(arena, pattern, value).length == 0
+end
+
+@doc(
+    purpose: "Why the `path(...)` pattern @field(pattern) refuses the path @field(value), as a phrase that follows the grant (`path(\"out/*\") admits the entries under out/, not out itself`); \"\" when it admits it — TC_path_admits is this answer being empty."
+    why: "The matcher and the reason are one function, so every step that can refuse a path names itself when it does, and an answer the reason gives is the one the leaf would give (TC_path_admits' rule, byte for byte): a NUL; the glob missing the normal form — the value being the pattern's own directory, deeper than a `*` reaches, outside the directory, or a pattern naming one path; the pattern's directory not named component by component; a `..` climbing above it. A fix a reason proposes (`data/**` for a deeper path) is offered only when this same function admits it. E003 names the reason beside the pattern, so an author who wrote `path(\"out/*\")` and passed `out` reads why. @field(arena)"
+)
+fn TC_path_refusal(arena: *Arena, pattern: string, value: string) -> string
+    for b in 0 .. value.length
+        if value[b] == 0 return "admits no path holding a NUL byte: the system call would stop at it" end
+    end
+    const pn: string = TC_path_normal(arena, pattern)
+    const vn: string = TC_path_normal(arena, value)
+    const pc: Vec<string> = TC_path_parts(arena, pn)
+    mut nd: i64 = pc.length - 1
+    if nd < 0 nd = 0 end
+    mut star: bool = false
+    for i in 0 .. pc.length
+        if pc[i].contains("*")
+            nd = i
+            star = true
+            break
+        end
+    end
+    if TypeChecker_glob_match(pn, vn) == false
+        const dir: string = TC_path_dir(arena, pn, pc, nd)
+        return TC_path_miss(arena, pn, value, vn, pc, nd, star, dir, TC_path_dir_shown(arena, dir))
+    end
+    if pn.eq("**") or pn.eq("/**") return "" end
+    const vc: Vec<string> = TC_path_parts(arena, value)
+    mut named: bool = vc.length >= nd
+    if named
+        for i in 0 .. nd
+            if vc[i].eq(pc[i]) == false named = false end
+        end
+    end
+    if named == false
+        const shown: string = TC_path_dir_shown(arena, TC_path_dir(arena, pn, pc, nd))
+        return f"refuses '{value}', which does not name {shown} component by component: the program opens a path beneath {shown} through no `..` or link"
+    end
+    mut depth: i64 = 0
+    for i in nd .. vc.length
+        if vc[i].eq("..")
+            depth = depth - 1
+        else
+            depth = depth + 1
+        end
+        if depth < 0
+            const shown: string = TC_path_dir_shown(arena, TC_path_dir(arena, pn, pc, nd))
+            return f"refuses '{value}', which climbs above {shown} with `..`: the program opens a path beneath {shown}, and leaves it for nothing, not even to come back"
+        end
+    end
+    return ""
+end
+
+// The directory a path pattern (normal form @pn, components @pc) narrows a
+// path to: its first @nd components, `/`-rooted when the pattern is.
+fn TC_path_dir(arena: *Arena, pn: string, pc: Vec<string>, nd: i64) -> string
+    mut dir: string = ""
+    for i in 0 .. nd
+        if i > 0 dir = dir.concat(arena, "/") end
+        dir = dir.concat(arena, pc[i])
+    end
+    if pn.length > 0 and pn[0] == 47 dir = "/".concat(arena, dir) end
+    return dir
+end
+
+// The directory @dir as a reason names it: `data/`, `/`, or the launch directory.
+fn TC_path_dir_shown(arena: *Arena, dir: string) -> string
+    if dir.length == 0 return "the launch directory" end
+    if dir.eq("/") return "/" end
+    return dir.concat(arena, "/")
+end
+
+// Why the pattern whose normal form is @pn (components @pc, directory @dir —
+// its first @nd components — shown as @shown; @star when it holds a `*`)
+// misses the path @value, whose normal form is @vn.
+fn TC_path_miss(arena: *Arena, pn: string, value: string, vn: string, pc: Vec<string>, nd: i64, star: bool, dir: string, shown: string) -> string
+    mut resolved: string = ""
+    if vn.eq(value) == false resolved = f" ('{value}' resolves to '{vn}')" end
+    if star == false return f"names only {pn}{resolved}" end
+    if vn.eq(dir) return f"admits the entries under {shown}, not {dir} itself{resolved}" end
+    const vc: Vec<string> = TC_path_parts(arena, vn)
+    mut under: bool = vc.length > nd
+    if under
+        for i in 0 .. nd
+            if vc[i].eq(pc[i]) == false under = false end
+        end
+    end
+    if under == false return f"admits only paths under {shown}, and '{vn}' is not one{resolved}" end
+    if vc.length > pc.length and pn.contains("**") == false
+        mut deeper: string = f"admits only what is directly in {shown}: `*` stops at `/`{resolved}"
+        const any_depth: string = dir.concat(arena, "/**")
+        if TC_path_refusal(arena, any_depth, value).length == 0 deeper = deeper.concat(arena, f" — `{any_depth}` admits every depth") end
+        return deeper
+    end
+    return f"does not match '{vn}'{resolved}"
+end
+
+@doc(
+    purpose: "Why the `exec(...)` pattern @field(pattern) refuses the program @field(program) at compile time, as a phrase that follows the grant; \"\" when it admits it: a program named by an absolute path whose lexical normal form the pattern matches."
+    why: "The rule of the run-time leaf (lib/preamble.h, __blitz_leaf_exec), so a literal is refused here when the same text computed would be refused there. A bare name or a relative path is refused under every grant: which file it is depends on the run's PATH or working directory, which whoever starts this program chooses. @field(arena)"
+)
+fn TC_exec_refusal(arena: *Arena, pattern: string, program: string) -> string
+    if program.contains("\0") return "admits no program whose name holds a NUL byte" end
+    if program.length == 0 or program[0] != 47
+        return f"names programs by their absolute paths, and '{program}' is not one: which file it is would be the run's to say, by its PATH or its working directory"
+    end
+    const prog: string = TC_path_normal(arena, program)
+    if TypeChecker_glob_match(TC_path_normal(arena, pattern), prog) return "" end
+    return f"does not name {prog}"
+end
+
+@doc(
+    purpose: "What E003's fix grants for the refused value @field(value) of kind @field(kind): the value itself, or for a program the normal form of its absolute path — `/usr/bin/<name>` for one named otherwise."
+    why: "An `exec(...)` grant names a program by its absolute path (E_EXEC_ABSOLUTE), and the compiler does not look a name up on its own PATH: the run's may differ, so the fix says where to look (`command -v`). @field(arena)"
+)
+fn TC_grant_fix_value(arena: *Arena, kind: string, value: string) -> string
+    if kind.eq("exec") == false return value end
+    if value.length > 0 and value[0] == 47 return TC_path_normal(arena, value) end
+    return "/usr/bin/".concat(arena, TC_last_component(arena, value))
+end
+
+// The text of @p after its last `/` (all of it when it has none).
+fn TC_last_component(arena: *Arena, p: string) -> string
+    const cut: i64 = p.lastIndexOf("/")
+    if cut < 0 return p end
+    return p.slice(arena, cut + 1, p.length)
+end

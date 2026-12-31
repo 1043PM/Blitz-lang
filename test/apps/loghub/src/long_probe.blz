@@ -1,0 +1,100 @@
+import "std/net.blz"
+import "std/os.blz"
+import "std/http.blz"
+import "record.blz"
+import "agg.blz"
+
+// A long-lived server: N requests from ONE arena. `reset_every` == 0 means the
+// arena is never reset, which is the shape a service written without thinking
+// about it takes — every request's allocations accumulate for the process's
+// lifetime. Anything > 0 resets on that cadence.
+//
+// The question this answers is not "does it work" but "what does the footprint
+// do over time", which only a real request stream can show.
+fn serve_long(arena: *Arena, port: i64, total: i64, reset_every: i64, cap_bytes: i64, rs: *Vec<Record>) -> Result<i64> performs net
+    const sock: i64 = Net_socket()?
+    Net_bind(sock, "127.0.0.1", port)?
+    Net_listen(sock, 64)?
+    // Bound the footprint and ask for failure instead of abort. CLAUDE.md's
+    // OOM-resilient idiom requires BOTH: without a cap the arena just grows
+    // another chunk and OomPolicy.Fail never fires. A service is exactly the workload
+    // this exists for — and it has never been exercised by one.
+    if cap_bytes > 0
+        arena.setGrowthCap(cap_bytes)
+        arena.setOomPolicy(1)
+    end
+    println(f"long-probe listening on {port} total={total} reset_every={reset_every} cap={cap_bytes}")
+
+    // `rs` lives in the arena the loop resets: what is read of it is read
+    // once, before the first reset frees it.
+    const records: i64 = rs.length
+    mut served: i64 = 0
+    mut dropped: i64 = 0
+    mut over: i64 = 0
+    loop
+        if served >= total break end
+        const client: i64 = Net_accept(sock)?
+
+        // A per-connection failure must NOT reach the accept loop. Propagating
+        // it with `?` here killed the whole server the first time a client
+        // connected and hung up without sending — which a port scanner, a
+        // health check, or a load balancer probe does constantly. Bind the
+        // Result and skip the connection instead.
+        const read: Result<string> = Net_recvUntil(arena, client, "\r\n\r\n", 65536)
+        if read.ok == false
+            // Bound, not `?`: propagating a close failure here would reach the
+            // accept loop, which is the exact thing the comment above forbids.
+            _ = Net_close(client)
+            dropped = dropped + 1
+            continue
+        end
+        const raw: string = read.value
+        const req: HttpRequest = Http_parseRequest(arena, raw)
+
+        // Allocate per request the way a real handler does: a rendered body.
+        mut sb = StringBuilder_new(arena, 256)
+        StringBuilder_append(&sb, "{\"path\":\"")
+        StringBuilder_append(&sb, req.path)
+        StringBuilder_append(&sb, "\",\"n\":")
+        StringBuilder_append(&sb, String.fromInt(arena, served))
+        StringBuilder_append(&sb, ",\"records\":")
+        StringBuilder_append(&sb, String.fromInt(arena, records))
+        StringBuilder_append(&sb, "}")
+        mut resp: HttpResponse = Http_200(arena, StringBuilder_build(&sb))
+        Net_sendAll(arena, client, resp.serialize(arena))?
+        Net_close(client)?
+
+        // The budget boundary: crossing the cap marks the arena and allocation
+        // continued, so this is where the over-budget unit of work is noticed
+        // and dropped. Before, this same request aborted the process.
+        if arena.overflowed()
+            over = over + 1
+            arena.reset()
+        end
+
+        served = served + 1
+        if reset_every > 0
+            if served % reset_every == 0
+                arena.reset()
+            end
+        end
+    end
+    Net_close(sock)?
+    println(f"dropped {dropped} connections that closed early, {over} over budget")
+    return Ok(served)
+end
+
+fn main() performs net, env
+    mut arena = Arena.new(1024 * 1024)
+    defer arena.destroy()
+    mut rs: Vec<Record> = Records_collect(arena, "cpu=91\nmem=44\n!boot")
+    const port: i64 = OS.getenv(arena, "LOGHUB_PORT").toInt() ?? 19020
+    const total: i64 = OS.getenv(arena, "LOGHUB_TOTAL").toInt() ?? 200
+    const rev: i64 = OS.getenv(arena, "LOGHUB_RESET").toInt() ?? 0
+    const cap: i64 = OS.getenv(arena, "LOGHUB_CAP").toInt() ?? 0
+    const r = serve_long(arena, port, total, rev, cap, &rs)
+    match r
+        case Ok(n)      => println(f"done, served {n}")
+        case Error(msg) => println(f"error: {msg}")
+    end
+end

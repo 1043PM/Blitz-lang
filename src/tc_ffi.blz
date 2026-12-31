@@ -1,0 +1,737 @@
+// =========================================================================
+// tc_ffi.blz — an FFI declaration states the signature of the C function it
+// binds, and is checked against it
+// =========================================================================
+// An FFI declaration is an empty-bodied `fn` whose name CodeGen_is_ffi_builtin
+// lists (CodeGen_is_ffi_decl): codegen emits no body for it, and every call goes to the C function
+// lib/preamble.h (or libc) defines under that name. The Blitz declaration is
+// the only statement of that function's signature the typechecker sees, so a
+// wrong one typechecks and every call reaches GCC.
+//
+// Two statements of a signature are trusted, because each is held to the C
+// implementation by something:
+//
+//   std/            the runtime's Blitz half, written beside lib/preamble.h
+//                   (Golden Rule #5) and built into every program. Its
+//                   declaration of a C function IS the binding; std/ may
+//                   repeat one across modules (`Random.seed` in io and math),
+//                   and the repeats must agree (TypeChecker_check_duplicate_fn).
+//   a runtime macro whose definition states its whole signature — read off
+//                   the toolchain into src/c_env.blz (tools/c_env_names.sh):
+//                   `#define Arena_allocScope(a) (Scope*)arena_alloc_aligned(a, …)`
+//                   is `Scope*(Arena*)`. The compiler's own typed allocators
+//                   are bound this way, from src/, beside the types they return.
+//
+// Anything else outside std/ that names an FFI builtin is rejected here: a
+// second declaration of a std/ binding or of a language builtin is
+// E_FFI_REDECL; a binding of a macro that does not match it, or of a C
+// function only std/ may bind, or of nothing the runtime defines, or a body
+// under a macro's name, is E_FFI_SIGNATURE.
+//
+// A program binds a C function of its own with `@extern(header: …)` (#35):
+// that declaration is the binding by what it says, wherever it is, and is held
+// to what crosses the boundary (TC_check_extern).
+//
+// The header it names may not name what the runtime keeps to itself
+// (TC_check_extern_header), and the C function it binds is none that the
+// emitted program defines: the runtime's (TC_check_extern_symbol), or what
+// codegen writes (CodeGen_check_extern_symbols).
+//
+// Defines: TC_check_ffi_decl, TC_std_ffi_module, TC_ffi_signature, TC_check_extern,
+//   TC_check_extern_header, TC_check_extern_symbol,
+//   TC_extern_value, TC_extern_pointee, TC_note_ptr_conversion, TC_extern_reach
+// Inbound: TypeChecker_register_fn_decl (typechecker.blz),
+//          TypeChecker_check_duplicate_fn (typechecker.blz).
+
+import "src/pkg_qualify.blz"
+import "src/intrinsics.blz"
+import "src/parser.blz"
+import "src/c_env.blz"
+import "src/preamble_fields.blz"
+import "src/scope.blz"
+import "src/typechecker.blz"
+import "std/os.blz"
+import "src/tc_typeresolve.blz"
+import "src/ty.blz"
+import "src/ffi_registry.blz"
+import "src/extern_header.blz"
+import "src/decl_index.blz"
+import "src/tc_registries.blz"
+import "src/arena_hint.blz"
+import "src/tc_imports.blz"
+import "src/tc_bounds.blz"
+
+@doc(
+    purpose: "The signature an FFI declaration @field(node) states, in the spelling src/c_env.blz records a runtime macro's: `RET(T1,T2)`, canonical Blitz types, pointers with trailing stars."
+)
+fn TC_ffi_signature(tc: *TypeChecker, node: *ASTNode) -> string
+    mut ret: string = ""
+    if node.condition != null
+        ret = TC_canonical_type(tc, node.condition)
+    end
+    return ret.concat(tc.arena, "(").concat(tc.arena, TC_join_param_types(tc, node)).concat(tc.arena, ")")
+end
+
+@doc(
+    purpose: "The std/ module that binds the FFI name @field(name) — `std/<m>.blz` — or \"\" when none does."
+    why: "Read off the std/ directory on disk, once per compilation and only when a declaration outside std/ names an FFI builtin: the module that binds a name need not be one the program imports, and the answer has to name it. A line that begins a `fn` declaration (optionally `pub`) is the binding."
+)
+fn TC_std_ffi_module(tc: *TypeChecker, name: string) -> string
+    if tc.std_ffi_loaded == false
+        tc.std_ffi_loaded = true
+        if tc.imports != null and tc.imports.std_dir.length > 0
+            // Asked only to name the module in a diagnostic: a std/ that
+            // cannot be listed names none, and the diagnostic still fires.
+            const opened: Result<Dir> = Dir.open(tc.arena, tc.imports.std_dir)
+            if opened.ok
+                const d: Dir = opened.value
+                defer _ = d.close()
+                loop
+                    const entry = d.read(tc.arena)
+                    if entry.ok == false break end
+                    const fname: string = entry.value
+                    if fname.endsWith(".blz") == false continue end
+                    const src = File.read(tc.arena, tc.imports.std_dir.concat(tc.arena, "/").concat(tc.arena, fname))
+                    if src.ok == false continue end
+                    const lines: Vec<string> = src.value.split(tc.arena, "\n")
+                    for li in 0 .. lines.length
+                        mut rest: string = lines[li]
+                        if rest.startsWith("pub ") rest = rest.slice(tc.arena, 4, rest.length) end
+                        if rest.startsWith("fn ") == false continue end
+                        const open: i64 = rest.indexOf("(")
+                        if open < 4 continue end
+                        const fn_name: string = rest.slice(tc.arena, 3, open).trim(tc.arena)
+                        if CodeGen_is_ffi_builtin(fn_name) and tc.std_ffi.has(fn_name) == false
+                            tc.std_ffi.insert(fn_name, "std/".concat(tc.arena, fname))
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return tc.std_ffi.get(name) ?? ""
+end
+
+@doc(
+    purpose: "E_FFI_REDECL for the function or template @field(node) when it is declared under the name of an intrinsic (Intrinsic_table); true when it is."
+    why: "The compiler lowers each call of such a name itself, so a body written for it never runs, and what the declaration says of its type, its effects or its errors is said of nothing. Judged on the name as written: a private one of another module would be called, and `assert` would be two things in one program, as `println` may not be."
+)
+fn TC_check_intrinsic_decl(tc: *TypeChecker, node: *ASTNode) -> bool
+    const name: string = PkgQ_source_name(tc.arena, node.lexeme)
+    if Intrinsic_is(&tc.intrinsics, name) == false return false end
+    mut m: string = "E_FFI_REDECL: '".concat(tc.arena, name)
+    m = m.concat(tc.arena, "' is the compiler's own: each call of it is lowered where it is written, so it can't be declared again.")
+    TypeChecker_error_with_fix(tc, m, node.line, "", node.line, "", "", "Rename the function.")
+    return true
+end
+
+@doc(
+    purpose: "Judge a declaration @field(node) outside std/ whose name is an FFI builtin; report E_FFI_REDECL or E_FFI_SIGNATURE and return true, or return false when it is a binding the runtime's own definition confirms."
+    why: "A declaration that carries a contract is left to E_FFI_CONTRACT, whose fix — state the contract on a function that calls it — removes the declaration too: one mistake, one diagnostic."
+)
+fn TC_check_ffi_decl(tc: *TypeChecker, node: *ASTNode) -> bool
+    if node.left != null or node.alt_body != null return false end
+    const name: string = node.lexeme
+    const bound: string = TC_std_ffi_module(tc, name)
+    if bound.length > 0
+        mut m: string = "E_FFI_REDECL: '".concat(tc.arena, name)
+        m = m.concat(tc.arena, "' is bound to the runtime's C function by ").concat(tc.arena, bound)
+        m = m.concat(tc.arena, "; a second declaration of it outside std/ states a signature nothing checks against that function, and codegen calls the C one whatever this one says.")
+        mut fix: string = "Delete this declaration — `import \"".concat(tc.arena, bound)
+        fix = fix.concat(tc.arena, "\"` brings the binding — or rename it, if it is a function of your own.")
+        TypeChecker_error_with_fix(tc, m, node.line, "", node.line, "", "", fix)
+        return true
+    end
+    const sym: *Symbol = Scope_lookup(tc.current_scope, name)
+    if sym != null and sym.kind == SymbolKind.Function and sym.line == 0
+        mut m2: string = "E_FFI_REDECL: '".concat(tc.arena, name)
+        m2 = m2.concat(tc.arena, "' is the runtime's C function, which the language already declares; a second declaration states a signature nothing checks against it.")
+        TypeChecker_error_with_fix(tc, m2, node.line, "", node.line, "", "", "Delete this declaration, or rename it if it is a function of your own.")
+        return true
+    end
+    const sig: string = tc.c_env_macros.get(name) ?? ""
+    mut why: string = ""
+    if sig.length == 0
+        if C_env_class(name) != 0
+            why = "is a C function of the runtime, and only a std/ module binds one — a declaration elsewhere states a signature nothing checks"
+        else
+            why = "names nothing lib/preamble.h defines, so no C function would answer its calls"
+        end
+    elif TypeChecker_fn_body_is_empty(node) == false
+        why = "is the runtime's macro, which the C preprocessor expands wherever the name is written — no function can be defined under it"
+    elif sig.eq("...") or sig.indexOf("?") >= 0
+        why = "is a runtime macro whose definition does not state its signature (`".concat(tc.arena, sig).concat(tc.arena, "`), so only a std/ module binds it")
+    else
+        const declared: string = TC_ffi_signature(tc, node)
+        if declared.eq(sig) return false end
+        why = "is the runtime macro `".concat(tc.arena, Ty_call_sig_source(tc.arena, sig)).concat(tc.arena, "`, and this declares `").concat(tc.arena, Ty_call_sig_source(tc.arena, declared)).concat(tc.arena, "`")
+    end
+    mut m3: string = "E_FFI_SIGNATURE: '".concat(tc.arena, name)
+    m3 = m3.concat(tc.arena, "' ").concat(tc.arena, why).concat(tc.arena, ".")
+    TypeChecker_error_with_fix(tc, m3, node.line, "", node.line, "", "", "Rename it, if it is a function of your own; an FFI binding states its C function's signature exactly.")
+    return true
+end
+
+@doc(
+    purpose: "Judge a declaration @field(node) the program binds with `@extern`: it performs `unsafe`, it is not `allocs`, and every type in its signature is one a C header can name — reporting E_EXTERN_UNSAFE, E_EXTERN_ATTR or E_EXTERN_TYPE."
+    why: "The function's body is C the compiler cannot see, so the effect row is where its callers learn they reach C: `unsafe` is required, beside whatever else the C function does (`performs unsafe, fs`), and E001/E002/`allow` then hold every caller to it like any other effect."
+    why: "A type crosses when its C name is the program's to state: a scalar, a pointer, `string` (the runtime's `{data, length}`), and a struct, enum or union the program declares — whose typedefs the header is included after. A generic instance's C name is the compiler's mangling (`Vec_i64`), and a closure parameter is not a value, so neither has a spelling a header can rely on."
+)
+fn TC_check_extern(tc: *TypeChecker, node: *ASTNode)
+    if ASTNode_is_extern(node) == false return end
+    mut has_unsafe: bool = false
+    if node.is_store
+        const effs: Vec<string> = node.scope.split(tc.arena, ",")
+        for i in 0 .. effs.length
+            if effs[i].trim(tc.arena).eq("unsafe") has_unsafe = true end
+        end
+    end
+    if has_unsafe == false
+        mut m: string = "E_EXTERN_UNSAFE: '".concat(tc.arena, node.lexeme)
+        m = m.concat(tc.arena, "' is `@extern`, so its body is C the compiler cannot check — declare it `performs unsafe`, with any other effect the C function has (`performs unsafe, fs`), so every caller's effect row says it reaches C")
+        TypeChecker_error(tc, m, node.line)
+    end
+    if node.is_allocs
+        TypeChecker_error(tc, "E_EXTERN_ATTR: '".concat(tc.arena, node.lexeme).concat(tc.arena, "' is `@extern` and `allocs`, but a C function has no ambient arena — take the arena as a parameter, `arena: *Arena`"), node.line)
+    end
+    for i in 0 .. node.children.length
+        const p: *ASTNode = node.children[i]
+        if p == null or p.condition == null continue end
+        TC_check_extern_type(tc, node, p.condition, "parameter '".concat(tc.arena, p.lexeme).concat(tc.arena, "'"))
+        if ASTNode_writes(p) TC_check_extern_std_write(tc, node, p.condition, "parameter '".concat(tc.arena, p.lexeme).concat(tc.arena, "', which it marks `@writes`,")) end
+    end
+    if node.condition != null
+        TC_check_extern_type(tc, node, node.condition, "the return type")
+        TC_check_extern_std_write(tc, node, node.condition, "the return type")
+    end
+    TC_check_extern_header(tc, node)
+end
+
+// Reads the runtime's names into TypeChecker.c_names, once; false, and the error at
+// @field(line), when they can't be read.
+fn TC_read_c_names(tc: *TypeChecker, line: i64) -> bool
+    if tc.c_private_read return true end
+    tc.c_private_read = true
+    const std_dir: string = tc.imports.std_dir
+    const read: Result<ExternNames> = Extern_names(tc.arena, std_dir, Extern_lib_dir(tc.arena, std_dir))
+    if read.ok == false
+        TypeChecker_error(tc, "E_EXTERN_STD_PRIVATE: the names a C header may not write are read from std/'s declarations and lib/'s headers, and they could not be read: ".concat(tc.arena, read.error), line)
+        return false
+    end
+    tc.c_names = read.value
+    return true
+end
+
+@doc(
+    purpose: "E_FFI_REDECL for the binding @field(node) whose `symbol:` is a C name of the runtime's."
+    why: "The runtime stands before the header, and its functions are `static`, so C reads the library's prototype as one more declaration of the runtime's: where the two signatures agree the call goes to the runtime's function, in silence, and the effect it has is not the one the binding declares (#2146). A binding under its own name is judged as any declaration of that name is. What the rest of the unit defines is known when it is written (CodeGen_check_extern_symbols)."
+)
+fn TC_check_extern_symbol(tc: *TypeChecker, node: *ASTNode)
+    const symbol: string = node.annex.extern_symbol
+    if TC_read_c_names(tc, node.line) == false or TC_extern_private_reason(tc, symbol).length > 0 return end
+    if Extern_defines(&tc.c_names, symbol) == false return end
+    mut whose: string = "the runtime's own: lib/ defines it in every program"
+    mut fix: string = "Give the library's function a C name of its own: a C function that calls it, in a C file that includes no header of lib/."
+    const bound: string = TC_std_ffi_module(tc, symbol)
+    if bound.length > 0
+        whose = whose.concat(tc.arena, ", and ").concat(tc.arena, bound).concat(tc.arena, " binds it")
+        fix = "For the runtime's function, call `".concat(tc.arena, symbol).concat(tc.arena, "`, the binding that ").concat(tc.arena, bound).concat(tc.arena, " has. For the library's, give it a C name of its own: a C function that calls it, in a C file that includes no header of lib/.")
+    end
+    TypeChecker_error_with_fix(tc, "E_FFI_REDECL: ".concat(tc.arena, Extern_redecl_text(tc.arena, PkgQ_source_name(tc.arena, node.lexeme), symbol, whose)), node.line, "", node.line, "", "", fix)
+end
+
+@doc(
+    purpose: "Report E_EXTERN_STD_PRIVATE, at the header's line, for each name of the runtime's own that the C header of the `@extern` binding @field(node) writes, and at the binding when it names one as its own C function: an FFI function std/ declares without `pub`, or any name that starts with `__blitz_`."
+    why: "A header is compiled in the runtime's translation unit, so without this its C could do what E_PRIVATE stops the program's Blitz from doing — take a channel's slab, start a task — and what the lifetime model reads of the runtime's memory would not hold of the program (lc_model.blz, the runtime's own arenas)."
+    why: "The error names the header's file and line, where the fix is, and not the binding: one header serves many bindings and is read once."
+)
+fn TC_check_extern_header(tc: *TypeChecker, node: *ASTNode)
+    const header: string = node.annex.extern_header
+    if header.length == 0 return end
+    if TC_read_c_names(tc, node.line) == false return end
+    const lib_dir: string = Extern_lib_dir(tc.arena, tc.imports.std_dir)
+    const fix: string = "A header binds a C library. What the runtime does, the program asks for in Blitz, through std/'s `pub` functions (`ch.send(v)`, `File.openWrite(arena, path)`), before or after the C call; from C, a header may use the runtime's public names — `Arena`, `arena_alloc`, `string`, `String_from`, `BLZ_LEN`. A C function that can fail returns a number, and the Blitz function that calls it makes the `Result`."
+    // The binding names its C function too, whatever its header says.
+    mut symbol: string = node.annex.extern_symbol
+    if symbol.length == 0 symbol = node.lexeme end
+    const bound: string = TC_extern_private_reason(tc, symbol)
+    if bound.length > 0
+        TypeChecker_error_with_fix(tc, "E_EXTERN_STD_PRIVATE: '".concat(tc.arena, symbol).concat(tc.arena, "' ").concat(tc.arena, bound).concat(tc.arena, ", and an `@extern` may not bind it."), node.line, "", node.line, "", "", fix)
+    end
+    // A system header is not the program's source: the C-side guard covers it.
+    if header.startsWith("<") return end
+    mut uses: Vec<HeaderUse> = Vec.new(tc.arena, 4)
+    const done: Result<void> = Extern_header_uses(tc.arena, header, lib_dir.concat(tc.arena, "/"), &tc.c_names, tc.c_headers, &uses)
+    if done.ok == false
+        TypeChecker_error(tc, "E_EXTERN_ATTR: the header `".concat(tc.arena, header).concat(tc.arena, "` could not be read: ").concat(tc.arena, done.error), node.line)
+    end
+    const binding_file: string = tc.current_file
+    for i in 0 .. uses.length
+        tc.current_file = uses[i].file
+        const why: string = TC_extern_private_reason(tc, uses[i].name)
+        TypeChecker_error_with_fix(tc, "E_EXTERN_STD_PRIVATE: '".concat(tc.arena, uses[i].name).concat(tc.arena, "' ").concat(tc.arena, why).concat(tc.arena, ", and a C header an `@extern` binds may not name it."), uses[i].line, "", uses[i].line, "", "", fix)
+    end
+    tc.current_file = binding_file
+end
+
+// Why a program's C may not name @field(name), or "" when it may.
+fn TC_extern_private_reason(tc: *TypeChecker, name: string) -> string
+    if Extern_is_reserved(name) return "is the runtime's own — every name that starts with `__blitz_`, `__BLZ_` or `__clo_` is" end
+    if Extern_listed(&tc.c_names.private, name) return "is private to std/" end
+    if Extern_is_runtimes(&tc.c_names, name) return "is the runtime's own — lib/ defines it and does not mark it `blitz:public`" end
+    return ""
+end
+
+@doc(
+    purpose: "Push onto @field(out) the type of each member a value of type @field(t) holds — a `Result`'s value, a struct's or a resource's field, a union's payload, a generic instance's member under its own arguments (Ty_subst) — and answer whether @field(t) is a type whose members the program states: false for one no declaration here names."
+    why: "Every question about a value handed to C — an address its C could keep (TC_carries_pointer), a std struct it could set (TC_std_struct_reached), a handle it could reach (TC_opaque_held), what it reads (TC_extern_value) — walks the same members, so they are read in one place: a kind read here is read by all four, a `Result` and the next aggregate kind DeclIndex_aggregate files alike."
+)
+fn TC_members(tc: *TypeChecker, t: *Ty, out: *Vec<*Ty>) -> bool
+    if Ty_is_result(t)
+        for i in 0 .. t.args.length
+            out.push(t.args[i])
+        end
+        return true
+    end
+    const idx: *DeclIndex = DeclIndex_for(tc)
+    const def: *ASTNode = DeclIndex_aggregate(idx, t)
+    if def == null return false end
+    mut bound: TyBindings = TyBindings_new(tc.arena, 2)
+    const g: *ASTNode = idx.generic_aggregate_defs.get(t.base) ?? null
+    if g != null and t.args.length > 0
+        for i in 0 .. t.args.length
+            const name: string = Parser_name_at(tc.arena, g.lexeme, i)
+            if name.length > 0 TyBindings_add(&bound, name, t.args[i]) end
+        end
+    end
+    for i in 0 .. def.children.length
+        const m: *ASTNode = def.children[i]
+        if m == null or m.condition == null continue end
+        out.push(Ty_subst(tc.arena, TC_denotes(tc, m.condition), &bound))
+    end
+    return true
+end
+
+@doc(
+    purpose: "Can a value of type @field(t) carry a pointer — is it one, a `string`, a `ptr`, or an aggregate that holds one in a member at any depth? @field(seen) holds the aggregates already asked."
+    why: "It is what a C function could still hold after it returns: an address. A number, a `bool`, a `char`, an enum and a machine (its state) carry none, and neither does an aggregate of those; a `string` is the address of its bytes. The members are read off the declaration, a generic instance's under its own arguments, as TC_extern_value reads them; a type whose declaration is not found is taken to carry one, so the binding has to say."
+)
+fn TC_carries_pointer(tc: *TypeChecker, t: *Ty, seen: *StringSet) -> bool
+    // The members still to ask, the next one last: an aggregate holds others
+    // as deep as the program declares, so the way there is in the arena (#1832).
+    mut todo: Vec<*Ty> = Vec.new(tc.arena, 4)
+    todo.push(t)
+    loop
+        if todo.length == 0 return false end
+        const u: *Ty = todo[todo.length - 1]
+        todo.truncate(todo.length - 1)
+        if u == null return true end
+        if u.ptrs > 0 or Ty_is_named(u, "ptr") return true end
+        if u.args.length == 0 and u.base.eq("string") return true end
+        if u.args.length == 0 and (Ty_is_scalar(u.base) or u.base.eq("void") or u.base.eq("char")) continue end
+        // A Result holds its Error's text.
+        if Ty_is_result(u) return true end
+        const idx: *DeclIndex = DeclIndex_for(tc)
+        if u.args.length == 0 and DeclIndex_is_tag(idx, u.base) continue end
+        const key: string = Ty_c(tc.ty_print, tc.arena, u)
+        if StringSet_contains(seen, key) continue end
+        StringSet_add(tc.arena, seen, key)
+        mut ms: Vec<*Ty> = Vec.new(tc.arena, 4)
+        if TC_members(tc, u, &ms) == false return true end
+        for i in 0 .. ms.length
+            todo.push(ms[ms.length - 1 - i])
+        end
+    end
+end
+
+@doc(
+    purpose: "Can C store through a value of type @field(t) that it is handed — is it a pointer or a `ptr`, or an aggregate that holds one in a member at any depth? @field(seen) holds the aggregates already asked."
+    why: "It is what `@writes` is about. A copy of a struct is the C's own, but `s.at->x = p` writes what the caller's `s.at` points to (#1853). A `string` answers no, beside an address the C could keep (TC_carries_pointer): its bytes are text that no code writes and nothing is reached through."
+)
+fn TC_writes_through(tc: *TypeChecker, t: *Ty, seen: *StringSet) -> bool
+    // The members still to ask, the next one last: an aggregate holds others
+    // as deep as the program declares, so the way there is in the arena (#1832).
+    mut todo: Vec<*Ty> = Vec.new(tc.arena, 4)
+    todo.push(t)
+    loop
+        if todo.length == 0 return false end
+        const u: *Ty = todo[todo.length - 1]
+        todo.truncate(todo.length - 1)
+        if u == null return true end
+        if u.ptrs > 0 or Ty_is_named(u, "ptr") return true end
+        if u.args.length == 0 and (Ty_is_scalar(u.base) or u.base.eq("string") or u.base.eq("void") or u.base.eq("char")) continue end
+        if u.args.length == 0 and DeclIndex_is_tag(DeclIndex_for(tc), u.base) continue end
+        const key: string = Ty_c(tc.ty_print, tc.arena, u)
+        if StringSet_contains(seen, key) continue end
+        StringSet_add(tc.arena, seen, key)
+        mut ms: Vec<*Ty> = Vec.new(tc.arena, 4)
+        if TC_members(tc, u, &ms) == false return true end
+        for i in 0 .. ms.length
+            todo.push(ms[ms.length - 1 - i])
+        end
+    end
+end
+
+// Judge what the declaration @field(node) states with `@writes`, by its parameters' types:
+// E_WRITES_PARAM for a marked one that C can store nothing through (TC_writes_through), and, for an
+// `@extern` that has one it can and states nothing, E_EXTERN_ATTR. (std/'s bindings are not
+// held to state it: they are the runtime's own, and their marks are their whole write set,
+// MutParams_record_bodyless.)
+fn TC_check_writes(tc: *TypeChecker, node: *ASTNode)
+    mut first: *ASTNode = null
+    mut said: bool = ASTNode_writes_none(node)
+    for i in 0 .. node.children.length
+        const p: *ASTNode = node.children[i]
+        // (On a `@path` parameter the mark is about the file.)
+        if p == null or p.condition == null or ASTNode_grant(p).eq("path") continue end
+        const through: bool = TC_writes_through(tc, TC_denotes(tc, p.condition), StringSet_new(tc.arena, 4))
+        if through and first == null first = p end
+        if ASTNode_writes(p) == false continue end
+        said = true
+        if through continue end
+        mut wm: string = "E_WRITES_PARAM: `@writes(".concat(tc.arena, p.lexeme).concat(tc.arena, ")` marks a parameter of '").concat(tc.arena, node.lexeme)
+        wm = wm.concat(tc.arena, "' that is neither `@path`-marked nor a pointer, and holds none (`").concat(tc.arena, p.lexeme).concat(tc.arena, ": ").concat(tc.arena, TC_source_type(tc, p.condition))
+        wm = wm.concat(tc.arena, "`) — the C is handed a copy, so there is nothing of the caller's it could write; name only the parameters that are, or hold, a pointer")
+        TypeChecker_error(tc, wm, p.line)
+    end
+    if ASTNode_is_extern(node) == false or first == null or said return end
+    mut m: string = "E_EXTERN_ATTR: '".concat(tc.arena, node.lexeme)
+    if TC_denotes(tc, first.condition).ptrs > 0 or Ty_is_named(TC_denotes(tc, first.condition), "ptr")
+        m = m.concat(tc.arena, "' takes a pointer (`").concat(tc.arena, first.lexeme)
+    else
+        m = m.concat(tc.arena, "' takes a value that holds a pointer (`").concat(tc.arena, first.lexeme).concat(tc.arena, ": ").concat(tc.arena, TC_source_type(tc, first.condition))
+    end
+    m = m.concat(tc.arena, "`) and states no `@writes` — its C cannot be read, so the binding says which parameters it writes through: `@writes(").concat(tc.arena, first.lexeme)
+    m = m.concat(tc.arena, ")` on the line before the `fn`, or `@writes(none)` when after the call nothing the program can read has changed, in what it is handed, in anything C was handed before or in memory C handed out (C that does `*kept = p` says `@writes(p)`)")
+    TypeChecker_error(tc, m, node.line)
+end
+
+// The type of what a call of the `@extern` binding @field(node) gives, as a
+// message names it, where it carries a pointer (TC_carries_pointer); "" where
+// it carries none. A command (no return type) declares that it gives nothing.
+fn TC_gives_pointer(tc: *TypeChecker, node: *ASTNode) -> string
+    if node.condition == null return "" end
+    if TC_carries_pointer(tc, TC_denotes(tc, node.condition), StringSet_new(tc.arena, 4)) == false return "" end
+    return "`".concat(tc.arena, TC_source_type(tc, node.condition)).concat(tc.arena, "`")
+end
+
+// Judge `@from(none)` on the `@extern` binding @field(node), whose first
+// parameter that carries a pointer is @field(explains) ("" for none):
+// TC_check_c_facts.
+fn TC_check_from(tc: *TypeChecker, node: *ASTNode, explains: string)
+    const gives: string = TC_gives_pointer(tc, node)
+    if ASTNode_from_none(node)
+        const head: string = "E_FROM_PARAM: `@from(none)` on '".concat(tc.arena, node.lexeme)
+        if gives.length == 0
+            TypeChecker_error(tc, head.concat(tc.arena, "', which gives no pointer — the mark says where a pointer the C gives comes from, so a binding that gives none has nothing to state; delete it"), node.line)
+        elif explains.length > 0
+            mut pm: string = head.concat(tc.arena, "', whose parameter `").concat(tc.arena, explains)
+            pm = pm.concat(tc.arena, "` can explain what it gives — the mark is for a binding that takes nothing its pointer could come from, and this one is read as leading into what it is handed, whatever its C does; delete it, and copy out what has to outlive the operand (`s.clone(&k)`)")
+            TypeChecker_error(tc, pm, node.line)
+        end
+        return
+    end
+    if gives.length == 0 or explains.length > 0 return end
+    mut number: string = ""
+    for i in 0 .. node.children.length
+        const p: *ASTNode = node.children[i]
+        if p == null or p.condition == null or number.length > 0 continue end
+        const t: *Ty = TC_denotes(tc, p.condition)
+        if t.ptrs == 0 and t.args.length == 0 and Ty_int_width(t.base) == 64 number = p.lexeme end
+    end
+    mut m: string = "E_EXTERN_ATTR: '".concat(tc.arena, node.lexeme)
+    m = m.concat(tc.arena, "' gives a pointer (").concat(tc.arena, gives)
+    m = m.concat(tc.arena, ") and takes nothing it could come from — its C cannot be read, so the binding says so: `@from(none)` on the line before the `fn`, when it is the library's own memory, or something the library already holds, as it was handed it (the address of a part of a kept value takes that value as a parameter)")
+    if number.length > 0
+        m = m.concat(tc.arena, ". If `").concat(tc.arena, number)
+        m = m.concat(tc.arena, "` is an address and not a number, declare it so instead: `").concat(tc.arena, number).concat(tc.arena, ": ptr`")
+    end
+    m = m.concat(tc.arena, ". Memory the C makes in an arena takes that arena as a parameter")
+    TypeChecker_error(tc, m, node.line)
+end
+
+@doc(
+    purpose: "Judge what the declaration @field(node) states of its C with `@keeps` and `@frees`: E_KEEPS_PARAM for a kept parameter that carries no pointer, or `@keeps(none)` where no parameter carries one; E_FREES_PARAM for a freed parameter whose type leads to no arena; and, for an `@extern`, E_EXTERN_ATTR where it takes an operand its C could keep and states no `@keeps`, or one that leads to an arena and states no `@frees` — and, for one whose result carries a pointer (TC_gives_pointer), E_EXTERN_ATTR where no parameter carries one and `@from(none)` is not stated, E_FROM_PARAM where the mark has nothing to state."
+    why: "A C body cannot be read. Left unsaid, a binding's C is taken to keep every operand and to free every arena it is handed or holds — the reading under which no program is accepted that the C could break — and a binding that does neither then has its callers refused far from the declaration that could say so. So an `@extern` that shows such an operand answers at its declaration, as it answers `@writes` for what it could store through (TC_check_writes): `@keeps(none)` and `@frees(none)` are the common answers, and each is one a reviewer can check against the C."
+    why: "A pointer the C gives is read as one that may lead into any parameter that carries a pointer, so there it needs no statement. Where none does, the program cannot know what it was handed, and a pointer the C made out of a number would be taken for the library's own (#1593): the binding says `@from(none)`, or declares the number `ptr`. What explains it is asked by the question `@keeps` asks, so what the C could keep and what it could give back are one list. An earlier call's `@keeps` explains nothing by itself: one binding that keeps would excuse every other in the program."
+    why: "The two questions of the arena and of the keep are asked by the parameter's TYPE, read off the declarations: what could be kept is an address (TC_carries_pointer), and an arena is freed only through its `Arena`, so only a parameter that leads to one can be (ArenaHint_type_may_hold_arena, the reading the lifetime model makes of the same operand). A statement that names a parameter it cannot be true of is refused rather than ignored. std/'s own bindings are not held to the requirement: unstated there is the same safe reading, lifted one declaration at a time as its C in lib/ is read."
+)
+fn TC_check_c_facts(tc: *TypeChecker, node: *ASTNode)
+    if node == null or node.type != NodeType.FunctionDef return end
+    const ext: bool = ASTNode_is_extern(node)
+    // A mark on a function with a body is the parser's report.
+    if node.body != null and node.body.children.length > 0 return end
+    TC_check_writes(tc, node)
+    if ext == false and ASTNode_keeps_said(node) == false and ASTNode_frees_said(node) == false return end
+    mut keepable: string = ""
+    mut leads: string = ""
+    mut any_kept: bool = false
+    for i in 0 .. node.children.length
+        const p: *ASTNode = node.children[i]
+        if p == null or p.condition == null continue end
+        const pt: *Ty = TC_denotes(tc, p.condition)
+        const carries: bool = TC_carries_pointer(tc, pt, StringSet_new(tc.arena, 4))
+        const arena_in: bool = ArenaHint_type_may_hold_arena(tc.arena, DeclIndex_for(tc), pt)
+        if carries and keepable.length == 0 keepable = p.lexeme end
+        if arena_in and leads.length == 0 leads = p.lexeme end
+        if ASTNode_keeps(p)
+            any_kept = true
+            if carries == false
+                mut mark: string = "keeps"
+                if ASTNode_keeps_forever(p) mark = "keeps_forever" end
+                mut km: string = "E_KEEPS_PARAM: `@".concat(tc.arena, mark).concat(tc.arena, "(").concat(tc.arena, p.lexeme).concat(tc.arena, ")` marks a parameter of '").concat(tc.arena, node.lexeme)
+                km = km.concat(tc.arena, "' that carries no pointer (`").concat(tc.arena, p.lexeme).concat(tc.arena, ": ").concat(tc.arena, TC_source_type(tc, p.condition))
+                km = km.concat(tc.arena, "`) — there is nothing of it the C could still hold; name only the parameters that are, or hold, a pointer or a `string`")
+                TypeChecker_error(tc, km, p.line)
+            end
+        end
+        if ASTNode_until(p) and arena_in == false
+            mut um: string = "E_UNTIL_PARAM: `@until(".concat(tc.arena, p.lexeme).concat(tc.arena, ")` marks a parameter of '").concat(tc.arena, node.lexeme)
+            um = um.concat(tc.arena, "' whose type leads to no arena (`").concat(tc.arena, p.lexeme).concat(tc.arena, ": ").concat(tc.arena, TC_source_type(tc, p.condition))
+            um = um.concat(tc.arena, "`) — what the binding's C holds is let go when an arena is reset or destroyed, so name the parameter that is one, points to one or holds one")
+            TypeChecker_error(tc, um, p.line)
+        end
+        if ASTNode_frees(p) and arena_in == false
+            mut fm: string = "E_FREES_PARAM: `@frees(".concat(tc.arena, p.lexeme).concat(tc.arena, ")` marks a parameter of '").concat(tc.arena, node.lexeme)
+            fm = fm.concat(tc.arena, "' whose type leads to no arena (`").concat(tc.arena, p.lexeme).concat(tc.arena, ": ").concat(tc.arena, TC_source_type(tc, p.condition))
+            fm = fm.concat(tc.arena, "`) — an arena is reset or destroyed through its `Arena`, so name only the parameters that are one, point to one or hold one")
+            TypeChecker_error(tc, fm, p.line)
+        end
+    end
+    if ASTNode_keeps_said(node) and any_kept == false and keepable.length == 0
+        mut nm: string = "E_KEEPS_PARAM: `@keeps(none)` on '".concat(tc.arena, node.lexeme)
+        nm = nm.concat(tc.arena, "', which takes nothing its C could hold — the mark says which parameters a binding still holds after the call, so a function with no pointer and no `string` among them has nothing to state; delete it")
+        TypeChecker_error(tc, nm, node.line)
+    end
+    if ext == false return end
+    TC_check_from(tc, node, keepable)
+    if keepable.length > 0 and ASTNode_keeps_said(node) == false
+        mut m: string = "E_EXTERN_ATTR: '".concat(tc.arena, node.lexeme)
+        m = m.concat(tc.arena, "' takes an operand its C could keep (`").concat(tc.arena, keepable)
+        m = m.concat(tc.arena, "`) and states no `@keeps` — its C cannot be read, so the binding says which parameters it still holds a pointer to after the call, in memory of its own or in the program's where the type shows no pointer: `@keeps(").concat(tc.arena, keepable)
+        m = m.concat(tc.arena, ")`, or `@keeps_forever(").concat(tc.arena, keepable)
+        m = m.concat(tc.arena, ")` when the C library or the runtime may read it up to the process's last moment (`putenv`, `setvbuf`), on the line before the `fn`, or `@keeps(none)` when it holds none")
+        TypeChecker_error(tc, m, node.line)
+    end
+    if leads.length > 0 and ASTNode_frees_said(node) == false
+        mut m2: string = "E_EXTERN_ATTR: '".concat(tc.arena, node.lexeme)
+        m2 = m2.concat(tc.arena, "' takes an operand that leads to an arena (`").concat(tc.arena, leads)
+        m2 = m2.concat(tc.arena, "`) and states no `@frees` — its C cannot be read, so the binding says which parameters' arenas it resets or destroys: `@frees(").concat(tc.arena, leads)
+        m2 = m2.concat(tc.arena, ")` on the line before the `fn`, or `@frees(none)` when it frees no arena")
+        TypeChecker_error(tc, m2, node.line)
+    end
+end
+
+@doc(
+    purpose: "The struct std/ declares, and the file may not set (TC_std_owned_here), that a value of type @field(t) is, points to, or holds in a member at any depth — through pointers, a generic instance's members under its own arguments, a Result's value — or \"\" when it reaches none. @field(seen) holds the instances already walked."
+    why: "C handed a pointer writes whatever the memory behind it reaches, and a value C returns is one it built: either sets a std struct's fields as surely as a literal or an assignment does, with nothing in between to keep what std's functions promise about them. Read off the declarations, as TC_extern_value reads what C reads, so a holder of a holder of a `Vec` is reached and a struct std/ gains is covered when it is declared. An `*Arena` is the runtime's handle and is not walked."
+)
+fn TC_std_struct_reached(tc: *TypeChecker, t: *Ty, seen: *StringSet) -> string
+    if t == null return "" end
+    if t.ptrs > 0
+        if Ty_is_arena_ptr(t) return "" end
+        return TC_std_struct_reached(tc, Ty_pointee(tc.arena, t), seen)
+    end
+    if t.args.length == 0 and (Ty_is_scalar(t.base) or t.base.eq("string") or t.base.eq("void") or t.base.eq("char") or t.base.eq("ptr")) return "" end
+    const owner: string = TC_std_owned_here(tc, t)
+    if owner.length > 0 return owner end
+    const key: string = Ty_c(tc.ty_print, tc.arena, t)
+    if StringSet_contains(seen, key) return "" end
+    StringSet_add(tc.arena, seen, key)
+    mut ms: Vec<*Ty> = Vec.new(tc.arena, 4)
+    if TC_members(tc, t, &ms) == false return "" end
+    for i in 0 .. ms.length
+        const r: string = TC_std_struct_reached(tc, ms[i], seen)
+        if r.length > 0 return r end
+    end
+    return ""
+end
+
+// E_READONLY_FIELD for a type of the `@extern` binding @field(f) through which
+// its C sets a struct std/ declares: a parameter marked `@writes`, or the
+// return type, that reaches one (TC_std_struct_reached).
+fn TC_check_extern_std_write(tc: *TypeChecker, f: *ASTNode, tnode: *ASTNode, what: string)
+    const owner: string = TC_std_struct_reached(tc, TC_denotes(tc, tnode), StringSet_new(tc.arena, 4))
+    if owner.length == 0 return end
+    mut m: string = "E_READONLY_FIELD: ".concat(tc.arena, what).concat(tc.arena, " of `@extern` '").concat(tc.arena, f.lexeme)
+    m = m.concat(tc.arena, "' reaches a `").concat(tc.arena, owner)
+    m = m.concat(tc.arena, "`, so its C sets one's fields — writing through the pointer, or building the value it returns. ").concat(tc.arena, TC_std_struct_reason(tc, owner))
+    m = m.concat(tc.arena, " Hand C the elements instead, by parameters of their own: their pointer, which is the one marked `@writes`, and their count (`put(v.data, v.length)`, `sb.data`); where C would store a pointer among them, let it give the pointer back and store it here (`v[0] = pick(…)`). Change the value itself with std's functions. `@writes(none)` is true only of C that writes nothing through it.")
+    TypeChecker_error(tc, m, tnode.line)
+end
+
+@doc(
+    purpose: "The declared handle type opaque in this file (TC_opaque_here: a type some declaration releases) that a value of type @field(t) is, points to, or holds in a member at any depth — a struct's or a resource's field, a union's payload, a generic instance's member under its own arguments, a `Result`'s value (TC_members) — \"\" when it reaches none. @field(seen) holds the instances already walked."
+    why: "An `@extern` binding is C the compiler cannot see: given a `*File`, or a struct that holds one, it reads or writes the field the file itself may not, and returning one makes a handle no open made (#772). The members are read off the declaration DeclIndex_aggregate finds, as TC_extern_value reads them, so a resource or a generic instance that holds a handle is walked like a struct; the seen set ends a cycle through a pointer member."
+)
+fn TC_opaque_held(tc: *TypeChecker, t: *Ty, seen: *StringSet) -> string
+    if t == null return "" end
+    if t.args.length == 0
+        // The runtime's own handle (`*Arena`) is C's: its fields are the
+        // preamble's, so C handed one reads what it defined.
+        if PreambleFields_is_opaque(t.base) return "" end
+        if TC_opaque_here(tc, t.base) return t.base end
+    end
+    const v: *Ty = Ty_with_ptrs(tc.arena, t, 0)
+    const key: string = Ty_c(tc.ty_print, tc.arena, v)
+    if StringSet_contains(seen, key) return "" end
+    StringSet_add(tc.arena, seen, key)
+    mut ms: Vec<*Ty> = Vec.new(tc.arena, 4)
+    if TC_members(tc, v, &ms) == false return "" end
+    for i in 0 .. ms.length
+        const h: string = TC_opaque_held(tc, ms[i], seen)
+        if h.length > 0 return h end
+    end
+    return ""
+end
+
+// E_EXTERN_TYPE for one type of an `@extern` signature that no C header can
+// name: a generic instance, or a closure type — or one C may not be handed: a
+// handle this file may not reach into, or a type that holds one.
+fn TC_check_extern_type(tc: *TypeChecker, f: *ASTNode, tnode: *ASTNode, what: string)
+    mut why: string = ""
+    if Ty_is_fn_phantom(tnode.lexeme)
+        why = "a closure is not a value and has no C representation — bind a C function that takes a plain value, and call the closure on the Blitz side"
+    else
+        if Ty_text_is_application(tc.arena, TC_canonical_type(tc, tnode))
+            why = "a generic type's C name is the compiler's mangling, not one a header can rely on — pass its elements' pointer and count (`v.data`, `v.length`), or a handle"
+        else
+            const held: string = TC_opaque_held(tc, TC_denotes(tc, tnode), StringSet_new(tc.arena, 4))
+            if held.length > 0
+                why = "C handed it reads and writes the fields of a `".concat(tc.arena, held)
+                why = why.concat(tc.arena, "` this file may not (E_OPAQUE_FIELD) — and a returned one is a handle no open made. ").concat(tc.arena, TC_opaque_reason(tc, held))
+            end
+        end
+    end
+    if why.length == 0 return end
+    mut m: string = "E_EXTERN_TYPE: ".concat(tc.arena, what).concat(tc.arena, " of `@extern` '").concat(tc.arena, f.lexeme)
+    m = m.concat(tc.arena, "' does not cross to C: ").concat(tc.arena, why)
+    TypeChecker_error(tc, m, tnode.line)
+end
+
+@doc(
+    purpose: "Record that a value of type @field(t) lies in memory foreign C reads: a pointer it holds is one C may follow, and an aggregate's every pointer member is stored as an address (TypeChecker.extern_aggs)."
+    why: "Read off declarations: a struct's and a resource's fields and a union's payloads, a generic instance's under its own arguments (Ty_subst), a Result's value, a machine's state (an enumeration: no pointer), and a runtime type's typedef, read off the C into src/preamble_fields.blz — an opaque handle's fields being the runtime's alone. Every type a program can declare or name is read, so the question is undecided (TypeChecker.extern_undecided) only for a type the typechecker did not record."
+)
+fn TC_extern_value(tc: *TypeChecker, t: *Ty)
+    if t == null
+        tc.extern_undecided = "a type the typechecker did not record"
+        return
+    end
+    if t.ptrs > 0
+        TC_extern_pointee(tc, t)
+        return
+    end
+    if Ty_is_named(t, "ptr")
+        tc.extern_reads_ptr = true
+        return
+    end
+    if t.args.length == 0 and (Ty_is_scalar(t.base) or t.base.eq("string") or t.base.eq("void") or t.base.eq("char")) return end
+    if Ty_names_result_void(t) return end
+    const idx: *DeclIndex = DeclIndex_for(tc)
+    if t.args.length == 0 and DeclIndex_is_tag(idx, t.base) return end
+    const key: string = Ty_c(tc.ty_print, tc.arena, t)
+    if StringSet_contains(tc.extern_aggs, key) return end
+    StringSet_add(tc.arena, tc.extern_aggs, key)
+    mut ms: Vec<*Ty> = Vec.new(tc.arena, 4)
+    if TC_members(tc, t, &ms)
+        for i in 0 .. ms.length
+            TC_extern_value(tc, ms[i])
+        end
+        return
+    end
+    if t.args.length == 0 and PreambleFields_names(t.base).length > 0
+        // A runtime type: its layout is the preamble's typedef, read off the C
+        // into src/preamble_fields.blz (and held to it by lint-preamble). An
+        // opaque one (`// blitz:opaque` beside the typedef) is a handle whose
+        // fields only the runtime's C writes, so every pointer in it is an
+        // address already; any other is read field by field, and a field
+        // with no Blitz spelling is one no Blitz code can store into.
+        if PreambleFields_is_opaque(t.base) return end
+        const fields: Vec<string> = PreambleFields_names(t.base).split(tc.arena, ",")
+        for i in 0 .. fields.length
+            const ft: string = TC_preamble_field_type(t.base, fields[i])
+            if ft.length > 0 TC_extern_value(tc, TC_ty(tc, ft)) end
+        end
+        return
+    end
+    tc.extern_undecided = Ty_canonical(tc.ty_print, tc.arena, t)
+end
+
+@doc(
+    purpose: "Record that foreign C may read what the pointer type @field(p) points to: a pointer there is one it reads out of a buffer (TypeChecker.extern_elems) and may follow in turn; anything else is a value it reads (TC_extern_value)."
+    why: "`ptr` points to nothing a type states: what a `ptr` was made from is recorded where it was made (TC_note_ptr_conversion). `*Arena` is the runtime's handle: the arena is marked where it crosses (lib/preamble.h, __blitz_pub_arena)."
+)
+fn TC_extern_pointee(tc: *TypeChecker, p: *Ty)
+    if p == null or p.ptrs == 0 return end
+    if Ty_is_arena_ptr(p) return end
+    const inner: *Ty = Ty_pointee(tc.arena, p)
+    if inner.ptrs > 0 or Ty_is_named(inner, "ptr")
+        const key: string = Ty_c(tc.ty_print, tc.arena, inner)
+        if StringSet_contains(tc.extern_elems, key) return end
+        StringSet_add(tc.arena, tc.extern_elems, key)
+        if Ty_is_named(inner, "ptr") tc.extern_reads_ptr = true end
+        TC_extern_pointee(tc, inner)
+        return
+    end
+    TC_extern_value(tc, inner)
+end
+
+// EVIDENCE(arch-new-fields): two containers that the literal omits are made here, where first used
+@doc(
+    purpose: "Keep that a `*T` — @field(actual) — was handed to a `ptr`, and in which file: if foreign C reads a `ptr`, it may read a T through one the program's own files made."
+    why: "A `ptr` states no pointee, so the one place its pointee's type exists is the conversion. Kept once per type and file; which files count is asked when the record is read (TC_extern_reach), so that the rule every assignment goes through reads no path."
+)
+fn TC_note_ptr_conversion(tc: *TypeChecker, actual: *Ty)
+    if tc.ptr_checked == false or actual == null or actual.ptrs == 0 return end
+    if tc.ptr_convs == null
+        tc.ptr_convs = TyBindings_new_ptr(tc.arena, 8)
+        tc.ptr_conv_files = StringSet_new(tc.arena, 8)
+    end
+    const text: string = Ty_canonical(tc.ty_print, tc.arena, actual)
+    for i in 0 .. tc.ptr_convs.names.length
+        if tc.ptr_convs.names[i].eq(text) and tc.ptr_conv_files.items[i].eq(tc.current_file) return end
+    end
+    TyBindings_add(tc.ptr_convs, text, actual)
+    StringSet_add(tc.arena, tc.ptr_conv_files, tc.current_file)
+end
+
+@doc(
+    purpose: "Work out, for a `--checked` compile of @field(program), which of its memory foreign C can read by type — TypeChecker.extern_aggs and extern_elems — from the parameters of its `@extern` bindings: what a pointer parameter points to, a struct or union passed by value, and, where C reads a `ptr`, everything a `ptr` was made from."
+    why: "A `--checked` unit keeps the generation of a pointer's page in the pointer's high bits wherever the pointer is stored. C reads a stored pointer as it is, so the places C can reach hold addresses instead (CodeGen_emit_stored) and every other place keeps its check. The parameter itself is no stored pointer: its argument crosses as an address (CodeGen_emit_externs)."
+    why: "Returns false when a type on the way could not be read (TypeChecker.extern_undecided): the caller then emits the unit without tags."
+)
+fn TC_extern_reach(tc: *TypeChecker, program: *ASTNode) -> bool
+    if program == null return true end
+    tc.extern_aggs = StringSet_new(tc.arena, 16)
+    tc.extern_elems = StringSet_new(tc.arena, 8)
+    mut any: bool = false
+    for i in 0 .. program.children.length
+        const f: *ASTNode = program.children[i]
+        if f.type != NodeType.FunctionDef or ASTNode_is_extern(f) == false continue end
+        any = true
+        for k in 0 .. f.children.length
+            const p: *ASTNode = f.children[k]
+            if p == null or p.condition == null continue end
+            const t: *Ty = TC_denotes(tc, p.condition)
+            if t != null and t.ptrs > 0
+                TC_extern_pointee(tc, t)
+            else
+                TC_extern_value(tc, t)
+            end
+        end
+    end
+    if any and tc.extern_reads_ptr and tc.ptr_convs != null
+        // std/ hands `ptr` to the runtime alone, which reads no pointer out
+        // of what it is given: its conversions are not the program's.
+        for i in 0 .. tc.ptr_convs.names.length
+            if TC_file_is_std(tc, tc.ptr_conv_files.items[i]) continue end
+            TC_extern_pointee(tc, TyBindings_type(tc.ptr_convs, i))
+        end
+    end
+    if tc.extern_aggs.items.length == 0 and tc.extern_elems.items.length == 0
+        tc.extern_aggs = null
+        tc.extern_elems = null
+    end
+    return tc.extern_undecided.length == 0
+end

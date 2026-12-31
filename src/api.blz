@@ -1,0 +1,901 @@
+// --- Blitzc API Module ---
+// Provides JSON stdin/stdout communication for AI agents
+import "src/effect_kinds.blz"
+import "src/parser.blz"
+import "src/tc_templates.blz"
+import "src/typechecker.blz"
+import "src/codegen.blz"
+import "src/json_emit.blz"
+import "src/graph.blz"
+import "src/rejects.blz"
+import "src/contract_verifier.blz"
+import "src/error_collector.blz"
+import "src/lc_unkept.blz"
+import "src/lifetime_checker.blz"
+import "src/lc_told.blz"
+import "src/tc_effects.blz"
+import "src/verifier.blz"
+import "src/diag_ablate.blz"
+import "src/spec_lock.blz"
+import "src/grant.blz"
+import "src/pkg_qualify.blz"
+
+// Read buffer for one JSON request line from stdin; 8 KB covers any realistic
+// single-line JSON payload (source files are passed as escaped strings).
+const API_READLINE_BUF: i64 = 8192
+
+// --- Minimal JSON field extractor ---
+// Extracts the string value for a given key from a JSON line
+// e.g. JSON_extractField('{"mode": "full", "source": "app.blz"}', "mode") -> "full"
+fn JSON_extractField(arena: *Arena, json_line: string, field_name: string) -> string
+    // Build the search pattern: "field_name": "
+    mut search: string = "\"".concat(arena, field_name)
+    search = search.concat(arena, "\"")
+    search = search.concat(arena, ":")
+
+    // Find the key in the line
+    mut pos: i64 = -1
+    mut src_len: i64 = json_line.length
+    mut search_len: i64 = search.length
+
+    for i in 0 .. (src_len - search_len + 1)
+        mut match_found: bool = true
+        for j in 0 .. search_len
+            if json_line[i + j] != search[j]
+                match_found = false
+                break
+            end
+        end
+        if match_found
+            pos = i + search_len
+            break
+        end
+    end
+
+    if pos < 0
+        return ""
+    end
+
+    // Skip whitespace after colon
+    loop
+        if pos >= src_len break end
+        if json_line[pos] != 32 // space
+            break
+        end
+        pos = pos + 1
+    end
+
+    // Expect opening quote
+    if pos >= src_len
+        return ""
+    end
+    if json_line[pos] != 34 // '"'
+        // Also accept unquoted numeric values, e.g. `"verify_limit": 1000`.
+        // We scan until a non-digit (and non-minus on first char) — caller's
+        // String_toInt handles validation.
+        const c0: i64 = json_line[pos]
+        if (c0 >= 48 and c0 <= 57) or c0 == 45 // '0'..'9' or '-'
+            mut num_start: i64 = pos
+            pos = pos + 1
+            loop
+                if pos >= src_len break end
+                const cn: i64 = json_line[pos]
+                if cn >= 48 and cn <= 57
+                    pos = pos + 1
+                else
+                    break
+                end
+            end
+            return json_line.slice(arena, num_start, pos)
+        end
+        return ""
+    end
+    pos = pos + 1
+
+    // Find closing quote
+    mut val_start: i64 = pos
+    loop
+        if pos >= src_len break end
+        if json_line[pos] == 34 // '"'
+            break
+        end
+        pos = pos + 1
+    end
+
+    return json_line.slice(arena, val_start, pos)
+end
+
+// JSON emission helpers (JSON_printEscaped / JSON_emitKey* / JSON_emitError /
+// JSON_emitFix) live in src/json_emit.blz, shared with the graph dump/patch protocol.
+
+@doc(
+    purpose: "Emit the whole failure object for one pipeline phase whose diagnostics live in an ErrorList: parse, typecheck, or codegen."
+    why: "ONE emitter for both the `api` stdin/stdout mode and the `--json` flag on run/compile. A second copy would drift, and an agent that switches entry points would see two shapes for the same error. @field(errs)"
+    why: "Emits `file` per error because the flat AST inlines every import — a line number alone names no file."
+    why: "Each error's `code` is the code it was reported with, read off its message, where every sink of these phases writes it first (tools/lint_diag_codes.sh holds them to that) — the text form and the document name one code. The stage is `phase`, never a code: a code shared by every entry of a phase names no mistake, and an agent would have to parse prose for the one field it keys on. A message that carries no code (`internal: …`, a compiler invariant) has the empty code, as in the text form."
+)
+fn API_emitErrorReport(phase: string, id_prefix: string, errs: *ErrorList)
+    mut scratch: Arena = Arena.new(256)
+    defer scratch.destroy()
+    print("{")
+    JSON_emitToolIdent()
+    JSON_emitKeyBool("success", false)
+    print(",")
+    JSON_emitKeyStr("phase", phase)
+    print(",\"errors\":[")
+    for i in 0 .. ErrorList_count(errs)
+        if i > 0 print(",") end
+        scratch.reset()
+        JSON_emitError(id_prefix, i, Ablate_code_of(&scratch, errs.messages[i]), "error", errs.messages[i], errs.lines[i])
+        if errs.files[i].length > 0
+            print(",")
+            JSON_emitKeyStr("file", errs.files[i])
+        end
+        if errs.fix_actions[i].length > 0
+            JSON_emitFix(errs.fix_actions[i], errs.fix_lines[i], errs.fix_olds[i], errs.fix_news[i], errs.fix_expls[i])
+        end
+        print("}")
+    end
+    print("]")
+    print(",\"fix_order\":[")
+    for i in 0 .. ErrorList_count(errs)
+        if i > 0 print(",") end
+        print("\"")
+        print(id_prefix)
+        print(i)
+        print("\"")
+    end
+    print("]")
+    print(",\"independent_groups\":[[")
+    for i in 0 .. ErrorList_count(errs)
+        if i > 0 print(",") end
+        print("\"")
+        print(id_prefix)
+        print(i)
+        print("\"")
+    end
+    print("]]")
+    println("}")
+end
+
+// The id prefix of error @field(i) of a verify report: `v_` for the state-machine
+// verifier's, `l_` for the lifetime checker's, `c_` for the contract verifier's.
+fn API_verifyErrorPrefix(i: i64, n_verifier: i64, n_lifetime: i64) -> string
+    if i < n_verifier return "v_" end
+    if i < n_verifier + n_lifetime return "l_" end
+    return "c_"
+end
+
+// @field(cv) is null where the contract verifier has not run yet (a failure
+// of the checkers before it).
+@doc(
+    purpose: "Emit the failure object for the static-verification phase, merging state-machine (V*) and lifetime (L*) diagnostics into one errors array."
+    why: "@field(v) and @field(lc) keep their own parallel arrays instead of an ErrorList, so this cannot reuse API_emitErrorReport; it is still the single copy shared by `api` and `--json`."
+)
+fn API_emitVerifyReport(v: *Verifier, lc: *LifetimeChecker, cv: *ContractVerifier)
+    print("{")
+    JSON_emitToolIdent()
+    JSON_emitKeyBool("success", false)
+    print(",")
+    JSON_emitKeyStr("phase", "verify")
+    print(",\"errors\":[")
+    mut err_idx: i64 = 0
+    for i in 0 .. v.error_messages.length
+        if err_idx > 0 print(",") end
+        JSON_emitError("v_", err_idx, v.error_codes[i], "error", v.error_messages[i], v.error_lines[i])
+        print("}")
+        err_idx = err_idx + 1
+    end
+    for i in 0 .. lc.error_messages.length
+        if err_idx > 0 print(",") end
+        JSON_emitError("l_", err_idx, lc.error_codes[i], "error", lc.error_messages[i], lc.error_lines[i])
+        if lc.fix_actions[i].length > 0
+            JSON_emitFix(lc.fix_actions[i], lc.fix_lines[i], lc.fix_olds[i], lc.fix_news[i], lc.fix_expls[i])
+        end
+        print("}")
+        err_idx = err_idx + 1
+    end
+    mut n_contract: i64 = 0
+    if cv != null
+        // Only the contract verifier's errors: its C001/C002 notes are not
+        // errors, and a warning-marked line is reported by a build, not here.
+        for i in 0 .. cv.error_messages.length
+            if cv.error_codes[i].eq("E_CONTRACT_VACUOUS") and cv.vacuous_fails
+                if err_idx > 0 print(",") end
+                JSON_emitError("c_", err_idx, cv.error_codes[i], "error", cv.error_messages[i], cv.error_lines[i])
+                print("}")
+                err_idx = err_idx + 1
+                n_contract = n_contract + 1
+            end
+        end
+    end
+    print("]")
+    API_emitVerification(v)
+    print(",\"fix_order\":[")
+    for i in 0 .. err_idx
+        if i > 0 print(",") end
+        print("\"")
+        print(API_verifyErrorPrefix(i, v.error_messages.length, lc.error_messages.length))
+        print(i)
+        print("\"")
+    end
+    print("]")
+    print(",\"independent_groups\":[[")
+    for i in 0 .. err_idx
+        if i > 0 print(",") end
+        print("\"")
+        print(API_verifyErrorPrefix(i, v.error_messages.length, lc.error_messages.length))
+        print(i)
+        print("\"")
+    end
+    print("]]")
+    println("}")
+end
+
+// Cap on how many GCC diagnostic lines become structured error entries. The
+// full log always ships in `raw`, so nothing is lost — this only bounds the
+// array an agent iterates over when one bad decl cascades.
+const GCC_MAX_ERRORS: i64 = 25
+
+fn API_gccIsErrorLine(line: string) -> bool
+    if line.indexOf("error:") >= 0 return true end
+    if line.indexOf("undefined reference") >= 0 return true end
+    return false
+end
+
+// One source location parsed out of a GCC diagnostic line. `file` is empty when
+// the line carries no `<path>:<line>:` head (driver/linker messages).
+struct GccLoc
+    file: string
+    line: i64
+end
+
+fn API_gccParseLoc(arena: *Arena, line_text: string) -> GccLoc
+    mut loc: GccLoc = GccLoc { file: "", line: 0 }
+    mut parts: Vec<string> = line_text.split(arena, ":")
+    if parts.length >= 3
+        mut lr: Result<i64> = String.toInt(parts[1])
+        if lr.ok
+            loc.file = parts[0]
+            loc.line = lr.value
+        end
+    end
+    return loc
+end
+
+@doc(
+    purpose: "Project a captured GCC log into the same failure object every in-process phase emits: one error per diagnostic line, located in the .blz source, plus the whole log under `raw`."
+    why: "The backend is the only stage that runs outside this process, so blitz.sh captures its output and feeds it back here. Without it `--json` degrades to an opaque 'GCC backend compilation failed' string carrying no code, no line, and nothing to act on."
+    why: "Locations come free from the `#line` directives codegen emits, so the file/line pair already names the .blz source rather than build/user_output.c. @field(log_path)"
+)
+@path(log_path)
+fn API_emitGccReport(arena: *Arena, log_path: string)
+    // The backend's check is GCC's, outside this process: what an ablation can
+    // take away here is its report, so a disabled B001 emits nothing.
+    if Ablate_drops(arena, "API", "B001") return end
+    mut rr: Result<string> = File.read(arena, log_path)
+    mut raw: string = ""
+    if rr.ok
+        raw = rr.value
+    end
+
+    mut lines: Vec<string> = raw.split(arena, "\n")
+    mut hit: i64 = 0
+    for i in 0 .. lines.length
+        if API_gccIsErrorLine(lines[i]) and hit < GCC_MAX_ERRORS
+            hit = hit + 1
+        end
+    end
+    // No line matched the diagnostic shape (an unusual linker/driver failure):
+    // still emit ONE located-at-nothing error so the array is never empty.
+    mut id_count: i64 = hit
+    if id_count == 0 id_count = 1 end
+
+    print("{")
+    JSON_emitToolIdent()
+    JSON_emitKeyBool("success", false)
+    print(",")
+    JSON_emitKeyStr("phase", "gcc")
+    print(",\"errors\":[")
+    if hit == 0
+        JSON_emitError("e_gcc_", 0, "B001", "error", "GCC backend compilation failed", 0)
+        print("}")
+    else
+        mut emitted: i64 = 0
+        for i in 0 .. lines.length
+            if API_gccIsErrorLine(lines[i]) and emitted < GCC_MAX_ERRORS
+                if emitted > 0 print(",") end
+                mut ln: string = lines[i]
+                // `<file>:<line>:<col>: error: <message>` — the location is the
+                // head of the line.
+                mut loc: GccLoc = API_gccParseLoc(arena, ln)
+                if loc.file.endsWith(".blz") == false
+                    // GCC blamed a preamble macro rather than the user's code.
+                    // The `note: in expansion of macro` lines beneath it carry
+                    // the .blz site the #line map points at — that is the
+                    // location worth reporting.
+                    mut j: i64 = i + 1
+                    loop
+                        if j >= lines.length break end
+                        if API_gccIsErrorLine(lines[j]) break end
+                        mut nloc: GccLoc = API_gccParseLoc(arena, lines[j])
+                        if nloc.file.endsWith(".blz")
+                            loc = nloc
+                            break
+                        end
+                        j = j + 1
+                    end
+                end
+                mut file_s: string = loc.file
+                mut line_n: i64 = loc.line
+                mut msg: string = ln
+                mut ei: i64 = ln.indexOf("error: ")
+                if ei >= 0
+                    msg = ln.slice(arena, ei + 7, ln.length)
+                end
+                JSON_emitError("e_gcc_", emitted, "B001", "error", msg, line_n)
+                if file_s.length > 0
+                    print(",")
+                    JSON_emitKeyStr("file", file_s)
+                end
+                print("}")
+                emitted = emitted + 1
+            end
+        end
+    end
+    print("]")
+    print(",")
+    JSON_emitKeyStr("raw", raw)
+    print(",\"fix_order\":[")
+    for i in 0 .. id_count
+        if i > 0 print(",") end
+        print("\"e_gcc_")
+        print(i)
+        print("\"")
+    end
+    print("]")
+    print(",\"independent_groups\":[[")
+    for i in 0 .. id_count
+        if i > 0 print(",") end
+        print("\"e_gcc_")
+        print(i)
+        print("\"")
+    end
+    print("]]")
+    println("}")
+end
+
+@doc(
+    purpose: "Emit `,\"verification\":{...}`: every state machine's V001-V003 verdicts and every composition's V004 result, with the states it explored and the --verify-limit it ran under."
+    why: "One emitter for the success certificate and the failure document, so a `partial` composition carries `verify_limit` and `states_explored` whichever of the two reports it: in verify mode a partial is a failure, and the agent reading that failure needs the numbers to retry with a larger limit instead of parsing the message."
+)
+fn API_emitVerification(verifier: *Verifier)
+    print(",\"verification\":{")
+    print("\"state_machines\":[")
+    for mi in 0 .. verifier.report.machine_names.length
+        if mi > 0 print(",") end
+        print("{")
+        JSON_emitKeyStr("name", PkgQ_demangle(verifier.arena, verifier.report.machine_names[mi]))
+        print(",")
+        JSON_emitKeyStr("file", verifier.report.machine_files[mi])
+        print(",")
+        JSON_emitKeyBool("reachability", verifier.report.machine_reach[mi] == 1)
+        print(",")
+        JSON_emitKeyBool("deadlock_free", verifier.report.machine_deadlock_free[mi] == 1)
+        print(",")
+        JSON_emitKeyBool("termination", verifier.report.machine_termination[mi] == 1)
+        print("}")
+    end
+    print("]")
+    print(",\"compositions\":[")
+    for ci in 0 .. verifier.report.compose_names.length
+        if ci > 0 print(",") end
+        print("{")
+        JSON_emitKeyStr("name", PkgQ_demangle(verifier.arena, verifier.report.compose_names[ci]))
+        print(",")
+        JSON_emitKeyStr("file", verifier.report.compose_files[ci])
+        print(",")
+        JSON_emitKeyStr("result", verifier.report.compose_result[ci])
+        print(",")
+        JSON_emitKeyInt("states_explored", verifier.report.compose_states_explored[ci])
+        print(",")
+        JSON_emitKeyInt("theoretical_max", verifier.report.compose_theoretical_max[ci])
+        print(",")
+        JSON_emitKeyInt("verify_limit", verifier.report.compose_verify_limit[ci])
+        print(",")
+        JSON_emitKeyInt("guards_applied", verifier.report.compose_guards_applied[ci])
+        print(",")
+        JSON_emitKeyInt("invariant_violations", verifier.report.compose_invariant_violations[ci])
+        print("}")
+    end
+    print("]")
+    print("}")
+end
+
+@doc(
+    purpose: "Emit the success document for a program that passed every check: the certificate of what each checker established, with @field(phase) naming the last stage that ran."
+    why: "ONE emitter for `api` mode (full and verify) and `blitzc verify --json`: a successful run under --json writes exactly one document, the same one whichever entry point asked, so the two cannot drift."
+    why: "@field(verify_time_ms) is measured by the caller around Verifier_check, which is the only stage it times."
+)
+fn API_emitCertificate(phase: string, source_file: string, verifier: *Verifier, cv: *ContractVerifier, tc: *TypeChecker, sl: *SpecLock, verify_time_ms: i64, lc: *LifetimeChecker)
+    print("{")
+    JSON_emitToolIdent()
+    JSON_emitKeyBool("success", true)
+    print(",")
+    JSON_emitKeyStr("phase", phase)
+    print(",\"errors\":[]")
+    print(",\"certificate\":{")
+    JSON_emitKeyStr("source_file", source_file)
+    print(",\"guarantees\":[")
+    print("\"All state machines are deadlock-free\"")
+    print(",\"All state machines have termination paths\"")
+    print(",\"")
+    JSON_printEscaped(LcUnkept_guarantee(LifetimeChecker_unkept_widened(lc)))
+    print("\"")
+    print(",\"All Result types are handled\"")
+    print(",\"No unreachable states\"")
+    print("]")
+    // What the guarantee on lifetimes says nothing of: the reading it was reached under, where
+    // it names one, and what no call in the text shows.
+    mut unsaid: Vec<string> = Vec.new(lc.arena, lc.notes.length + 1)
+    const reading: string = LcUnkept_not_checked(LifetimeChecker_unkept_widened(lc))
+    if reading.length > 0 unsaid.push(reading) end
+    for i in 0 .. lc.notes.length
+        unsaid.push(lc.notes[i])
+    end
+    if unsaid.length > 0
+        print(",\"not_checked\":[")
+        for i in 0 .. unsaid.length
+            if i > 0 print(",") end
+            print("\"")
+            JSON_printEscaped(unsaid[i])
+            print("\"")
+        end
+        print("]")
+    end
+
+    API_emitVerification(verifier)
+
+    // Contracts section — per-clause proven/runtime status. These are the
+    // certified node attributes the behavioral knowledge graph projects.
+    print(",\"contracts\":[")
+    for ci in 0 .. cv.clause_fns.length
+        if ci > 0 print(",") end
+        print("{")
+        JSON_emitKeyStr("fn", PkgQ_demangle(cv.arena, cv.clause_fns[ci]))
+        print(",")
+        JSON_emitKeyStr("clause", cv.clause_kinds[ci])
+        print(",")
+        JSON_emitPredicate(PkgQ_demangle_source(cv.arena, cv.clause_preds[ci]), ContractVerifier_clause_known(cv, ci), ContractVerifier_clause_was(cv, ci))
+        print(",")
+        JSON_emitKeyStr("status", cv.clause_status[ci])
+        print(",")
+        JSON_emitKeyInt("line", cv.clause_lines[ci])
+        JSON_emitInstances(cv.clause_in[ci], cv.clause_ofs[ci], PkgQ_demangle(cv.arena, cv.clause_not[ci]))
+        print(",")
+        JSON_emitKeyStr("file", cv.clause_files[ci])
+        print("}")
+    end
+    print("]")
+
+    // Call-site section — each `require` at each call: proven there, or
+    // checked when the call runs.
+    print(",\"call_sites\":[")
+    for si in 0 .. cv.site_fns.length
+        if si > 0 print(",") end
+        print("{")
+        JSON_emitKeyStr("caller", PkgQ_demangle(cv.arena, cv.site_callers[si]))
+        print(",")
+        JSON_emitKeyStr("fn", PkgQ_demangle(cv.arena, cv.site_fns[si]))
+        print(",")
+        JSON_emitKeyStr("clause", "require")
+        print(",")
+        JSON_emitPredicate(PkgQ_demangle_source(cv.arena, cv.site_preds[si]), PkgQ_demangle_source(cv.arena, cv.site_ids[si]), "")
+        print(",")
+        JSON_emitKeyStr("call", PkgQ_demangle_source(cv.arena, cv.site_calls[si]))
+        print(",")
+        JSON_emitKeyStr("status", cv.site_status[si])
+        print(",")
+        JSON_emitKeyInt("ordinal", cv.site_ordinals[si])
+        print(",")
+        JSON_emitKeyInt("line", cv.site_lines[si])
+        print(",")
+        JSON_emitKeyStr("file", cv.site_files[si])
+        print("}")
+    end
+    print("]")
+
+    // Effects section — categorize functions by their declared effects.
+    print(",\"effects\":{")
+    // Pure functions (has performs clause but no effects)
+    print("\"pure_functions\":[")
+    mut pure_first: bool = true
+    for ei in 0 .. tc.effects_reg.names.length
+        if tc.effects_reg.effects[ei].length == 0
+            if pure_first == false
+                print(",")
+            end
+            print("\"")
+            JSON_printEscaped(PkgQ_source_name(tc.arena, tc.effects_reg.names[ei]))
+            print("\"")
+            pure_first = false
+        end
+    end
+    print("]")
+    // One `<effect>_functions` list per effect the language has (Effect_kind).
+    mut ek: i64 = 0
+    loop
+        const eff: string = Effect_kind(ek)
+        if eff.length == 0 break end
+        print(",\"")
+        print(eff)
+        print("_functions\":[")
+        mut first: bool = true
+        for ei in 0 .. tc.effects_reg.names.length
+            if TypeChecker_has_effect(tc.effects_reg.effects[ei], eff)
+                if first == false
+                    print(",")
+                end
+                print("\"")
+                JSON_printEscaped(PkgQ_source_name(tc.arena, tc.effects_reg.names[ei]))
+                print("\"")
+                first = false
+            end
+        end
+        print("]")
+        ek = ek + 1
+    end
+    // purity_proven: true if no effect errors
+    print(",")
+    JSON_emitKeyBool("purity_proven", true)
+    print("}")
+
+    // Capabilities section — module allow declarations and constraints.
+    print(",\"capabilities\":{")
+    print("\"modules\":[")
+    mut mod_first: bool = true
+    for mi in 0 .. tc.modules.files.length
+        if tc.modules.has_allow[mi] == 1
+            if mod_first == false
+                print(",")
+            end
+            print("{")
+            JSON_emitKeyStr("file", tc.modules.files[mi])
+            print(",")
+            JSON_emitKeyStr("allowed_effects", tc.modules.allows[mi])
+            // Emit constraints for this module
+            print(",\"constraints\":[")
+            mut cap_first: bool = true
+            for ci in 0 .. tc.capabilities.files.length
+                if String.eq(tc.capabilities.files[ci], tc.modules.files[mi])
+                    if cap_first == false
+                        print(",")
+                    end
+                    print("{")
+                    JSON_emitKeyStr("type", tc.capabilities.grant_kinds[ci])
+                    print(",")
+                    JSON_emitKeyStr("pattern", tc.capabilities.patterns[ci])
+                    print("}")
+                    cap_first = false
+                end
+            end
+            print("]")
+            print("}")
+            mod_first = false
+        end
+    end
+    print("]")
+    print(",")
+    JSON_emitKeyStr("enforcement_status", "verified")
+    print("}")
+
+    // The grant of the program's entry point (R73 §3.1, src/grant.blz):
+    // what the binary may touch, computed from the sections above.
+    const grant: Grant = Grant_compute(tc, tc.program, source_file, "main")
+    if grant.found
+        print(",\"grant\":")
+        Grant_emit_json(tc.arena, &grant)
+    end
+
+    // The spec lock (src/spec_lock.blz): what the author pinned, and that
+    // every pin stands — a certificate is never emitted for a program whose
+    // lock refused it, so every status here is `ok`; the section is what
+    // `cert diff` compares across two certificates.
+    print(",")
+    SpecLock_emit_json(sl)
+
+    print("}")  // close certificate
+    // Top-level metadata: how the proof was obtained.
+    print(",\"metadata\":{")
+    JSON_emitKeyInt("verify_time_ms", verify_time_ms)
+    print("}")
+    print(",\"fix_order\":[]")
+    print(",\"independent_groups\":[]")
+    println("}")
+end
+
+@doc(
+    purpose: "The request modes `blitzc api` implements, by index; \"\" past the last."
+    why: "The ONE list: API_mode_known admits a request by it and E_API_MODE names its entries, so a mode cannot be served without being listed or listed without being served. An unlisted mode used to fall through every branch to a bare success object naming itself as the phase, after parse, typecheck and the verifiers had run."
+)
+fn API_mode(i: i64) -> string
+    match i
+        case 0 => return "syntax"
+        case 1 => return "typecheck"
+        case 2 => return "verify"
+        case 3 => return "full"
+        case 4 => return "graph_dump"
+        case 5 => return "graph_patch"
+        case _ => return ""
+    end
+end
+
+fn API_mode_known(mode: string) -> bool
+    mut i: i64 = 0
+    loop
+        const m: string = API_mode(i)
+        if m.length == 0 return false end
+        if m.eq(mode) return true end
+        i = i + 1
+    end
+end
+
+@doc(
+    purpose: "Answer a request whose @field(mode) this loop does not implement: one UsageError document, code E_API_MODE, naming every mode it does."
+    why: "The same stance blitzc takes on a flag it does not take (E_UNKNOWN_FLAG): the request is refused whole, with the list that would have been accepted, so a misspelled `verfy` is a diagnostic and not a success."
+)
+fn API_emitModeError(arena: *Arena, mode: string)
+    mut modes: string = ""
+    mut i: i64 = 0
+    loop
+        const m: string = API_mode(i)
+        if m.length == 0 break end
+        if i > 0 modes = modes.concat(arena, ", ") end
+        modes = modes.concat(arena, m)
+        i = i + 1
+    end
+    API_emitUsageError(arena, f"E_API_MODE: '{mode}' is not an api mode. The modes are: {modes}")
+end
+
+@doc(
+    purpose: "Print the UsageError document for the message @field(msg), which starts with its code: what stopped a request, or a command under --json, before any phase."
+    why: "One shape for a refusal that is no phase's: a bad mode, a bad flag, a switch of the environment."
+)
+fn API_emitUsageError(arena: *Arena, msg: string)
+    print("{")
+    JSON_emitToolIdent()
+    JSON_emitKeyBool("success", false)
+    print(",\"error\":{")
+    JSON_emitKeyStr("type", "UsageError")
+    print(",")
+    JSON_emitKeyStr("code", Ablate_code_of(arena, msg))
+    print(",")
+    JSON_emitKeyStr("message", msg)
+    println("}}")
+end
+
+// --- Main API Loop ---
+@doc(
+    purpose: "Answer each request of stdin with one document, until there are none; with @field(refusal) (an E_ENV_SWITCH message) that is every answer."
+    why: "Every mode's answer is one a program believes, so under a switch none is given (src/diag_ablate.blz): each request is told, since a client waits for a line per request and an exit would leave it none."
+)
+fn API_run(arena: *Arena, refusal: string)
+    loop
+        // The read answers both ends of the loop: the end of input and a read
+        // that failed are each its Error, and either ends the requests. (An
+        // `isEOF` check before it said nothing the read does not.)
+        mut line_result: Result<string> = Stdin_readLine(arena, API_READLINE_BUF)
+        if line_result.ok == false
+            break
+        end
+
+        mut json_line: string = line_result.value
+        if json_line.length == 0
+            continue
+        end
+        if refusal.length > 0
+            API_emitUsageError(arena, refusal)
+            continue
+        end
+
+        // Parse request fields
+        mut mode: string = JSON_extractField(arena, json_line, "mode")
+        mut source_file: string = JSON_extractField(arena, json_line, "source")
+
+        if mode.length == 0
+            mode = "full"
+        end
+        // A mode this loop does not implement is answered as one, before any
+        // phase runs — never as the success of a phase that does not exist.
+        if API_mode_known(mode) == false and Ablate_drops(arena, "API", "E_API_MODE") == false
+            API_emitModeError(arena, mode)
+            continue
+        end
+
+        // verify_limit is an OPTIONAL int field. JSON_extractField returns a
+        // string; we accept either "verify_limit": "1000" or "verify_limit": 1000
+        // by parsing whatever string fragment falls out (toInt handles unquoted
+        // ints; otherwise we fall through to the default).
+        mut verify_limit: i64 = 50000
+        mut vl_str: string = JSON_extractField(arena, json_line, "verify_limit")
+        if vl_str.length > 0
+            mut vl_r: Result<i64> = vl_str.toInt()
+            if vl_r.ok and vl_r.value > 0 verify_limit = vl_r.value end
+        end
+
+        // Read source file
+        if source_file.length == 0
+            print("{")
+            JSON_emitToolIdent()
+            println("\"success\":false,\"error\":\"No source file provided\"}")
+            continue
+        end
+
+        // Graph protocol over the api loop:
+        // graph_dump: same JSON as `blitzc graph dump <source>`.
+        // graph_patch: ops come from a PLAN FILE (one opspec per line, plus
+        // optional `expect_file_hash <h16>` / `dry_run` lines) — payloads and
+        // plans live in files, so no JSON string-escaping is ever needed.
+        if mode.eq("graph_dump")
+            mut gd_rc: i64 = Graph_dump(arena, source_file)
+            if gd_rc != 0
+                mut gd_dummy: i64 = 0
+            end
+            continue
+        end
+        if mode.eq("graph_patch")
+            mut plan_path: string = JSON_extractField(arena, json_line, "plan")
+            mut gp_rc: i64 = Graph_patch_from_plan(arena, source_file, plan_path, verify_limit)
+            if gp_rc != 0
+                mut gp_dummy: i64 = 0
+            end
+            continue
+        end
+
+        mut file_result = File.read(arena, source_file)
+        if file_result.ok == false
+            print("{")
+            JSON_emitToolIdent()
+            print("\"success\":false,\"phase\":\"io\",\"errors\":[{")
+            JSON_emitKeyStr("id", "e_io_0")
+            print(",")
+            JSON_emitKeyStr("code", "IO01")
+            print(",")
+            JSON_emitKeyStr("severity", "error")
+            print(",")
+            JSON_emitKeyStr("message", "Failed to read source file")
+            println("}]}")
+            continue
+        end
+
+        mut source: string = file_result.value
+
+        mut has_syntax_error: bool = false
+        mut has_semantic_error: bool = false
+
+        // --- Phase 1: Parse ---
+        // EVIDENCE(src-tools): the JSON API parses with the compiler's parser
+        mut p: Parser = Parser_new_program(arena, source, true, source_file)
+        mut ast: *ASTNode = Parser_parseProgram(&p)
+
+        if p.has_error
+            has_syntax_error = true
+        end
+
+        // If syntax-only mode, output and continue
+        if mode.eq("syntax")
+            if has_syntax_error and Ablate_drops(arena, "API", "S001") == false
+                API_emitErrorReport("syntax", "e_syntax_", p.errors)
+            else
+                print("{")
+                JSON_emitToolIdent()
+                JSON_emitKeyBool("success", true)
+                print(",")
+                JSON_emitKeyStr("phase", "syntax")
+                print(",\"errors\":[]")
+                println("}")
+            end
+            continue
+        end
+
+        // If syntax error, stop pipeline
+        if has_syntax_error and Ablate_drops(arena, "API", "S001") == false
+            API_emitErrorReport("syntax", "e_syntax_", p.errors)
+            continue
+        end
+
+        // --- Phase 2: Type Check ---
+        // EVIDENCE(src-std-kept): the api's TypeChecker is made with naming off
+        mut tc: TypeChecker = TypeChecker.new(arena, true)
+        TypeChecker_check(&tc, ast)
+
+        if tc.has_error
+            has_semantic_error = true
+        end
+
+        if mode.eq("typecheck")
+            if has_semantic_error and Ablate_drops(arena, "API", "T001") == false
+                API_emitErrorReport("typecheck", "e_sem_", tc.errors)
+            else
+                print("{")
+                JSON_emitToolIdent()
+                JSON_emitKeyBool("success", true)
+                print(",")
+                JSON_emitKeyStr("phase", "typecheck")
+                print(",\"errors\":[]")
+                println("}")
+            end
+            continue
+        end
+
+        // Semantic error blocks further phases
+        if has_semantic_error and Ablate_drops(arena, "API", "T001") == false
+            API_emitErrorReport("typecheck", "e_sem_", tc.errors)
+            continue
+        end
+
+        // --- Phase 3: Verification ---
+        // The verifier is timed with Time_monotonicMillis() deltas.
+        // verify_limit comes from the request JSON (default 50000, set above).
+        // `verify` issues a verdict, so a partial exploration fails it; `full`
+        // builds, and its certificate carries the partial row instead.
+        mut verifier: Verifier = Verifier.new(arena, Verifier_partial_fails(arena, mode.eq("verify")))
+        const t_verify_start: i64 = Time.monotonicMillis()
+        Verifier_check(&verifier, ast, verify_limit)
+        const t_verify_end: i64 = Time.monotonicMillis()
+        const verify_time_ms: i64 = t_verify_end - t_verify_start
+        // Contract verification: populates per-clause proven/runtime status for the
+        // certificate's contracts section (node attributes of the knowledge graph).
+        mut cv: ContractVerifier = ContractVerifier.new(arena, Verifier_partial_fails(arena, mode.eq("verify")))
+        ContractVerifier_check(&cv, ast, tc.instances, tc.effects_reg)
+
+        mut lc: LifetimeChecker = LifetimeChecker.new(arena)
+        lc.is_json_mode = true   // suppress L005-WARN advisory; structured JSON only
+        lc.of_text = true        // (Both modes answer with a certificate.)
+        LifetimeChecker_check(&lc, ast, TC_arena_args(&tc))
+        LcTold_judge(arena, &tc, ast, &lc)
+
+        mut has_verify_error: bool = verifier.has_error or lc.has_error or cv.has_error
+
+        if has_verify_error
+            API_emitVerifyReport(&verifier, &lc, &cv)
+            continue
+        end
+
+        // The spec lock: a pinned clause or test block that changed refuses
+        // the program here, before any certificate or C is produced.
+        mut sl: SpecLock = SpecLock_check(arena, &cv, ast, source_file)
+        if sl.has_error
+            API_emitErrorReport("spec", "e_spec_", sl.errors)
+            continue
+        end
+
+        // --- Phase 4: Code Generation (full mode) ---
+        if mode.eq("full")
+            mut out_file: string = "output.c"
+            Rejects_evaluate(arena, ast, source_file, source, verify_limit)
+            mut cg: CodeGen = CodeGen.new(arena, &tc, out_file, 0, 5000, 256, Parser_source_bytes(&p))
+            CodeGen_generate(&cg, ast)
+            const closed: Result<void> = CodeGen_close(&cg)
+
+            // A hard codegen error (e.g. an f-string with no ambient arena)
+            // means output.c is malformed — report it instead of certifying it.
+            // So does a close the OS refused: the C on disk is not what was
+            // generated, and it is reported under the same phase.
+            if closed.ok == false
+                ErrorList_add(arena, tc.errors, f"CG01: {out_file} could not be written: {closed.error}", 0, "")
+            end
+            if cg.has_error or closed.ok == false
+                API_emitErrorReport("codegen", "e_cg_", tc.errors)
+                continue
+            end
+
+            // Success! Emit certificate
+            API_emitCertificate("codegen", source_file, &verifier, &cv, &tc, &sl, verify_time_ms, &lc)
+        else
+            // `verify` — the one mode left, since API_mode_known admitted it.
+            // Every check ran and passed: the document says what each established.
+            API_emitCertificate("verify", source_file, &verifier, &cv, &tc, &sl, verify_time_ms, &lc)
+        end
+    end
+end

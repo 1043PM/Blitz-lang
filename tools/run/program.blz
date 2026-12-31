@@ -1,0 +1,202 @@
+import "std/process.blz"
+import "tools/run/signals.blz"
+import "tools/run/asked.blz"
+import "tools/run/pipe.blz"
+
+// The program that was built, run: its streams, its signals, and how it reached a stop.
+
+const CTRL_C: i64 = 2
+
+// How a program is run.
+pub struct Program
+    path: string            // its own name, which no other run replaces
+    called: string          // its argv[0]
+    stop: string            // where a program that stops writes how it got there
+    records: string         // where its trace goes, or ""
+    timeout: string         // of each test it has, in seconds, or ""
+    scratch: string         // its TMPDIR, or "" for this process's
+    out: string             // the file that what it prints is kept in, or ""
+    shown: bool             // whether it is read through a pipe and printed as it comes; with neither, its stdout is this process's
+end
+
+pub struct Ending
+    status: i64
+    signal: i64             // end by this one, or 0
+end
+
+@doc(
+    purpose: "Empty the file that the program's trace is added to."
+)
+pub fn Program_begin(self: Program) -> Result<void, FsError> performs fs allocs
+    if self.records.length == 0 return Ok() end
+    return File.write(Asked.place(self.records), "")
+end
+
+fn asked_to_end(signal: i64) -> Ending
+    return Ending { status: 128 + signal, signal: signal }
+end
+
+@doc(
+    purpose: "Run the program, and wait for it whatever comes: for its end, and for that of what it prints when somebody reads it here."
+    why: "A Ctrl-C reaches both from the terminal, and it is the program's to handle. Any other may have come to this process alone, and is passed on as a SIGTERM: whoever sends one to `blz` means the program, and a terminal that is closed tells only the first process of its session, which this may be."
+    why: "The end of a program is not that of its output: one that it started may print later, and what a test prints is judged whole."
+    why: "No interrupt falls between two questions. One that came before the start ends the run here; one that came while the program started may have missed it, so it is passed on."
+)
+pub fn Program_run(self: Program) -> Ending performs proc, env, fs, stdio, unsafe allocs
+    mut c: Command = Command.new(ambient, self.path)
+    c.arg0(self.called)
+    c.env("BLITZ_CRASH_FILE", self.stop)
+    c.env("BLITZ_TRACE_FILE", self.records)
+    if self.timeout.length > 0 c.env("BLITZ_TEST_TIMEOUT", self.timeout) end
+    if self.scratch.length > 0 c.env("TMPDIR", self.scratch) end
+    const early: i64 = Signals.by()
+    if early != 0 return asked_to_end(early) end
+    const piped: bool = self.shown or self.out.length > 0
+    if piped and not self.shown c.stderrNull() end
+    mut keep: string = self.out
+    if keep.length == 0 keep = "/dev/null" end
+    const kept: Result<File> = File.openWrite(ambient, keep)
+    if not kept.ok return not_run(kept.error, 1) end
+    const file: File = kept.value
+    mut e: Ending = Ending { status: 1, signal: 0 }
+    if piped
+        const pipe: Result<Pipe> = Pipe.new()
+        if pipe.ok e = through(self, &c, file, pipe.value) else e = not_run(pipe.error, 1) end
+    else
+        e = begin(self, &c, file, -1)
+    end
+    const closed: Result<void> = file.close()
+    if not closed.ok and e.status == 0 return not_run(closed.error, 1) end
+    return e
+end
+
+fn begin(p: Program, c: *Command, file: File, from: i64) -> Ending performs proc, env, fs, stdio, unsafe allocs
+    const started: Result<Process> = c.start(ambient)
+    if not started.ok return not_run(started.error, 126) end
+    return follow(p, started.value, file, from)
+end
+
+// The same with the program's output through `pipe`, which nobody here holds open for writing once it runs.
+fn through(p: Program, c: *Command, file: File, pipe: Pipe) -> Ending performs proc, env, fs, stdio, unsafe allocs
+    const opened: Result<File> = File.openWrite(ambient, f"/proc/self/fd/{pipe.to}")
+    Pipe.close(pipe.to)
+    if not opened.ok
+        Pipe.close(pipe.from)
+        return not_run(opened.error, 1)
+    end
+    const to: File = opened.value
+    c.stdoutTo(to)
+    const started: Result<Process> = c.start(ambient)
+    const closed: Result<void> = to.close()
+    if not started.ok
+        Pipe.close(pipe.from)
+        return not_run(started.error, 126)
+    end
+    const e: Ending = follow(p, started.value, file, pipe.from)
+    if not closed.ok return not_run(closed.error, 1) end
+    return e
+end
+
+fn not_run(why: string, status: i64) -> Ending performs stdio
+    eprintln(why)
+    return Ending { status: status, signal: 0 }
+end
+
+// Wait for `program`, started just now; what it prints is kept in `file` when it comes here, by the pipe `from`
+// (else -1).
+@release(program)
+fn follow(p: Program, program: Process, file: File, from: i64) -> Ending performs proc, env, fs, stdio, unsafe allocs
+    mut signal: i64 = 0
+    mut by: i64 = Signals.by()
+    mut missed: bool = by != 0
+    mut passed: bool = false
+    mut open: bool = from >= 0
+    mut lost: string = ""
+    loop
+        if by != 0
+            signal = by
+            // `timeout` sends it to the whole group: a program that got it is given a moment to end by it.
+            // Whatever came is passed on as a SIGTERM: a Process of std/ can be asked to end or be killed, and
+            // takes no other signal.
+            if (by != CTRL_C or missed) and not (program.ended(100) ?? true)
+                _ = program.stop()
+                passed = true
+            end
+            missed = false
+        end
+        mut over: bool = false
+        if open
+            // Once asked to end, it waits for nobody who holds the output of a program that has ended.
+            mut pause: i64 = 100
+            if signal != 0 pause = 20 end
+            with arena(64 * 1024) as _piece
+                const some: Result<string> = Pipe.read(from, pause)
+                if some.ok
+                    if some.value.length == 0
+                        over = signal != 0 and (program.ended(0) ?? true)
+                    else
+                        if p.shown
+                            print(some.value)
+                            // Nobody takes it any more (`blz test x.blz | head -1`): it is not read either, and
+                            // a program that goes on printing is ended by that, as in any pipeline.
+                            over = not Stdout.flush().ok
+                        end
+                        if not file.writeStr(ambient, some.value).ok lost = "what the program printed could not be kept" end
+                    end
+                else
+                    open = false
+                    match some
+                        case Error(StreamEnd.Reached) => open = false
+                        case _ => lost = "what the program printed could not be read"
+                    end
+                end
+            end
+        else
+            const ended: Result<bool> = program.ended(-1)
+            over = not ended.ok or ended.value
+        end
+        if over break end
+        by = Signals.by()
+    end
+    // A signal to the group may have ended the program before this process asked about its own.
+    if signal == 0 signal = Signals.by() end
+    // A program that goes on printing is ended by that, as at the end of a pipeline.
+    if from >= 0 Pipe.close(from) end
+    const exit: Result<ProcessExit> = program.wait()
+    if not exit.ok return not_run(exit.error, 1) end
+    if open and signal != 0 return asked_to_end(signal) end
+    if lost.length > 0 return not_run(lost, 1) end
+    match exit.value
+        case ProcessExit.Exited(status) => return Ending { status: status, signal: 0 }
+        case ProcessExit.Signalled(sent) if sent == signal or (passed and sent == 15) => return asked_to_end(signal)
+        case ProcessExit.Signalled(sent) => return Ending { status: 128 + sent, signal: 0 }
+        case ProcessExit.TimedOut => return Ending { status: 1, signal: 0 }
+    end
+end
+
+@doc(
+    purpose: "The calls that reached the program's stop, when it recorded one: printed, or given back as text when @field(root) is what their paths are said from."
+    why: "A report about the run: it never changes what the run ended with (tools/stop_chain.sh)."
+)
+pub fn Program_chain(self: Program, home: string, root: string) -> string performs proc, env, fs allocs
+    if (File.size(ambient, self.stop) ?? 0) == 0 return "" end
+    const bash: Result<string> = Command.find(ambient, "bash")
+    if not bash.ok return "" end
+    mut c: Command = Command.new(ambient, bash.value)
+    c.arg("-c")
+    c.arg("SCRIPT_DIR=$1; . \"$1/tools/stop_chain.sh\"; shift; blz_stop_chain \"$@\"")
+    c.arg("blz")
+    c.arg(home)
+    c.arg(self.path)
+    c.arg(self.stop)
+    if root.length > 0
+        c.arg(root)
+        c.stderrToStdout()
+        const said: Result<ProcessOutput> = c.run(ambient)
+        if said.ok return said.value.stdout end
+        return ""
+    end
+    const p: Result<Process> = c.start(ambient)
+    if p.ok _ = p.value.wait() end
+    return ""
+end

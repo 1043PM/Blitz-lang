@@ -1,0 +1,130 @@
+// The per-slot slab pool bounds channel memory.
+//
+// A Channel<T> for heap-carrying T (string / struct) has up to `capacity` slab
+// mini-arenas, each made by the first send into its slot. Channel_send
+// deep-clones the payload INTO slabs[tail]; once the receiver drains a slot,
+// Channel_recv resets slabs[head] back to its first chunk. So the channel's
+// total footprint is bounded by capacity*slab_bytes — it does NOT grow with the
+// NUMBER of messages streamed over the channel's life.
+//
+// Without the slab reset (the single-arena design), streaming N heap payloads
+// through the channel would grow its arena ~proportionally to N. Here we push
+// ~600 KB of strings through a 2-slot channel and assert its slab footprint
+// is 0 before the first send, one slab per slot reached, and pinned at
+// 2 * 64 KB once both slots are in use.
+import "std/concurrency.blz"
+
+// Build a ~2000-char heap string (100 * 20 chars) so each message is a real
+// payload an order of magnitude bigger than the message count is small.
+fn big_payload(arena: *Arena) -> string
+    mut sb: StringBuilder = StringBuilder.new(arena, 2048)
+    for i in 0 .. 100
+        sb.append("0123456789abcdefghij")
+    end
+    return sb.build()
+end
+
+test "Channel<string> slab pool keeps footprint bounded across many messages" performs sync
+    mut chan_arena = Arena.new(64 * 1024)
+    defer chan_arena.destroy()
+    mut src_arena = Arena.new(64 * 1024)
+    defer src_arena.destroy()
+    mut recv_arena = Arena.new(64 * 1024)
+    defer recv_arena.destroy()
+
+    // capacity 2 → at most 2 slabs, made as the sends reach their slots: none
+    // yet. At rest a slab keeps at most 64 KB.
+    mut ch: Channel<string> = Channel.new(&chan_arena, 2)
+    assertEq(ch.slabFootprint(), 0)?
+    const bound: i64 = 2 * 65536
+
+    const payload: string = big_payload(&src_arena)
+    assertEq(payload.length, 2000)?
+
+    // Stream 300 messages (≈600 KB total) through the 2-slot channel, send→recv
+    // each iteration. The first two sends reach the two slots and grow each to
+    // fit a 2000-byte payload; a drained slab keeps that size, so from then on
+    // the footprint is pinned — it does not grow with the message count.
+    mut pinned: i64 = 0
+    for i in 0 .. 300
+        const sr = ch.send(payload)
+        assertTrue(sr.ok)?
+
+        mut r: Result<string> = ch.recv(&recv_arena)
+        assertTrue(r.ok)?
+        assertEq(r.value.length, 2000)?
+
+        const now: i64 = ch.slabFootprint()
+        if i == 0
+            assertTrue(now >= 2000)?        // one slot, grown to fit the payload
+        elif i == 1
+            pinned = now
+        else
+            assertEq(now, pinned)?          // the slab reset reclaimed the previous payload
+        end
+
+        // Keep the receiver's own arena bounded too (its growth is expected and
+        // unrelated to what we're measuring — the channel's slab pool).
+        recv_arena.reset()
+    end
+
+    // 600 KB streamed; the footprint stayed pinned, within the at-rest bound.
+    assertEq(ch.slabFootprint(), pinned)?
+    assertTrue(pinned <= bound)?
+end
+
+// A slab keeps what it grew to only up to 64 KB: a message bigger than that is
+// freed when it is received, so a burst of large messages is not held by the
+// channel afterwards.
+test "a drained slab keeps its size up to 64 KB and no more" performs sync
+    mut chan_arena = Arena.new(64 * 1024)
+    defer chan_arena.destroy()
+    mut src_arena = Arena.new(512 * 1024)
+    defer src_arena.destroy()
+    mut recv_arena = Arena.new(512 * 1024)
+    defer recv_arena.destroy()
+    mut ch: Channel<string> = Channel.new(&chan_arena, 1)
+
+    const small: string = big_payload(&src_arena)
+    ch.send(small)?
+    const got_small: string = ch.recv(&recv_arena)?
+    assertEq(got_small.length, 2000)?
+    const kept: i64 = ch.slabFootprint()
+    assertTrue(kept >= 2000)?               // grown to fit, and kept
+    assertTrue(kept <= 65536)?
+
+    mut sb: StringBuilder = StringBuilder.new(&src_arena, 200016)
+    for i in 0 .. 100
+        sb.append(small)
+    end
+    const large: string = sb.build()
+    assertEq(large.length, 200000)?
+    ch.send(large)?
+    assertTrue(ch.slabFootprint() >= 200000)?   // in flight: as big as it needs
+    const got_large: string = ch.recv(&recv_arena)?
+    assertEq(got_large.length, 200000)?
+    assertTrue(ch.slabFootprint() <= 65536)?    // received: not kept
+end
+
+// EVIDENCE(memint-scalar): a scalar channel has no slabs
+test "scalar Channel<i64> allocates no slab pool (zero-overhead path)" performs sync
+    mut chan_arena = Arena.new(64 * 1024)
+    defer chan_arena.destroy()
+    mut recv_arena = Arena.new(64 * 1024)
+    defer recv_arena.destroy()
+
+    // Scalar T → __channel_slab_bytes() == 0 → no slabs allocated at all.
+    mut ch: Channel<i64> = Channel.new(&chan_arena, 4)
+    assertEq(ch.slabFootprint(), 0)?
+
+    for i in 0 .. 50
+        const sr = ch.send(i * 7)
+        assertTrue(sr.ok)?
+        mut r: Result<i64> = ch.recv(&recv_arena)
+        assertTrue(r.ok)?
+        assertEq(r.value, i * 7)?
+    end
+
+    // Still zero — scalars never touch the slab machinery.
+    assertEq(ch.slabFootprint(), 0)?
+end

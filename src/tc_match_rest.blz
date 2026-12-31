@@ -1,0 +1,295 @@
+// =========================================================================
+// tc_match_rest.blz — a `match` whose arms don't say by themselves that they take every value
+// =========================================================================
+// The parser gives a `match` whose arms may leave values out an empty last arm
+// (REST_ARM, Parser_give_rest in src/parser.blz), so what is asked before the types are known
+// takes no such `match` for whole. It goes when the members and the states that a struct
+// pattern's fields name cover the value between them, and in any case once the value's type
+// is known: no `match` leaves a value out, whatever the type (#2254), and one that does is refused.
+//
+// Defines: CoverTest, TC_ty_is_struct, TC_settle_rest, TC_settle_covered, TC_arms_cover, TC_arms_cover_as, TC_match_covers_in_some, TC_settle_covered_in, TC_match_rests,
+//          TC_match_that_rests, TC_match_refused, TC_report_open_match, TC_match_asks_null, TC_cover_tests, TC_cover_set, CoverSearch, TC_cover_all
+// Inbound: TC_ends_consider (before any body is walked), TypeChecker_visit_MatchStmt,
+//          TypeChecker_check_match_exhaustive, TC_check_body_returns.
+// =========================================================================
+
+import "src/contract_verifier.blz"
+import "src/decl_index.blz"
+import "src/parser.blz"
+import "src/tc_ends.blz"
+import "src/tc_hints.blz"
+import "src/tc_registries.blz"
+import "src/tc_typenames.blz"
+import "src/tc_typeresolve.blz"
+import "src/ty.blz"
+import "src/typechecker.blz"
+
+// Is @field(t) a type whose value a struct pattern opens: a struct that is declared, generic or not, a composition's among
+// them, or a machine, whose value has its `state`? A type's base is the name of its declaration, which has its
+// module's qualifier where it is private (PkgQ_qualify_program) and is one of its kind where it is not (E_DUP_TYPE);
+// its arguments say which kind. A Result has no declaration: it is the runtime's, also in a program that declares a
+// struct of that name, which T046 refuses.
+fn TC_ty_is_struct(tc: *TypeChecker, t: *Ty) -> bool
+    if t == null or t.ptrs > 0 or TC_ty_is_result(tc, t) return false end
+    if t.args.length > 0 return TC_generic_struct_def(tc, t.base) != null end
+    return DeclIndex_for(tc).structs.has(t.base) or StringSet_contains(tc.machines, t.base)
+end
+
+// Settle the empty last arm that the parse gave the `match` @field(node) (Parser_give_rest), whose value has the type
+// @field(t): it goes, and what the arms lack without it is reported, by that alone. What a type parameter gives is
+// the instances' to say, and the first that takes it away does so for all: one whose arms leave a value out is refused.
+fn TC_settle_rest(tc: *TypeChecker, node: *ASTNode, t: *Ty)
+    if TC_match_rests(node) == false or (tc.inst == null and TC_settle_covered(tc, node, t)) return end
+    if TC_match_judged_elsewhere(tc, node, t) return end
+    node.children.truncate(node.children.length - 1)
+end
+
+// Has the `match` @field(node) the empty last arm that nobody wrote?
+fn TC_match_rests(node: *ASTNode) -> bool
+    return node.children.length > 0 and ASTNode_is_rest_arm(node.children[node.children.length - 1])
+end
+
+// The `match` at the end of the block @field(body) that ends it only by the arm that nobody wrote, or null: the last
+// statement itself, or that of a branch or a `with arena` which is the last.
+fn TC_match_that_rests(body: *ASTNode) -> *ASTNode
+    if body == null return null end
+    mut s: *ASTNode = body
+    if body.type == NodeType.Block
+        if body.children.length == 0 return null end
+        s = body.children[body.children.length - 1]
+    end
+    if s == null return null end
+    if s.type == NodeType.MatchStmt
+        for i in 0 .. s.children.length
+            if ASTNode_is_rest_arm(s.children[i]) return s end
+            const inner: *ASTNode = TC_match_that_rests(s.children[i].body)
+            if inner != null return inner end
+        end
+        return null
+    end
+    if s.type != NodeType.IfStmt and s.type != NodeType.WithArenaStmt return null end
+    const one: *ASTNode = TC_match_that_rests(s.body)
+    if one != null return one end
+    return TC_match_that_rests(s.alt_body)
+end
+
+// Was the `match` @field(node), of the file being walked, refused: is a refusal on its own line, or up to that of its last arm?
+fn TC_match_refused(tc: *TypeChecker, node: *ASTNode) -> bool
+    mut last: i64 = node.line
+    for i in 0 .. node.children.length
+        if node.children[i].line > last last = node.children[i].line end
+    end
+    return TC_refused_in(tc, tc.current_file, node.line, last)
+end
+
+// Report the `match` @field(node), on a value of type @field(t), as one that leaves values out of an open set.
+fn TC_report_open_match(tc: *TypeChecker, node: *ASTNode, t: *Ty)
+    if node.annex != null and node.annex.cover_unknown
+        TCHint_match_too_many(tc, TC_ty_display(tc, t), node.line)
+        return
+    end
+    mut asked: string = ""
+    if TC_match_asks_null(node) asked = ContractVerifier_operand_str(tc.arena, "==", node.condition) end
+    TCHint_match_open(tc, TC_ty_display(tc, t), TC_ty_is_struct(tc, t), asked, node.line)
+end
+
+// Is `case null` the one arm that the author wrote in the `match` @field(node), which is an `if` then?
+fn TC_match_asks_null(node: *ASTNode) -> bool
+    mut written: i64 = node.children.length
+    if TC_match_rests(node) written = written - 1 end
+    if written != 1 return false end
+    const arm: *ASTNode = node.children[0]
+    const pattern: *ASTNode = arm.condition
+    if pattern == null or arm.right != null or arm.children.length > 0 return false end
+    return pattern.type == NodeType.Identifier and pattern.lexeme.eq("null")
+end
+
+// One field that a struct pattern compares: the arm's index, the field, as the number of its path from the matched value
+// (`corner.kind`) among those that the arms compare, the declaration of the enum or the machine, and the name of
+// the member or the state. None where the field is compared with anything else, whose other values no list of
+// arms can hold.
+struct CoverTest
+    arm: i64
+    field: i64
+    set: *ASTNode
+    member: string
+end
+
+// The search for a combination of members that no arm takes (TC_cover_all): the tests of the arms, an arm's one after the
+// other, the first test of each arm that is still in question, a stack whose top belongs to the innermost step, what the
+// combination looked at gives each field ("" for nothing yet), and how many tests were looked at.
+struct CoverSearch
+    tests: Vec<CoverTest>
+    open: Vec<i64>
+    held: Vec<string>
+    looks: i64
+end
+
+// How many tests are looked at before the search is given up: less than 0.1 s. To tell whether some combination has no arm can
+// take a time that doubles with each field, whatever the search, so it has to end somewhere; a table of
+// 1,024 arms over ten fields looks at 0.2 million.
+const COVER_LOOKS: i64 = 10000000
+
+@doc(
+    purpose: "Take the empty last arm of the `match` @field(node) away, and record the match as complete, where the arms that are written take every value of a struct or a machine between them: each combination of the members and the states that the patterns' fields name has an arm that asks for nothing else. @field(t) is the matched value's type, or null before it is known. True when it did."
+    why: "The parser can't tell: it knows no enum's members and no machine's states. `case P { kind: Kind.A }` with `case P { kind: Kind.B }` leaves nothing out, so a function that gives its value from those two arms is whole. It is asked by the patterns and the declarations alone, so the search for the functions that never return has the answer that the walk has (TC_ends_consider)."
+    why: "Without the type, a field declared as a type parameter is of no known enum, and the arm stays: such a function is not taken for one that never returns."
+    why: "A search that was given up (COVER_LOOKS) leaves the empty arm, and says so on the node (cover_unknown): nobody knows then of a combination without an arm, and the report claims none."
+)
+fn TC_settle_covered(tc: *TypeChecker, node: *ASTNode, t: *Ty) -> bool
+    if TC_match_rests(node) == false or TC_arms_cover(tc, node, t) == false return false end
+    node.children.truncate(node.children.length - 1)
+    ASTNode_annex(tc.arena, node).complete = true
+    return true
+end
+
+// Do the arms that are written in the `match` @field(node), on a value of the type @field(t), take every value of a struct or a
+// machine between them (TC_settle_covered)?
+fn TC_arms_cover(tc: *TypeChecker, node: *ASTNode, t: *Ty) -> bool
+    return TC_arms_cover_as(tc, node, t, false)
+end
+
+@doc(
+    purpose: "May the arms of the `match` @field(node) of a template, on a struct of type @field(t), take every value between them in some instance: is a field declared `T` that they compare with `Kind.A` a `Kind`?"
+    why: "Where they leave a value out also then, what is missing doesn't rest on the type parameter, and no caller can make it right: the template says so, called or not."
+)
+fn TC_match_covers_in_some(tc: *TypeChecker, node: *ASTNode, t: *Ty) -> bool
+    for i in 0 .. node.children.length
+        if ASTNode_arm_takes_all(node.children[i]) and ASTNode_is_rest_arm(node.children[i]) == false return true end
+    end
+    if TC_arms_cover_as(tc, node, t, true) return true end
+    return node.annex != null and node.annex.cover_unknown
+end
+
+// TC_arms_cover, where @field(some) takes a field of a type parameter for one of the enum whose member it is compared with.
+fn TC_arms_cover_as(tc: *TypeChecker, node: *ASTNode, t: *Ty, some: bool) -> bool
+    mut last: i64 = node.children.length
+    if TC_match_rests(node) last = last - 1 end
+    mut c = CoverSearch { tests: Vec.new(tc.arena, 8), open: Vec.new(tc.arena, 8), held: Vec.new(tc.arena, 8) }
+    mut fields: HashMap<string, i64> = HashMap.new(tc.arena, 8)
+    for i in 0 .. last
+        const arm: *ASTNode = node.children[i]
+        // (An alternative is never a struct pattern: E_OR_PATTERN.)
+        if arm.right != null or ASTNode_is_struct_pattern(arm.condition) == false continue end
+        const at: i64 = c.tests.length
+        TC_cover_tests(tc, &c.tests, &fields, i, "", arm.condition, Ty_args_list(tc.arena, t), some)
+        if c.tests.length > at c.open.push(at) end
+    end
+    if c.open.length == 0 return false end
+    for i in 0 .. fields.length
+        c.held.push("")
+    end
+    const all: bool = TC_cover_all(&c, 0)
+    const gave_up: bool = c.looks > COVER_LOOKS
+    if gave_up or node.annex != null ASTNode_annex(tc.arena, node).cover_unknown = gave_up end
+    return all
+end
+
+// TC_settle_covered, for every `match` under @field(node).
+fn TC_settle_covered_in(tc: *TypeChecker, node: *ASTNode)
+    if node == null or node.type == NodeType.FunctionLiteral return end
+    if node.type == NodeType.MatchStmt TC_settle_covered(tc, node, null) end
+    TC_settle_covered_in(tc, node.body)
+    TC_settle_covered_in(tc, node.alt_body)
+    for i in 0 .. node.children.length
+        TC_settle_covered_in(tc, node.children[i])
+    end
+end
+
+// Put what the struct pattern @field(pat) of the arm @field(arm) compares onto @field(tests), each field under its number in
+// @field(fields), by its path from the matched value; @field(at) is that of the pattern. @field(targs) are the type arguments of the struct it opens, @field(some) as in TC_arms_cover_as.
+fn TC_cover_tests(tc: *TypeChecker, tests: *Vec<CoverTest>, fields: *HashMap<string, i64>, arm: i64, at: string, pat: *ASTNode, targs: Vec<*Ty>, some: bool)
+    for i in 0 .. pat.children.length
+        const f: *ASTNode = pat.children[i]
+        if f == null or f.left == null continue end
+        const v: *ASTNode = f.left
+        if v.type == NodeType.Identifier continue end
+        const path: string = at.concat(tc.arena, f.lexeme)
+        const ft: *Ty = TC_pattern_field_ty(tc, pat, f.lexeme, targs)
+        if ASTNode_is_struct_pattern(v)
+            TC_cover_tests(tc, tests, fields, arm, path.concat(tc.arena, "."), v, Ty_args_list(tc.arena, ft), some)
+            continue
+        end
+        // An integer's field may be compared with a member too, and holds more than the members.
+        mut set: *ASTNode = null
+        mut member: string = ""
+        if v.type == NodeType.BinaryOp and v.lexeme.eq(".") and v.left != null and v.left.type == NodeType.Identifier
+            set = TC_cover_set(tc, ft, v.left.lexeme)
+            if set == null and some and ft != null and ft.ptrs == 0 and ft.args.length == 0 and TC_ty_names_param(tc, ft)
+                set = TC_enum_lookup(tc, v.left.lexeme)
+                if set == null set = TC_machine_lookup(tc, v.left.lexeme) end
+            end
+            member = v.right.lexeme
+        end
+        if fields.has(path) == false fields.insert(path, fields.length) end
+        tests.push(CoverTest { arm: arm, field: fields.get(path) ?? 0, set: set, member: member })
+    end
+end
+
+// The declaration that lists every value of a field of type @field(ft) that a pattern compares with a member of @field(owner): the
+// enum, or the machine whose state the field is; null where the field is of another type, which holds more.
+fn TC_cover_set(tc: *TypeChecker, ft: *Ty, owner: string) -> *ASTNode
+    if ft == null or ft.ptrs > 0 or ft.args.length > 0 return null end
+    if ft.base.eq(owner) return TC_enum_lookup(tc, owner) end
+    if TC_state_type_machine(tc, ft.base).eq(owner) return TC_machine_lookup(tc, owner) end
+    return null
+end
+
+// Has every value whose fields hold what @field(c.held) gives them an arm, of those that stand on @field(c.open) from @field(from) on?
+// False too where the search is given up.
+fn TC_cover_all(c: *CoverSearch, from: i64) -> bool
+    const to: i64 = c.open.length
+    // The arm that asks for the fewest fields yet, and the first of them.
+    mut fewest: i64 = 0
+    mut ask: i64 = -1
+    for i in from .. to
+        const start: i64 = c.open[i]
+        const arm: i64 = c.tests[start].arm
+        mut at: i64 = start
+        mut asks: i64 = 0
+        mut first: i64 = -1
+        mut fits: bool = true
+        loop
+            if at >= c.tests.length or c.tests[at].arm != arm break end
+            c.looks = c.looks + 1
+            if c.looks > COVER_LOOKS return false end
+            const t: CoverTest = c.tests[at]
+            if t.set == null
+                fits = false
+            elif c.held[t.field].length == 0
+                if first < 0 first = at end
+                asks = asks + 1
+            elif c.held[t.field].eq(t.member) == false
+                fits = false
+            end
+            if fits == false break end
+            at = at + 1
+        end
+        if fits == false continue end
+        if asks == 0
+            c.open.truncate(to)
+            return true
+        end
+        c.open.push(start)
+        if ask < 0 or asks < fewest
+            ask = first
+            fewest = asks
+        end
+    end
+    // An arm that takes some of the values takes them for one member of a field that it asks for, and each of the others needs one.
+    mut all: bool = ask >= 0
+    if all
+        const field: i64 = c.tests[ask].field
+        const members: *ASTNode = c.tests[ask].set
+        for i in 0 .. members.children.length
+            // (A machine's other children are its events.)
+            if members.type == NodeType.MachineDef and members.children[i].type != NodeType.Identifier continue end
+            c.held[field] = members.children[i].lexeme
+            all = TC_cover_all(c, to)
+            if all == false break end
+        end
+        c.held[field] = ""
+    end
+    c.open.truncate(to)
+    return all
+end

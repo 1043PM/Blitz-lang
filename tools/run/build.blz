@@ -1,0 +1,231 @@
+import "std/os.blz"
+import "std/path.blz"
+import "std/process.blz"
+import "tools/run/asked.blz"
+import "tools/run/files.blz"
+import "tools/run/jobs.blz"
+import "tools/run/units.blz"
+
+// From a file of Blitz to a program: blitzc, then the units, or the one unit where they are not to be had.
+
+// What a unit begins with in a program that traces nothing: most do.
+pub const PLAIN: string = "#include <preamble.h>\n"
+
+// The files of a build, named by this process.
+pub struct Work
+    c: string
+    program: string
+    room: string            // a folder for this build to make and remove, of a name in which nothing is the program's
+    report: string          // where the C compiler's diagnostics go, or "" for stderr
+    quiet: bool             // whether what blitzc says of the program is dropped
+    known: string           // a file of C: a program of that very C is not wanted, and none is made. Or ""
+end
+
+pub struct Built
+    status: i64
+    by: string              // "blitzc", or the C compiler; "" when the program was built
+end
+
+// A line of the log that BLITZ_UNITS_LOG asks for, one to a build.
+fn note(line: string) performs env, fs allocs
+    const path: string = OS.getenv(ambient, "BLITZ_UNITS_LOG")
+    if path.length == 0 return end
+    const f: Result<File> = File.openAppend(ambient, Asked.place(path))
+    if not f.ok return end
+    defer _ = f.value.close()
+    _ = f.value.writeStr(ambient, f"{line}\n")
+end
+
+// The libraries that the program's C asks for (`// blitz-link: <lib>`), as the linker takes them.
+fn libraries(c: string) -> Vec<string> allocs
+    mut found: Vec<string> = Vec.new(ambient, 4)
+    const mark: string = "// blitz-link: "
+    mut at: i64 = 0
+    loop
+        const n: i64 = c.view(at, c.length - at).indexOf(mark)
+        if n < 0 return found end
+        const starts: bool = at + n == 0 or c.view(at + n - 1, 1).eq("\n")
+        at = at + n + mark.length
+        const rest: string = c.view(at, c.length - at)
+        const to: i64 = rest.indexOf("\n")
+        if starts and to > 0 found.push(f"-l{rest.view(0, to)}") end
+    end
+end
+
+// blitzc, by the script that says how the compiler's own source is compiled where the program may be of it.
+fn compiler(a: Asked) -> Result<Command> performs env, fs allocs
+    mut c: Command = Command.new(ambient, a.blitzc)
+    if File.exists(ambient, Path.join(ambient, Path.dirname(ambient, Asked.place(a.file)), "lc_unkept.blz")) ?? true
+        c = Command.new(ambient, Command.find(ambient, "bash")?)
+        c.arg(f"{a.home}/tools/blzc.sh")
+        c.arg(a.blitzc)
+    end
+    c.arg("run")
+    c.arg(a.file)
+    if a.json c.arg("--json") end
+    if not a.release give(&c, Asked.flags("BLZ_CHECKED")) end
+    for i in 0 .. a.forwarded.length
+        c.arg(a.forwarded[i])
+    end
+    return Ok(c)
+end
+
+// The program at `w.program`, from the one unit at `w.c`: the status of the C compiler.
+@path(room)
+fn one_unit(u: *Units, a: Asked, w: Work, room: string, cc: string, libs: Vec<string>) -> i64 performs proc, env, fs, unsafe allocs
+    const path: Result<string> = Command.find(ambient, "bash")
+    if not path.ok
+        eprintln(path.error)
+        return 127
+    end
+    mut c: Command = Command.new(ambient, path.value)
+    c.env("TMPDIR", room)
+    c.arg(f"{a.home}/tools/run/one_unit.sh")
+    c.arg(a.home)
+    c.arg(cc)
+    c.arg(w.c)
+    c.arg(w.program)
+    give(&c, Asked.flags("BLZ_CSEM BLZ_CSIZE"))
+    if a.release c.arg("-O3") else c.arg("-O0") end
+    give(&c, Asked.flags("BLZ_CCHAIN"))
+    if not a.release give(&c, Asked.flags("BLZ_CRETIRE")) end
+    c.arg("-lm")
+    for i in 0 .. libs.length
+        c.arg(libs[i])
+    end
+    if w.report.length > 0
+        give(&c, Asked.flags("BLZ_CWARN"))
+        const f: Result<File> = File.openWrite(ambient, w.report)
+        if not f.ok return 1 end
+        defer _ = f.value.close()
+        c.stderrTo(f.value)
+        const said: Result<void> = Jobs.start(&u.jobs, &c, w.program)
+        if not said.ok return 1 end
+    else
+        c.arg("-w")
+        const begun: Result<void> = Jobs.start(&u.jobs, &c, w.program)
+        if not begun.ok
+            eprintln(begun.error)
+            return 1
+        end
+    end
+    const made: Result<string> = Jobs.finish(&u.jobs, w.program)
+    if not made.ok and u.jobs.status == 0 return 1 end
+    return u.jobs.status
+end
+
+@doc(
+    purpose: "The C flags of a build from units."
+)
+pub fn Build_flags() -> string performs env allocs
+    return Asked.flags("BLZ_CSEM BLZ_CSIZE BLZ_CCHAIN BLZ_CRETIRE").concat(ambient, "-O0")
+end
+
+// clang and lld make a file under a passing name first, and put a random digit for each `%` of its path, the folders'
+// too. Where the checkout has one in its path, the room is in the caller's TMPDIR.
+fn plain(room: string) -> string performs env, fs allocs
+    if not room.contains("%") return room end
+    mut above: string = OS.getenv(ambient, "TMPDIR")
+    if above.length == 0 above = "/tmp" end
+    return f"{above}/blitz-run.{Path.basename(ambient, Path.dirname(ambient, room))}.{Path.basename(ambient, room)}"
+end
+
+@doc(
+    purpose: "Compile and link the program of @field(a) at the path @field(w) gives: with what the build ended, and whose status that is."
+    why: "What a program that failed said is on stderr already: each command says the rest in its own words."
+)
+pub fn Build_program(u: *Units, a: Asked, w: Work) -> Built performs proc, env, fs, time, stdio, unsafe allocs
+    // Whatever a compiler or a linker writes, it writes in a folder of this build's, under names of its own
+    // choice: one that is ended in the middle leaves them there, and the folder goes whole.
+    const room: string = plain(w.room)
+    const made: Result<void> = Dir.createOwnerOnly(ambient, room)
+    if not made.ok
+        eprintln(made.error)
+        return Built { status: 1, by: "blitzc" }
+    end
+    mut inside: Work = w
+    inside.program = f"{room}/program"
+    mut b: Built = build_in(u, a, inside, room)
+    // The program goes to its place, or what stood there goes: it is not this build's.
+    mut placed: Result<void> = Ok()
+    if not (File.exists(ambient, inside.program) ?? false)
+        placed = Jobs.clear(w.program)
+    elif not File.rename(inside.program, w.program).ok
+        // Another file system.
+        placed = Files.give(inside.program, w.program)
+    end
+    Files.removeAll(room)
+    if not placed.ok and b.status == 0
+        eprintln(placed.error)
+        b = Built { status: 1, by: "blitzc" }
+    end
+    return b
+end
+
+@path(room)
+fn build_in(u: *Units, a: Asked, w: Work, room: string) -> Built performs proc, env, fs, time, stdio, unsafe allocs
+    mut cc: string = OS.getenv(ambient, "BLZ_EDIT_CC")
+    if a.json or a.release cc = "gcc" end
+    mut why: string = ""
+    mut units: bool = false
+    const wanted: string = OS.getenv(ambient, "BLITZ_UNITS")
+    if wanted.length > 0 and not wanted.eq("0") and not a.json and not a.release
+        const path: Result<string> = Units.program(cc)
+        if path.ok
+            const begun: Result<void> = Units.begin(u, path.value, f"{a.home}/lib", Build_flags())
+            units = begun.ok
+            if not begun.ok why = begun.error end
+        end
+    end
+    const begins: Result<Command> = compiler(a)
+    if not begins.ok
+        eprintln(begins.error)
+        return Built { status: 1, by: "blitzc" }
+    end
+    mut blitzc: Command = begins.value
+    mut cut_in: string = ""
+    if units cut_in = f"{u.folder}/c" end
+    blitzc.env("BLITZ_UNITS_DIR", cut_in)
+    blitzc.arg(w.c)
+    if w.quiet
+        blitzc.stdoutNull()
+        blitzc.stderrNull()
+    end
+    const started: Result<void> = Jobs.start(&u.jobs, &blitzc, w.c)
+    if not started.ok
+        eprintln(started.error)
+        return Built { status: 1, by: "blitzc" }
+    end
+    if units
+        mut ready: Result<void> = Units.ask(u)
+        if ready.ok ready = Units.ready(u, PLAIN) end
+        if ready.ok Units.ahead(u, Asked.place(a.file)) end
+        units = ready.ok
+        if not ready.ok why = ready.error end
+    end
+    if not Jobs.finish(&u.jobs, w.c).ok
+        if u.jobs.status == 0 and u.jobs.signal == 0
+            eprintln(f"blitz: the compiler exited 0 but wrote no C — refusing to use {w.c}")
+            return Built { status: 1, by: "blitzc" }
+        end
+        return Built { status: u.jobs.status, by: "blitzc" }
+    end
+    const c: string = File.read(ambient, w.c) ?? ""
+    if w.known.length > 0 and (File.read(ambient, w.known) ?? "").eq(c)
+        return Built { status: 0, by: "" }
+    end
+    const libs: Vec<string> = libraries(c)
+    if units
+        const built: Result<string> = Units.build(u, cut_in, w.program, libs)
+        if built.ok
+            note(built.value)
+            return Built { status: 0, by: "" }
+        end
+        why = built.error
+        if u.jobs.signal == 0 Units.remember(u, LAST_ONE) end
+        Jobs.end(&u.jobs)
+    end
+    if why.length > 0 note(f"one unit: {why}") end
+    if u.jobs.signal != 0 return Built { status: 1, by: cc } end
+    return Built { status: one_unit(u, a, w, room, cc, libs), by: cc }
+end

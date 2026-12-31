@@ -1,0 +1,268 @@
+// Scope infrastructure: SymbolKind, Symbol, Scope.
+//
+// The symbol column is a Vec from the prelude, which is parsed ahead of this
+// file — so `Vec_new<*Symbol>` meets a KNOWN generic and its `<` is not read as
+// a comparison.
+
+import "src/std_unread.blz"
+import "src/ty.blz"
+import "src/parser.blz"   // ASTNode: a closure parameter's written signature (Symbol.fn_sig)
+
+// Initial per-scope symbol capacity: a small non-zero guess so most blocks
+// never trigger a grow.
+const SCOPE_INIT_SYMBOLS: i64 = 16
+// The binding count past which a scope keeps a name index (Scope_local).
+// Both paths answer every lookup; this only chooses the cheaper one.
+const SCOPE_INDEX_AT: i64 = 16
+
+enum SymbolKind
+    Variable
+    Constant
+    Function
+    Struct
+    Enum
+    Machine
+end
+
+@doc(
+    purpose: "One entry in a scope's symbol table: a name bound to its kind, type, and declaration line."
+    why: "Flat record, not a class — the typechecker only needs to answer 'is this name in scope and what type is it'. @field(line) is kept so a redefinition or type error can point back at the original declaration site."
+    why: "@field(ty) is the binding's whole type, arguments included (`Vec<i64>*`, `Result<i64>`), whichever writer typed it: a written annotation (TC_define_declared reads its type node, TC_written_ty), an initializer (TC_adopt_initializer_type), a callee's declared return (TC_initializer_call_ty), a pattern's computed type, a top-level const, a test's `case` row (the type the row's literal writes). A closure parameter's is the phantom `__fn_type__`, and its declared signature — parameter types and return — is the written type node @field(fn_sig) (TC_record_closure_param_sig), read in the walk's terms where it is used. Null means unresolved for a Variable or Constant, and not-a-value for a Function, Struct, Enum or Machine."
+    why: "@field(imm_reason) records WHY a Constant symbol is immutable (\"const\", \"for\", \"pattern\", \"enum\", \"state\"), because the fix for a write differs per kind and a diagnostic naming the wrong one sends the author into a second error: a `const` becomes `mut`, but `for mut i` is rejected by the parser outright. Empty for a Variable."
+    why: "@field(forward_only) marks a name the COMPILER bound as a prototype whose body the AUTHOR owes — `<R>_close` for a `resource R`. It is a property of the binding, not of its type, so it is its own field: putting a sentinel in @field(ty) would both destroy the prototype's real return type and make every reader of that field learn a string protocol."
+    why: "@field(poisoned) marks a binding whose initializer was already REJECTED (it names something nothing declares): the binding stands for the value the author meant, so a later use does not restate that rejection as a type error."
+)
+struct Symbol
+    name: string
+    kind: SymbolKind
+    ty: *Ty
+    fn_sig: *ASTNode
+    line: i64
+    imm_reason: string
+    forward_only: bool
+    poisoned: bool
+    // R70 R7.1 (tc_must_read.blz): how many times the name was read as
+    // a value, and whether it is a Result a body statement bound — one of
+    // those never read is E_UNUSED_RESULT.
+    reads: i64
+    must_read: bool
+    // What a pattern writes in place of the binding to drop it (`case Ok(_)`); "" for a declaration.
+    drop: string
+    // Does no other place hold the elements of the binding's container (TC_sole_holder)?
+    sole: bool
+    // How many of its reads only write an element of it: no read where it is the sole holder (TC_check_unread_results).
+    elem_writes: i64
+    // A top-level `const`: the program scope's binding of the name, which a
+    // local or parameter of the same name shadows (ASTNode_names_top_const).
+    top_const: bool
+    // The C name the binding is emitted under when it is not @field(name):
+    // set by TC_name_binding on a binding whose name was already bound where
+    // it is declared, and recorded on every Identifier that reads it.
+    c_name: string
+    // The binding's identity (ASTNode.binding_id): 1 + its index among the
+    // bindings of its top-level declaration, given by TC_define_declared and
+    // recorded on every Identifier that names it; 0 for a top-level name.
+    binding_id: i64
+    // When this `const` pointer binding was initialized from `&<place>` rooted in
+    // a `const` value (or from another `const` binding carrying one — `const p = &s`,
+    // `const q = p`, `const pp = &p`), the `const` value symbol whose storage it
+    // addresses; null otherwise.
+    const_target: *Symbol
+    // The same for one initialized from a call that may hand such an address
+    // back (`const p = id(&n)`), where the callee's body says whether it does;
+    // null otherwise.
+    const_back: *ConstBack
+end
+
+@doc(
+    purpose: "One way a pointer may be the address of the `const` value @field(target), or of a Result's payload, whose report is @field(payload): the call @field(call) was handed it in slot @field(slot), and hands it back. @field(inner), when not null, is the way it came to that operand through a call of its own. @field(next) is another way."
+    why: "Whether a callee hands an address back is known once every body is walked (TC_address_row), so a way is kept until then and judged with the write it is asked for (TC_judge_const_back)."
+)
+struct ConstBack
+    target: *Symbol
+    payload: string
+    call: *ASTNode
+    slot: i64
+    inner: *ConstBack
+    next: *ConstBack
+end
+
+@doc(
+    purpose: "One lexical scope: its own symbol table plus a link to the enclosing scope."
+    why: "A parent-linked chain (not one global table) is what makes shadowing and block-local lifetime free — an inner scope holds only its own bindings, and @field(parent) is followed for names it doesn't have. @field(symbols) holds POINTERS rather than embedded values so each scope grows independently without invalidating symbols held by sibling scopes — a grow moves the pointer array, never the Symbol records it aliases."
+)
+struct Scope
+    parent: *Scope
+    symbols: Vec<*Symbol>
+    // Name -> position in @field(symbols), kept once the scope holds more
+    // than SCOPE_INDEX_AT bindings; below that a scan is cheaper than hashing.
+    index: HashMap<string, i64>
+    indexed: bool
+    // Of the outermost scope: whom a name that no scope has is said to (StdReach_ask), or null.
+    reach: *StdReach
+end
+
+@doc(
+    purpose: "Open a fresh scope nested inside parent (pass null for the outermost/global scope)."
+    why: "@field(parent) is stored, not copied — entering a block is O(1) and leaving it just drops the pointer, so the parent's bindings are never duplicated. The initial capacity is a small non-zero guess so most blocks never trigger a grow."
+)
+fn Scope_new(arena: *Arena, parent: *Scope) -> *Scope
+    mut scope: *Scope = Arena.allocScope(arena)
+    scope.parent = parent
+    scope.symbols = Vec_new<*Symbol>(arena, SCOPE_INIT_SYMBOLS)
+    scope.indexed = false
+    scope.reach = null
+    return scope
+end
+
+@doc(
+    purpose: "Bind name in this scope only; return false if it is already defined in the same scope, true on success."
+    why: "The duplicate check scans only @field(scope)'s own symbols, never the parent chain — that is exactly what makes shadowing legal: re-declaring a name that exists in an OUTER scope succeeds and adds a new binding here, while re-declaring one already in THIS scope is a genuine redefinition and returns false. Returning bool (not a Result) lets the caller attach its own redefinition diagnostic with the original @field(line). The symbol column grows itself, so there is no capacity to append past."
+)
+fn Scope_define(arena: *Arena, scope: *Scope, name: string, kind: SymbolKind, ty: *Ty, line: i64) -> bool
+    // Check if already defined in this exact scope
+    if Scope_local(scope, name) != null return false end
+
+    mut new_sym: *Symbol = Arena.allocSymbol(arena)
+    new_sym.name = name
+    new_sym.kind = kind
+    new_sym.ty = ty
+    new_sym.fn_sig = null
+    new_sym.line = line
+    new_sym.imm_reason = ""
+    new_sym.forward_only = false
+    new_sym.poisoned = false
+    new_sym.reads = 0
+    new_sym.must_read = false
+    new_sym.drop = ""
+    new_sym.sole = false
+    new_sym.elem_writes = 0
+    new_sym.top_const = false
+    new_sym.c_name = ""
+    new_sym.const_target = null
+    new_sym.const_back = null
+
+    // Prefix form, not `.push`: the UFCS spelling did not register the
+    // Vec<*T> monomorphization in a translation unit where no other site
+    // did, so the generic body went unemitted and GCC saw an implicit
+    // declaration. An explicit type argument always registers it.
+    Vec_push<*Symbol>(&scope.symbols, new_sym)
+    if scope.indexed
+        scope.index.insert(name, scope.symbols.length - 1)
+    elif scope.symbols.length > SCOPE_INDEX_AT
+        scope.index = HashMap.new(arena, scope.symbols.length * 4)
+        for i in 0 .. scope.symbols.length
+            scope.index.insert(scope.symbols[i].name, i)
+        end
+        scope.indexed = true
+    end
+    return true
+end
+
+@doc(
+    purpose: "The binding of @field(name) in @field(scope) itself — not its parents — or null."
+    why: "The one lookup within a scope, for defining and resolving alike: through the name index once the scope is large (the global scope holds every top-level name), by a scan while it is small. Names in one scope are unique (Scope_define refuses a second), so both answer the same binding."
+)
+fn Scope_local(scope: *Scope, name: string) -> *Symbol
+    if scope.indexed
+        const at: Result<i64> = scope.index.get(name)
+        if at.ok return scope.symbols[at.value] end
+        return null
+    end
+    for i in 0 .. scope.symbols.length
+        mut sym: *Symbol = scope.symbols[i]
+        if sym.name.length == name.length and sym.name.eq(name) return sym end
+    end
+    return null
+end
+
+@doc(
+    purpose: "Bind name as an IMMUTABLE (Constant) symbol, recording why it is immutable; same return contract as Scope_define."
+    why: "Every immutable binding goes through one door, so the write-rejection in TypeChecker_visit_Assignment and the per-kind fix advice both read one property instead of each site re-deriving it. A new immutable binding kind supplies its own @field(reason) and is diagnosed correctly without touching the check."
+)
+fn Scope_define_immutable(arena: *Arena, scope: *Scope, name: string, ty: *Ty, line: i64, reason: string) -> bool
+    const fresh: bool = Scope_define(arena, scope, name, SymbolKind.Constant, ty, line)
+    if fresh
+        // Fresh means the symbol was just appended to THIS scope, and lookup
+        // scans this scope before any parent — so it cannot resolve to an
+        // outer binding that the new one shadows.
+        mut sym: *Symbol = Scope_lookup(scope, name)
+        if sym != null
+            sym.imm_reason = reason
+        end
+    end
+    return fresh
+end
+
+@doc(
+    purpose: "Bind a Function name the COMPILER emits only a PROTOTYPE for, recording its real return type; same return contract as Scope_define."
+    why: "Codegen emits `Result_void <R>_close(<R>* self);` for a `resource R` and registers it as the arena's cleanup hook, but never a body — the author owes one. So the name is in scope for calls AND is still waiting to be defined, and only the binding itself can say so. @field(ty) carries the prototype's actual declared type, exactly as for any other symbol; the forward-ness rides on its own flag."
+    why: "Returns false when the name is already bound, which is the case where the author's definition was read FIRST — nothing to mark, the real declaration is already there."
+)
+fn Scope_define_forward(arena: *Arena, scope: *Scope, name: string, ty: *Ty, line: i64) -> bool
+    const fresh: bool = Scope_define(arena, scope, name, SymbolKind.Function, ty, line)
+    if fresh
+        mut sym: *Symbol = Scope_lookup(scope, name)
+        if sym != null
+            sym.forward_only = true
+        end
+    end
+    return fresh
+end
+
+@doc(
+    purpose: "The author's definition has arrived for a forward-declared name: adopt the binding as the real declaration."
+    why: "Clearing the flag is what keeps the exemption single-use. Without it the symbol would stay forward forever and a SECOND author definition of the same name would be exempted too — the exact silent body-drop E_DUP_FN exists to catch. @field(line) moves to the definition so a later duplicate points at the real declaration rather than at the `resource` block."
+)
+fn Scope_claim_forward(sym: *Symbol, line: i64)
+    if sym == null return end
+    sym.forward_only = false
+    sym.line = line
+end
+
+@doc(
+    purpose: "Resolve name to its Symbol, searching this scope then each enclosing scope; return null if unbound."
+    why: "Walks the @field(scope) parent chain inner-to-outer and returns the FIRST match — so a name shadowing an outer one resolves to the innermost binding, which is what lexical scoping requires. A null result (not a Result/error) means undeclared; the typechecker turns that into its own use-before-declaration diagnostic with source location it already holds."
+)
+fn Scope_lookup(scope: *Scope, name: string) -> *Symbol
+    mut curr: *Scope = scope
+    loop
+        if curr == null
+            return null
+        end
+
+        mut sym: *Symbol = Scope_local(curr, name)
+        if sym != null return sym end
+        if curr.reach != null StdReach_ask(curr.reach, name) end
+        curr = curr.parent
+    end
+end
+
+@doc(
+    purpose: "Record on the Identifier @field(ref) the binding @field(sym) it names — read or written: its C name, \"\" when that is its lexeme (TC_name_binding), and, when @field(as_written), its identity (Symbol.binding_id)."
+    why: "The one place a use meets its binding, so a use carries both records or neither. A generic instance walk resolves the template's nodes again with the same C names; the ids are the as-written walk's (TC_define_declared gives none in an instance walk), so it leaves them as they are."
+)
+fn Symbol_resolve_binding(arena: *Arena, ref: *ASTNode, sym: *Symbol, as_written: bool)
+    if ref == null or sym == null return end
+    if as_written ref.binding_id = sym.binding_id end
+    if sym.c_name.length > 0
+        ASTNode_annex(arena, ref).c_name = sym.c_name
+    elif ref.annex != null
+        ref.annex.c_name = ""
+    end
+end
+
+// --- Typed arena allocator stubs (preamble macros) ---
+// Empty bodies + CodeGen_is_ffi_builtin entries: codegen emits neither a body
+// nor a forward decl (both would macro-expand). Declared HERE because this is
+// the file that defines the returned type. Registers a signature so E_ARITY /
+// E_ARG_TYPE / E_UNKNOWN_FN apply to these call sites.
+@keeps(none) @frees(none)
+fn Arena_allocScope(arena: *Arena) -> *Scope
+end
+
+@keeps(none) @frees(none)
+fn Arena_allocSymbol(arena: *Arena) -> *Symbol
+end
+
+

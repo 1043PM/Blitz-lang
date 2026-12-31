@@ -1,0 +1,815 @@
+// =========================================================================
+// tc_emitted.blz — the calls the emitted program makes that no call node spells
+// =========================================================================
+// The effect inference reads a body's calls off its call nodes. The program
+// codegen emits calls more than those: a struct interpolated into an f-string
+// calls its `<T>_toString`, an `assertEq` of two structs calls `<T>_equal`, a
+// write to a field of a struct with an `invariant` — and every construction of
+// a value holding one — calls its `<T>__check_invariants`, a derived helper
+// calls the helpers of its fields, and an arena's reset or destroy runs every
+// cleanup a tracked allocation registered. Each of those is an edge of the call
+// graph like any written call, and this file is where they are decided:
+//
+//   at a node     TC_emit_call records the callee on the node (`emits`), where
+//                 the typechecker decides the lowering — the same predicates
+//                 codegen lowers by (TC_struct_has_helper for Show/Equal/Hash,
+//                 the declared `invariant` for a check) — and holds E001 for it
+//                 like any call of a `performs` function.
+//   generated     TC_generated_units names every function the compiler emits
+//                 for a declaration and the calls its body makes, read off the
+//                 declaration codegen emits it from.
+//
+// Defines: TC_emit_call, TC_emit_call_on, TC_emit_show, TC_emit_invariant_write,
+//          TC_emit_construction, TC_note_key_callee, TC_emit_instance_alloc,
+//          TC_generated_units
+// Inbound: typechecker.blz (f-string, assignment, struct literal),
+//          tc_call.blz (assertEq / assertNe), tc_effects.blz (inference).
+// =========================================================================
+
+import "src/arena_hint.blz"
+import "src/contract_verifier.blz"
+import "src/decl_index.blz"
+import "src/destroy_parts.blz"
+import "src/fstring_spec.blz"
+import "src/intrinsics.blz"
+import "src/parser.blz"
+import "src/tc_copy.blz"
+import "src/tc_effects.blz"
+import "src/tc_generated.blz"
+import "src/tc_immutability.blz"
+import "src/tc_inferred.blz"
+import "src/tc_inst_effects.blz"
+import "src/tc_named.blz"
+import "src/tc_registries.blz"
+import "src/tc_templates.blz"
+import "src/tc_typeresolve.blz"
+import "src/tc_unknown_fn.blz"
+import "src/ty.blz"
+import "std/os.blz"
+import "src/typechecker.blz"
+
+// The std/ functions a derived helper calls on its own behalf: a derived
+// `Show` builds its text with these (the Show deriver in codegen_types.blz), a
+// derived `Equal` compares a string field with String_eq and a derived `Hash`
+// mixes one in with String_keyHash. The lifetime model reads each one's text fields
+// by String_eq (Emitted_read), so each names that.
+const SHOW_RUNTIME: string = "StringBuilder_new,StringBuilder_append,StringBuilder_build,String_fromInt,String_eq"
+const EQUAL_RUNTIME: string = "String_eq"
+const HASH_RUNTIME: string = "String_keyHash,String_eq"
+
+// A `spawn` starts its task through the runtime's blitz_spawn, and the language
+// gives the construct the effect std/concurrency.blz declares for it: `sync`.
+// `spawn` needs no import, so the row is the language's, present whether or not
+// the program imports the declaration (TC_generated_units registers it).
+const SPAWN_OP: string = "blitz_spawn"
+const SPAWN_EFFECT: string = "sync"
+
+// The codegen intrinsics a generic container's body uses to hash and compare
+// its keys, dispatched per key type (CodeGen_key_type_for_intrinsic).
+const KEY_HASH_OP: string = "__key_hash"
+const KEY_EQ_OP: string = "__key_eq"
+
+@doc(
+    purpose: "Record that the program emitted for @field(node) calls @field(callee), which no call node spells, and hold E001 for it when the enclosing function declares its effects."
+    why: "The edge lives on the node where the lowering is decided, so the inference, `graph query` and the module `allow` check read it where they read a written call, inside closures and contracts alike. That record is the as-written walk's: an instance walk binds `T`, and what it decides here is kept under the instance's key (ASTNode_add_inst_emit). A pass that reads the body as that instance reads its own; one that asks what the generic may call reads them all (ASTNode_emitted_n)."
+)
+fn TC_emit_call(tc: *TypeChecker, node: *ASTNode, callee: string)
+    if node == null or callee.length == 0 return end
+    StdNamed_name(&tc.named, callee)
+    const known: bool = ASTNode_emits_has(node, callee)
+    if tc.inst != null
+        ASTNode_add_inst_emit(tc.arena, node, tc.inst_key, callee)
+        if known == false TC_emit_hold(tc, node, callee) end
+        return
+    end
+    if known return end
+    mut ann: *ASTAnnex = ASTNode_annex(tc.arena, node)
+    if ann.emits.length == 0
+        ann.emits = callee
+    else
+        ann.emits = ann.emits.concat(tc.arena, ",").concat(tc.arena, callee)
+    end
+    TC_emit_hold(tc, node, callee)
+end
+
+// E001 for the emitted call of @field(callee) at @field(node), judged once the
+// rows are final: in the walk that decided the call, as written or as an
+// instance, which is the body a message names.
+fn TC_emit_hold(tc: *TypeChecker, node: *ASTNode, callee: string)
+    if tc.current_func_has_performs == false return end
+    if tc.inferred
+        TC_check_effect_row(tc, node, TC_effect_key(tc, callee))
+    else
+        TC_hold(tc, HeldKind.EmitEffect, node, callee, "", "", 0)
+    end
+end
+
+@doc(
+    purpose: "TC_emit_call, and the call as a call node: @field(callee) applied to @field(operands), the values @field(node) hands it where the emitted program makes the call (ASTAnnex.emit_calls)."
+    why: "A pass that applies a call where it runs — what its body frees, keeps or returns, through the operands it is given (the lifetime checker) — needs the operands, and they are a fact of the lowering decided here: the owner a write checks, the value a literal builds. The call node is the shape a written call has, its callee recorded the way TC_call_declaration records one, so such a pass reads the emitted call as it reads the written one. @field(always) says that the emission runs it whenever it runs @field(node) (ASTAnnex.emit_always): a failed assertion's text is made on one path alone."
+)
+fn TC_emit_call_on(tc: *TypeChecker, node: *ASTNode, callee: string, operands: Vec<*ASTNode>, text: string, always: bool)
+    if node == null or callee.length == 0 return end
+    if tc.inst != null
+        TC_emit_inst_call(tc, node, callee, operands, text, always)
+        return
+    end
+    if ASTNode_emits_has(node, callee)
+        TC_emit_call_more(tc, node, callee, operands, text, always)
+        return
+    end
+    TC_emit_call(tc, node, callee)
+    TC_emit_push_call(tc, node, callee, operands, text, always)
+end
+
+@doc(
+    purpose: "Keep a call of @field(callee) at @field(node) that the node's record already names, where its operands are not those of a call the record holds: a call node of the program as written, beside the instances' own (ASTAnnex.own_calls), under the key AS_WRITTEN_EMITS."
+    why: "The node's record names a callee once, and holds one call node for it (TC_emit_call_on): a write to `o.v.n` on a `Bx<Bx<i64>>` checks `o.v` and then `o`, two instances of one generic struct's checker, and the record holds the first. The effect checks read names, and one is enough; a pass that applies each call where it runs needs both, so the second is kept where such a pass reads it and no other reader does."
+    why: "From the first such call the node's order is kept whole under the key — `#<i>` for the record's calls, `+<i>` for these — so the pass lowers them in the order the emitted program runs them."
+)
+fn TC_emit_call_more(tc: *TypeChecker, node: *ASTNode, callee: string, operands: Vec<*ASTNode>, text: string, always: bool)
+    for i in 0 .. ASTNode_emit_count(node)
+        if TC_emit_same_call(ASTNode_emit_call(node, i), callee, &operands, always) return end
+    end
+    if TC_emit_own_has(tc, node, AS_WRITTEN_EMITS, callee, &operands, always) return end
+    if ASTNode_inst_emit_entries(tc.arena, node, AS_WRITTEN_EMITS).length == 0
+        for i in 0 .. ASTNode_emit_count(node)
+            ASTNode_add_inst_emit(tc.arena, node, AS_WRITTEN_EMITS, "#".concat(tc.arena, String.fromInt(tc.arena, i)))
+        end
+    end
+    TC_emit_own_push(tc, node, AS_WRITTEN_EMITS, TC_emit_call_node(tc, node, callee, operands, text, always))
+end
+
+// Does the list @field(key) keeps at @field(node) hold a call of its own
+// (ASTAnnex.own_calls) of @field(callee) on @field(operands), run as often?
+fn TC_emit_own_has(tc: *TypeChecker, node: *ASTNode, key: string, callee: string, operands: *Vec<*ASTNode>, always: bool) -> bool
+    const entries: Vec<i64> = ASTNode_inst_emit_entries(tc.arena, node, key)
+    for i in 0 .. entries.length
+        if entries[i] < 0 and TC_emit_same_call(node.annex.own_calls[0 - 1 - entries[i]], callee, operands, always) return true end
+    end
+    return false
+end
+
+// Keep @field(call) among @field(node)'s own calls, the next of @field(key)'s list.
+fn TC_emit_own_push(tc: *TypeChecker, node: *ASTNode, key: string, call: *ASTNode)
+    mut ann: *ASTAnnex = ASTNode_annex(tc.arena, node)
+    if ann.own_calls.length == 0 ann.own_calls = Vec.new(tc.arena, 2) end
+    ASTNode_add_inst_emit(tc.arena, node, key, "+".concat(tc.arena, String.fromInt(tc.arena, ann.own_calls.length)))
+    ASTNode_annex(tc.arena, call).emit_key = key
+    ann.own_calls.push(call)
+end
+
+fn TC_emit_push_call(tc: *TypeChecker, node: *ASTNode, callee: string, operands: Vec<*ASTNode>, text: string, always: bool)
+    // Its lexeme is what a message names it by — what the program wrote that
+    // runs; its callee, the function it calls, is recorded as a written
+    // call's is (ASTNode_callee).
+    mut ann: *ASTAnnex = ASTNode_annex(tc.arena, node)
+    if ann.emit_calls.length == 0 ann.emit_calls = Vec.new(tc.arena, 2) end
+    ann.emit_calls.push(TC_emit_call_node(tc, node, callee, operands, text, always))
+    // A node whose order is kept (TC_emit_call_more) keeps this call's place.
+    if ann.inst_emits.length > 0 and ASTNode_inst_emit_entries(tc.arena, node, AS_WRITTEN_EMITS).length > 0
+        ASTNode_add_inst_emit(tc.arena, node, AS_WRITTEN_EMITS, "#".concat(tc.arena, String.fromInt(tc.arena, ann.emit_calls.length - 1)))
+    end
+end
+
+fn TC_emit_call_node(tc: *TypeChecker, node: *ASTNode, callee: string, operands: Vec<*ASTNode>, text: string, always: bool) -> *ASTNode
+    mut call: *ASTNode = ASTNode.new(tc.arena, NodeType.FunctionCall, text, node.line)
+    call.children = operands
+    mut cann: *ASTAnnex = ASTNode_annex(tc.arena, call)
+    cann.callee = callee
+    StdNamed_name(&tc.named, callee)
+    cann.is_emitted = true
+    cann.emit_always = always
+    // The address of a `const` handed to code that writes through it is refused
+    // as a written call's is (E_ASSIGN_CONST).
+    for k in 0 .. operands.length
+        TypeChecker_const_arg_at(tc, call, operands[k], callee, k)
+    end
+    return call
+end
+
+// One more call of @field(callee), already recorded at @field(node) by
+// TC_emit_call_on, with other operands.
+fn TC_emit_call_again(tc: *TypeChecker, node: *ASTNode, callee: string, operands: Vec<*ASTNode>, text: string, always: bool)
+    if tc.inst != null
+        TC_emit_inst_call(tc, node, callee, operands, text, always)
+        return
+    end
+    if node == null or ASTNode_emit_count(node) == 0 return end
+    TC_emit_push_call(tc, node, callee, operands, text, always)
+end
+
+@doc(
+    purpose: "Record the call of @field(callee) on @field(operands) that an instance walk decides at @field(node): as the i-th call of the template's record there where that holds one of this callee on these operands, run as often (`#<i>`), and otherwise as a call node of the instance's own, kept with the instance's key (ASTAnnex.own_calls, `+<i>`)."
+    why: "A pass that reads the body as one instance lowers that instance's list, in the order its walk decided it: the template's recorded calls it makes too, and its own — the Show, Equal or Hash helper of the type a parameter is bound to, an invariant on the owner that instance checks — each a call node with its operands and whether the emission always runs it, as the template's are (TC_emit_call_node)."
+    why: "The instance walks run after every as-written walk (TC_walk_template_instances), so the template's record is whole here; a call matched against a record not yet made is the instance's own all the same."
+)
+fn TC_emit_inst_call(tc: *TypeChecker, node: *ASTNode, callee: string, operands: Vec<*ASTNode>, text: string, always: bool)
+    if node == null or callee.length == 0 return end
+    for i in 0 .. ASTNode_emit_count(node)
+        const c: *ASTNode = ASTNode_emit_call(node, i)
+        if TC_emit_same_call(c, callee, &operands, always)
+            ASTNode_add_inst_emit(tc.arena, node, tc.inst_key, "#".concat(tc.arena, String.fromInt(tc.arena, i)))
+            if TC_is_instance_check(tc, callee) TC_emit_hold(tc, node, callee) end
+            return
+        end
+    end
+    // A walk that decides the same call twice at one node records it once.
+    if TC_emit_own_has(tc, node, tc.inst_key, callee, &operands, always) return end
+    TC_emit_own_push(tc, node, tc.inst_key, TC_emit_call_node(tc, node, callee, operands, text, always))
+    // (What the check of a generic struct performs is each instance's own.)
+    if ASTNode_emits_has(node, callee) == false or TC_is_instance_check(tc, callee) TC_emit_hold(tc, node, callee) end
+end
+
+// Is the emitted call @field(c), as the template records it, one of @field(callee)
+// on @field(operands), run as often (@field(always))?
+fn TC_emit_same_call(c: *ASTNode, callee: string, operands: *Vec<*ASTNode>, always: bool) -> bool
+    if ASTNode_callee_in(c, "").eq(callee) == false or c.children.length != operands.length or ASTNode_emit_always(c) != always return false end
+    for k in 0 .. operands.length
+        if TC_emit_same_operand(c.children[k], operands[k]) == false return false end
+    end
+    return true
+end
+
+@doc(
+    purpose: "Record that the instance walk reached the decision of the emitted calls at @field(node), where the template's record holds any: the entry `.` under the instance's key."
+    why: "An instance's list at a node is what its walk recorded, and a list with no call reads two ways: the instance makes none of the template's calls there, or no walk asked. The entry tells them apart, so a pass never takes a node no walk decided for a node that emits nothing (ASTNode_inst_emits_kind)."
+)
+fn TC_emit_inst_decides(tc: *TypeChecker, node: *ASTNode)
+    if tc.inst == null or node == null or ASTNode_emit_count(node) == 0 return end
+    ASTNode_add_inst_emit(tc.arena, node, tc.inst_key, ".")
+end
+
+// Are the operands @field(a) and @field(b) of two emitted calls at one node
+// the same value: one node of the program, or two operands this file builds
+// the same way — the address of the same place (TC_emit_address), the zero of
+// the same struct (TC_emit_construction), the ambient arena
+// (TC_emit_show_operands)?
+fn TC_emit_same_operand(a: *ASTNode, b: *ASTNode) -> bool
+    if a == b return true end
+    if a == null or b == null or a.type != b.type return false end
+    if a.type == NodeType.UnaryOp and a.lexeme.eq("&") and b.lexeme.eq("&") return TC_emit_same_operand(a.right, b.right) end
+    if a.type == NodeType.NumberLiteral and a.lexeme.eq("0") and b.lexeme.eq("0")
+        return a.value_ty != null and b.value_ty != null and Ty_eq(a.value_ty, b.value_ty)
+    end
+    if a.type == NodeType.Identifier and a.lexeme.eq("ambient") and b.lexeme.eq("ambient") return a.binding_id == 0 and b.binding_id == 0 end
+    return false
+end
+
+// The invariant of the struct @field(base) as written: `invariant <predicate>`
+// for one predicate, `the invariant of <base>` for several.
+fn TC_emit_invariant_text(tc: *TypeChecker, base: string) -> string
+    const sd: *ASTNode = TC_emit_struct_def(tc, base)
+    if sd != null and sd.alt_body != null and sd.alt_body.right == null and sd.alt_body.condition != null
+        return "invariant ".concat(tc.arena, ContractVerifier_expr_str(tc.arena, sd.alt_body.condition))
+    end
+    return "the invariant of ".concat(tc.arena, base)
+end
+
+// The operand `&e` of type @field(t) one pointer deeper: the address of the
+// place @field(e), as codegen hands it (`Holder__check_invariants(&h, …)`).
+fn TC_emit_address(tc: *TypeChecker, e: *ASTNode, t: *Ty) -> *ASTNode
+    mut a: *ASTNode = ASTNode.new(tc.arena, NodeType.UnaryOp, "&", e.line)
+    a.right = e
+    if t != null a.value_ty = Ty_with_ptrs(tc.arena, t, t.ptrs + 1) end
+    return a
+end
+
+// The operand a value of type @field(t) is handed as by pointer: itself when
+// it is one (@field(e) of a pointer type), else its address.
+fn TC_emit_by_pointer(tc: *TypeChecker, e: *ASTNode, t: *Ty) -> *ASTNode
+    if t != null and t.ptrs > 0 return e end
+    return TC_emit_address(tc, e, t)
+end
+
+fn TC_emit_one(tc: *TypeChecker, e: *ASTNode) -> Vec<*ASTNode>
+    mut v: Vec<*ASTNode> = Vec.new(tc.arena, 1)
+    v.push(e)
+    return v
+end
+
+// Record every callee of the comma-joined list `callees` on `node`.
+fn TC_emit_calls(tc: *TypeChecker, node: *ASTNode, callees: string)
+    const parts: Vec<string> = callees.split(tc.arena, ",")
+    for i in 0 .. parts.length
+        TC_emit_call(tc, node, parts[i])
+    end
+end
+
+// The runtime an f-string's lowering calls to build its text: a builder, an
+// integer's conversion where a value is rendered as text — alone or padded —
+// and the padded append where a pad spec asks for width (codegen_fstring.blz).
+// A numeric spec calls a `__blitz_fmt_*` helper of the preamble instead, which
+// no Blitz declaration names.
+fn TC_emit_fstring(tc: *TypeChecker, node: *ASTNode)
+    TC_emit_calls(tc, node, "StringBuilder_new,StringBuilder_append,StringBuilder_build")
+    for i in 0 .. node.children.length
+        const c: *ASTNode = node.children[i]
+        if c == null or c.type == NodeType.StringLiteral continue end
+        if c.type == NodeType.FormatSpec
+            if FmtSpec_pads(FmtSpec_parse(c.lexeme).kind) == false continue end
+            TC_emit_call(tc, node, "StringBuilder_appendPadded")
+        end
+        TC_emit_call(tc, node, "String_fromInt")
+    end
+end
+
+@doc(
+    purpose: "Whether the match pattern @field(p) is tested by comparing strings: a string literal, a name that denotes a top-level string const, or a struct pattern with such a field at any depth."
+    why: "The pattern kinds codegen lowers to `String_eq` (CodeGen_emit_match_pattern_test, CodeGen_emit_struct_pattern_tests); the match records that call as an edge of the function it sits in."
+)
+fn TC_pattern_compares_strings(tc: *TypeChecker, p: *ASTNode) -> bool
+    if p == null return false end
+    if p.type == NodeType.StringLiteral return true end
+    if p.type == NodeType.Identifier return ASTNode_names_top_const(p) and GlobalConstRegistry_kind(tc.global_consts, p.lexeme).eq("string") end
+    if p.type == NodeType.FunctionCall
+        for i in 0 .. p.children.length
+            const f: *ASTNode = p.children[i]
+            if f != null and f.type == NodeType.FieldInit and TC_pattern_compares_strings(tc, f.left) return true end
+        end
+    end
+    return false
+end
+
+// The `String_eq` calls a match's string patterns lower to.
+fn TC_emit_match_patterns(tc: *TypeChecker, node: *ASTNode)
+    for i in 0 .. node.children.length
+        const arm: *ASTNode = node.children[i]
+        if arm == null or arm.type != NodeType.Block or arm.lexeme.eq("case") == false continue end
+        mut strings: bool = TC_pattern_compares_strings(tc, arm.condition)
+        for a in 0 .. arm.children.length
+            if TC_pattern_compares_strings(tc, arm.children[a]) strings = true end
+        end
+        if strings TC_emit_call(tc, node, EQUAL_RUNTIME) end
+    end
+end
+
+@doc(
+    purpose: "The edge of an f-string interpolation @field(c) of type @field(t): the struct's `<T>_toString`, when it has one."
+    why: "TC_struct_has_helper is the predicate codegen's Show dispatch and its derivers read, so the edge exists exactly when the call is emitted — derived or written by hand."
+)
+fn TC_emit_show(tc: *TypeChecker, c: *ASTNode, t: *Ty)
+    TC_emit_inst_decides(tc, c)
+    const base: string = TypeChecker_struct_base_name(tc, t)
+    if base.length == 0 return end
+    if TC_struct_has_helper(tc, base, "Show") == false return end
+    const callee: string = base.concat(tc.arena, "_toString")
+    TC_emit_call_on(tc, c, callee, TC_emit_show_operands(tc, c, t), callee.concat(tc.arena, "(…)"), true)
+end
+
+// The operands a `<T>_toString` dispatch hands its callee (codegen_fstring.blz,
+// FsKind.Show/ShowTmp/ShowPtr): the value by pointer, and the arena the text is
+// built in (CodeGen_resolve_ambient) — `ambient`, the arena an allocation that
+// names none lands in.
+fn TC_emit_show_operands(tc: *TypeChecker, c: *ASTNode, t: *Ty) -> Vec<*ASTNode>
+    mut ops: Vec<*ASTNode> = Vec.new(tc.arena, 2)
+    ops.push(TC_emit_by_pointer(tc, c, t))
+    mut a: *ASTNode = ASTNode.new(tc.arena, NodeType.Identifier, "ambient", c.line)
+    a.value_ty = Ty_with_ptrs(tc.arena, Ty_named(tc.arena, "Arena"), 1)
+    ops.push(a)
+    return ops
+end
+
+@doc(
+    purpose: "The calls `assertEq`/`assertNe` of two values of the struct @field(base) make (@field(node) the assertion): `<base>_equal(&a, &b)` when @field(eq), and `<base>_toString` of each when @field(show)."
+    why: "The comparison and the failure's rendering are calls of the emitted program, each handed the operands by pointer as the assertion's lowering hands them."
+)
+fn TC_emit_assert_calls(tc: *TypeChecker, node: *ASTNode, base: string, eq: bool, show: bool)
+    TC_emit_inst_decides(tc, node)
+    if node.children.length < 2 return end
+    const l: *ASTNode = node.children[0]
+    const r: *ASTNode = node.children[1]
+    if eq
+        const callee: string = base.concat(tc.arena, "_equal")
+        mut ops: Vec<*ASTNode> = Vec.new(tc.arena, 2)
+        ops.push(TC_emit_by_pointer(tc, l, l.value_ty))
+        ops.push(TC_emit_by_pointer(tc, r, r.value_ty))
+        TC_emit_call_on(tc, node, callee, ops, callee.concat(tc.arena, "(…)"), true)
+    end
+    if show
+        const callee: string = base.concat(tc.arena, "_toString")
+        // Only the text of a failure is made of them.
+        TC_emit_call_on(tc, node, callee, TC_emit_show_operands(tc, l, l.value_ty), callee.concat(tc.arena, "(…)"), false)
+        // The other operand is rendered by the same callee: a second call.
+        TC_emit_call_again(tc, node, callee, TC_emit_show_operands(tc, r, r.value_ty), callee.concat(tc.arena, "(…)"), false)
+    end
+end
+
+// The StructDef a (possibly generic) struct base name declares, or null.
+fn TC_emit_struct_def(tc: *TypeChecker, base: string) -> *ASTNode
+    const g: *ASTNode = TC_generic_struct_def(tc, base)
+    if g != null return g.body end
+    return DeclIndex_for(tc).struct_defs.get(base) ?? null
+end
+
+fn TC_emit_has_invariant(tc: *TypeChecker, base: string) -> bool
+    const sd: *ASTNode = TC_emit_struct_def(tc, base)
+    return sd != null and sd.alt_body != null
+end
+
+@doc(
+    purpose: "The invariant checks the field write @field(node) runs: one per owner of the written field whose struct declares an `invariant`, walking outward through value fields and stopping at a pointer."
+    why: "The rule codegen applies where it emits the write (CodeGen_emit_invariant_write): the struct owning the field and every struct holding it by value are checked, a pointer ends the walk because the write changes the pointee, not its holder. Each owner's type is the one the typechecker records for it, which is what codegen reads."
+)
+fn TC_emit_invariant_write(tc: *TypeChecker, node: *ASTNode)
+    TC_emit_inst_decides(tc, node)
+    if node == null or tc.program == null return end
+    const target: *ASTNode = node.left
+    if target == null or target.type != NodeType.BinaryOp or target.lexeme.eq(".") == false return end
+    mut r: *ASTNode = target.left
+    loop
+        if r == null break end
+        const t: *Ty = TC_resolve_expr_type(tc, r)
+        if t == null break end
+        const is_ptr: bool = t.ptrs > 0
+        const base: string = t.base
+        if TC_emit_has_invariant(tc, base)
+            // Checked through a pointer to the owner: the pointer an owner
+            // reached through one is, the address of one held by value.
+            TC_emit_call_on(tc, node, base.concat(tc.arena, "__check_invariants"), TC_emit_one(tc, TC_emit_by_pointer(tc, r, t)), TC_emit_invariant_text(tc, base), true)
+        end
+        if is_ptr break end
+        if r.type != NodeType.BinaryOp or r.lexeme.eq(".") == false break end
+        r = r.left
+    end
+end
+
+@doc(
+    purpose: "The invariant checks a construction of a value of type @field(t) runs at @field(node): the invariant of every struct the value holds by value — its own, its fields' and their fields', and a union's first variant."
+    why: "A literal checks its struct and the zero of every field it leaves out (CodeGen_inv_check_constructed), and an allocator checks the zero it hands out; the set reached by value is the union of every case, so a construction is never credited with fewer checks than it runs."
+)
+fn TC_emit_construction(tc: *TypeChecker, node: *ASTNode, t: *Ty)
+    TC_emit_inst_decides(tc, node)
+    if node == null or t == null or tc.program == null return end
+    mut out: Vec<string> = Vec.new(tc.arena, 2)
+    mut seen: HashMap<string, bool> = HashMap.new(tc.arena, 8)
+    mut tys: Vec<*Ty> = Vec.new(tc.arena, 2)
+    TC_invariants_reached(tc, t, &seen, &out, &tys)
+    for i in 0 .. out.length
+        // The value built is checked by its own struct's invariant; every
+        // other struct it holds by value is checked on a part the literal
+        // left out, which is that part's zero and holds no pointer — the
+        // operand is a zero (a part given a value is a literal of its own, or
+        // a value no check runs on).
+        mut op: *ASTNode = null
+        const own: bool = Ty_eq(tys[i], t)
+        if own
+            op = TC_emit_address(tc, node, t)
+        else
+            op = TC_emit_zero(tc, tys[i], node.line)
+        end
+        TC_emit_call_on(tc, node, out[i].concat(tc.arena, "__check_invariants"), TC_emit_one(tc, op), TC_emit_invariant_text(tc, out[i]), own)
+    end
+end
+
+@doc(
+    purpose: "Append to @field(out) every struct with an `invariant` a value of @field(ty) holds by value."
+    why: "Fields at every depth with a generic instance's arguments substituted, a union through its first variant, a pointer holding nothing. TC_zero_reaches_invariant asks the same walk whether it found any, so the zero-value rule and the emitted checks read one traversal. @field(seen) ends a cycle."
+)
+fn TC_invariants_reached(tc: *TypeChecker, ty: *Ty, seen: *HashMap<string, bool>, out: *Vec<string>, tys: *Vec<*Ty>)
+    // What is still to visit, the next one last: a struct holds others as
+    // deep as the program declares, so the way there is in the arena (#1832).
+    mut todo: Vec<TcHeld> = Vec.new(tc.arena, 8)
+    mut none: TyBindings = TyBindings_new(tc.arena, 1)
+    todo.push(TcHeld { ty: ty, field: null, bind: &none })
+    loop
+        if todo.length == 0 return end
+        const here: TcHeld = todo[todo.length - 1]
+        todo.truncate(todo.length - 1)
+        mut t: *Ty = here.ty
+        // A field's type is read when its turn comes, after what is before it.
+        if here.field != null
+            t = TC_denotes(tc, here.field)
+            if here.bind.names.length > 0 t = Ty_subst(tc.arena, t, here.bind) end
+        end
+        if t == null or t.ptrs > 0 continue end
+        const key: string = Ty_canonical(tc.ty_print, tc.arena, t)
+        if seen.has(key) continue end
+        seen.insert(key, true)
+        mut sd: *ASTNode = null
+        // Only a generic instance has arguments to bind.
+        mut bind: *TyBindings = &none
+        const g: *ASTNode = TC_generic_struct_def(tc, t.base)
+        if g != null
+            sd = g.body
+            bind = TyBindings.alloc(tc.arena)
+            raw(bind[0]) = TyBindings_new(tc.arena, 2)
+            for i in 0 .. t.args.length
+                const pname: string = Parser_name_at(tc.arena, g.lexeme, i)
+                if pname.length == 0 break end
+                TyBindings_add(bind, pname, t.args[i])
+            end
+        else
+            sd = TC_find_struct(tc, t.base)
+        end
+        if sd != null
+            if sd.type == NodeType.StructDef and sd.alt_body != null
+                // (A reader of names alone is told each once; one of types, each instance.)
+                mut known: bool = false
+                for i in 0 .. out.length
+                    if tys == null and out[i].eq(sd.lexeme) known = true end
+                end
+                if known == false
+                    out.push(sd.lexeme)
+                    // The type the struct was reached at, a generic struct's with
+                    // its arguments: the checker of that instance is the one run.
+                    if tys != null tys.push(t) end
+                end
+            end
+            mut i: i64 = sd.children.length - 1
+            loop
+                if i < 0 break end
+                const f: *ASTNode = sd.children[i]
+                if f != null and f.condition != null todo.push(TcHeld { ty: null, field: f.condition, bind: bind }) end
+                i = i - 1
+            end
+            continue
+        end
+        const ud: Result<*ASTNode> = DeclIndex_for(tc).unions.get(t.base)
+        if ud.ok == false continue end
+        const u: *ASTNode = ud.value
+        if u.children.length == 0 or u.children[0].condition == null continue end
+        todo.push(TcHeld { ty: null, field: u.children[0].condition, bind: &none })
+    end
+end
+
+// A value TC_invariants_reached has still to visit: its type, or the field
+// that declares it with the arguments of the instance it is a field of.
+struct TcHeld
+    ty: *Ty
+    field: *ASTNode
+    bind: *TyBindings
+end
+
+@doc(
+    purpose: "In the walk of an instance, record what the key intrinsic @field(node) calls there: the `_hash` or `_equal` of the key's struct, or the std/ function a string key is hashed or compared by. Any other call, and a key C hashes and compares itself, records nothing."
+    why: "The key's type is a type parameter's, so only an instance knows it. Recorded over the instances the program has, a map's operations perform what the helpers of its keys do: a struct that is no map's key, with a `_equal` that prints, says nothing of them (#1586). The dispatch is codegen's (CodeGen_key_type_for_intrinsic): the struct's helper where TC_struct_has_helper says there is one."
+)
+fn TC_note_key_callee(tc: *TypeChecker, node: *ASTNode)
+    if tc.instances == null or node.children.length == 0 return end
+    const hash: bool = node.lexeme.eq(KEY_HASH_OP)
+    if hash == false and node.lexeme.eq(KEY_EQ_OP) == false return end
+    const t: *Ty = TC_resolve_expr_type(tc, node.children[0])
+    if t == null or t.ptrs > 0 return end
+    mut callee: string = ""
+    if Ty_is_named(t, "string")
+        callee = Intrinsic_std_callee(&tc.intrinsics, node.lexeme, "string")
+    else
+        const base: string = TypeChecker_struct_base_name(tc, t)
+        mut trait: string = "Equal"
+        if hash trait = "Hash" end
+        if base.length > 0 and TC_struct_has_helper(tc, base, trait) callee = base.concat(tc.arena, TC_trait_helper_suffix(trait)) end
+    end
+    if callee.length == 0 return end
+    StdNamed_name(&tc.named, callee)
+    // Once per walk, whose notes are the last ones.
+    mut i: i64 = tc.instances.key_callees.length - 1
+    loop
+        if i < 0 or tc.instances.key_callees[i].walk != tc.inst_walk break end
+        if tc.instances.key_callees[i].op.eq(node.lexeme) return end
+        i = i - 1
+    end
+    tc.instances.key_callees.push(KeyCallee { walk: tc.inst_walk, op: node.lexeme, callee: callee })
+end
+
+// What the key intrinsic @field(op) calls over every key type of the program,
+// each once, comma-joined.
+fn TC_key_callees(tc: *TypeChecker, op: string) -> string
+    mut out: Vec<string> = Vec.new(tc.arena, 4)
+    if tc.instances == null return "" end
+    mut seen: HashMap<string, bool> = HashMap.new(tc.arena, 16)
+    for i in 0 .. tc.instances.key_callees.length
+        const c: KeyCallee = tc.instances.key_callees[i]
+        if c.op.eq(op) == false or seen.has(c.callee) continue end
+        seen.insert(c.callee, true)
+        out.push(c.callee)
+    end
+    return TC_emit_join(tc.arena, &out)
+end
+
+// Every non-pointer struct base a type spelling holds — itself and, through
+// container arguments, its elements.
+fn TC_emit_value_bases(ty: *Ty, out: *Vec<string>)
+    if ty == null or ty.ptrs > 0 return end
+    out.push(ty.base)
+    for i in 0 .. ty.args.length
+        TC_emit_value_bases(ty.args[i], out)
+    end
+end
+
+fn TC_emit_join(arena: *Arena, parts: *Vec<string>) -> string
+    mut s: string = ""
+    for i in 0 .. parts.length
+        if parts[i].length == 0 continue end
+        if s.length > 0 s = s.concat(arena, ",") end
+        s = s.concat(arena, parts[i])
+    end
+    return s
+end
+
+fn TC_emit_unit(names: *Vec<string>, roots: *Vec<*ASTNode>, edges: *Vec<string>, name: string, root: *ASTNode, edge_list: string)
+    names.push(name)
+    roots.push(root)
+    edges.push(edge_list)
+end
+
+// The invariant checks made of a zero of each of the types @field(tys), comma-joined. That of an
+// instance of a generic struct says which one after the name (TC_edge_callee).
+fn TC_zero_checks(tc: *TypeChecker, tys: Vec<*Ty>) -> string
+    mut inv: Vec<string> = Vec.new(tc.arena, 2)
+    mut seen: HashMap<string, bool> = HashMap.new(tc.arena, 8)
+    mut of: Vec<*Ty> = Vec.new(tc.arena, 2)
+    for i in 0 .. tys.length
+        TC_invariants_reached(tc, tys[i], &seen, &inv, &of)
+    end
+    mut checks: Vec<string> = Vec.new(tc.arena, 2)
+    for k in 0 .. inv.length
+        const check: string = inv[k].concat(tc.arena, "__check_invariants")
+        const args: Vec<*Ty> = Ty_args_list(tc.arena, of[k])
+        if args.length > 0 checks.push(check.concat(tc.arena, ":").concat(tc.arena, Ty_tys_ident(tc.arena, &args))) else checks.push(check) end
+    end
+    return TC_emit_join(tc.arena, &checks)
+end
+
+// The function that @field(edge), one of the calls of a generated body, names (TC_zero_checks).
+fn TC_edge_name(edge: string) -> string
+    const at: i64 = edge.indexOf(":")
+    if at < 0 return edge end
+    return edge.view(0, at)
+end
+
+@doc(
+    purpose: "Where the call @field(node) names the allocator @field(callee) of an instance of a generic struct (`Two_P_alloc`), record the invariant checks that one makes of the zero value it hands out as calls made here."
+    why: "The struct is a template, whose fields don't say which struct `T` is, so its allocator is no unit of its own (TC_generated_units) as a plain struct's is: which instance is made is known at the call, and in a generic body in the walk of each instance. What is checked is a zero, which holds no pointer, so that is the operand. @field(tc)"
+)
+fn TC_emit_instance_alloc(tc: *TypeChecker, node: *ASTNode, callee: string)
+    if callee.endsWith("_alloc") == false or TC_generic_alloc_owner(tc, callee) < 0 return end
+    TC_emit_inst_decides(tc, node)
+    mut t: *Ty = TC_resolve_expr_type(tc, node)
+    if t != null and tc.inst != null t = TC_inst_ty(tc, t) end
+    if t == null or t.ptrs != 1 return end
+    mut out: Vec<string> = Vec.new(tc.arena, 2)
+    mut seen: HashMap<string, bool> = HashMap.new(tc.arena, 8)
+    mut tys: Vec<*Ty> = Vec.new(tc.arena, 2)
+    TC_invariants_reached(tc, Ty_pointee(tc.arena, t), &seen, &out, &tys)
+    for i in 0 .. out.length
+        TC_emit_call_on(tc, node, out[i].concat(tc.arena, "__check_invariants"), TC_emit_one(tc, TC_emit_zero(tc, tys[i], node.line)), TC_emit_invariant_text(tc, out[i]), true)
+    end
+end
+
+// The operand of a check made of the zero value of type @field(t).
+fn TC_emit_zero(tc: *TypeChecker, t: *Ty, line: i64) -> *ASTNode
+    mut op: *ASTNode = ASTNode.new(tc.arena, NodeType.NumberLiteral, "0", line)
+    op.value_ty = Ty_with_ptrs(tc.arena, t, 1)
+    return op
+end
+
+@doc(
+    purpose: "Append the functions the compiler EMITS for the program's declarations, each with the calls its body makes: derived Show/Equal/Hash helpers, invariant checkers, generated allocators that check a zero value, Destroy's deep cleanup, the arena operations, and the key intrinsics a container's body calls. @field(fn_names) are the functions the program declares, whose stand-ins take a generated helper's place."
+    why: "Each body is read off the declaration codegen emits it from, with the predicate codegen emits it by: a derived helper calls a field's helper where TC_struct_has_helper says the field has one; a cleanup function calls the author's `_destroy` of a struct that derives Destroy, then that of each part of the value (Destroy_parts, the one answer codegen and the lifetime model have too); an arena operation's cleanups are not its own: they are the cleanups registered on the arena it is applied to (tc_arena_cleanups.blz), so the builtin's own row carries none."
+)
+fn TC_generated_units(tc: *TypeChecker, tree: *ASTNode, fn_names: *HashMap<string, i64>, names: *Vec<string>, roots: *Vec<*ASTNode>, edges: *Vec<string>)
+    for i in 0 .. tree.children.length
+        mut child: *ASTNode = tree.children[i]
+        if child == null continue end
+        if child.type == NodeType.ResourceDef
+            // A resource's tracked allocator checks the zero of each field, as a struct's does.
+            mut held: Vec<*Ty> = Vec.new(tc.arena, 4)
+            for f in 0 .. child.children.length
+                const fld: *ASTNode = child.children[f]
+                if fld != null and fld.condition != null held.push(TC_denotes(tc, fld.condition)) end
+            end
+            const checks: string = TC_zero_checks(tc, held)
+            if checks.length > 0 TC_emit_unit(names, roots, edges, child.lexeme.concat(tc.arena, "_newTracked"), null, checks) end
+            continue
+        end
+        mut sd: *ASTNode = child
+        if child.type == NodeType.GenericDef sd = child.body end
+        if sd == null or sd.type != NodeType.StructDef continue end
+        const s: string = sd.lexeme
+        const is_template: bool = child.type == NodeType.GenericDef
+        // Derived Show / Equal / Hash: each calls its fields' helper of the
+        // same trait, and Show a Vec field's element's.
+        const traits: Vec<string> = "Show,Equal,Hash".split(tc.arena, ",")
+        for ti in 0 .. traits.length
+            const trait: string = traits[ti]
+            if Derive_scope_has(tc.arena, sd.scope, trait) == false continue end
+            const suffix: string = TC_trait_helper_suffix(trait)
+            mut calls: Vec<string> = Vec.new(tc.arena, 4)
+            for f in 0 .. sd.children.length
+                const fld: *ASTNode = sd.children[f]
+                if fld == null or fld.condition == null continue end
+                mut bases: Vec<string> = Vec.new(tc.arena, 2)
+                TC_emit_value_bases(TC_denotes(tc, fld.condition), &bases)
+                for b in 0 .. bases.length
+                    if TC_struct_has_helper(tc, bases[b], trait) calls.push(bases[b].concat(tc.arena, suffix)) end
+                end
+            end
+            if trait.eq("Show") calls.push(SHOW_RUNTIME) end
+            if trait.eq("Equal") calls.push(EQUAL_RUNTIME) end
+            if trait.eq("Hash") calls.push(HASH_RUNTIME) end
+            TC_emit_unit(names, roots, edges, s.concat(tc.arena, suffix), null, TC_emit_join(tc.arena, &calls))
+        end
+        // A derived clone calls the `_clone` of each value it copies.
+        if is_template == false and Derive_scope_has(tc.arena, sd.scope, "Clone")
+            const copy: CopyScan = TC_derived_scan(tc, sd)
+            TC_emit_unit(names, roots, edges, s.concat(tc.arena, "_clone"), null, TC_emit_join(tc.arena, &copy.calls))
+        end
+        // The invariant checker's body is the struct's invariant predicates.
+        if sd.alt_body != null
+            TC_emit_unit(names, roots, edges, s.concat(tc.arena, "__check_invariants"), sd.alt_body, "")
+        end
+        // A generated allocator checks the zero value it hands out.
+        if is_template == false
+            mut whole: Vec<*Ty> = Vec.new(tc.arena, 1)
+            whole.push(TC_ty(tc, s))
+            const zero_checks: string = TC_zero_checks(tc, whole)
+            const alloc_name: string = s.concat(tc.arena, "_alloc")
+            if zero_checks.length > 0 and fn_names.has(alloc_name) == false
+                TC_emit_unit(names, roots, edges, alloc_name, null, zero_checks)
+            end
+            if Derive_scope_has(tc.arena, sd.scope, "Destroy")
+                if zero_checks.length > 0
+                    TC_emit_unit(names, roots, edges, s.concat(tc.arena, "_allocTracked"), null, zero_checks)
+                end
+            end
+        end
+    end
+    // Each cleanup function: the author's own (Destroy_own), then
+    // that of each part (destroy_parts.blz).
+    const decls: *DeclIndex = DeclIndex_for(tc)
+    const cleaned: Vec<*Ty> = Destroy_types(decls, tc.arena)
+    for i in 0 .. cleaned.length
+        mut deep: Vec<string> = Vec.new(tc.arena, 4)
+        const own: string = Destroy_own(decls, tc.arena, cleaned[i])
+        if own.length > 0 deep.push(own) end
+        const ps: Vec<DestroyPart> = Destroy_parts(decls, tc.arena, cleaned[i])
+        for k in 0 .. ps.length
+            deep.push(Destroy_fn(tc.arena, ps[k].ty))
+        end
+        TC_emit_unit(names, roots, edges, Destroy_fn(tc.arena, cleaned[i]), null, TC_emit_join(tc.arena, &deep))
+    end
+    // An arena operation runs the cleanups registered on ITS arena, which are
+    // edges of the function that is charged with them (CleanupRun), so the
+    // builtin itself is a unit with no edges of its own.
+    const ops: Vec<string> = ARENA_CLEANUP_OPS.split(tc.arena, ",")
+    for o in 0 .. ops.length
+        TC_emit_unit(names, roots, edges, ops[o], null, "")
+    end
+    if EffectRegistry_filled(tc.effects_reg, SPAWN_OP) == false
+        TypeChecker_register_effects(tc, SPAWN_OP, SPAWN_EFFECT, "")
+    end
+    // A key intrinsic calls the helper of each key type the program has.
+    TC_emit_unit(names, roots, edges, KEY_HASH_OP, null, TC_key_callees(tc, KEY_HASH_OP))
+    TC_emit_unit(names, roots, edges, KEY_EQ_OP, null, TC_key_callees(tc, KEY_EQ_OP))
+end
+
+@doc(
+    purpose: "Under BLITZ_TRACE_EFFECT_EDGES, print the call graph the effect checks read — every inference unit's edges (@field(names), @field(idx)), every function declaring its own row with the callees its body is checked against, and every name the effect registry holds with its row — for tools/lint_effect_edges.sh and tools/lint_wasm_target.sh."
+    why: "The claim this file exists for — every call the emitted program makes on a function's behalf is an edge — is about every lowering, present and future, so it cannot be read off the inference; it is observed instead, by comparing these edges with the calls in the C the same compilation emits. Unset (every ordinary compile), it costs one getenv."
+)
+fn TC_trace_effect_edges(tc: *TypeChecker, tree: *ASTNode, names: *Vec<string>, idx: *CalleeIndex)
+    if OS.getenv(tc.arena, "BLITZ_TRACE_EFFECT_EDGES").length == 0 return end
+    for f in 0 .. names.length
+        eprintln("UNIT ".concat(tc.arena, names[f]))
+        for k in idx.starts[f] .. idx.starts[f + 1]
+            eprintln("EDGE ".concat(tc.arena, names[f]).concat(tc.arena, " ").concat(tc.arena, idx.names[k]))
+        end
+    end
+    // A function that declares its row is never widened, but its body is held
+    // to it call by call: those calls are its edges.
+    const fns: Vec<*ASTNode> = AST_function_likes(tc.arena, tree)
+    for i in 0 .. fns.length
+        const d: *ASTNode = fns[i]
+        if d == null or d.type != NodeType.FunctionDef or d.is_store == false continue end
+        mut one: CalleeIndex = CalleeIndex { names: Vec.new(tc.arena, 16), starts: Vec.filled(tc.arena, 2, 0) }
+        TC_unit_callees(tc, d.lexeme, d, "", &one)
+        eprintln("UNIT ".concat(tc.arena, d.lexeme))
+        for k in 0 .. one.names.length
+            eprintln("EDGE ".concat(tc.arena, d.lexeme).concat(tc.arena, " ").concat(tc.arena, one.names[k]))
+        end
+    end
+    // A `test` block, by the name its C function has (CodeGen_emit_test_functions).
+    mut nth: i64 = 0
+    for i in 0 .. tree.children.length
+        const t: *ASTNode = tree.children[i]
+        if t == null or t.type != NodeType.TestDef continue end
+        const cname: string = "__blitz_test_".concat(tc.arena, String.fromInt(tc.arena, nth))
+        nth = nth + 1
+        mut one: CalleeIndex = CalleeIndex { names: Vec.new(tc.arena, 16), starts: Vec.filled(tc.arena, 2, 0) }
+        TC_unit_callees(tc, "", t, "", &one)
+        eprintln("UNIT ".concat(tc.arena, cname))
+        for k in 0 .. one.names.length
+            eprintln("EDGE ".concat(tc.arena, cname).concat(tc.arena, " ").concat(tc.arena, one.names[k]))
+        end
+    end
+    for r in 0 .. tc.effects_reg.names.length
+        eprintln("ROW ".concat(tc.arena, tc.effects_reg.names[r]))
+        // The row itself, for tools/lint_wasm_target.sh: which of these names a
+        // target that lacks an effect may leave out of its runtime.
+        const row: string = tc.effects_reg.effects[r]
+        if row.length > 0
+            eprintln("EFFECTS ".concat(tc.arena, tc.effects_reg.names[r]).concat(tc.arena, " ").concat(tc.arena, row))
+        end
+    end
+end

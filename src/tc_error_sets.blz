@@ -1,0 +1,1489 @@
+// =========================================================================
+// tc_error_sets.blz — which kinds of error a function can fail with
+// =========================================================================
+// A function's set is the least fixed point over the failures that reach its
+// `return` and its `?`: the kinds of each `Error(…)` it builds, and the sets of the
+// calls it passes on. Order plays no part: a local is the union of all that is
+// assigned to it, and the one thing that takes a kind out is an arm of the same
+// `match`: `case Error(e) => return Error(e)` passes on what no arm before it covers.
+//
+// The answer is a graph. A node is a function's declared set, a function's body, a
+// local that holds a Result, a failure that an arm binds, or a value built or read
+// in place; an edge says that the failures of one reach another, through a mask when
+// an arm stands between them. A set is a row of bits, one for each member of each
+// enum used as a kind, and one more for each enum, `rest`: the whole enum was meant,
+// so a member that it gets later belongs too.
+//
+// Four bits say what a set does not know. TEXT: an `Error("text")`, of no kind, can be
+// among the failures, and nothing was said of it. REFUSED: one that was refused where it
+// is built (TC_close_error_ctor), so what holds it isn't asked for its kind. UNLISTED: a
+// failure comes from where no set is written, such as a field, an element or an
+// instance's own function. GIVEN: its kind is a value whose enum a type parameter stands
+// for; the signature shows it, and to whoever calls the function it is UNLISTED.
+//
+// And one bit for each parameter, from ERRS_PARAM: the failure is the one that the
+// parameter hands in, as a `Result<T>`, as a closure that gives one, or as the kind
+// itself. It is the function's alone: at a call, the failures of the argument stand in
+// its place (ErrSets_call).
+//
+// Defines: TC_infer_error_sets, ErrSets_shown, ErrSets_text, ErrSets_path
+
+import "src/intrinsics.blz"
+import "std/os.blz"
+import "src/ast_flow.blz"
+import "src/std_unread.blz"
+import "src/ffi_registry.blz"
+import "src/parser.blz"
+import "src/pkg_qualify.blz"
+import "src/contract_verifier.blz"
+import "src/tc_call.blz"
+import "src/tc_clone.blz"
+import "src/tc_compose.blz"
+import "src/tc_generated.blz"
+import "src/tc_error_kind.blz"
+import "src/tc_failure.blz"
+import "src/tc_imports.blz"
+import "src/tc_inferred.blz"
+import "src/tc_kind_reads.blz"
+import "src/tc_operators.blz"
+import "src/tc_registries.blz"
+import "src/tc_templates.blz"
+import "src/tc_typenames.blz"
+import "src/tc_typeresolve.blz"
+import "src/ty.blz"
+import "src/typechecker.blz"
+
+const ERRS_TEXT: i64 = 0
+const ERRS_UNLISTED: i64 = 1
+// Beside UNLISTED, wherever that isn't only for calls whose function each instance has
+// its own of: what those fail with is in the set too, and a statement that drops it is
+// asked of the instances that there are, where a signature speaks for those to come.
+const ERRS_LOST: i64 = 2
+const ERRS_REFUSED: i64 = 3
+// The last before the parameters': from here to the first enum, a failure that was given
+// (ErrSets_given).
+const ERRS_GIVEN: i64 = 4
+// What the first parameter hands in; the others follow, and then the enums.
+const ERRS_PARAM: i64 = 5
+const ERRS_WORD: i64 = 62
+// The set of an `Ok(…)`, and of every value that is no failure.
+const ERRS_EMPTY: i64 = 0
+// In place of a node (ErrWalk.of): from here down, the bits of kinds.
+const ERRS_HOLDS: i64 = -2
+// ErrSets_origin of what is under std/.
+const ORIGIN_STD: string = "std"
+
+@doc(
+    purpose: "One fact of the graph: node @field(node) has the bit @field(bit) of itself, for the reason @field(why), at @field(line) of @field(file); @field(of) is the expression that it is of, where one of no known kind is."
+    why: "Kept beside the bits, so that a report can end the path it prints at the place that built the failure."
+)
+struct ErrFact
+    node: i64
+    bit: i64
+    why: string
+    line: i64
+    file: string
+    of: *ASTNode
+    // A member that a match took away, and that the rest of its enum brought back
+    // (ErrSets_close): no failure of this kind is known to come.
+    handled: bool
+end
+
+@doc(
+    purpose: "The failures of @field(from) reach @field(to), those alone of the mask @field(mask) when it is not -1. @field(next) is the next edge that leaves @field(from)."
+)
+struct ErrEdge
+    from: i64
+    to: i64
+    mask: i64
+    line: i64
+    next: i64
+end
+
+@doc(
+    purpose: "A `match` on a Result, `if const` and `while const` among them: the node its scrutinee is, the mask of what its unguarded arms cover, whether an arm takes every failure that is left, and whether the one that does is of nobody's writing (UNWRITTEN_ARM)."
+)
+struct ErrMatch
+    node: *ASTNode
+    from: i64
+    covered: i64
+    catches: bool
+    unwritten: bool
+    file: string
+    // The declaration that has it.
+    unit: *ASTNode
+    // Of one that reads a local by kinds and has no written rest: the mask of the kinds
+    // that every way to it has read, or -1; whether what it leaves is read; and else the
+    // last match that waits for the same, or -1 (src/tc_kind_reads.blz).
+    before: i64
+    read: bool
+    last: i64
+end
+
+// What the match @field(from) left is asked of the match @field(to), which reads the same
+// value by other kinds.
+struct KindHand
+    from: i64
+    to: i64
+end
+
+@doc(
+    purpose: "A function that returns a Result: @field(body) is the node its failures reach, and @field(set) the one a call of it is, the same unless the function writes its set (the mask @field(wrote), or -1). @field(takes) says of each parameter how it can hand in a failure (GIVES_*); empty when none can."
+)
+struct ErrFn
+    def: *ASTNode
+    name: string
+    is_pub: bool
+    method: bool
+    body: i64
+    set: i64
+    wrote: i64
+    takes: Vec<i64>
+    file: string
+end
+
+// How a parameter hands in a failure: as a Result, as a closure that gives one, or
+// as a kind whose enum is a type parameter's.
+const GIVES_NONE: i64 = 0
+const GIVES_RESULT: i64 = 1
+const GIVES_CLOSURE: i64 = 2
+const GIVES_KIND: i64 = 3
+
+@doc(
+    purpose: "At a call: once the callee's node has the bit @field(bit), what one of its parameters hands in, the failures of @field(from), this call's argument for it, reach @field(to), what the call gives. @field(next) is the next one of the same callee."
+    why: "Whether a function hands on what it is given is known with its set, so the edge is made when the set says it. A helper's callers then each hand on their own argument's failure, and none another's."
+)
+struct ErrHook
+    bit: i64
+    from: i64
+    to: i64
+    line: i64
+    done: bool
+    next: i64
+end
+
+@doc(
+    purpose: "How one bit comes to each node: the place before it on the shortest way there (@field(via)), what builds the failure (@field(fact)), how many functions the way passes (@field(steps)), and the nearest and the last of them (@field(top), @field(last)); -1 where there is none, and a @field(fact) of -1 where the bit doesn't come."
+    why: "One walk of the graph answers for every node, and a step is a link to the one before, so a report costs its own line however long the way is. A node has two places for UNLISTED: @field(nodes) further on is the one that is only GIVEN there."
+)
+struct ErrWays
+    nodes: i64
+    via: Vec<i64>
+    fact: Vec<i64>
+    steps: Vec<i64>
+    top: Vec<i64>
+    last: Vec<i64>
+end
+
+@doc(
+    purpose: "The sets of the whole program: the enums used as kinds with the first bit of each, the nodes' bits (@field(words) words a node), the edges, and what the checks ask."
+)
+struct ErrSets
+    enums: Vec<string>
+    defs: Vec<*ASTNode>
+    // Where a part of std/ was read, what was asked of the rest (src/std_unread.blz); or null.
+    reach: *StdReach
+    // Whose the enum is (ErrSets_origin).
+    origins: Vec<string>
+    // Whether its name is declared twice: its kinds count as those of a refused Error.
+    twice: Vec<bool>
+    // Whose each file is, by the name that its FileBoundary has.
+    whose: HashMap<string, string>
+    // The first bit of the first enum, after the parameters'.
+    kinds_at: i64
+    // The mask of all but what a parameter hands in.
+    known: i64
+    // The enums that a set written in their own code names: their kinds are what
+    // somebody else's functions fail with, and there may be more later.
+    open: HashMap<string, bool>
+    // Whose each enum is that is not the program's own.
+    given: HashMap<string, string>
+    first: Vec<i64>
+    index: HashMap<string, i64>
+    words: i64
+    bits: Vec<i64>
+    head: Vec<i64>
+    // The function that the node is the body or the set of, or -1.
+    fn_at: Vec<i64>
+    edges: Vec<ErrEdge>
+    hooked: Vec<i64>
+    hooks: Vec<ErrHook>
+    ways: HashMap<i64, *ErrWays>
+    ways_kind: i64
+    ways_last: *ErrWays
+    // Which functions are refused with a set to write (ErrSets_as_printed).
+    prints: Vec<bool>
+    // Each node's bits once each signature lists what its body fails with, then with
+    // those sets as they are printed, and the enums whose members are printed one by
+    // one. (Empty, and @field(judged) false, until something is refused.)
+    judged: bool
+    least: Vec<i64>
+    wide: Vec<i64>
+    exact: Vec<bool>
+    masks: Vec<i64>
+    facts: Vec<ErrFact>
+    fns: Vec<ErrFn>
+    fn_index: HashMap<string, i64>
+    matches: Vec<ErrMatch>
+    handed: Vec<KindHand>
+    // The matches that wait (`before`), in the order that their functions come to them.
+    waiting: Vec<i64>
+    // Whether that was followed to its end (KindReads_settle).
+    settled: bool
+end
+
+@doc(
+    purpose: "Where the walk stands: the node that a `return` or a `?` reaches (@field(out), -1 in a closure, a `test` or a function with no Result), and the node of each binding of the declaration that holds a Result, by its id (@field(of)), or, for a `const` that holds a kind, ERRS_HOLDS less its bit."
+)
+struct ErrWalk
+    g: *ErrSets
+    out: i64
+    of: Vec<i64>
+    file: string
+    unit: *ASTNode
+    origin: string
+    // The failure of the arm whose guard is walked, or -1.
+    guarded: i64
+    // The type parameters of the template that is walked, or "".
+    params: string
+    // Whether the function that is walked is written with no return type.
+    bare: bool
+end
+
+fn ErrSets_node(g: *ErrSets) -> i64
+    const n: i64 = g.head.length
+    g.head.push(-1)
+    g.hooked.push(-1)
+    g.fn_at.push(-1)
+    for w in 0 .. g.words
+        g.bits.push(0)
+    end
+    return n
+end
+
+fn ErrSets_has(g: *ErrSets, node: i64, bit: i64) -> bool
+    return (g.bits[node * g.words + bit / ERRS_WORD] & (1 << (bit % ERRS_WORD))) != 0
+end
+
+fn ErrSets_put(g: *ErrSets, node: i64, bit: i64)
+    const at: i64 = node * g.words + bit / ERRS_WORD
+    g.bits[at] = g.bits[at] | (1 << (bit % ERRS_WORD))
+end
+
+fn ErrSets_mask(g: *ErrSets) -> i64
+    const n: i64 = g.masks.length / g.words
+    for w in 0 .. g.words
+        g.masks.push(0)
+    end
+    return n
+end
+
+fn ErrSets_mask_has(g: *ErrSets, mask: i64, bit: i64) -> bool
+    return (g.masks[mask * g.words + bit / ERRS_WORD] & (1 << (bit % ERRS_WORD))) != 0
+end
+
+fn ErrSets_mask_put(g: *ErrSets, mask: i64, bit: i64)
+    const at: i64 = mask * g.words + bit / ERRS_WORD
+    g.masks[at] = g.masks[at] | (1 << (bit % ERRS_WORD))
+end
+
+fn ErrSets_mask_add(g: *ErrSets, mask: i64, more: i64)
+    for k in 0 .. g.words
+        g.masks[mask * g.words + k] = g.masks[mask * g.words + k] | g.masks[more * g.words + k]
+    end
+end
+
+// (The kinds of an enum that is declared twice are of no known one, which was told there.)
+fn ErrSets_fact(w: *ErrWalk, node: i64, kind: i64, why: string, line: i64)
+    mut bit: i64 = kind
+    if kind >= w.g.kinds_at and w.g.twice[ErrSets_enum_of(w.g, kind)] bit = ERRS_REFUSED end
+    ErrSets_put(w.g, node, bit)
+    if bit == ERRS_UNLISTED ErrSets_put(w.g, node, ERRS_LOST) end
+    w.g.facts.push(ErrFact { node: node, bit: bit, why: why, line: line, file: w.file })
+end
+
+// Nothing says the kinds of the expression @field(e), which is the node @field(node).
+fn ErrSets_unlisted(w: *ErrWalk, node: i64, why: string, e: *ASTNode)
+    ErrSets_fact(w, node, ERRS_UNLISTED, why, e.line)
+    w.g.facts[w.g.facts.length - 1].of = e
+end
+
+fn ErrSets_edge(g: *ErrSets, from: i64, to: i64, mask: i64, line: i64)
+    if from == ERRS_EMPTY or from == to return end
+    g.edges.push(ErrEdge { from: from, to: to, mask: mask, line: line, next: g.head[from] })
+    g.head[from] = g.edges.length - 1
+end
+
+// The first bit of the node @field(node) that says it was given, by a parameter or as
+// a kind; -1 for none.
+fn ErrSets_given(g: *ErrSets, node: i64) -> i64
+    for b in ERRS_GIVEN .. g.kinds_at
+        if ErrSets_has(g, node, b) return b end
+    end
+    return -1
+end
+
+// The place in @field(g).enums of the enum that the bit @field(bit) is of.
+fn ErrSets_enum_of(g: *ErrSets, bit: i64) -> i64
+    mut e: i64 = g.first.length - 1
+    loop
+        if e == 0 or g.first[e] <= bit return e end
+        e = e - 1
+    end
+end
+
+// The bit of the member named @field(member) of the enum at @field(e), or -1.
+fn ErrSets_member(g: *ErrSets, e: i64, member: string) -> i64
+    const def: *ASTNode = g.defs[e]
+    for i in 0 .. def.children.length
+        if def.children[i].lexeme.eq(member) return g.first[e] + i end
+    end
+    return -1
+end
+
+// The bit of an arena's budget that ran out, std/'s; -1 where the program has none.
+fn ErrSets_budget(g: *ErrSets) -> i64
+    const e: i64 = g.index.get("LimitError") ?? -1
+    if e < 0 or g.origins[e].eq(ORIGIN_STD) == false return -1 end
+    return ErrSets_member(g, e, "ArenaBudget")
+end
+
+// The bit that says all of the enum at @field(e) was meant.
+fn ErrSets_rest(g: *ErrSets, e: i64) -> i64
+    return g.first[e] + g.defs[e].children.length
+end
+
+@doc(
+    purpose: "Is all of the enum at @field(e) what the node @field(node) has of it, for code whose origin is @field(site) (ErrSets_origin)?"
+    why: "Whoever declares an enum may add a member to it, so what is left of somebody else's once some members were handled can't be written by its members: it is the enum's name, or nothing covers it. The one answer to what is printed of such a set and to what is asked of a signature and of a match, so what is printed is accepted."
+)
+fn ErrSets_whole(g: *ErrSets, node: i64, e: i64, site: string) -> bool
+    return ErrSets_has(g, node, ErrSets_rest(g, e)) and g.origins[e].eq(site) == false
+end
+
+// ErrSets_range of the value @field(k): a `const` that holds a member is that member.
+fn ErrSets_kind(tc: *TypeChecker, w: *ErrWalk, k: *ASTNode, first: *i64, last: *i64) -> bool
+    if k.type == NodeType.Identifier and k.binding_id > 0 and k.binding_id < w.of.length and w.of[k.binding_id] <= ERRS_HOLDS
+        *first = ERRS_HOLDS - w.of[k.binding_id]
+        *last = *first
+        return true
+    end
+    return ErrSets_range(tc, w.g, k, first, last)
+end
+
+// The first and the last bit of the kind @field(k) of an arm, a set or a
+// constructor: one member's, or its whole enum's with `rest`. False when it is of no enum known.
+fn ErrSets_range(tc: *TypeChecker, g: *ErrSets, k: *ASTNode, first: *i64, last: *i64) -> bool
+    mut owner: string = Ty_plain_name(k.value_ty)
+    mut member: string = ""
+    const written: string = ASTNode_member(k)
+    if ASTNode_error_kind(k) == ERRK_MEMBER and k.type == NodeType.BinaryOp
+        member = k.right.lexeme
+    elif written.length > 0
+        owner = TC_kind_owner(tc, k)
+        const from: i64 = written.indexOf(".") + 1
+        member = written.view(from, written.length - from)
+    end
+    const e: i64 = g.index.get(owner) ?? -1
+    if e < 0 return false end
+    // (An argument and a `const`'s value aren't marked as a member.)
+    if member.length == 0 and k.type == NodeType.BinaryOp and k.lexeme.eq(".") and k.left.binding_id == 0 and k.left.lexeme.eq(owner) and ErrSets_member(g, e, k.right.lexeme) >= 0 member = k.right.lexeme end
+    *first = g.first[e]
+    *last = ErrSets_rest(g, e)
+    if member.length > 0
+        const b: i64 = ErrSets_member(g, e, member)
+        if b < 0 return false end
+        *first = b
+        *last = b
+    end
+    return true
+end
+
+@doc(
+    purpose: "The node of the Result that the expression @field(e) is: a function's set for a call of it, a local's union for its name, and a node of its own for an `Error(…)`, or for a value that no set is written for."
+    why: "Fails closed: each source is known by what declares it, and what none of them does is UNLISTED, and says from where it comes, since a report has to. None is known by its spelling or as the one that is left."
+)
+fn ErrSets_source(tc: *TypeChecker, w: *ErrWalk, e: *ASTNode) -> i64
+    const g: *ErrSets = w.g
+    if e == null return ERRS_EMPTY end
+    if e.type == NodeType.Pipeline return ErrSets_source(tc, w, e.right) end
+    mut why: string = "a value that is no call and no local"
+    if e.type == NodeType.Identifier
+        if e.binding_id > 0 and e.binding_id < w.of.length and w.of[e.binding_id] >= 0 return w.of[e.binding_id] end
+        why = "a pattern's binding, a loop's or a closure's parameter"
+        if e.binding_id == 0 why = "a top-level const" end
+    elif e.type == NodeType.FunctionCall or e.type == NodeType.MethodCall
+        // (A closure is called by the name of the parameter that holds it.)
+        if e.type == NodeType.FunctionCall and e.left != null and e.left.binding_id > 0
+            const id: i64 = e.left.binding_id
+            if id < w.of.length and w.of[id] >= 0 return w.of[id] end
+            const called: i64 = ErrSets_node(g)
+            ErrSets_fact(w, called, ERRS_UNLISTED, "a closure", e.line)
+            return called
+        end
+        // The checker recorded the declaration that the call names, and what that
+        // declares says what it fails with: a function, a machine, the compiler. (`Ok_x`
+        // may be a function, so a constructor is what nothing declares.)
+        const name: string = ASTNode_recorded_callee(e)
+        if g.fn_index.has(name) return ErrSets_call(tc, w, e, g.fn_index.get(name) ?? 0) end
+        if TC_machine_of_event(tc, name) != null
+            // (One that takes every state, and that no composition guards, is never refused.)
+            if TC_event_refused(tc, e, name, FiredIn.AnyWalk) == false return ERRS_EMPTY end
+            return ErrSets_made(w, "MachineError", "", "an event", e.line)
+        end
+        if Intrinsic_assert_form(name) != AssertForm.None return ErrSets_made(w, "AssertError", "", "an assertion", e.line) end
+        if TC_fail_is_ctor(e, "Ok") return ERRS_EMPTY end
+        if TC_fail_is_ctor(e, "Error") return ErrSets_built(tc, w, e) end
+        if name.length == 0 and ASTNode_callees_n(e) > 0 return ErrSets_instances(tc, w, e) end
+        why = "a call of what no declaration says the kinds of"
+    elif e.type == NodeType.OverflowForm and e.lexeme.eq("checked")
+        const ovf: i64 = ErrSets_made(w, "NumberError", "OutOfRange", "a `checked(…)`", e.line)
+        ErrSets_edge(g, ErrSets_made(w, "NumberError", "DivisionByZero", "a `checked(…)`", e.line), ovf, -1, e.line)
+        return ovf
+    elif e.type == NodeType.FunctionLiteral
+        const gives: i64 = ErrSets_closure(tc, w, e)
+        if gives >= 0 return gives end
+    elif e.type == NodeType.BinaryOp and e.lexeme.eq(".")
+        why = "a field"
+    elif e.type == NodeType.BinaryOp and e.lexeme.eq("[]")
+        why = "an element"
+    elif e.type == NodeType.UnaryOp and e.lexeme.eq("?")
+        why = "a Result inside a Result"
+    elif e.type == NodeType.UnaryOp and e.lexeme.eq("*")
+        why = "what a pointer points at"
+    end
+    const n: i64 = ErrSets_node(g)
+    ErrSets_unlisted(w, n, why, e)
+    return n
+end
+
+@doc(
+    purpose: "The node of the call @field(e) in a generic body, whose function each instance has its own of: UNLISTED, with the failures of every one that the program's instances call."
+    why: "A signature and a `match` speak for every instance, those to come among them, and nothing lists those. A statement that drops the call's Error does so in the instances that there are."
+)
+fn ErrSets_instances(tc: *TypeChecker, w: *ErrWalk, e: *ASTNode) -> i64
+    const g: *ErrSets = w.g
+    const n: i64 = ErrSets_node(g)
+    ErrSets_put(g, n, ERRS_UNLISTED)
+    for i in 0 .. ASTNode_callees_n(e)
+        const name: string = ASTNode_callees_at(e, i)
+        const at: i64 = g.fn_index.get(name) ?? -1
+        if at < 0
+            mut why: string = "a call of what no declaration says the kinds of"
+            if TC_machine_of_event(tc, name) != null why = "an event" end
+            if TC_event_refused(tc, e, name, FiredIn.AnyWalk) ErrSets_unlisted(w, n, why, e) end
+            continue
+        end
+        ErrSets_edge(g, g.fns[at].set, n, g.known, e.line)
+        if g.fns[at].takes.length == 0 continue end
+        const from: i64 = ErrSets_node(g)
+        ErrSets_fact(w, from, ERRS_UNLISTED, "an argument of this call", e.line)
+        for k in 0 .. g.fns[at].takes.length
+            if g.fns[at].takes[k] == GIVES_NONE continue end
+            g.hooks.push(ErrHook { bit: ERRS_PARAM + k, from: from, to: n, line: e.line, done: false, next: g.hooked[g.fns[at].set] })
+            g.hooked[g.fns[at].set] = g.hooks.length - 1
+        end
+    end
+    // (Last: what one of them fails with says more.)
+    g.facts.push(ErrFact { node: n, bit: ERRS_UNLISTED, why: "a call that each instance has its own function for", line: e.line, file: w.file, of: e })
+    return n
+end
+
+@doc(
+    purpose: "The node of the call @field(e) of the function at @field(at): its set, and in place of what its parameters hand in, the failures of this call's arguments."
+)
+fn ErrSets_call(tc: *TypeChecker, w: *ErrWalk, e: *ASTNode, at: i64) -> i64
+    const g: *ErrSets = w.g
+    const f: ErrFn = g.fns[at]
+    if f.takes.length == 0 return f.set end
+    const n: i64 = ErrSets_node(g)
+    ErrSets_edge(g, f.set, n, g.known, e.line)
+    const recv: i64 = ASTNode_callees_recv_at(e, 0)
+    for k in 0 .. f.takes.length
+        if f.takes[k] == GIVES_NONE continue end
+        const arg: *ASTNode = ASTNode_call_operand_at(e, k, recv)
+        mut from: i64 = -1
+        if arg == null
+            from = ErrSets_node(g)
+            ErrSets_fact(w, from, ERRS_UNLISTED, "an argument of this call", e.line)
+        elif f.takes[k] == GIVES_KIND and TC_may_be_result(tc, arg.value_ty, w.params) == false
+            from = ErrSets_kind_given(tc, w, arg)
+        else
+            from = ErrSets_source(tc, w, arg)
+        end
+        g.hooks.push(ErrHook { bit: ERRS_PARAM + k, from: from, to: n, line: e.line, done: false, next: g.hooked[f.set] })
+        g.hooked[f.set] = g.hooks.length - 1
+    end
+    return n
+end
+
+// The node of the kinds that the argument @field(k) can be, for a parameter whose
+// type is a type parameter: the member it names, else any of its enum.
+fn ErrSets_kind_given(tc: *TypeChecker, w: *ErrWalk, k: *ASTNode) -> i64
+    if k.type == NodeType.Identifier and k.binding_id > 0 and k.binding_id < w.of.length and w.of[k.binding_id] >= 0 return w.of[k.binding_id] end
+    const n: i64 = ErrSets_node(w.g)
+    mut first: i64 = 0
+    mut last: i64 = 0
+    if ErrSets_kind(tc, w, k, &first, &last)
+        for b in first .. last + 1
+            ErrSets_fact(w, n, b, "a kind", k.line)
+        end
+    else
+        ErrSets_fact(w, n, ERRS_UNLISTED, "a kind that is not known here", k.line)
+    end
+    return n
+end
+
+@doc(
+    purpose: "The node that a `return` and a `?` of the closure @field(lit) reach, or -1 for one that gives no Result."
+    why: "Asked where the closure is an argument and again where its body is walked, in either order, so the node is kept on the closure (ASTAnnex.error_kind, from ERRK_CLOSURE)."
+)
+fn ErrSets_closure(tc: *TypeChecker, w: *ErrWalk, lit: *ASTNode) -> i64
+    const held: i64 = ASTNode_error_kind(lit)
+    if held >= ERRK_CLOSURE return held - ERRK_CLOSURE end
+    mut gives: *Ty = null
+    if lit.condition != null
+        gives = TC_denotes(tc, lit.condition)
+    elif Ty_names_fn_phantom(lit.value_ty) and lit.value_ty.args.length > 0
+        gives = lit.value_ty.args[lit.value_ty.args.length - 1]
+    end
+    if TC_may_be_result(tc, gives, w.params) == false return -1 end
+    const n: i64 = ErrSets_node(w.g)
+    mut ann: *ASTAnnex = ASTNode_annex(tc.arena, lit)
+    ann.error_kind = ERRK_CLOSURE + n
+    return n
+end
+
+// How each parameter of the function @field(def) can hand in a failure (GIVES_*);
+// empty when none can.
+fn ErrSets_takes(tc: *TypeChecker, def: *ASTNode) -> Vec<i64>
+    mut out: Vec<i64> = Vec_new<i64>(tc.arena, 0)
+    const params: string = TC_type_params_of(tc, def.lexeme)
+    for i in 0 .. def.children.length
+        const p: *ASTNode = def.children[i]
+        if p == null or p.condition == null continue end
+        const t: *Ty = TC_denotes(tc, p.condition)
+        mut how: i64 = GIVES_NONE
+        if TC_ty_is_result(tc, t)
+            how = GIVES_RESULT
+        elif Ty_names_fn_phantom(t)
+            if t.args.length > 0 and TC_may_be_result(tc, t.args[t.args.length - 1], params) how = GIVES_CLOSURE end
+        elif TC_may_be_result(tc, t, params)
+            how = GIVES_KIND
+        end
+        if how == GIVES_NONE continue end
+        loop
+            if out.length > i break end
+            out.push(GIVES_NONE)
+        end
+        out[i] = how
+    end
+    return out
+end
+
+// The node of a failure that emitted code builds: of @field(member) of the enum
+// @field(name), of all of it for "", and a text alone where std/ declares no such enum.
+fn ErrSets_made(w: *ErrWalk, name: string, member: string, why: string, line: i64) -> i64
+    const g: *ErrSets = w.g
+    const n: i64 = ErrSets_node(g)
+    const e: i64 = g.index.get(name) ?? -1
+    if e < 0 StdReach_ask(g.reach, name) end
+    // (A program's own enum of that name is another one.)
+    if e < 0 or (g.origins[e].eq(ORIGIN_STD) == false and g.twice[e] == false)
+        ErrSets_fact(w, n, ERRS_TEXT, why, line)
+        return n
+    end
+    const only: i64 = ErrSets_member(g, e, member)
+    if only >= 0
+        ErrSets_fact(w, n, only, why, line)
+        return n
+    end
+    for b in g.first[e] .. ErrSets_rest(g, e) + 1
+        ErrSets_fact(w, n, b, why, line)
+    end
+    return n
+end
+
+// The node of the `Error(…)` call @field(e): its kind's bits, or the failure that
+// an arm bound, or a text alone.
+fn ErrSets_built(tc: *TypeChecker, w: *ErrWalk, e: *ASTNode) -> i64
+    const how: i64 = ASTNode_error_kind(e)
+    if how == ERRK_CTOR
+        const k: *ASTNode = e.children[0]
+        if ASTNode_error_kind(k) == ERRK_MATCHED and w.guarded >= 0 return w.guarded end
+        if ASTNode_error_kind(k) == ERRK_ADDED and k.type == NodeType.Identifier
+            if k.binding_id > 0 and k.binding_id < w.of.length and w.of[k.binding_id] >= 0 return w.of[k.binding_id] end
+        else
+            mut first: i64 = 0
+            mut last: i64 = 0
+            if ErrSets_kind(tc, w, k, &first, &last)
+                const n: i64 = ErrSets_node(w.g)
+                for b in first .. last + 1
+                    ErrSets_fact(w, n, b, "an Error", e.line)
+                end
+                return n
+            end
+        end
+    end
+    const open: bool = how == ERRK_OPEN or how == ERRK_OPEN_CTOR
+    if open
+        const k: *ASTNode = e.children[0]
+        if k.type == NodeType.Identifier and k.binding_id > 0 and k.binding_id < w.of.length and w.of[k.binding_id] >= 0 return w.of[k.binding_id] end
+    end
+    const t: i64 = ErrSets_node(w.g)
+    if how == ERRK_REFUSED or (e.children.length > 0 and StringSet_contains(tc.types_twice, Ty_plain_name(e.children[0].value_ty)))
+        ErrSets_fact(w, t, ERRS_REFUSED, "an Error that was refused", e.line)
+    elif how == 0
+        ErrSets_fact(w, t, ERRS_TEXT, "an Error with a text and no kind", e.line)
+    elif open
+        // (Its type is a type parameter's, which the signature shows.)
+        ErrSets_fact(w, t, ERRS_GIVEN, "a kind whose enum each instance has its own of", e.line)
+    else
+        ErrSets_fact(w, t, ERRS_UNLISTED, "an Error whose kind is not known here", e.line)
+    end
+    return t
+end
+
+fn ErrSets_bind(w: *ErrWalk, id: i64, node: i64)
+    loop
+        if w.of.length > id break end
+        w.of.push(-1)
+    end
+    w.of[id] = node
+end
+
+// Put the kinds that the pattern @field(pat) of an arm names into the mask
+// @field(into); false when it names none.
+fn ErrSets_arm_kinds(tc: *TypeChecker, g: *ErrSets, pat: *ASTNode, into: i64) -> bool
+    if pat == null or pat.type != NodeType.Identifier or pat.lexeme.eq("Error") == false or pat.children.length == 0 return false end
+    for i in 0 .. pat.children.length
+        mut first: i64 = 0
+        mut last: i64 = 0
+        if ErrSets_range(tc, g, pat.children[i], &first, &last)
+            for b in first .. last + 1
+                ErrSets_mask_put(g, into, b)
+            end
+        end
+    end
+    return true
+end
+
+@doc(
+    purpose: "Walk the `match` @field(node) on a Result: note what its unguarded arms cover, give each failure that an arm hands on a node, and walk the arms."
+    why: "What an arm hands on is what it takes: the kinds it names, or for `Error(e)` all that no unguarded arm before it does."
+)
+fn ErrSets_match(tc: *TypeChecker, w: *ErrWalk, node: *ASTNode)
+    const g: *ErrSets = w.g
+    ErrSets_walk(tc, w, node.condition)
+    const from: i64 = ErrSets_source(tc, w, node.condition)
+    const covered: i64 = ErrSets_mask(g)
+    mut catches: bool = false
+    mut unwritten: bool = false
+    for i in 0 .. node.children.length
+        const arm: *ASTNode = node.children[i]
+        if arm == null or arm.type != NodeType.Block or arm.condition == null continue end
+        const pat: *ASTNode = arm.condition
+        const own: i64 = ErrSets_mask(g)
+        mut names: bool = ErrSets_arm_kinds(tc, g, pat, own)
+        for j in 0 .. arm.children.length
+            if ErrSets_arm_kinds(tc, g, arm.children[j], own) names = true end
+        end
+        const all: bool = names == false and pat.type == NodeType.Identifier and pat.lexeme.eq("Error")
+        if all
+            const words: i64 = g.words
+            for k in 0 .. words
+                g.masks[own * words + k] = ((1 << (ERRS_WORD - 1)) - 1) * 2 + 1 - g.masks[covered * words + k]
+            end
+        end
+        if (all or names) and arm.right != null and arm.left != null and TC_hands_on(arm.right, arm.left.lexeme)
+            const outer: i64 = w.guarded
+            w.guarded = ErrSets_node(g)
+            ErrSets_edge(g, from, w.guarded, own, arm.line)
+            ErrSets_walk(tc, w, arm.right)
+            w.guarded = outer
+        else
+            ErrSets_walk(tc, w, arm.right)
+        end
+        if (all or names) and arm.body != null and arm.body.children.length > 0
+            const held: *ASTNode = arm.body.children[0]
+            if held.type == NodeType.VariableDecl and ASTNode_error_kind(held.right) == ERRK_MATCHED and held.binding_id > 0
+                const bound: i64 = ErrSets_node(g)
+                ErrSets_edge(g, from, bound, own, arm.line)
+                ErrSets_bind(w, held.binding_id, bound)
+            end
+        end
+        ErrSets_walk(tc, w, arm.body)
+        if arm.right != null continue end
+        if arm.scope.eq(UNWRITTEN_ARM)
+            unwritten = true
+        elif all or (pat.type == NodeType.Identifier and pat.lexeme.eq("_"))
+            catches = true
+        end
+        if names ErrSets_mask_add(g, covered, own) end
+    end
+    if ASTNode_error_kind(node) == ERRK_HELD
+        mut ann: *ASTAnnex = ASTNode_annex(tc.arena, node)
+        ann.error_kind = ERRK_HELD - 1 - g.matches.length
+    end
+    g.matches.push(ErrMatch { node: node, from: from, covered: covered, catches: catches, unwritten: unwritten, file: w.file, unit: w.unit, before: -1, read: false, last: -1 })
+end
+
+// Does the call @field(call) hand its receiver over by address, as `r.reset()` does
+// where `reset` takes a pointer? So it does where a callee isn't known.
+fn ErrSets_lends(tc: *TypeChecker, call: *ASTNode) -> bool
+    const n: i64 = ASTNode_callees_n(call)
+    for i in 0 .. n
+        const slot: i64 = ASTNode_callees_recv_at(call, i)
+        if slot < 0 return true end
+        const name: string = ASTNode_callees_at(call, i)
+        mut t: *Ty = FnSigRegistry_param_type(tc.fn_sigs, name, slot)
+        if t == null
+            const template: *ASTNode = TypeChecker_generic_fn_template(tc, name)
+            if template != null and slot < template.body.children.length
+                t = Ty_of_written(tc.arena, template.body.children[slot].condition)
+            end
+        end
+        if t == null or Ty_is_pointer(t) return true end
+    end
+    return n == 0
+end
+
+@doc(
+    purpose: "Walk the code under @field(node), putting into the graph each local that holds a Result, each value written to one, each `match` on one, and what each `return` and `?` passes on."
+    why: "A binding is known by its id, so a name that shadows another is a local of its own. A closure's `return` and `?` are the closure's, and what it assigns to a local around it is that local's as any assignment is. A local whose address is taken may be written through it, so nothing is known of it."
+)
+fn ErrSets_walk(tc: *TypeChecker, w: *ErrWalk, node: *ASTNode)
+    // (Half of a program's nodes are these, and nearly every link of the rest is null.)
+    if node == null or node.type == NodeType.Identifier or node.type == NodeType.NumberLiteral or node.type == NodeType.StringLiteral return end
+    if node.type == NodeType.FunctionLiteral
+        const outer: i64 = w.out
+        const bare: bool = w.bare
+        w.out = ErrSets_closure(tc, w, node)
+        w.bare = false
+        ErrSets_walk(tc, w, node.body)
+        w.out = outer
+        w.bare = bare
+        return
+    end
+    if node.type == NodeType.VariableDecl
+        ErrSets_walk(tc, w, node.right)
+        if node.binding_id > 0 and node.value_ty != null and TC_may_be_result(tc, node.value_ty, w.params)
+            const n: i64 = ErrSets_node(w.g)
+            ErrSets_bind(w, node.binding_id, n)
+            if node.right != null ErrSets_edge(w.g, ErrSets_source(tc, w, node.right), n, -1, node.line) end
+        elif node.binding_id > 0 and node.right != null and node.right.value_ty != null and node.scope.eq("const")
+            mut first: i64 = 0
+            mut last: i64 = -1
+            if ErrSets_kind(tc, w, node.right, &first, &last) and first == last ErrSets_bind(w, node.binding_id, ERRS_HOLDS - first) end
+        end
+        return
+    end
+    if node.type == NodeType.Assignment and node.left != null and node.left.type == NodeType.Identifier
+        const id: i64 = node.left.binding_id
+        if id > 0 and id < w.of.length and w.of[id] >= 0
+            ErrSets_edge(w.g, ErrSets_source(tc, w, node.right), w.of[id], -1, node.line)
+        end
+    end
+    if node.type == NodeType.UnaryOp and node.lexeme.eq("&") and node.right != null and node.right.type == NodeType.Identifier
+        const id: i64 = node.right.binding_id
+        if id > 0 and id < w.of.length and w.of[id] >= 0 ErrSets_fact(w, w.of[id], ERRS_UNLISTED, "a local whose address is taken", node.line) end
+    end
+    if (node.type == NodeType.FunctionCall or node.type == NodeType.MethodCall) and ASTNode_error_kind(node) == ERRK_DROPPED
+        mut ann: *ASTAnnex = ASTNode_annex(tc.arena, node)
+        ann.error_kind = 0
+        if ErrSets_hands_in(tc, w, node) ann.error_kind = ERRK_CLOSURE + ErrSets_source(tc, w, node) end
+    end
+    if node.type == NodeType.MethodCall and node.left != null and node.left.type == NodeType.Identifier
+        const id: i64 = node.left.binding_id
+        if id > 0 and id < w.of.length and w.of[id] >= 0 and ErrSets_lends(tc, node)
+            ErrSets_fact(w, w.of[id], ERRS_UNLISTED, "a local whose address is taken", node.line)
+        end
+    end
+    if w.out >= 0 and (node.type == NodeType.UnaryOp or node.type == NodeType.DeferStmt or node.type == NodeType.ReturnStmt)
+        const handed: *ASTNode = AST_error_handed_back(node)
+        if handed != null ErrSets_edge(w.g, ErrSets_source(tc, w, handed), w.out, -1, node.line) end
+        // (In a function written with no return type, any value but a Result is E_RETURN_VALUE.)
+        if node.type == NodeType.ReturnStmt and (w.bare == false or ErrSets_is_result(tc, node.right)) ErrSets_edge(w.g, ErrSets_source(tc, w, node.right), w.out, -1, node.line) end
+    end
+    if node.type == NodeType.MatchStmt and node.value_ty != null and TC_ty_is_result(tc, node.value_ty)
+        ErrSets_match(tc, w, node)
+        return
+    end
+    if node.left != null ErrSets_walk(tc, w, node.left) end
+    if node.right != null ErrSets_walk(tc, w, node.right) end
+    if node.condition != null ErrSets_walk(tc, w, node.condition) end
+    if node.body != null ErrSets_walk(tc, w, node.body) end
+    if node.alt_body != null ErrSets_walk(tc, w, node.alt_body) end
+    for i in 0 .. node.children.length
+        ErrSets_walk(tc, w, node.children[i])
+    end
+end
+
+// Is the call @field(e), whose value a statement drops, handed what can be a failure: a
+// Result, a closure that gives one, or a kind? Else its function's own set is its own.
+fn ErrSets_hands_in(tc: *TypeChecker, w: *ErrWalk, e: *ASTNode) -> bool
+    const at: i64 = w.g.fn_index.get(ASTNode_recorded_callee(e)) ?? -1
+    if at < 0 return false end
+    const f: ErrFn = w.g.fns[at]
+    for k in 0 .. f.takes.length
+        if f.takes[k] == GIVES_NONE continue end
+        if f.takes[k] != GIVES_KIND return true end
+        const arg: *ASTNode = ASTNode_call_operand_at(e, k, ASTNode_callees_recv_at(e, 0))
+        if arg == null or arg.value_ty == null or TC_may_be_result(tc, arg.value_ty, w.params) or TC_enum_lookup(tc, arg.value_ty.base) != null return true end
+    end
+    return false
+end
+
+// Is @field(e), the value of a `return`, a Result?
+fn ErrSets_is_result(tc: *TypeChecker, e: *ASTNode) -> bool
+    if e == null return false end
+    return TC_fail_is_any_ctor(e) or TC_ty_is_result(tc, e.value_ty)
+end
+
+// Note each enum that the set written for @field(def) names, where it is of the
+// same @field(origin) as the function.
+fn ErrSets_note_open(tc: *TypeChecker, g: *ErrSets, def: *ASTNode, origin: string)
+    if origin.length == 0 return end
+    mut e: *ASTNode = ASTNode_error_set(def)
+    loop
+        if e == null break end
+        const owner: string = TC_kind_owner(tc, e)
+        const whose: string = g.given.get(owner) ?? ""
+        if whose.eq(origin) g.open.insert(owner, true) end
+        e = e.right
+    end
+end
+
+// Add the function @field(def) to the functions of @field(g), when it returns a Result.
+fn ErrSets_declare(tc: *TypeChecker, w: *ErrWalk, def: *ASTNode, is_pub: bool)
+    if def == null return end
+    // (One with no return type is a `Result<void>`; of C's, only a program's binding is.)
+    const bare: bool = def.condition == null
+    if bare and (def.lexeme.eq("main") or (CodeGen_is_ffi_decl(def) and ASTNode_is_extern(def) == false)) return end
+    // (A template that returns a type parameter fails with what it hands on, in the
+    // instances where that is a Result. Its signature has no place for a set.)
+    const through: bool = bare == false and TC_fail_returns_result(tc, def) == false
+    if through and (CodeGen_is_ffi_decl(def) or TC_fail_may_return_result(tc, def) == false) return end
+    const g: *ErrSets = w.g
+    const at: i64 = g.fns.length
+    const body: i64 = ErrSets_node(g)
+    g.fn_at[body] = at
+    mut set: i64 = body
+    mut wrote: i64 = -1
+    mut e: *ASTNode = ASTNode_error_set(def)
+    if e != null
+        set = ErrSets_node(g)
+        g.fn_at[set] = at
+        wrote = ErrSets_mask(g)
+        // (What the body does not know of its own failures, its callers don't know.)
+        const unknown: i64 = ErrSets_mask(g)
+        for b in 0 .. g.kinds_at
+            ErrSets_mask_put(g, unknown, b)
+        end
+        ErrSets_edge(g, body, set, unknown, def.line)
+    elif CodeGen_is_ffi_decl(def) and bare == false
+        ErrSets_fact(w, body, ERRS_TEXT, "an Error built in C", def.line)
+    end
+    loop
+        if e == null break end
+        mut first: i64 = 0
+        mut last: i64 = 0
+        if ErrSets_range(tc, g, e, &first, &last)
+            for b in first .. last + 1
+                ErrSets_fact(w, set, b, "a set as written", def.line)
+                ErrSets_mask_put(g, wrote, b)
+            end
+        end
+        e = e.right
+    end
+    ErrSets_note_open(tc, g, def, w.origin)
+    g.fn_index.insert(def.lexeme, at)
+    g.prints.push(false)
+    g.fns.push(ErrFn { def: def, name: def.lexeme, is_pub: is_pub and through == false, method: false, body: body, set: set, wrote: wrote, takes: ErrSets_takes(tc, def), file: w.file })
+end
+
+// (With a bit for what each of @field(params) parameters hands in.)
+fn ErrSets_new(tc: *TypeChecker, params: i64) -> *ErrSets
+    const arena: *Arena = tc.arena
+    mut g: *ErrSets = ErrSets.alloc(arena)
+    // The kinds of what the compiler emits are there whether or not the program names one.
+    mut kinds: Vec<string> = Vec_new<string>(arena, tc.error_kinds.items.length + 3)
+    for i in 0 .. tc.error_kinds.items.length
+        kinds.push(tc.error_kinds.items[i])
+    end
+    const made: Vec<string> = "AssertError MachineError NumberError".split(arena, " ")
+    for i in 0 .. made.length
+        if StringSet_contains(tc.error_kinds, made[i]) == false kinds.push(made[i]) end
+    end
+    const n: i64 = kinds.length
+    g.reach = tc.named.reach
+    g.enums = Vec_new<string>(arena, n + 1)
+    g.defs = Vec_new<*ASTNode>(arena, n + 1)
+    g.first = Vec_new<i64>(arena, n + 1)
+    g.origins = Vec_new<string>(arena, n + 1)
+    g.twice = Vec_new<bool>(arena, n + 1)
+    g.open = HashMap.new(arena, 16)
+    g.given = HashMap.new(arena, 16)
+    g.index = HashMap.new(arena, n * 2 + 4)
+    g.whose = HashMap.new(arena, 64)
+    g.kinds_at = ERRS_PARAM + params
+    mut next: i64 = g.kinds_at
+    for i in 0 .. n
+        const def: *ASTNode = TC_enum_lookup(tc, kinds[i])
+        if def == null continue end
+        g.index.insert(kinds[i], g.enums.length)
+        g.enums.push(kinds[i])
+        g.defs.push(def)
+        g.first.push(next)
+        g.origins.push("")
+        g.twice.push(StringSet_contains(tc.types_twice, kinds[i]))
+        next = next + def.children.length + 1
+    end
+    g.words = (next - 1) / ERRS_WORD + 1
+    g.bits = Vec_new<i64>(arena, 256)
+    g.head = Vec_new<i64>(arena, 256)
+    g.fn_at = Vec_new<i64>(arena, 256)
+    g.hooked = Vec_new<i64>(arena, 256)
+    g.hooks = Vec_new<ErrHook>(arena, 16)
+    g.ways = HashMap.new(arena, 8)
+    g.prints = Vec_new<bool>(arena, 64)
+    g.least = Vec_new<i64>(arena, 0)
+    g.wide = Vec_new<i64>(arena, 0)
+    g.exact = Vec_new<bool>(arena, 0)
+    g.edges = Vec_new<ErrEdge>(arena, 256)
+    g.masks = Vec_new<i64>(arena, 64)
+    g.facts = Vec_new<ErrFact>(arena, 64)
+    g.fns = Vec_new<ErrFn>(arena, 64)
+    g.fn_index = HashMap.new(arena, 64)
+    g.matches = Vec_new<ErrMatch>(arena, 64)
+    g.handed = Vec_new<KindHand>(arena, 8)
+    g.waiting = Vec_new<i64>(arena, 8)
+    // (Node 0, ERRS_EMPTY.)
+    ErrSets_node(g)
+    g.known = ErrSets_mask(g)
+    for b in 0 .. next
+        if b < ERRS_PARAM or b >= g.kinds_at ErrSets_mask_put(g, g.known, b) end
+    end
+    return g
+end
+
+@doc(
+    purpose: "Carry every node's bits along its edges until none changes, from the nodes of @field(queue). With @field(printed), a function that is refused with a set to write has that set as it is printed."
+    why: "What a parameter hands in stays the function's: the edge from a callee to a call carries none of it, and the call's argument stands in its place (ErrHook). GIVEN has no argument to stand for it, so past an edge that leaves the function it is UNLISTED."
+    why: "A node is taken again only when it grew, and it grows once a bit at most, so the work is the edges times the bits that cross them, whatever the order the functions are written in."
+)
+fn ErrSets_solve(tc: *TypeChecker, g: *ErrSets, queue: *Vec<i64>, printed: bool)
+    mut waits: Vec<bool> = Vec_new<bool>(tc.arena, g.head.length + 1)
+    for i in 0 .. g.head.length
+        waits.push(false)
+    end
+    for i in 0 .. queue.length
+        waits[queue[i]] = true
+    end
+    const words: i64 = g.words
+    loop
+        if queue.length == 0 break end
+        const n: i64 = queue[queue.length - 1]
+        queue.truncate(queue.length - 1)
+        waits[n] = false
+        const own: i64 = g.fn_at[n]
+        if own >= 0
+            ErrSets_close(tc, g, n, &g.fns[own], printed)
+            if printed and g.prints[own] and g.fns[own].set == n ErrSets_widen(g, n) end
+        end
+        mut h: i64 = g.hooked[n]
+        loop
+            if h < 0 break end
+            mut hook: *ErrHook = &g.hooks[h]
+            if hook.done == false and ErrSets_has(g, n, hook.bit)
+                hook.done = true
+                ErrSets_edge(g, hook.from, hook.to, -1, hook.line)
+                if waits[hook.from] == false
+                    waits[hook.from] = true
+                    queue.push(hook.from)
+                end
+            end
+            h = hook.next
+        end
+        mut at: i64 = g.head[n]
+        loop
+            if at < 0 break end
+            const e: ErrEdge = g.edges[at]
+            const leaves: bool = own >= 0 and g.fn_at[e.to] != own
+            mut grew: bool = false
+            for k in 0 .. words
+                mut sent: i64 = g.bits[n * words + k]
+                if e.mask >= 0 sent = sent & g.masks[e.mask * words + k] end
+                if k == 0 and leaves and (sent & (1 << ERRS_GIVEN)) != 0 sent = sent - (1 << ERRS_GIVEN) | (1 << ERRS_UNLISTED) | (1 << ERRS_LOST) end
+                const had: i64 = g.bits[e.to * words + k]
+                if (had | sent) != had
+                    g.bits[e.to * words + k] = had | sent
+                    grew = true
+                end
+            end
+            if grew and waits[e.to] == false
+                waits[e.to] = true
+                queue.push(e.to)
+            end
+            at = e.next
+        end
+    end
+end
+
+@doc(
+    purpose: "Give the node @field(n) of the function @field(f) each member of an enum that is all its (ErrSets_whole)."
+    why: "Its signature can say no less than the enum's name, so its callers have every member whether or not it writes one: a set is the same before and after it is written. @field(tc)"
+)
+fn ErrSets_close(tc: *TypeChecker, g: *ErrSets, n: i64, f: *ErrFn, printed: bool)
+    const site: string = g.whose.get(f.file) ?? ""
+    for e in 0 .. g.enums.length
+        if ErrSets_whole(g, n, e, site) == false continue end
+        for b in g.first[e] .. ErrSets_rest(g, e)
+            if ErrSets_has(g, n, b) continue end
+            ErrSets_put(g, n, b)
+            if printed continue end
+            g.facts.push(ErrFact { node: n, bit: b, why: "what is left of `".concat(tc.arena, PkgQ_source_name(tc.arena, g.enums[e])).concat(tc.arena, "`"), line: f.def.line, file: f.file, handled: true })
+        end
+    end
+end
+
+// Give the node @field(n) all of each enum of which it has more than half: a set is
+// printed with the enum's name there, since a function may list more than it fails
+// with, and nobody writes eleven kinds because one was handled.
+fn ErrSets_widen(g: *ErrSets, n: i64)
+    for e in 0 .. g.enums.length
+        const count: i64 = g.defs[e].children.length
+        mut have: i64 = 0
+        for m in 0 .. count
+            if ErrSets_has(g, n, g.first[e] + m) have = have + 1 end
+        end
+        if count < 2 or have * 2 <= count continue end
+        for b in g.first[e] .. ErrSets_rest(g, e) + 1
+            ErrSets_put(g, n, b)
+        end
+    end
+end
+
+@doc(
+    purpose: "Infer the set of kinds that each function of the program fails with, and note each `match` on a Result with what its arms cover, in tc.error_sets."
+    why: "Runs beside the inference of what an event's Error can report (TC_infer_event_failures), once the walk of the bodies has recorded every callee and every binding's identity. @field(tree)"
+)
+fn TC_infer_error_sets(tc: *TypeChecker, tree: *ASTNode)
+    if tree == null return end
+    mut params: i64 = 0
+    for i in 0 .. tree.children.length
+        const child: *ASTNode = tree.children[i]
+        if child == null continue end
+        if child.type == NodeType.FunctionDef and child.children.length > params params = child.children.length end
+        if child.type == NodeType.GenericDef and child.body != null and child.body.type == NodeType.FunctionDef and child.body.children.length > params params = child.body.children.length end
+        if child.type != NodeType.ImplementDef continue end
+        for k in 0 .. child.children.length
+            if child.children[k] != null and child.children[k].children.length > params params = child.children[k].children.length end
+        end
+    end
+    const g: *ErrSets = ErrSets_new(tc, params)
+    mut w: ErrWalk = ErrWalk { g: g, out: -1, of: Vec_new<i64>(tc.arena, 64), file: "", unit: null, origin: "", guarded: -1, params: "", bare: false }
+    for i in 0 .. tree.children.length
+        const child: *ASTNode = tree.children[i]
+        if child == null continue end
+        if child.type == NodeType.FileBoundary
+            if g.whose.has(child.lexeme) == false g.whose.insert(child.lexeme, ErrSets_origin(tc, child)) end
+            ErrSets_enter(g, &w, child.lexeme)
+        end
+        if child.type != NodeType.EnumDef continue end
+        if w.origin.length > 0 g.given.insert(child.lexeme, w.origin) end
+        const e: i64 = g.index.get(child.lexeme) ?? -1
+        if e >= 0 g.origins[e] = w.origin end
+    end
+    // (A function of std/ that the program leaves out counts too: what a match is
+    // asked for is not a matter of which functions are called beside it.)
+    for i in 0 .. tc.named.all.length
+        mut f: *ASTNode = tc.named.all[i].decl
+        if f.type == NodeType.GenericDef f = f.body end
+        ErrSets_note_open(tc, g, f, ORIGIN_STD)
+    end
+    // (And one that a compile that reads a part of std/ has never read.)
+    const unread: Vec<string> = StdReach_opens(tc.arena, tc.named.reach)
+    for i in 0 .. unread.length
+        if (g.given.get(unread[i]) ?? "").eq(ORIGIN_STD) g.open.insert(unread[i], true) end
+    end
+    for i in 0 .. tc.held.length
+        if tc.held[i].kind != HeldKind.Result continue end
+        const call: *ASTNode = TC_value_call(tc.held[i].node)
+        if (call.type != NodeType.FunctionCall and call.type != NodeType.MethodCall) or ASTNode_error_kind(call) != 0 continue end
+        mut ann: *ASTAnnex = ASTNode_annex(tc.arena, call)
+        ann.error_kind = ERRK_DROPPED
+    end
+    // Every function has its nodes before any body is read.
+    for i in 0 .. tree.children.length
+        const child: *ASTNode = tree.children[i]
+        if child == null continue end
+        if child.type == NodeType.FileBoundary ErrSets_enter(g, &w, child.lexeme) end
+        if child.type == NodeType.FunctionDef ErrSets_declare(tc, &w, child, child.is_pub) end
+        if child.type == NodeType.GenericDef and child.body != null and child.body.type == NodeType.FunctionDef ErrSets_declare(tc, &w, child.body, child.is_pub) end
+        if child.type == NodeType.ImplementDef
+            for k in 0 .. child.children.length
+                const m: *ASTNode = child.children[k]
+                if m == null or m.type != NodeType.FunctionDef continue end
+                // (A method has no `pub` of its own: it is called wherever its type can be named.)
+                const at: i64 = g.fns.length
+                ErrSets_declare(tc, &w, m, VisibilityRegistry_is_pub(tc.visibility, child.lexeme))
+                if g.fns.length > at
+                    mut declared: *ErrFn = &g.fns[at]
+                    declared.method = true
+                end
+            end
+        end
+    end
+    for i in 0 .. tree.children.length
+        const child: *ASTNode = tree.children[i]
+        if child == null continue end
+        if child.type == NodeType.FileBoundary
+            ErrSets_enter(g, &w, child.lexeme)
+        elif child.type == NodeType.ImplementDef
+            for k in 0 .. child.children.length
+                ErrSets_walk_unit(tc, &w, child.children[k])
+            end
+        elif child.type == NodeType.GenericDef
+            ErrSets_walk_unit(tc, &w, child.body)
+        else
+            ErrSets_walk_unit(tc, &w, child)
+        end
+    end
+    mut queue: Vec<i64> = Vec_new<i64>(tc.arena, g.head.length + 1)
+    for i in 0 .. g.head.length
+        queue.push(i)
+    end
+    ErrSets_solve(tc, g, &queue, false)
+    g.ways_kind = -1
+    tc.error_sets = g
+    if OS.getenv(tc.arena, "BLITZ_TRACE_ERROR_SETS").length > 0 ErrSets_trace(tc, g) end
+end
+
+fn ErrSets_enter(g: *ErrSets, w: *ErrWalk, file: string)
+    w.file = file
+    w.origin = g.whose.get(file) ?? ""
+end
+
+@doc(
+    purpose: "Whose code the file of @field(boundary) is: ORIGIN_STD, a package's name and version as its modules' qualifier begins, or \"\" for the program's own."
+    why: "An enum gets a member when whoever declares it says so, and a program can't be asked to have named it: std/ and each package are somebody else, to the program and to one another. Asked of the file, since a `pub` name is spelled the same wherever it is declared."
+)
+fn ErrSets_origin(tc: *TypeChecker, boundary: *ASTNode) -> string
+    if TC_file_is_std(tc, boundary.lexeme) return ORIGIN_STD end
+    if boundary.scope.startsWith("pkg_") == false return "" end
+    const v: i64 = boundary.scope.indexOf("_v")
+    if v < 0 return boundary.scope end
+    // (No escape of a name or a version spells `_v` or `_m`: src/pkg_qualify.blz.)
+    const m: i64 = boundary.scope.view(v, boundary.scope.length - v).indexOf("_m")
+    if m < 0 return boundary.scope end
+    return boundary.scope.slice(tc.arena, 0, v + m)
+end
+
+// Walk one top-level declaration, its bindings numbered from 1.
+fn ErrSets_walk_unit(tc: *TypeChecker, w: *ErrWalk, unit: *ASTNode)
+    if unit == null return end
+    w.of.truncate(0)
+    w.out = -1
+    w.unit = unit
+    w.params = ""
+    if unit.type == NodeType.FunctionDef
+        w.params = TC_type_params_of(tc, unit.lexeme)
+        const at: i64 = w.g.fn_index.get(unit.lexeme) ?? -1
+        mut takes: Vec<i64>
+        if at >= 0
+            w.out = w.g.fns[at].body
+            w.bare = unit.condition == null
+            takes = w.g.fns[at].takes
+        else
+            takes = ErrSets_takes(tc, unit)
+        end
+        for i in 0 .. takes.length
+            const p: *ASTNode = unit.children[i]
+            if takes[i] == GIVES_NONE or p.binding_id <= 0 continue end
+            const n: i64 = ErrSets_node(w.g)
+            mut what: string = "the parameter `"
+            if takes[i] == GIVES_CLOSURE what = "the closure `" end
+            ErrSets_fact(w, n, ERRS_PARAM + i, what.concat(tc.arena, p.lexeme).concat(tc.arena, "`"), p.line)
+            ErrSets_bind(w, p.binding_id, n)
+        end
+    end
+    const first: i64 = w.g.matches.length
+    ErrSets_walk(tc, w, unit.body)
+    if unit.type != NodeType.FunctionDef
+        for i in 0 .. unit.children.length
+            ErrSets_walk(tc, w, unit.children[i])
+        end
+    end
+    KindWalk_unit(tc, w.g, unit, first)
+end
+
+@doc(
+    purpose: "The kinds of node @field(node), as a signature or an arm of code whose origin is @field(site) writes them: `FsError | JSONError.Truncated`, an enum by its name where all of it is there, in the order of the names. \"\" for none."
+)
+fn ErrSets_text(tc: *TypeChecker, g: *ErrSets, node: i64, site: string) -> string
+    mut parts: Vec<string> = Vec_new<string>(tc.arena, 4)
+    for e in 0 .. g.enums.length
+        const def: *ASTNode = g.defs[e]
+        const n: i64 = def.children.length
+        const shown: string = PkgQ_source_name(tc.arena, g.enums[e])
+        mut have: i64 = 0
+        for m in 0 .. n
+            if ErrSets_has(g, node, g.first[e] + m) have = have + 1 end
+        end
+        if ErrSets_whole(g, node, e, site) or (have == n and ErrSets_has(g, node, ErrSets_rest(g, e)))
+            ErrSets_sorted(&parts, shown)
+        else
+            for m in 0 .. n
+                if ErrSets_has(g, node, g.first[e] + m) ErrSets_sorted(&parts, shown.concat(tc.arena, ".").concat(tc.arena, def.children[m].lexeme)) end
+            end
+        end
+    end
+    return String.join(tc.arena, parts, " | ")
+end
+
+@doc(
+    purpose: "What the function @field(name) fails with, for a tool to print: its kinds, then `text` for an Error with a text and no kind, `given` for the failure of its own parameter or closure, `unlisted` for one whose kinds nothing says; `never` for none of them, and \"\" for what returns no Result."
+    why: "One text for `graph query`, the certificate and the doc: a set that is written, or else the inferred one, each kind by its member."
+)
+fn ErrSets_shown(tc: *TypeChecker, name: string) -> string
+    const g: *ErrSets = tc.error_sets
+    if g == null or g.fn_index.has(name) == false return "" end
+    const f: ErrFn = g.fns[g.fn_index.get(name) ?? 0]
+    if f.def.condition != null and TC_fail_returns_result(tc, f.def) == false return "" end
+    mut out: string = ErrSets_text(tc, g, f.set, g.whose.get(f.file) ?? "")
+    if ErrSets_has(g, f.set, ERRS_TEXT) out = ErrSets_joined(tc, out, "text") end
+    if ErrSets_given(g, f.set) >= 0 out = ErrSets_joined(tc, out, "given") end
+    if ErrSets_has(g, f.set, ERRS_UNLISTED) out = ErrSets_joined(tc, out, "unlisted") end
+    // (Nearly every function with no return type fails with nothing, and none says so.)
+    if out.length == 0 and f.def.condition != null return "never" end
+    return out
+end
+
+fn ErrSets_joined(tc: *TypeChecker, s: string, word: string) -> string
+    if s.length == 0 return word end
+    return s.concat(tc.arena, " | ").concat(tc.arena, word)
+end
+
+fn ErrSets_sorted(parts: *Vec<string>, s: string)
+    parts.push(s)
+    mut i: i64 = parts.length - 1
+    loop
+        if i == 0 or String.cmp(parts[i - 1], s) <= 0 break end
+        parts[i] = parts[i - 1]
+        i = i - 1
+    end
+    parts[i] = s
+end
+
+// How many of the functions on a way are named before the ones left out.
+const ERRS_STEPS: i64 = 3
+
+// Does the bit @field(bit) come to the node @field(node) only as one that was handled?
+fn ErrSets_was_handled(tc: *TypeChecker, g: *ErrSets, node: i64, bit: i64) -> bool
+    const ways: *ErrWays = ErrSets_ways(tc, g, bit)
+    const at: i64 = ErrWays_place(ways, node, bit)
+    return at >= 0 and g.facts[ways.fact[at]].handled
+end
+
+@doc(
+    purpose: "How the bit @field(bit) comes to node @field(node): the functions it passes through, and what builds it, `load, JSON_parse: an Error at std/json.blz:88`; of a long way the first functions, the number of those left out, and the last. \"\" when it does not come."
+    why: "A failure that is new deep in a program is refused at a match or a signature far from it, so the refusal shows the way there: the shortest one, by edges."
+)
+fn ErrSets_path(tc: *TypeChecker, g: *ErrSets, node: i64, bit: i64) -> string
+    const arena: *Arena = tc.arena
+    if bit < 0 return "" end
+    mut of: i64 = bit
+    if bit == ERRS_GIVEN of = ERRS_UNLISTED end
+    const ways: *ErrWays = ErrSets_ways(tc, g, of)
+    mut at: i64 = ErrWays_place(ways, node, bit)
+    if at < 0 return "" end
+    const last: i64 = ways.last[at]
+    const f: ErrFact = g.facts[ways.fact[at]]
+    const own: i64 = g.fn_at[node]
+    mut left: i64 = ways.steps[at]
+    if own >= 0 left = left - 1 end
+    mut there: string = ""
+    mut named: i64 = 0
+    mut seen: i64 = own
+    loop
+        // (Three, or all where the last would be the only one left out.)
+        if named == left or (named == ERRS_STEPS and left > ERRS_STEPS + 1) break end
+        const here: i64 = ways.top[at]
+        if here >= 0 and here != seen
+            there = there.concat(tc.arena, "`").concat(tc.arena, PkgQ_source_name(tc.arena, g.fns[here].name)).concat(tc.arena, "`, ")
+            named = named + 1
+            seen = here
+        end
+        at = ways.via[at]
+        if at < 0 break end
+    end
+    if named < left
+        there = f"{there}{left - named - 1} functions more, `{PkgQ_source_name(tc.arena, g.fns[last].name)}`, "
+    end
+    return f"{there}{f.why} at {TC_fail_display_file(arena, f.file)}:{f.line}"
+end
+
+@doc(
+    purpose: "The ways of the bit @field(bit) to every node (ErrWays), by one walk of the graph from the facts that have it."
+    why: "Kept for each bit that says what isn't known, which a trace asks of every function, and for the last kind asked for: those are many, and the reports of one compile are nearly all of one."
+)
+fn ErrSets_ways(tc: *TypeChecker, g: *ErrSets, bit: i64) -> *ErrWays
+    if bit >= g.kinds_at and g.ways_kind == bit return g.ways_last end
+    const kept: *ErrWays = g.ways.get(bit) ?? null
+    if kept != null return kept end
+    const nodes: i64 = g.head.length
+    mut places: i64 = nodes
+    if bit == ERRS_UNLISTED places = nodes * 2 end
+    mut ways: *ErrWays = g.ways_last
+    if bit < g.kinds_at or ways == null
+        ways = ErrWays.alloc(tc.arena)
+        ways.via = Vec_new<i64>(tc.arena, places)
+        ways.fact = Vec_new<i64>(tc.arena, places)
+        ways.steps = Vec_new<i64>(tc.arena, places)
+        ways.top = Vec_new<i64>(tc.arena, places)
+        ways.last = Vec_new<i64>(tc.arena, places)
+    end
+    if bit < g.kinds_at
+        g.ways.insert(bit, ways)
+    else
+        g.ways_kind = bit
+        g.ways_last = ways
+    end
+    ways.nodes = nodes
+    ways.via.truncate(0)
+    ways.fact.truncate(0)
+    ways.steps.truncate(0)
+    ways.top.truncate(0)
+    ways.last.truncate(0)
+    for i in 0 .. places
+        ways.via.push(-1)
+        ways.fact.push(-1)
+        ways.steps.push(0)
+        ways.top.push(-1)
+        ways.last.push(-1)
+    end
+    mut queue: Vec<i64> = Vec_new<i64>(tc.arena, 64)
+    for i in 0 .. g.facts.length
+        const f: ErrFact = g.facts[i]
+        mut at: i64 = f.node
+        if f.bit != bit
+            if bit != ERRS_UNLISTED or f.bit != ERRS_GIVEN continue end
+            at = at + nodes
+        end
+        if ways.fact[at] >= 0 continue end
+        ways.fact[at] = i
+        ErrWays_step(g, ways, at, -1)
+        queue.push(at)
+    end
+    mut next: i64 = 0
+    loop
+        if next == queue.length return ways end
+        const at: i64 = queue[next]
+        next = next + 1
+        mut from: i64 = at
+        mut as: i64 = bit
+        if at >= nodes
+            from = at - nodes
+            as = ERRS_GIVEN
+        end
+        mut k: i64 = g.head[from]
+        loop
+            if k < 0 break end
+            const e: ErrEdge = g.edges[k]
+            k = e.next
+            if e.mask >= 0 and ErrSets_mask_has(g, e.mask, as) == false continue end
+            mut to: i64 = e.to
+            if at >= nodes and (g.fn_at[from] < 0 or g.fn_at[to] == g.fn_at[from]) to = to + nodes end
+            if ways.fact[to] >= 0 continue end
+            ways.fact[to] = ways.fact[at]
+            ErrWays_step(g, ways, to, at)
+            queue.push(to)
+        end
+    end
+end
+
+// Where @field(ways) has the way of the bit @field(bit) to the node @field(node), or -1.
+fn ErrWays_place(ways: *ErrWays, node: i64, bit: i64) -> i64
+    if node >= ways.nodes return -1 end
+    mut at: i64 = node
+    if bit == ERRS_GIVEN or ways.fact[at] < 0 at = node + ways.nodes end
+    if at >= ways.fact.length or ways.fact[at] < 0 return -1 end
+    return at
+end
+
+@doc(
+    purpose: "What the function whose body is the node @field(node) can do about a failure that it passes on and whose kinds nothing says: give it a kind there. Where that is a value whose type is each instance's own, the hint says how it is read first."
+    why: "A `match` takes such a value for a `Result<void>` (TC_match_takes_event), so of any other it is refused, and a hint is written to be pasted. A local with its type is what a `match` reads. That type is written where every instance has one and any file can name it; else the value is bound as it is, and its fields are read, which names no type."
+)
+fn ErrSets_kind_fix(tc: *TypeChecker, g: *ErrSets, node: i64) -> string
+    const arena: *Arena = tc.arena
+    const arm: string = "`case Error(e) => return Error(LoadError.Broken, e)`, with an enum of this module."
+    const plain: string = f"Give it a kind where it is passed on: {arm}"
+    const ways: *ErrWays = ErrSets_ways(tc, g, ERRS_UNLISTED)
+    const at: i64 = ErrWays_place(ways, node, ERRS_UNLISTED)
+    // (Passed on by a function that this one calls, it has that one's declared type here.)
+    if at < 0 or ways.last[at] != g.fn_at[node] return plain end
+    const e: *ASTNode = g.facts[ways.fact[at]].of
+    if e == null or Ty_is_dependent(e.value_ty) == false return plain end
+    const types: Vec<*Ty> = TemplateInstances_types_of(tc, e.value_ty)
+    mut shown: string = ""
+    if types.length == 1 and TC_ty_is_result(tc, types[0])
+        if TC_is_result_void(types[0]) return plain end
+        if types[0].args.length == 1 and TypeChecker_is_scalar_field_type(Ty_plain_name(types[0].args[0])) shown = TC_ty_display(tc, types[0]) end
+    end
+    const src: string = ContractVerifier_expr_str(arena, e)
+    if shown.length > 0
+        return f"The type of `{src}` is each instance's own, so bind it with its type first, `const r: {shown} = {src}`, and give the failure a kind in a `match r`: {arm}"
+    end
+    // (A `Result<void>` holds no value, and the body is every instance's.)
+    mut value: string = " What it gives when it doesn't fail is `r.value`."
+    for i in 0 .. types.length
+        if TC_is_result_void(types[i]) value = "" end
+    end
+    return f"The type of `{src}` is each instance's own, so bind it first, `const r = {src}`, and give the failure a kind there: `if r.ok == false return Error(LoadError.Broken, r.error) end`, with an enum of this module.{value}"
+end
+
+// Note the place @field(at) as one step after @field(from), or as the first for -1.
+fn ErrWays_step(g: *ErrSets, ways: *ErrWays, at: i64, from: i64)
+    mut own: i64 = g.fn_at[at % ways.nodes]
+    if from >= 0
+        ways.via[at] = from
+        ways.steps[at] = ways.steps[from]
+        ways.top[at] = ways.top[from]
+        ways.last[at] = ways.last[from]
+    end
+    if own < 0 or own == ways.top[at] return end
+    ways.steps[at] = ways.steps[at] + 1
+    ways.top[at] = own
+    if ways.last[at] < 0 ways.last[at] = own end
+end
+
+// Under BLITZ_TRACE_ERROR_SETS: a line for each function that returns a Result
+// and for each `match` on one, with what is known of its set.
+fn ErrSets_trace(tc: *TypeChecker, g: *ErrSets)
+    const arena: *Arena = tc.arena
+    for i in 0 .. g.fns.length
+        const f: ErrFn = g.fns[i]
+        const kind: string = ErrSets_text(tc, g, f.body, g.whose.get(f.file) ?? "")
+        const as_written: string = TC_error_set_text(tc.arena, f.def)
+        eprintln(f"ERRFN\t{f.file}:{f.def.line}\t{f.name}\tpub={f.is_pub}\tffi={CodeGen_is_ffi_decl(f.def)}\tset=[{kind}]\twritten=[{as_written}]\ttext={ErrSets_path(tc, g, f.body, ERRS_TEXT)}\tunlisted={ErrSets_path(tc, g, f.body, ERRS_UNLISTED)}\tgiven={ErrSets_path(tc, g, f.body, ErrSets_given(g, f.body))}")
+    end
+    for i in 0 .. g.matches.length
+        const m: ErrMatch = g.matches[i]
+        const kind: string = ErrSets_text(tc, g, m.from, g.whose.get(m.file) ?? "")
+        eprintln(f"ERRMATCH\t{m.file}:{m.node.line}\t{m.unit.lexeme}\tform={m.node.lexeme}\tnames={ErrSets_names_kinds(m.node)}\tcatches={m.catches}\tset=[{kind}]\ttext={ErrSets_path(tc, g, m.from, ERRS_TEXT)}\tunlisted={ErrSets_path(tc, g, m.from, ERRS_UNLISTED)}\tgiven={ErrSets_path(tc, g, m.from, ErrSets_given(g, m.from))}")
+    end
+end
+
+// Does an arm of the `match` @field(m) name a kind of Error?
+fn ErrSets_names_kinds(m: *ASTNode) -> bool
+    for i in 0 .. m.children.length
+        const arm: *ASTNode = m.children[i]
+        if arm.condition != null and TC_arm_covers(arm.condition).eq("Error(") return true end
+        for j in 0 .. arm.children.length
+            if TC_arm_covers(arm.children[j]).eq("Error(") return true end
+        end
+    end
+    return false
+end

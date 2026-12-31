@@ -1,0 +1,940 @@
+// =========================================================================
+// tc_templates.blz — `generic fn` bodies and `generic struct` invariants are CHECKED
+// =========================================================================
+// A template body used to be walked only to RECORD types, with every diagnostic
+// suppressed, on the ground that "a type parameter is not a type any rule can
+// judge". That was true of the rules that ASK ABOUT `T`, and false of all the
+// others: an undeclared name, a field a concrete struct lacks, a `?` in a
+// function returning `T`, an arity mismatch against a concrete callee — none of
+// them mention `T`, and all of them reached GCC once per instantiation.
+//
+// TWO walks, and which rule belongs to which is decided by the resolver, not by
+// a list:
+//
+//   1. The TEMPLATE walk (once per `generic fn`, in place). Type parameters are
+//      opaque: TC_operand_kind answers `param` for a `T` operand and every
+//      type-comparing rule treats `T` as a name it cannot vouch for, so a rule
+//      that DEPENDS on `T` stays silent here by construction, and a rule that
+//      does not fires exactly as it would in a plain function.
+//   2. One INSTANCE walk per distinct instantiation the program performs, with
+//      the type parameters BOUND (TC_inst_ty reads every spelling written in
+//      the template into the instance's terms, once).
+//      A rule that depends on `T` now has a concrete type to judge — `x + x`
+//      at `twice<S>`, `==` on a struct element in `Vec_contains<S>`. Its
+//      diagnostics are reported only where they are NEW relative to the
+//      template walk, so a T-independent defect is reported once, not once
+//      per instantiation.
+//
+// A `generic struct`'s `invariant` predicates are a template body too: codegen
+// emits a checker per instantiation. The template walk checks them with the
+// parameters opaque; an instantiation is performed by a TYPE rather than a
+// call, so every type the checker writes, binds or reads off a declaration is
+// handed to TC_note_type_instances, which records each instantiation in it of
+// a generic struct a rule is asked of (TC_note_struct_gate) — and, through the
+// struct's fields, each one its instance contains.
+//
+// Every diagnostic names the template and the instantiation. There is no
+// constraint syntax (`T: Ord`): the rule that decides validity is the one a
+// plain function already meets, applied to the types an instantiation binds —
+// the C++ model, without a second language to spell bounds in.
+//
+// Defines: DiagBuffer, TemplateInstances, TC_inst_ty, TC_written_ty,
+//          TC_written_tys, TC_note_instance, TC_note_type_instances,
+//          TC_note_struct_instance, TC_note_struct_gate, TC_template_walk,
+//          TC_walk_template_instances, TC_report_template_instances
+
+import "src/arena_hint.blz"
+import "src/decl_index.blz"
+import "src/parser.blz"
+import "src/tc_call.blz"
+import "src/tc_copy.blz"
+import "src/tc_effects.blz"
+import "src/tc_generic_call.blz"
+import "src/tc_intconv.blz"
+import "src/tc_named.blz"
+import "src/tc_overflow.blz"
+import "src/tc_transit.blz"
+import "src/tc_operators.blz"
+import "src/tc_typenames.blz"
+import "src/tc_typeresolve.blz"
+import "src/typechecker.blz"
+import "src/ty.blz"
+import "std/hashset.blz"
+
+@doc(
+    purpose: "Diagnostics held back instead of printed — each one's full argument list, so it can be re-issued with a context prefix."
+    why: "A template walk's diagnostics cannot be printed where they are found: the message must name an instantiation, and the instantiations are only all known after the whole program has been walked. And an instance walk's diagnostics must be compared against the template walk's before any is shown."
+)
+struct DiagBuffer
+    msgs: Vec<string>
+    lines: Vec<i64>
+    files: Vec<string>
+    actions: Vec<string>
+    flines: Vec<i64>
+    olds: Vec<string>
+    news: Vec<string>
+    expls: Vec<string>
+end
+
+fn DiagBuffer_new(arena: *Arena) -> *DiagBuffer
+    mut b: *DiagBuffer = DiagBuffer.alloc(arena)
+    b.msgs = Vec_new<string>(arena, 4)
+    b.lines = Vec_new<i64>(arena, 4)
+    b.files = Vec_new<string>(arena, 4)
+    b.actions = Vec_new<string>(arena, 4)
+    b.flines = Vec_new<i64>(arena, 4)
+    b.olds = Vec_new<string>(arena, 4)
+    b.news = Vec_new<string>(arena, 4)
+    b.expls = Vec_new<string>(arena, 4)
+    return b
+end
+
+fn DiagBuffer_add(b: *DiagBuffer, msg: string, line: i64, file: string, action: string, fline: i64, old_s: string, new_s: string, expl: string)
+    b.msgs.push(msg)
+    b.lines.push(line)
+    b.files.push(file)
+    b.actions.push(action)
+    b.flines.push(fline)
+    b.olds.push(old_s)
+    b.news.push(new_s)
+    b.expls.push(expl)
+end
+
+fn DiagBuffer_has(b: *DiagBuffer, msg: string, line: i64) -> bool
+    for i in 0 .. b.msgs.length
+        if b.lines[i] == line and b.msgs[i].eq(msg) return true end
+    end
+    return false
+end
+
+// What the key intrinsic @field(op) calls in the instance whose walk is
+// @field(walk).
+struct KeyCallee
+    walk: i64
+    op: string
+    callee: string
+end
+
+// A generic call, and the instance it makes in one walk.
+struct InstCall
+    call: *ASTNode
+    walk: i64                  // TypeChecker.inst_walk, 0 for the program as written
+    inst: i64                  // the instance it makes
+end
+
+@doc(
+    purpose: "The templates walked and the instantiations the program performs, in the order met."
+    why: "`tmpl_*` are parallel per walked template (its GenericDef, its file, the diagnostics its template walk held back); `inst_*` are parallel per distinct instantiation (the template's name, its canonical type-argument list, where it was first met, and whether the template is a generic struct — a struct and a fn are matched to their own kind of template). `struct_inv` is whether any generic struct declares an invariant, so a program with none notes no struct instantiation at all. Instantiations are discovered from plain code AND from instance walks, so a template instantiated only from inside another template is still reached."
+)
+struct TemplateInstances
+    tmpl_nodes: Vec<*ASTNode>
+    // The last function, and the last struct, of a name in it.
+    tmpl_fn: HashMap<string, i64>
+    tmpl_struct: HashMap<string, i64>
+    tmpl_files: Vec<string>
+    tmpl_bufs: Vec<*DiagBuffer>
+    inst_names: Vec<string>
+    inst_arg_tys: Vec<Vec<*Ty>>
+    inst_lines: Vec<i64>
+    inst_files: Vec<string>
+    inst_is_struct: Vec<bool>
+    // Per instantiation walked (TC_walk_template_instances): the template it
+    // instantiates (an index into `tmpl_*`, -1 when none matched) and what its
+    // walk reported — compared with the template walk's afterwards
+    // (TC_report_template_instances).
+    inst_tmpl: Vec<i64>
+    inst_bufs: Vec<*DiagBuffer>
+    // The generic structs whose instantiations are recorded: those a rule is
+    // asked of, and those whose fields reach one (TC_note_struct_gate).
+    // @field(note_structs) says there is any.
+    noted: Vec<string>
+    note_structs: bool
+    // The places L007 has been told at (TC_channel_judge).
+    transit_told: Vec<string>
+    // Dependent types (TC_dependent_type): how many the template walks made, and
+    // what each instance binds them to, by the instance's key (TC_instance_key):
+    // the table its walk fills (TyBindings.deps) and codegen emits it under.
+    dep_count: i64
+    deps: HashMap<string, *TyDeps>
+    // Each call the walks found to make an instance, in walk order, and the walk
+    // that ran each instance (parallel to inst_names): what one instance's body
+    // calls, which the mutation summary reads per instance.
+    inst_calls: Vec<InstCall>
+    inst_walk_ids: Vec<i64>
+    // Per instance, parallel to inst_names, the name that the mutation summary has
+    // for it (MutParams_unit), "" for one that is no function's, and the instance of
+    // each name: filled by TypeChecker_mutparams_fixpoint.
+    unit_names: Vec<string>
+    unit_at: HashMap<string, i64>
+    // Why the copy the walk in progress makes may not be made, "" for none, and what
+    // to write in its place (TC_note_copy).
+    copy_fault: string
+    copy_fix: string
+    // The types the program declares a `clone` of (TC_has_own_clone).
+    own_clones: HashSet<string>
+    own_clones_built: bool
+    // What the key intrinsics call in each instance (TC_note_key_callee): a
+    // map's operations hash and compare its own keys, and no other struct's.
+    key_callees: Vec<KeyCallee>
+    // Per instance, parallel to inst_names, the effects it performs, and by a
+    // generic's name those its body performs whatever its types are: filled
+    // where some generic's inferred row performs any (TC_infer_instance_effects),
+    // empty in every other program.
+    inst_rows: Vec<string>
+    own_rows: HashMap<string, string>
+    // The call graph those rows were read off, for a later walk of it (the
+    // grant): the units of the graph by name, then one per instance, then one
+    // per generic for a call of it that names no one instance, the generics of
+    // the last in `wholes`. Unit u calls graph_edges[graph_starts[u] ..
+    // graph_starts[u + 1]].
+    graph_edges: Vec<string>
+    graph_starts: Vec<i64>
+    wholes: Vec<string>
+    whole_of: HashMap<string, i64>
+    // The instance that a check of a generic struct's invariant is of, by the checker's name,
+    // a `:` and its type arguments (TC_check_unit).
+    check_of: HashMap<string, i64>
+    // The receivers of the calls the instance walks resolved on a value typed
+    // by a type parameter (ASTNode_note_inst_ty), each typed once every walk
+    // has run (TC_settle_dependent_receivers).
+    dep_recvs: Vec<*ASTNode>
+    // The instantiations whose type argument holds an `Arena` by value
+    // (TC_arena_args): per instantiation, parallel to inst_names, the first
+    // such argument, null for none (@field(inst_arena_arg)); each call of the
+    // program as written that makes one (@field(arena_calls)); and every
+    // written type that applies a name to arguments, judged once the
+    // declarations are indexed (@field(written_apps), with the file and the
+    // line of what each is written on).
+    inst_arena_arg: Vec<*Ty>
+    arena_calls: Vec<ArenaArg>
+    arena_args: Vec<ArenaArg>
+    arena_args_built: bool
+    written_apps: Vec<*ASTNode>
+    written_files: Vec<string>
+    written_lines: Vec<i64>
+    // The file the pass that denotes the written types is in (TC_denote_types).
+    written_file: string
+end
+
+fn TemplateInstances_new(arena: *Arena) -> *TemplateInstances
+    mut r: *TemplateInstances = TemplateInstances.alloc(arena)
+    r.dep_count = 0
+    r.deps = HashMap_new<string, *TyDeps>(arena, 16)
+    r.inst_calls = Vec_new<InstCall>(arena, 64)
+    r.inst_walk_ids = Vec_new<i64>(arena, 16)
+    r.unit_names = Vec_new<string>(arena, 16)
+    r.unit_at = HashMap_new<string, i64>(arena, 16)
+    r.copy_fault = ""
+    r.copy_fix = ""
+    r.own_clones = HashSet.new(arena, 4)
+    r.own_clones_built = false
+    r.dep_recvs = Vec_new<*ASTNode>(arena, 4)
+    r.key_callees = Vec_new<KeyCallee>(arena, 8)
+    r.inst_rows = Vec_new<string>(arena, 1)
+    r.own_rows = HashMap_new<string, string>(arena, 1)
+    r.graph_edges = Vec_new<string>(arena, 1)
+    r.graph_starts = Vec_new<i64>(arena, 1)
+    r.wholes = Vec_new<string>(arena, 1)
+    r.whole_of = HashMap_new<string, i64>(arena, 1)
+    r.check_of = HashMap_new<string, i64>(arena, 1)
+    r.inst_arena_arg = Vec_new<*Ty>(arena, 16)
+    r.arena_calls = Vec.new(arena, 1)
+    r.arena_args = Vec.new(arena, 1)
+    r.arena_args_built = false
+    r.written_apps = Vec_new<*ASTNode>(arena, 64)
+    r.written_files = Vec_new<string>(arena, 64)
+    r.written_lines = Vec_new<i64>(arena, 64)
+    r.written_file = ""
+    r.tmpl_nodes = Vec_new<*ASTNode>(arena, 16)
+    r.tmpl_fn = HashMap.new(arena, 32)
+    r.tmpl_struct = HashMap.new(arena, 32)
+    r.tmpl_files = Vec_new<string>(arena, 16)
+    r.tmpl_bufs = Vec_new<*DiagBuffer>(arena, 16)
+    r.inst_names = Vec_new<string>(arena, 16)
+    r.inst_arg_tys = Vec.new(arena, 16)
+    r.inst_lines = Vec_new<i64>(arena, 16)
+    r.inst_files = Vec_new<string>(arena, 16)
+    r.inst_is_struct = Vec_new<bool>(arena, 16)
+    r.inst_tmpl = Vec_new<i64>(arena, 16)
+    r.inst_bufs = Vec_new<*DiagBuffer>(arena, 16)
+    r.noted = Vec_new<string>(arena, 4)
+    r.note_structs = false
+    r.transit_told = Vec_new<string>(arena, 4)
+    return r
+end
+
+
+// TC_inst_ty of a type held as a tree — a template walk's record read in an
+// instance walk.
+fn TC_inst_ty(tc: *TypeChecker, t: *Ty) -> *Ty
+    if tc.inst == null or t == null return t end
+    return Ty_subst(tc.arena, t, tc.inst)
+end
+
+// A type node WRITTEN in the body being walked — an annotation, a parameter's
+// type, a written type argument, a declared return — in the instance's terms.
+// A type node of ANOTHER declaration (a callee's parameter, a struct's field)
+// is not one: it is read with TC_denotes and bound by that declaration's own
+// arguments.
+// TC_written_ty as a tree.
+// EVIDENCE(ast-subst-twice): a written type is substituted here, once
+fn TC_written_ty(tc: *TypeChecker, tnode: *ASTNode) -> *Ty
+    return TC_inst_ty(tc, TC_denotes(tc, tnode))
+end
+
+// TC_written_ty over a chain of written type ARGUMENTS (`<A, Vec<B>>`), in order.
+fn TC_written_tys(tc: *TypeChecker, first: *ASTNode) -> Vec<*Ty>
+    mut out: Vec<*Ty> = Vec_new<*Ty>(tc.arena, 2)
+    mut a: *ASTNode = first
+    loop
+        if a == null break end
+        out.push(TC_written_ty(tc, a))
+        a = a.right
+    end
+    return out
+end
+
+@doc(
+    purpose: "The type arguments this generic call binds, in canonical spelling and comma-joined, and the template it instantiates — or \"\" when either cannot be read."
+    why: "The four places an instantiation's arguments come from, each read the way the checker already reads it for the call's own checks: WRITTEN (`twice<i64>(x)`, the parser's type nodes), the RECEIVER's (`v.push(x)` on a `Vec<i64>`), a numeric RECEIVER itself (`n.abs()` is `abs<i64>`) — a receiver's by matching the parameter it fills, completed by the call's other sources (TC_dot_call_binding) — and PERFORMED without being written (TC_call_targs: the declared type of the slot the call flows into — `const m: i64 = max(a, b)`, `return Vec.new(a, 4)` — else an argument: a literal in a bare-`T` slot, a typed argument in a `Base<T>` slot). A call none of them answers is not recorded — it is still checked by the template walk, and the only thing lost is an instance walk for arguments nobody could name. Inside an instance walk the WRITTEN arguments are read into the instance's terms (TC_inst_ty); the others already are — a receiver's, a slot's and a deduced binding come from the walk's own answers — so an instantiation made from inside a template is reached too. @field(node) @field(out_name)"
+)
+fn TC_instance_of_call(tc: *TypeChecker, node: *ASTNode, out_name: *string) -> Vec<*Ty>
+    mut none: Vec<*Ty> = Vec_new<*Ty>(tc.arena, 1)
+    if node.type == NodeType.FunctionCall
+        const gi: i64 = TC_generic_call_index(tc, node)
+        if gi >= 0
+            raw(out_name[0]) = tc.generics.names[gi]
+            return TC_written_tys(tc, TC_generic_call_targs(node))
+        end
+        // No type arguments written: the ones the call performs, read off its
+        // slot or its arguments — the answer that suppresses E_TARG_CTX for it.
+        if node.left != null and node.left.left != null return none end
+        const d: Vec<*Ty> = TC_call_targs(tc, node, node.lexeme)
+        if d.length == 0 return none end
+        raw(out_name[0]) = node.lexeme
+        return d
+    end
+    if node.type == NodeType.MethodCall
+        const name: string = TC_ufcs_call_name(tc, node)
+        if name.length == 0 return none end
+        const gi2: i64 = TC_ufcs_generic_index(tc, node, name)
+        const targs2: Vec<*Ty> = TC_dot_call_binding(tc, node, name, gi2)
+        if targs2.length == 0 return none end
+        raw(out_name[0]) = tc.generics.names[gi2]
+        return targs2
+    end
+    return none
+end
+
+@doc(
+    purpose: "The type arguments dot-form call @field(node) binds for template @field(gi), its callee having resolved to @field(name), comma-joined and canonical: a NAMESPACE call's are those its prefix spelling performs (TC_call_targs); a receiver call's are those its receiver binds by matching the parameter it fills (TC_dot_receiver_match) when that binds them all, else those the call's other arguments or its slot supply (TC_call_targs_from) when they agree with the receiver; \"\" otherwise."
+    why: "The dot form's half of TC_instance_of_call, taking the callee its caller already resolved, so the return a call is typed with (TC_ufcs_generic_ret) is substituted with the very binding that chooses its instance without resolving the receiver's type again: typing a chain link reads the link below it, and a second unmemoized read per link is exponential in the chain's length (test/api_test_chain_typing_linear.sh)."
+    why: "The receiver is the call's argument 0 — one more source of the binding, as a typed argument is for the prefix form — so what the receiver does not bind comes from the sources the prefix form reads, in its order, and from ONE of them: `p.with(5)` on `P_with<T>(p: *P, x: T)` binds `T` from its literal as `P_with(&p, 5)` does. A call nothing binds performs no instance, and TC_check_receiver_binds reports it from the same answer (TC_dot_binding_failure) rather than letting a parameter stand in the emitted C."
+)
+fn TC_dot_call_binding(tc: *TypeChecker, node: *ASTNode, name: string, gi: i64) -> Vec<*Ty>
+    mut out: Vec<*Ty> = Vec_new<*Ty>(tc.arena, 2)
+    if gi < 0 return out end
+    // A NAMESPACE call (`Vec.filled(a, 2, 5)`) has no receiver to bind from;
+    // it performs what the prefix spelling of the same call performs.
+    // A static call on a type parameter bound to a generic instance binds the
+    // method template from the instance's own arguments (TC_param_static_template).
+    const pbound: *Ty = TC_param_namespace_bound(tc, node)
+    if pbound != null and TC_param_static_template(tc, pbound, node.lexeme) == gi return Ty_args_list(tc.arena, pbound) end
+    if TC_namespace_call_name(tc, node).length > 0 return TC_call_targs(tc, node, name) end
+    if node.left == null return out end
+    // Remembered on the node for the walk that answered (ASTNode.memo):
+    // the call's return, its instance, its argument check and its diagnostic
+    // each ask. Only an answer is kept — a call with no binding yet may be
+    // given one by a slot announced later.
+    if node.memo != null and node.memo.dot_tys.length > 0 and node.memo.dot_walk == tc.inst_walk return node.memo.dot_tys end
+    const recv: *Ty = TC_receiver_canonical_type(tc, node.left)
+    if recv == null return out end
+    mut m: TyMatch = TC_dot_receiver_match_ty(tc, gi, recv)
+    if m.ok == false return out end
+    if TyMatch_complete(&m)
+        out = TyMatch_bound_list(tc.arena, &m)
+    else
+        const deduced: Vec<*Ty> = TC_call_targs_from(tc, node, tc.generics.names[gi], TC_generic_recv_slot(tc, gi, recv))
+        if TC_binding_agrees(tc, &m, deduced) out = deduced end
+    end
+    if out.length > 0
+        mut mm: *ASTMemo = ASTNode_memo(tc.arena, node)
+        mm.dot_tys = out
+        mm.dot_walk = tc.inst_walk
+    end
+    return out
+end
+
+@doc(
+    purpose: "The type a template walk gives expression @field(node), a part of a value typed by a type parameter — a call on it (`x.abs()` on `x: T`), `*x`, `x.f`, `x[i]`, `x?`, an operation over one (TC_part_type): a DEPENDENT type — a fresh name read as one more of the template's own parameters (TC_is_type_param), which each instance walk binds to the type the expression has in that instance (TemplateInstances_bind_dependent)."
+    why: "Such a call names a different declaration per instantiation (and `*x` reads a different type) — `abs<i64>` in one, `S_abs` in another — and none in the template walk, so its type is a function of the instantiation and nothing written in the template's own terms. It used to have none at all, so an unannotated binding of it was unusable: `const k = x.abs()` then `k + k` was E_TYPE_UNRESOLVED, and codegen could not declare `k` (E_DECL_TYPE), where `const k: T = x.abs()` compiled. As a parameter it is opaque where a parameter is — a rule that depends on its type stays silent in the template walk and judges it in each instance walk, with the type bound — and codegen substitutes it per instance like a declared parameter."
+    why: "The name begins `__`, which no author name can (E_RESERVED_NAME), so it never collides with a declaration; its number is kept on the type (Ty.dep), and the type on the node (ASTMemo.dep_type), so every reading of the expression in the template walk is the one type."
+)
+fn TC_dependent_type(tc: *TypeChecker, node: *ASTNode) -> *Ty
+    mut mm: *ASTMemo = ASTNode_memo(tc.arena, node)
+    if mm.dep_type != null return mm.dep_type end
+    if tc.instances == null or tc.generic_params.length == 0 return null end
+    tc.instances.dep_count = tc.instances.dep_count + 1
+    mm.dep_type = Ty_dependent(tc.arena, tc.instances.dep_count)
+    return mm.dep_type
+end
+
+// What the dependent type @field(dep) is in the instances that the program has, each type
+// once, in the order that the instances were made.
+fn TemplateInstances_types_of(tc: *TypeChecker, dep: *Ty) -> Vec<*Ty>
+    mut out: Vec<*Ty> = Vec_new<*Ty>(tc.arena, 2)
+    for k in 0 .. tc.instances.inst_tmpl.length
+        const t: i64 = tc.instances.inst_tmpl[k]
+        if t < 0 continue end
+        const key: string = TC_instance_key(tc.arena, tc.instances.tmpl_nodes[t].lexeme, &tc.instances.inst_arg_tys[k])
+        const deps: *TyDeps = tc.instances.deps.get(key) ?? null
+        if deps == null continue end
+        const is: *Ty = deps.types.get(dep.dep) ?? null
+        mut known: bool = is == null
+        for i in 0 .. out.length
+            if known == false and Ty_eq(out[i], is) known = true end
+        end
+        if known == false out.push(is) end
+    end
+    return out
+end
+
+// The key an instance's facts are kept under: its template's parameter list
+// (@field(params), as declared) and its arguments as an identifier block
+// (Ty_tys_ident of @field(args)).
+fn TC_instance_key(arena: *Arena, params: string, args: *Vec<*Ty>) -> string
+    return params.concat(arena, "|").concat(arena, Ty_tys_ident(arena, args))
+end
+
+@doc(
+    purpose: "In an instance walk, bind dependent type @field(dep) to @field(t), the type its expression has in this instance — once per (instance, dependent type)."
+    why: "The instance walk is where the expression's type is known; codegen emits the instance's body under the substitution this binding joins (CodeGen_set_substitution), so a binding declared from the expression is declared with the type the instance walk checked every use of it against."
+)
+fn TemplateInstances_bind_dependent(tc: *TypeChecker, dep: *Ty, t: *Ty)
+    if tc.instances == null or t == null or tc.inst == null return end
+    if tc.inst.deps == null
+        tc.inst.deps = tc.instances.deps.get(tc.inst_key) ?? null
+        if tc.inst.deps == null
+            mut made: *TyDeps = TyDeps.alloc(tc.arena)
+            made.types = HashMap_new<i64, *Ty>(tc.arena, 16)
+            tc.inst.deps = made
+            _ = tc.instances.deps.insert(tc.inst_key, made)
+        end
+    end
+    if tc.inst.deps.types.has(dep.dep) return end
+    _ = tc.inst.deps.types.insert(dep.dep, t)
+end
+
+@doc(
+    purpose: "Record the instantiation a generic call performs, once per distinct (template, type arguments)."
+    why: "Only a CONCRETE binding is recorded: an argument list that still names a type parameter belongs to the template walk, which already checks it with the parameter opaque. An instantiation nested deeper than codegen's own bound is reported rather than dropped — a polymorphically recursive template (`f<T>` calling `f<Vec<T>>`) would otherwise grow the worklist without end, and a silent cap is not an exit (Golden Rule #8). @field(node)"
+)
+fn TC_note_instance(tc: *TypeChecker, node: *ASTNode)
+    if tc.instances == null return end
+    mut nm_slot: string = ""
+    mut nm: *string = &nm_slot
+    raw(nm[0]) = ""
+    const targs: Vec<*Ty> = TC_instance_of_call(tc, node, nm)
+    const name: string = raw(nm[0])
+    if name.length == 0 or targs.length == 0 return end
+    // Still spelled in a template's own parameters: not an instantiation yet.
+    // And an argument that names no type has already been reported where it
+    // is written (E_UNKNOWN_TYPE); walking the body with it bound would only
+    // repeat that one mistake as a cascade.
+    for idx in 0 .. targs.length
+        if TC_type_is_param(tc, targs[idx]) return end
+        if TC_ty_name_resolves(tc, targs[idx]) == false return end
+    end
+    for i in 0 .. tc.instances.inst_names.length
+        if tc.instances.inst_is_struct[i] == false and tc.instances.inst_names[i].eq(name) and Ty_list_eq(&tc.instances.inst_arg_tys[i], &targs)
+            tc.instances.inst_calls.push(InstCall { call: node, walk: tc.inst_walk, inst: i })
+            TC_note_arena_call(tc, node, i)
+            return
+        end
+    end
+    if Ty_list_depth(&targs) > 32
+        mut m: string = "E_TYPE_NEST: instantiating `".concat(tc.arena, name)
+        m = m.concat(tc.arena, "<")
+        m = m.concat(tc.arena, Ty_list_source(tc.arena, &targs))
+        m = m.concat(tc.arena, ">` nests type arguments deeper than 32 levels — a generic that instantiates itself with a larger type (`f<T>` calling `f<Vec<T>>`) never finishes. Give the recursive call a fixed type.")
+        TypeChecker_error(tc, m, node.line)
+        return
+    end
+    tc.instances.inst_calls.push(InstCall { call: node, walk: tc.inst_walk, inst: tc.instances.inst_names.length })
+    tc.instances.inst_names.push(name)
+    tc.instances.inst_arg_tys.push(targs)
+    tc.instances.inst_lines.push(node.line)
+    tc.instances.inst_files.push(tc.current_file)
+    tc.instances.inst_is_struct.push(false)
+    tc.instances.inst_arena_arg.push(TC_first_arena_arg(tc, &targs))
+    TC_note_arena_call(tc, node, tc.instances.inst_names.length - 1)
+end
+
+// The first of @field(targs) that holds an `Arena` by value
+// (ArenaHint_holds_arena_value), null when none does.
+fn TC_first_arena_arg(tc: *TypeChecker, targs: *Vec<*Ty>) -> *Ty
+    const decls: *DeclIndex = DeclIndex_for(tc)
+    for i in 0 .. targs.length
+        if ArenaHint_holds_arena_value(tc.arena, decls, targs[i]) return targs[i] end
+    end
+    return null
+end
+
+@doc(
+    purpose: "Record that the call @field(node) makes instantiation @field(inst) of a generic function, when a type argument of it holds an `Arena` by value and the call is the program's as written (TemplateInstances.arena_calls)."
+    why: "Every call that makes an instance passes TC_note_instance — a written type argument, one deduced from an argument's type or from the slot, the dot form, a pipeline's, a call a template makes with its own parameters bound — so the record names no spelling. A call met in the walk of an instance whose OWN argument holds an arena is not recorded: that instantiation is recorded where the program makes it, and every instantiation its body goes on to make with that argument is its consequence, at a line of the template that is right for every other instance."
+)
+fn TC_note_arena_call(tc: *TypeChecker, node: *ASTNode, inst: i64)
+    if tc.inst != null and TC_first_arena_arg(tc, &tc.inst.types) != null return end
+    const arg: *Ty = tc.instances.inst_arena_arg[inst]
+    if arg == null return end
+    const name: string = tc.instances.inst_names[inst]
+    const targs: *Vec<*Ty> = &tc.instances.inst_arg_tys[inst]
+    const shown: string = TC_instance_display(tc, name, Ty_list_source(tc.arena, targs))
+    // The same instantiation over borrows: each `Arena` argument as `*Arena`.
+    // An argument that holds one inside another type has no such respelling.
+    const decls: *DeclIndex = DeclIndex_for(tc)
+    mut borrowed: Vec<*Ty> = Vec.new(tc.arena, targs.length)
+    mut respelled: bool = true
+    for i in 0 .. targs.length
+        const t: *Ty = targs[i]
+        if ArenaHint_ty_is_arena_value(t)
+            borrowed.push(Ty_with_ptrs(tc.arena, t, 1))
+        else
+            if ArenaHint_holds_arena_value(tc.arena, decls, t) respelled = false end
+            borrowed.push(t)
+        end
+    end
+    mut fix: string = ""
+    if respelled fix = TC_instance_display(tc, name, Ty_list_source(tc.arena, &borrowed)) end
+    tc.instances.arena_calls.push(ArenaArg { file: tc.current_file, line: node.line, inst: shown, arg: Ty_source(tc.arena, arg), is_call: true, fix: fix })
+end
+
+@doc(
+    purpose: "Every instantiation the program performs whose type argument holds an `Arena` by value, each place once: the written types first — a field's, a parameter's, a return's, an annotation's, a literal's, a call's written type argument, at any depth of a declaration or a body — then the calls that make an instance of a generic function, where no written type on that line already says so."
+    why: "A written type is judged here and not where it is denoted (TC_denote_types), because what a struct argument holds is read off the declarations' index, built after that pass. Each type node that applies a name to arguments is judged by its own arguments, so `Vec<Box<Arena>>` is found at `Vec` and at `Box`; the outermost is kept (TC_arena_arg_at)."
+)
+fn TC_arena_args(tc: *TypeChecker) -> *Vec<ArenaArg>
+    if tc.instances == null return null end
+    mut out: *Vec<ArenaArg> = &tc.instances.arena_args
+    if tc.instances.arena_args_built return out end
+    tc.instances.arena_args_built = true
+    const decls: *DeclIndex = DeclIndex_for(tc)
+    for i in 0 .. tc.instances.written_apps.length
+        const t: *ASTNode = tc.instances.written_apps[i]
+        const app: *Ty = t.denotes
+        if app == null continue end
+        mut held: *Ty = null
+        for k in 0 .. app.args.length
+            if held == null and ArenaHint_holds_arena_value(tc.arena, decls, app.args[k]) held = app.args[k] end
+        end
+        if held == null continue end
+        const file: string = tc.instances.written_files[i]
+        const line: i64 = tc.instances.written_lines[i]
+        const shown: string = Ty_source(tc.arena, Ty_with_ptrs(tc.arena, app, 0))
+        if TC_arena_arg_at(out, file, line, shown, false) continue end
+        out.push(ArenaArg { file: file, line: line, inst: shown, arg: Ty_source(tc.arena, held), is_call: false, fix: "" })
+    end
+    for i in 0 .. tc.instances.arena_calls.length
+        const c: ArenaArg = tc.instances.arena_calls[i]
+        if TC_arena_arg_at(out, c.file, c.line, c.inst, true) == false out.push(c) end
+    end
+    return out
+end
+
+// Does @field(list) already say, at @field(file):@field(line), what a record
+// of the instantiation @field(inst) would? A written type does when one that
+// contains it is recorded there (`Box<Arena>` inside `Vec<Box<Arena>>`); a call
+// does when a written type on its line is (`mut v: Vec<Arena> = Vec_new<Arena>(…)`),
+// or the same instance is. Two instantiations of one line are two records.
+fn TC_arena_arg_at(list: *Vec<ArenaArg>, file: string, line: i64, inst: string, is_call: bool) -> bool
+    for i in 0 .. list.length
+        if list[i].line != line or list[i].file.eq(file) == false continue end
+        if is_call and (list[i].is_call == false or list[i].inst.eq(inst)) return true end
+        if is_call == false and list[i].inst.contains(inst) return true end
+    end
+    return false
+end
+
+// Does the type @field(t) apply, at any depth, a generic struct whose
+// instantiations are recorded?
+fn TC_ty_applies_noted(tc: *TypeChecker, t: *Ty) -> bool
+    if t == null or t.args.length == 0 return false end
+    if ArenaHint_name_in(&tc.instances.noted, t.base) return true end
+    for i in 0 .. t.args.length
+        if TC_ty_applies_noted(tc, t.args[i]) return true end
+    end
+    return false
+end
+
+@doc(
+    purpose: "Decide, once per program, which generic structs' instantiations are recorded (TemplateInstances.noted): one a rule is asked of per instantiation — a generic struct that declares an `invariant`, and `Channel`, whose payload L007 judges — and every generic struct a field of which applies one of those, since an instantiation of it performs one of theirs."
+    why: "Read off the declarations before any pass notes a type. Every type the checker writes, binds or records passes the sites that note instantiations, so a site costs one field test in a program no such rule reads, and in any other a walk of the type's own arguments against this short list — not a record of every `Vec<T>` the program makes, which was 1.7% of the compiler's own check."
+)
+fn TC_note_struct_gate(tc: *TypeChecker)
+    if tc.instances == null return end
+    const decls: *DeclIndex = DeclIndex_for(tc)
+    if decls.generic_structs.has("Channel") tc.instances.noted.push("Channel") end
+    for i in 0 .. decls.generic_struct_list.length
+        mut g: *ASTNode = decls.generic_struct_list[i]
+        if g.body != null and g.body.type == NodeType.StructDef and g.body.alt_body != null and ArenaHint_name_in(&tc.instances.noted, g.body.lexeme) == false
+            tc.instances.noted.push(g.body.lexeme)
+        end
+    end
+    // A generic struct whose field applies a recorded one performs its
+    // instantiations: recorded too, until none is added.
+    mut grew: bool = tc.instances.noted.length > 0
+    loop
+        if grew == false break end
+        grew = false
+        for i in 0 .. decls.generic_struct_list.length
+            mut g: *ASTNode = decls.generic_struct_list[i]
+            if g.body == null or g.body.type != NodeType.StructDef or ArenaHint_name_in(&tc.instances.noted, g.body.lexeme) continue end
+            for fi in 0 .. g.body.children.length
+                mut f: *ASTNode = g.body.children[fi]
+                if f == null or f.condition == null continue end
+                if TC_ty_applies_noted(tc, TC_denotes(tc, f.condition))
+                    tc.instances.noted.push(g.body.lexeme)
+                    grew = true
+                    break
+                end
+            end
+        end
+    end
+    tc.instances.note_structs = tc.instances.noted.length > 0
+end
+
+@doc(
+    purpose: "Record every recorded generic STRUCT's instantiation the type @field(t) performs — `Range<string>`, and each one nested in it (`Vec<Range<string>>`, `*Range<string>`) — through TC_note_struct_instance."
+    why: "A struct instantiation is performed by a TYPE, not by a call: a literal, a binding, a parameter, a field, a call's result. Each site hands its type here, and every application in its tree is visited: a type with no arguments performs none, and returns at once."
+)
+fn TC_note_type_instances(tc: *TypeChecker, t: *Ty, line: i64)
+    if tc.instances == null or t == null or t.args.length == 0 return end
+    if ArenaHint_name_in(&tc.instances.noted, t.base) TC_note_struct_instance(tc, t, line) end
+    for i in 0 .. t.args.length
+        TC_note_type_instances(tc, t.args[i], line)
+    end
+end
+
+fn TC_note_ty_instances(tc: *TypeChecker, apps: Vec<*Ty>, line: i64)
+    for i in 0 .. apps.length
+        if ArenaHint_name_in(&tc.instances.noted, apps[i].base)
+            TC_note_struct_instance(tc, apps[i], line)
+        end
+    end
+end
+
+// Does @field(t) name only types that exist, and — outside an instance walk —
+// no type parameter of the template being walked, at any depth?
+fn TC_ty_concrete(tc: *TypeChecker, t: *Ty) -> bool
+    if TC_type_is_param(tc, t) return false end
+    if TC_ty_name_resolves(tc, t) == false return false end
+    for i in 0 .. t.args.length
+        if TC_ty_concrete(tc, t.args[i]) == false return false end
+    end
+    return true
+end
+
+@doc(
+    purpose: "Record the instantiation @field(app) — a generic struct applied to its arguments — once per distinct argument list, and every generic struct instantiation its fields perform with the arguments bound."
+    why: "Only a CONCRETE binding is recorded, by the rule TC_note_instance keeps for a generic fn: an argument still spelled in a template's own parameter belongs to that template's walk, and one that names no type was already reported where it is written. The fields are followed because an instance's C type contains them — `Outer<string>` holding an `Inner<T>` field emits `Inner_string` and its invariant checker whether or not the program ever names `Inner<string>` itself. Each (template, arguments) pair is followed once, and a field that instantiates its own struct with a larger type is bounded loudly at the depth TC_note_instance bounds a generic fn's (E_TYPE_NEST), never silently."
+)
+fn TC_note_struct_instance(tc: *TypeChecker, app: *Ty, line: i64)
+    for i in 0 .. app.args.length
+        if TC_ty_concrete(tc, app.args[i]) == false return end
+    end
+    const name: string = app.base
+    const targs: Vec<*Ty> = Ty_args_list(tc.arena, app)
+    for i in 0 .. tc.instances.inst_names.length
+        if tc.instances.inst_is_struct[i] and tc.instances.inst_names[i].eq(name) and Ty_list_eq(&tc.instances.inst_arg_tys[i], &targs) return end
+    end
+    if Ty_list_depth(&targs) > 32
+        mut m: string = "E_TYPE_NEST: instantiating `".concat(tc.arena, name)
+        m = m.concat(tc.arena, "<")
+        m = m.concat(tc.arena, Ty_list_source(tc.arena, &targs))
+        m = m.concat(tc.arena, ">` nests type arguments deeper than 32 levels — a generic struct whose field instantiates it with a larger type (`L<T>` holding `L<Vec<T>>`) never finishes. Give the field a fixed type.")
+        TypeChecker_error(tc, m, line)
+        return
+    end
+    tc.instances.inst_names.push(name)
+    tc.instances.inst_arg_tys.push(targs)
+    tc.instances.inst_lines.push(line)
+    tc.instances.inst_files.push(tc.current_file)
+    tc.instances.inst_is_struct.push(true)
+    // A type's instantiation is recorded where the type is written
+    // (TemplateInstances.written_apps); this column is the calls'.
+    tc.instances.inst_arena_arg.push(null)
+    // The rule on this instantiation, asked once, here where it is first made.
+    if name.eq("Channel") TC_channel_judge(tc, app, line) end
+    const g: Result<*ASTNode> = DeclIndex_for(tc).generic_structs.get(name)
+    if g.ok == false return end
+    mut sd: *ASTNode = g.value.body
+    if sd == null return end
+    // The field types are the TEMPLATE's spelling, bound here to this
+    // instance's arguments, once.
+    mut b: TyBindings = TyBindings.new(tc.arena, app.args.length)
+    for i in 0 .. app.args.length
+        b.add(String.trim(tc.arena, Parser_name_at(tc.arena, g.value.lexeme, i)), app.args[i])
+    end
+    for fi in 0 .. sd.children.length
+        mut f: *ASTNode = sd.children[fi]
+        if f == null or f.condition == null continue end
+        TC_note_ty_instances(tc, Ty_applications_bound(tc.arena, TC_canonical_type(tc, f.condition), &b), line)
+    end
+end
+
+// What a walked template declares, for a diagnostic: `fn` or `struct`.
+fn TC_template_kind(g: *ASTNode) -> string
+    if g.body.type == NodeType.StructDef return "struct" end
+    return "fn"
+end
+
+// `name<args>` for a diagnostic.
+fn TC_instance_display(tc: *TypeChecker, name: string, targs: string) -> string
+    mut out: string = name.concat(tc.arena, "<")
+    out = out.concat(tc.arena, targs)
+    return out.concat(tc.arena, ">")
+end
+
+@doc(
+    purpose: "Walk ONE `generic fn` template body with its type parameters opaque, holding its diagnostics back until the instantiations are known."
+    why: "The walk is the ordinary function visit — every check a plain function gets, the template gets — so nothing here decides which rule applies to a template. A rule that asks about a type parameter meets `T`, which no registry vouches for, and stays silent by the resolver's own invariant; every other rule fires. The walk also still RECORDS each node's type in the template's own spelling, which codegen substitutes per instantiation. @field(g)"
+)
+fn TC_template_walk(tc: *TypeChecker, g: *ASTNode)
+    if g == null or g.body == null return end
+    const is_fn: bool = g.body.type == NodeType.FunctionDef
+    // A generic struct's checked body is its `invariant` predicates; one that
+    // declares none has nothing an instantiation could get wrong.
+    const is_struct: bool = g.body.type == NodeType.StructDef and g.body.alt_body != null
+    if is_fn == false and is_struct == false return end
+    const prev_params: string = tc.generic_params
+    const prev_func: string = tc.current_func
+    const prev_fn_node: *ASTNode = tc.current_fn_node
+    const prev_cap: *DiagBuffer = tc.capture
+    mut buf: *DiagBuffer = DiagBuffer_new(tc.arena)
+    tc.capture = buf
+    tc.generic_params = g.lexeme
+    if is_fn
+        TypeChecker_visit_FunctionDef(tc, g.body)
+        // The overflow forms, and implicit integer conversions (R63 D4), over
+        // the types the walk just recorded — held and named like the walk's
+        // other diagnostics.
+        TC_ovf_flush(tc)
+        TC_untyped_flush(tc)
+        TC_d4_check_template(tc, g.body)
+    else
+        TypeChecker_check_struct_invariants(tc, g.body)
+    end
+    tc.capture = prev_cap
+    tc.generic_params = prev_params
+    tc.current_func = prev_func
+    tc.current_fn_node = prev_fn_node
+    if tc.instances != null
+        if g.body.type == NodeType.StructDef
+            tc.instances.tmpl_struct.insert(g.body.lexeme, tc.instances.tmpl_nodes.length)
+        else
+            tc.instances.tmpl_fn.insert(g.body.lexeme, tc.instances.tmpl_nodes.length)
+        end
+        tc.instances.tmpl_nodes.push(g)
+        tc.instances.tmpl_files.push(tc.current_file)
+        tc.instances.tmpl_bufs.push(buf)
+    end
+end
+
+// The bindings of one instance walk: each of the template's parameters
+// (@field(params), as declared) bound to the argument at its position in
+// @field(targs), the instance's argument types. A parameter with no argument
+// stays as written.
+fn TC_instance_bindings(tc: *TypeChecker, params: string, targs: *Vec<*Ty>) -> *TyBindings
+    mut b: *TyBindings = TyBindings_new_ptr(tc.arena, 4)
+    mut idx: i64 = 0
+    loop
+        const p: string = Parser_name_at(tc.arena, params, idx)
+        if p.length == 0 break end
+        if idx < targs.length TyBindings_add(b, String.trim(tc.arena, p), targs[idx]) end
+        idx = idx + 1
+    end
+    return b
+end
+
+@doc(
+    purpose: "Walk a template body again with its type parameters BOUND to one instantiation's arguments; return what that walk would report."
+    why: "Binding happens where the template is READ: every type spelling written in the body (a parameter, an annotation, a written type argument, the declared return) passes through TC_inst_ty once, so `T` reads as `i64` wherever it is read, and everything computed from those reads is already in the instance's terms. Nothing is RECORDED on the AST in this walk (the template's nodes keep their own spelling for codegen), and the type parameters stay registered as names, so an annotation `mut acc: T` still resolves. @field(g) @field(targs)"
+)
+@path(file)
+fn TC_instance_walk(tc: *TypeChecker, g: *ASTNode, targs: *Vec<*Ty>, file: string) -> *DiagBuffer
+    const prev_params: string = tc.generic_params
+    const prev_func: string = tc.current_func
+    const prev_fn_node: *ASTNode = tc.current_fn_node
+    const prev_cap: *DiagBuffer = tc.capture
+    const prev_inst: *TyBindings = tc.inst
+    const prev_key: string = tc.inst_key
+    const prev_file: string = tc.current_file
+    const prev_module: string = tc.current_module
+    mut buf: *DiagBuffer = DiagBuffer_new(tc.arena)
+    tc.capture = buf
+    tc.generic_params = g.lexeme
+    tc.inst = TC_instance_bindings(tc, g.lexeme, targs)
+    tc.inst_key = TC_instance_key(tc.arena, g.lexeme, targs)
+    // A new walk: every node's instance-walk memo from an earlier one is stale.
+    const prev_walk: i64 = tc.inst_walk
+    tc.inst_walks_run = tc.inst_walks_run + 1
+    tc.inst_walk = tc.inst_walks_run
+    // The body is judged from the TEMPLATE's file — its module too, or a
+    // private type the template names would read as a reference from whichever
+    // file happened to be walked last.
+    tc.current_file = file
+    tc.current_module = TC_module_of_file(tc, file)
+    tc.reported_before = tc.reported
+    if g.body.type == NodeType.StructDef
+        TypeChecker_check_struct_invariants(tc, g.body)
+    else
+        TypeChecker_visit_FunctionDef(tc, g.body)
+        TC_ovf_flush(tc)
+        TC_untyped_flush(tc)
+        // Implicit integer conversions (R63 D4) over the pairs the template
+        // walk recorded, read in this instance's bindings: a slot declared `T`
+        // is `i64` here, and a `u64` flowing into it is judged.
+        TC_d4_check_template(tc, g.body)
+    end
+    tc.capture = prev_cap
+    tc.generic_params = prev_params
+    tc.inst = prev_inst
+    tc.inst_key = prev_key
+    tc.inst_walk = prev_walk
+    tc.current_func = prev_func
+    tc.current_fn_node = prev_fn_node
+    tc.current_file = prev_file
+    tc.current_module = prev_module
+    return buf
+end
+
+fn TC_reissue(tc: *TypeChecker, b: *DiagBuffer, i: i64, prefix: string)
+    const prev_file: string = tc.current_file
+    tc.current_file = b.files[i]
+    TypeChecker_error_with_fix(tc, Diag_with_context(tc.arena, b.msgs[i], prefix), b.lines[i], b.actions[i], b.flines[i], b.olds[i], b.news[i], b.expls[i])
+    tc.current_file = prev_file
+end
+
+@doc(
+    purpose: "Diagnostic @field(msg) with @field(context) (`in `twice<S>` (instantiated at f.blz:9): `) inserted AFTER its code — `T044: in `twice<S>` …: <the rest>`."
+    why: "A diagnostic's code is its first word, and that is where every reader of one looks for it: an author scanning stderr, `blz check`, a tool keying on `^E_…:`. A replayed template diagnostic used to lead with its context, so the code sat mid-line where nothing looked. The message was coded where it was first reported; this keeps that code first."
+)
+fn Diag_with_context(arena: *Arena, msg: string, context: string) -> string
+    const cut: i64 = msg.indexOf(": ")
+    if cut <= 0 return context.concat(arena, msg) end
+    for k in 0 .. cut
+        const c: u8 = msg[k]
+        const is_code_char: bool = (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c == 95 or c == 45
+        if is_code_char == false return context.concat(arena, msg) end
+    end
+    return msg.slice(arena, 0, cut + 2).concat(arena, context).concat(arena, msg.slice(arena, cut + 2, msg.length))
+end
+
+@doc(
+    purpose: "After the as-written walk of every body and before inference: run one instance walk per distinct instantiation, keeping what each reports for TC_report_template_instances."
+    why: "Instantiations are a worklist, not a single pass: an instance walk records the instantiations IT performs (with its own arguments substituted), so `gbody<i64>` calling `twice<T>` reaches `twice<i64>`. It terminates because each (template, arguments) pair is walked once and an argument list's depth is bounded loudly (TC_note_instance)."
+    why: "Before inference, because an instance names declarations its template cannot — a receiver typed by a type parameter (ASTNode_callees_n) — and effect, failure and mutation inference must read those edges. Its checks that read an inferred summary are held, as the template walk's are, and run in its bindings once the summaries exist (HeldCtx)."
+)
+fn TC_walk_template_instances(tc: *TypeChecker)
+    if tc.instances == null return end
+    // (Asked again after more bodies: those walked before stand.)
+    mut k: i64 = tc.instances.inst_tmpl.length
+    loop
+        TC_visit_waiting(tc)
+        if k >= tc.instances.inst_names.length break end
+        const name: string = tc.instances.inst_names[k]
+        const targs: *Vec<*Ty> = &tc.instances.inst_arg_tys[k]
+        mut t: i64 = tc.instances.tmpl_fn.get(name) ?? -1
+        if tc.instances.inst_is_struct[k] t = tc.instances.tmpl_struct.get(name) ?? -1 end
+        tc.instances.inst_tmpl.push(t)
+        // The walk below takes the next number.
+        tc.instances.inst_walk_ids.push(tc.inst_walks_run + 1)
+        if t >= 0
+            tc.instances.inst_bufs.push(TC_instance_walk(tc, tc.instances.tmpl_nodes[t], targs, tc.instances.tmpl_files[t]))
+            TC_report_copies(tc, k)
+        else
+            tc.instances.inst_bufs.push(null)
+        end
+        k = k + 1
+    end
+end
+
+@doc(
+    purpose: "After inference and the held checks: report what each instance walk found that its template walk did not, then every template walk's own diagnostics naming the template and its instantiations."
+    why: "A diagnostic an instance walk shares with the template walk — same line, same text — is the template's, reported once; a new one is the instantiation's own. Both buffers are complete only here, when the checks each walk held have run (TC_run_held)."
+)
+fn TC_report_template_instances(tc: *TypeChecker)
+    if tc.instances == null return end
+    mut reported: *DiagBuffer = DiagBuffer_new(tc.arena)
+    for k in 0 .. tc.instances.inst_tmpl.length
+        const t: i64 = tc.instances.inst_tmpl[k]
+        if t < 0 continue end
+        const name: string = tc.instances.inst_names[k]
+        const targs: *Vec<*Ty> = &tc.instances.inst_arg_tys[k]
+        mut g: *ASTNode = tc.instances.tmpl_nodes[t]
+        mut a: *DiagBuffer = tc.instances.tmpl_bufs[t]
+        mut b: *DiagBuffer = tc.instances.inst_bufs[k]
+        mut pre: string = "in `".concat(tc.arena, TC_instance_display(tc, name, Ty_list_source(tc.arena, targs)))
+        pre = pre.concat(tc.arena, "` (instantiated at ")
+        pre = pre.concat(tc.arena, tc.instances.inst_files[k])
+        pre = pre.concat(tc.arena, ":")
+        pre = pre.concat(tc.arena, String.fromInt(tc.arena, tc.instances.inst_lines[k]))
+        pre = pre.concat(tc.arena, ") of generic ")
+        pre = pre.concat(tc.arena, TC_template_kind(g))
+        pre = pre.concat(tc.arena, " `")
+        pre = pre.concat(tc.arena, TC_instance_display(tc, name, g.lexeme))
+        pre = pre.concat(tc.arena, "`: ")
+        for i in 0 .. b.msgs.length
+            if DiagBuffer_has(a, b.msgs[i], b.lines[i]) continue end
+            if DiagBuffer_has(reported, b.msgs[i], b.lines[i]) continue end
+            DiagBuffer_add(reported, b.msgs[i], b.lines[i], "", "", 0, "", "", "")
+            TC_reissue(tc, b, i, pre)
+        end
+    end
+    // The template walks' own diagnostics, each naming the instantiation that
+    // first reached it — or saying none did, which is itself worth knowing.
+    for ti in 0 .. tc.instances.tmpl_nodes.length
+        mut g2: *ASTNode = tc.instances.tmpl_nodes[ti]
+        mut a2: *DiagBuffer = tc.instances.tmpl_bufs[ti]
+        if a2.msgs.length == 0 continue end
+        const tname: string = g2.body.lexeme
+        const tstruct: bool = g2.body.type == NodeType.StructDef
+        mut pre2: string = "in generic ".concat(tc.arena, TC_template_kind(g2))
+        pre2 = pre2.concat(tc.arena, " `").concat(tc.arena, TC_instance_display(tc, tname, g2.lexeme))
+        mut first: i64 = 0 - 1
+        for k2 in 0 .. tc.instances.inst_names.length
+            if first < 0 and tc.instances.inst_names[k2].eq(tname) and tc.instances.inst_is_struct[k2] == tstruct first = k2 end
+        end
+        if first >= 0
+            pre2 = pre2.concat(tc.arena, "` (every instantiation; first `")
+            pre2 = pre2.concat(tc.arena, TC_instance_display(tc, tname, Ty_list_source(tc.arena, &tc.instances.inst_arg_tys[first])))
+            pre2 = pre2.concat(tc.arena, "` at ")
+            pre2 = pre2.concat(tc.arena, tc.instances.inst_files[first])
+            pre2 = pre2.concat(tc.arena, ":")
+            pre2 = pre2.concat(tc.arena, String.fromInt(tc.arena, tc.instances.inst_lines[first]))
+            pre2 = pre2.concat(tc.arena, "): ")
+        else
+            pre2 = pre2.concat(tc.arena, "` (not instantiated by this program): ")
+        end
+        for i in 0 .. a2.msgs.length
+            TC_reissue(tc, a2, i, pre2)
+        end
+    end
+end
+
+@doc(
+    purpose: "Once every walk of every generic body has run, give each receiver of a call on a value typed by a type parameter the one type all its instance walks resolved it to (ASTNode_inst_ty) as its recorded type; a receiver two instances resolved differently keeps the template's."
+    why: "What makes such a call dependent is its receiver's type, wherever the receiver comes from — a parameter, a local copied out of a field, `v[0]` of a `*Vec<T>`, a field two generic structs deep, another generic's result, a map's value. The template records each as `T`, a pointer in no later pass's reading, so the lifetime checker read a callee's keep through a receiver `T` bound to `*Sink` as a write into a copy (#908). Every instance has the same type there, so it is the record every pass reads, and what codegen substitutes `T` by in each instance anyway. Written last, after the held checks and the instance reports, which compare walks of the template as written."
+)
+fn TC_settle_dependent_receivers(tc: *TypeChecker)
+    if tc.instances == null return end
+    for i in 0 .. tc.instances.dep_recvs.length
+        mut n: *ASTNode = tc.instances.dep_recvs[i]
+        const t: *Ty = ASTNode_inst_ty(n)
+        if t != null
+            n.value_ty = t
+            n.type_kept = false
+        end
+    end
+end

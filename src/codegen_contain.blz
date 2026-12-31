@@ -1,0 +1,338 @@
+// codegen_contain.blz — the grant an entry point runs under, written into the
+// binary as the table the runtime installs before the entry's first line
+// (R73 C.2; lib/preamble.h, "Containment").
+//
+// The grant is the compiler's (src/grant.blz): the effects the entry performs,
+// the subtrees its `path(...)` grants cover, whether a call no grant covers
+// admits the whole filesystem, whether it reaches the network, and the
+// programs its `exec(...)` grants name. This writes it as C data. What a leaf needs from the kernel is
+// declared beside its C body — `__BLZ_SYS_<leaf>`, the system-call families it
+// makes, and for a leaf that takes a `@path`, `__BLZ_FS_<leaf>`, the Landlock
+// rights it needs — so the table names leaves and the C compiler adds their
+// needs up. A leaf added tomorrow is covered by its own declaration, and one
+// that declares none fails `blz lint-preamble` (tools/lint_contain_leaves.sh)
+// before any program links against it. A program's own `@extern` binding has
+// no C the runtime declares beside it, so the rights of its `@path` come from
+// its Blitz declaration instead: read, or read and write when it is marked
+// `@writes(<param>)` (CodeGen_contain_fs_rights).
+//
+// It also lowers the D3 check (R73 §3.4): a call of an FFI leaf that
+// performs an effect is preceded by `__blitz_contain_need(<its effects>, …)`,
+// which stops the program when the installed grant does not hold them.
+//
+// Defines:
+//   CodeGen_emit_contain_main   — the grant table of `main`, before its definition
+//   CodeGen_emit_contain_tests  — one grant table per `test` block, before the harness
+//   CodeGen_contain_test_grant  — the C name of test N's table
+//   CodeGen_contain_need_open   — the opening of the D3 check around a leaf call
+//   CodeGen_emit_preopens       — the directories a WASI host preopens for `main`
+
+import "src/codegen.blz"
+import "src/codegen_contract.blz"
+import "src/grant.blz"
+import "src/effect_kinds.blz"
+import "src/ffi_registry.blz"
+import "src/tc_effects.blz"
+import "src/parser.blz"
+
+@doc(
+    purpose: "The bit of the effect @field(name) in a grant's effect mask — its index in Effect_kind — or -1 for a name that is no effect."
+    why: "The runtime reads the mask and the names by the same index (`effect_names`, which codegen writes from Effect_kind too), so an effect added to the table is a bit the runtime can name without a second list."
+)
+fn CodeGen_effect_bit(name: string) -> i64
+    mut i: i64 = 0
+    loop
+        const e: string = Effect_kind(i)
+        if e.length == 0 return 0 - 1 end
+        if e.eq(name) return i end
+        i = i + 1
+    end
+end
+
+// The effect set @effects (comma-joined) as a C mask literal.
+fn CodeGen_contain_mask(cg: *CodeGen, effects: string) -> string
+    mut v: i64 = 0
+    const names: Vec<string> = effects.split(cg.arena, ",")
+    for i in 0 .. names.length
+        const b: i64 = CodeGen_effect_bit(names[i].trim(cg.arena))
+        if b >= 0 v = v | (1 << b) end
+    end
+    return String.fromInt(cg.arena, v).concat(cg.arena, "ULL")
+end
+
+@doc(
+    purpose: "Whether @field(name) is an FFI leaf that performs an effect: a function lib/preamble.h implements (CodeGen_is_ffi_builtin) whose declared row is not empty."
+    why: "Those are the calls that reach the kernel, and each declares what it asks of it beside its C body; a leaf with no effect asks nothing beyond what every process does. Read off the declaration's row, so a leaf is in the set by what it performs, never by a list of names here."
+)
+fn CodeGen_contain_leaf(cg: *CodeGen, name: string) -> bool
+    // A leaf is no generic, so its row is registered under the name it is
+    // called by: one lookup answers most calls before the registry is asked.
+    if TypeChecker_get_effects(cg.tc, name).length == 0 return false end
+    return CodeGen_is_ffi_builtin(name)
+end
+
+// A C expression OR-ing `<prefix><leaf>` over the leaves @leaves, `0ULL` for
+// none.
+fn CodeGen_contain_or(cg: *CodeGen, prefix: string, leaves: Vec<string>) -> string
+    mut sb = StringBuilder.new(cg.arena, 64)
+    sb.append("(")
+    for i in 0 .. leaves.length
+        if leaves[i].length == 0 continue end
+        sb.append(prefix)
+        sb.append(leaves[i])
+        sb.append(" | ")
+    end
+    sb.append("0ULL)")
+    return sb.build()
+end
+
+@doc(
+    purpose: "The C expression for the Landlock rights the `@path` leaf @field(leaf) needs: `__BLZ_FS_<leaf>` for a leaf lib/preamble.h implements (CodeGen_is_ffi_builtin), which declares them beside its C body; for any other leaf — a program's own `@extern` binding — the rights its declaration states: `__BLZ_LL_EXTERN_WRITE` when it writes the file its path names (`@writes(<param>)`, Grant_writes), `__BLZ_LL_EXTERN_READ` otherwise."
+    why: "Every leaf the table names must have rights the table can read. Only std/'s leaves have a `__BLZ_FS_` macro, so a binding under a path grant used to name `__BLZ_FS_<binding>`, which nothing defines, and the program failed in the C compiler on a symbol its author never wrote. A binding's C is not the runtime's and cannot be read, so what it may do is what its declaration says it does — the same statement the printed grant's `read` / `read+write` is made from (GrantBound.pattern_writes)."
+)
+fn CodeGen_contain_fs_rights(cg: *CodeGen, leaf: string) -> string
+    if CodeGen_is_ffi_builtin(leaf) return "__BLZ_FS_".concat(cg.arena, leaf) end
+    if Grant_writes(cg.tc, leaf) return "__BLZ_LL_EXTERN_WRITE" end
+    return "__BLZ_LL_EXTERN_READ"
+end
+
+@doc(
+    purpose: "The C expression for the system-call families the leaves the grant @field(g) reaches declare: `__BLZ_SYS_<leaf>` for a leaf lib/preamble.h implements that performs an effect (CodeGen_contain_leaf); for a program's own `@extern` binding, the families of the effects its declaration performs (CodeGen_contain_extern_families)."
+    why: "The allowlist is the union over the leaves of what each asks of the kernel, and a binding asks too: one whose grant is installed but whose `connect`, `clone` or `openat` the allowlist answers ENOSYS does nothing it was granted."
+)
+fn CodeGen_contain_families(cg: *CodeGen, g: *Grant) -> string
+    mut sb = StringBuilder.new(cg.arena, 64)
+    sb.append("(")
+    for i in 0 .. g.paths.leaves.length
+        const leaf: string = g.paths.leaves[i]
+        if CodeGen_contain_leaf(cg, leaf)
+            sb.append("__BLZ_SYS_")
+            sb.append(leaf)
+            sb.append(" | ")
+        elif CodeGen_is_ffi_builtin(leaf) == false
+            const decl: *ASTNode = CodeGen_decls(cg).fns.get(leaf) ?? null
+            if ASTNode_is_extern(decl) sb.append(CodeGen_contain_extern_families(cg, leaf)) end
+        end
+    end
+    sb.append("0ULL)")
+    return sb.build()
+end
+
+@doc(
+    purpose: "The families the `@extern` binding @field(leaf) asks of the kernel, `__BLZ_SC_EFFECT_<e> | ` for each effect `e` its declared row performs — for `fs`, `__BLZ_SC_EFFECT_fs` when it is marked `@writes(<param>)` and `__BLZ_SC_EFFECT_fs_READ` otherwise; \"\" for a binding that performs nothing."
+    why: "A binding's C is the program's and cannot be read, so what it asks is what its declaration performs, at the width the runtime's own leaves of that effect ask (lib/preamble.h derives each `__BLZ_SC_EFFECT_` from them, checked by tools/lint_contain_leaves.sh). Read off the row, so an effect added to Effect_kind is a binding's the day its macro exists, never by a list of effects here. `fs` is the one effect whose declaration says more — what it does with the path it is given — and the same `@writes` that gives its Landlock rights (CodeGen_contain_fs_rights) gives its families."
+)
+fn CodeGen_contain_extern_families(cg: *CodeGen, leaf: string) -> string
+    mut sb = StringBuilder.new(cg.arena, 64)
+    const effects: Vec<string> = TypeChecker_get_effects(cg.tc, leaf).split(cg.arena, ",")
+    for k in 0 .. effects.length
+        const e: string = effects[k].trim(cg.arena)
+        if CodeGen_effect_bit(e) < 0 continue end
+        sb.append("__BLZ_SC_EFFECT_")
+        sb.append(e)
+        if e.eq("fs") and Grant_writes(cg.tc, leaf) == false sb.append("_READ") end
+        sb.append(" | ")
+    end
+    return sb.build()
+end
+
+// A C expression OR-ing the Landlock rights of the `@path` leaves @leaves
+// (CodeGen_contain_fs_rights), `0ULL` for none.
+fn CodeGen_contain_fs_or(cg: *CodeGen, leaves: Vec<string>) -> string
+    mut sb = StringBuilder.new(cg.arena, 64)
+    sb.append("(")
+    for i in 0 .. leaves.length
+        if leaves[i].length == 0 continue end
+        sb.append(CodeGen_contain_fs_rights(cg, leaves[i]))
+        sb.append(" | ")
+    end
+    sb.append("0ULL)")
+    return sb.build()
+end
+
+@doc(
+    purpose: "Emit the grant @field(g) as the static table `__blitz_contain_<id>` the runtime installs: its paths array and its programs array (when it has any), then the grant — naming the spawner that starts its programs when it starts any."
+    why: "Static data the entry links to once: nothing about the grant is computed at startup except what the running kernel decides (its ABI, whether a directory exists). The rights of a pattern are those of the leaves whose value can match it (GrantBound.pattern_leaves, the same reading the printed access makes), so `in/` only read beside a written `out/` holds only the read rights; a call no grant covers adds its leaves' rights on the whole filesystem."
+)
+fn CodeGen_emit_contain_table(cg: *CodeGen, g: *Grant, id: string)
+    const arena: *Arena = cg.arena
+    const np: i64 = g.paths.patterns.length + g.child_patterns.length
+    mut paths: string = "NULL"
+    if np > 0
+        paths = "__blitz_contain_paths_".concat(arena, id)
+        CodeGen_emit3(cg, "static const __blitz_contain_path ", paths, "[] = {")
+        CodeGen_emit_line(cg, "")
+        for i in 0 .. g.paths.patterns.length
+            const pat: string = g.paths.patterns[i]
+            mut exact: string = "0"
+            if Cap_path_everywhere(pat) == false and Grant_names_one(pat) exact = "1" end
+            const leaves: Vec<string> = g.paths.pattern_leaves[i].split(arena, ",")
+            CodeGen_emit4(cg, "    { ", CodeGen_site_literal(cg, pat), ", ", CodeGen_site_literal(cg, CodeGen_file_label(cg, g.paths.files[i])))
+            CodeGen_emit4(cg, ", ", CodeGen_site_literal(cg, Grant_kernel_dir(arena, pat)), ", ", exact)
+            CodeGen_emit3(cg, ", ", CodeGen_contain_fs_or(cg, leaves), " },")
+            CodeGen_emit_line(cg, "")
+        end
+        // What the programs the entry starts may touch (Grant_child_paths).
+        for i in 0 .. g.child_patterns.length
+            const pat: string = g.child_patterns[i]
+            mut exact: string = "0"
+            if Cap_path_everywhere(pat) == false and Grant_names_one(pat) exact = "1" end
+            CodeGen_emit4(cg, "    { ", CodeGen_site_literal(cg, pat), ", ", CodeGen_site_literal(cg, CodeGen_file_label(cg, g.child_files[i])))
+            CodeGen_emit4(cg, ", ", CodeGen_site_literal(cg, Grant_kernel_dir(arena, pat)), ", ", exact)
+            CodeGen_emit_line(cg, ", __BLZ_LL_CHILD_RIGHTS },")
+        end
+        CodeGen_emit_line(cg, "};")
+    end
+    const ne: i64 = g.programs.patterns.length
+    mut execs: string = "NULL"
+    if ne > 0
+        execs = "__blitz_contain_exec_".concat(arena, id)
+        CodeGen_emit3(cg, "static const __blitz_contain_path ", execs, "[] = {")
+        CodeGen_emit_line(cg, "")
+        for i in 0 .. ne
+            const pat: string = g.programs.patterns[i]
+            mut exact: string = "0"
+            if Grant_names_one(pat) exact = "1" end
+            CodeGen_emit4(cg, "    { ", CodeGen_site_literal(cg, pat), ", ", CodeGen_site_literal(cg, CodeGen_file_label(cg, g.programs.files[i])))
+            CodeGen_emit4(cg, ", ", CodeGen_site_literal(cg, Grant_kernel_dir(arena, pat)), ", ", exact)
+            CodeGen_emit_line(cg, ", __BLZ_LL_EXEC_RIGHTS },")
+        end
+        CodeGen_emit_line(cg, "};")
+    end
+    mut fs: string = "0"
+    if TypeChecker_has_effect(g.effects, "fs") fs = "1" end
+    mut net: string = "0"
+    if TypeChecker_has_effect(g.effects, "net") net = "1" end
+    mut proc: string = "0"
+    if TypeChecker_has_effect(g.effects, "proc") proc = "1" end
+    CodeGen_emit3(cg, "static const __blitz_contain_grant __blitz_contain_", id, " = { ")
+    CodeGen_emit4(cg, CodeGen_site_literal(cg, g.entry), ", ", CodeGen_site_literal(cg, CodeGen_file_label(cg, g.file)), ", ")
+    CodeGen_emit4(cg, CodeGen_contain_mask(cg, g.effects), ", ", String.fromInt(arena, CodeGen_effect_count()), ", __blitz_contain_effect_names, ")
+    CodeGen_emit4(cg, fs, ", ", net, ", ")
+    CodeGen_emit3(cg, proc, ", ", CodeGen_contain_fs_or(cg, g.paths.open_leaves))
+    CodeGen_emit4(cg, ", ", String.fromInt(arena, np), ", ", paths)
+    CodeGen_emit3(cg, ", ", CodeGen_contain_families(cg, g), ", ")
+    // The spawner, only in the table of a grant that starts programs (the
+    // runtime's own test, lib/preamble.h `starts`): another program links none.
+    mut starter: string = "NULL"
+    if ne > 0 and proc.eq("1") starter = "__BLZ_SPAWNER" end
+    CodeGen_emit4(cg, String.fromInt(arena, ne), ", ", execs, ", ")
+    CodeGen_emit2(cg, starter, " };")
+    CodeGen_emit_line(cg, "")
+end
+
+// How many rows Effect_kind has.
+fn CodeGen_effect_count() -> i64
+    mut i: i64 = 0
+    loop
+        if Effect_kind(i).length == 0 return i end
+        i = i + 1
+    end
+end
+
+@doc(
+    purpose: "Emit `__blitz_contain_effect_names`, every Effect_kind by its bit, for the D3 stop to name the effect a grant lacks."
+    why: "Written from the effect table, so the runtime names an effect the day it is added; once per program, before the first grant table points at it."
+)
+fn CodeGen_emit_contain_names(cg: *CodeGen)
+    CodeGen_emit(cg, "static const char* const __blitz_contain_effect_names[] = { ")
+    mut i: i64 = 0
+    loop
+        const e: string = Effect_kind(i)
+        if e.length == 0 break end
+        if i > 0 CodeGen_emit(cg, ", ") end
+        CodeGen_emit(cg, CodeGen_site_literal(cg, e))
+        i = i + 1
+    end
+    CodeGen_emit_line(cg, " };")
+end
+
+@doc(
+    purpose: "Emit the grant table of the program's `main`, @field(node), before its definition: `__blitz_contain_main`, which the emitted `main` installs right after __blitz_start."
+    why: "The grant is computed here from the same certificate `blz doc` prints (Grant_for_binary, the walk Grant_of_body makes, over the program's call graph), so what the binary holds itself to is what its document says."
+)
+fn CodeGen_emit_contain_main(cg: *CodeGen, node: *ASTNode)
+    const graph: *GrantGraph = Grant_graph(cg.tc, cg.program, "")
+    const file: string = graph.file_of.get("main") ?? cg.site.src_file
+    mut g: Grant = Grant_for_binary(cg.tc, graph, node, file, "main")
+    CodeGen_emit_contain_names(cg)
+    CodeGen_emit_contain_table(cg, &g, "main")
+    if Target_preopens(cg.tc.target) CodeGen_emit_preopens(cg, &g) end
+end
+
+@doc(
+    purpose: "Emit one `// blitz-preopen: <create|keep> <dir>` line per directory the host must preopen for the grant @field(g) (Grant_host_dirs), the directory percent-encoded (CodeGen_preopen_encode)."
+    why: "The driver owns the host's command line, as it owns the C compiler's (`// blitz-link:`, CodeGen_emit_externs): the compiler states what the program needs and the driver reads it off the C it was handed (blitz.sh, blz_wasm_preopens). Encoded, so a pattern holding a newline or a space reaches the driver as the directory it names, not as a second line or a second word."
+)
+fn CodeGen_emit_preopens(cg: *CodeGen, g: *Grant)
+    const dirs: Vec<string> = Grant_host_dirs(cg.arena, g)
+    for i in 0 .. dirs.length
+        const sp: i64 = dirs[i].indexOf(" ")
+        const how: string = dirs[i].slice(cg.arena, 0, sp)
+        const dir: string = dirs[i].slice(cg.arena, sp + 1, dirs[i].length)
+        CodeGen_emit4(cg, "// blitz-preopen: ", how, " ", CodeGen_preopen_encode(cg.arena, dir))
+        CodeGen_emit_line(cg, "")
+    end
+end
+
+// @dir with every byte outside `A-Za-z0-9 . _ / ~ + -` written `%XX`, the
+// form blitz.sh's blz_wasm_preopens decodes.
+fn CodeGen_preopen_encode(arena: *Arena, dir: string) -> string
+    mut sb = StringBuilder.new(arena, dir.length + 8)
+    const hex: string = "0123456789ABCDEF"
+    for i in 0 .. dir.length
+        const c: i64 = dir[i]
+        const alnum: bool = (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122)
+        const plain: bool = alnum or c == 46 or c == 95 or c == 47 or c == 126 or c == 43 or c == 45
+        if plain
+            sb.append(dir.slice(arena, i, i + 1))
+        else
+            sb.append("%")
+            sb.append(hex.slice(arena, c / 16, c / 16 + 1))
+            sb.append(hex.slice(arena, c % 16, c % 16 + 1))
+        end
+    end
+    return sb.build()
+end
+
+// The C name of the grant table of the @idx-th `test` block.
+fn CodeGen_contain_test_grant(cg: *CodeGen, idx: i64) -> string
+    return "__blitz_contain_test_".concat(cg.arena, String.fromInt(cg.arena, idx))
+end
+
+@doc(
+    purpose: "Emit one grant table per `test` block of the program @field(node), in order (`__blitz_contain_test_<N>`), before the harness that installs each in the child it forks for it."
+    why: "A test block is an entry point with its own grant (R73 §3.6): it is held to what IT reaches, not to what the file's other tests do. The call graph is built once and every block walks it."
+)
+fn CodeGen_emit_contain_tests(cg: *CodeGen, node: *ASTNode)
+    const graph: *GrantGraph = Grant_graph(cg.tc, node, "")
+    CodeGen_emit_contain_names(cg)
+    mut idx: i64 = 0
+    for i in 0 .. node.children.length
+        mut tdef: *ASTNode = node.children[i]
+        if tdef.type != NodeType.TestDef continue end
+        const file: string = graph.file_of.get(tdef.lexeme) ?? cg.site.src_file
+        mut g: Grant = Grant_for_binary(cg.tc, graph, tdef, file, TestDef_label(cg.arena, tdef.lexeme))
+        CodeGen_emit_contain_table(cg, &g, "test_".concat(cg.arena, String.fromInt(cg.arena, idx)))
+        idx = idx + 1
+    end
+end
+
+@doc(
+    purpose: "The opening of the D3 check around the call @field(node): `(__blitz_contain_need(<mask>, \"<Leaf>\"), ` when it calls an FFI leaf that performs an effect, else \"\". The caller closes it with `)`."
+    why: "The leaf consults the grant before its system call (R73 §3.4): an effect the grant lacks reached anyway is a defect the compiler proved could not happen, and the kernel alone would answer it with EACCES — a value. The mask is the leaf's declared row, read off its declaration (CodeGen_contain_leaf), at every call of it, whichever spelling the call was written in."
+)
+fn CodeGen_contain_need_open(cg: *CodeGen, node: *ASTNode) -> string
+    const callee: string = ASTNode_callee_in(node, cg.substitution.inst_key)
+    if callee.length == 0 or CodeGen_contain_leaf(cg, callee) == false return "" end
+    const row: string = TypeChecker_get_effects(cg.tc, callee)
+    return "(__blitz_contain_need(".concat(cg.arena, CodeGen_contain_mask(cg, row)).concat(cg.arena, ", ").concat(cg.arena, CodeGen_site_literal(cg, CodeGen_contain_spelling(cg, callee))).concat(cg.arena, "), ")
+end
+
+// A leaf's name as Blitz spells the call: `File_read` is `File.read`; a name
+// with no type before its first `_` (`Time.sleepMillis`, `blitz_spawn`) is itself.
+fn CodeGen_contain_spelling(cg: *CodeGen, name: string) -> string
+    const cut: i64 = name.indexOf("_")
+    if cut <= 0 or name[0] < 65 or name[0] > 90 return name end
+    return name.slice(cg.arena, 0, cut).concat(cg.arena, ".").concat(cg.arena, name.slice(cg.arena, cut + 1, name.length))
+end

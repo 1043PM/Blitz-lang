@@ -1,0 +1,413 @@
+// Blitz Native Standard Library
+// HTTP/1.1 Server with Routing
+// Built on std/net.blz, std/hashmap.blz, std/buffer.blz
+
+import "std/error.blz"
+import "std/string.blz"
+import "std/net.blz"
+import "std/hashmap.blz"
+import "std/vec.blz"
+
+// --- HTTP Request ---
+
+pub struct HttpRequest
+    method: string
+    path: string
+    version: string
+    // Keyed by the LOWERCASE field name. RFC 9110 §5.1 makes field names
+    // case-insensitive and a client varies them freely, so the name is
+    // normalized once at parse rather than at each of the lookups. Read it
+    // through HttpRequest_header, which normalizes the query the same way; a direct
+    // `req.headers.get("Content-Type")` looks for a key that cannot be present.
+    headers: HashMap<string, string>
+    body: string
+    raw: string
+end
+
+// --- HTTP Response ---
+
+pub struct HttpResponse
+    status: i64
+    statusText: string
+    headers: HashMap<string, string>
+    body: string
+end
+
+// --- Route handler callback placeholder ---
+// Since Blitz doesn't have function pointers in user-land,
+// routing uses a match table approach (path -> name).
+
+pub struct HttpRoute
+    method: string
+    path: string
+    name: string
+end
+
+@owner(noclone)
+pub struct HttpRouter
+    routes: *HttpRoute
+    routeCount: i64
+    capacity: i64
+end
+
+// --- HTTP Parsing ---
+
+@doc(
+    purpose: "Parse a request line and headers."
+    why: "Header names are stored LOWERCASE, because RFC 9110 §5.1 makes them case-insensitive and a client will vary them. Normalizing once here is what makes the match case-insensitive; read the result through HttpRequest_header, which normalizes the query the same way."
+)
+pub fn Http_parseRequest(arena: *Arena, raw: string) -> HttpRequest
+    mut req: HttpRequest = HttpRequest {
+        method: "",
+        path: "",
+        version: "",
+        headers: HashMap.new(arena, 64),
+        body: "",
+        raw: raw
+    }
+
+    // Find end of request line
+    mut line_end: i64 = raw.indexOf("\r\n")
+    if line_end < 0
+        line_end = raw.indexOf("\n")
+        if line_end < 0
+            return req
+        end
+    end
+
+    mut request_line: string = raw.slice(arena, 0, line_end)
+
+    // Parse "METHOD /path HTTP/1.1"
+    mut parts: Vec<string> = request_line.split(arena, " ")
+    if parts.length >= 1
+        req.method = parts[0]
+    end
+    if parts.length >= 2
+        req.path = parts[1]
+    end
+    if parts.length >= 3
+        req.version = parts[2]
+    end
+
+    // Parse headers
+    mut pos: i64 = line_end + 2 // skip \r\n
+    // Check if original had \r\n or just \n
+    mut crlf_len: i64 = 2
+    mut raw_check: *u8 = raw.data + line_end
+    if raw(raw_check[0]) == 10 // just \n, no \r
+        pos = line_end + 1
+        crlf_len = 1
+    end
+
+    loop
+        if pos >= raw.length break end
+
+        // Check for empty line (end of headers)
+        const peek: *u8 = raw.data + pos
+        if raw(peek[0]) == 13 or raw(peek[0]) == 10
+            // End of headers
+            if raw(peek[0]) == 13
+                pos = pos + 2 // skip \r\n
+            else
+                pos = pos + 1 // skip \n
+            end
+            break
+        end
+
+        // Find end of this header line
+        mut h_end: i64 = -1
+        for k in pos .. raw.length
+            const cp: *u8 = raw.data + k
+            if raw(cp[0]) == 13 or raw(cp[0]) == 10
+                h_end = k
+                break
+            end
+        end
+        if h_end < 0
+            h_end = raw.length
+        end
+
+        mut header_line: string = raw.slice(arena, pos, h_end)
+
+        // Split on first ':'
+        mut colon_idx: i64 = header_line.indexOf(":")
+        if colon_idx > 0
+            mut hname: string = header_line.slice(arena, 0, colon_idx)
+            mut hval_start: i64 = colon_idx + 1
+            // Skip leading space
+            if hval_start < header_line.length
+                const sp: *u8 = header_line.data + hval_start
+                if raw(sp[0]) == 32
+                    hval_start = hval_start + 1
+                end
+            end
+            mut hval: string = header_line.slice(arena, hval_start, header_line.length)
+            // The name is stored LOWERCASE. It used to go in as the client
+            // spelled it, so `get("content-type")` missed a `Content-Type:` the
+            // client had sent — and Ws_handshake, which looks for "Upgrade",
+            // rejected every client that wrote `upgrade:` in lowercase. The
+            // @doc has always promised RFC 9110 matching; nothing implemented it.
+            req.headers.insert(hname.toLower(arena), hval)
+        end
+
+        // Advance past the line. When the last header has no trailing newline,
+        // h_end IS raw.length — reading `raw.data[h_end]` to classify the
+        // terminator would read one byte past the string's own extent, for a
+        // line that has no terminator to classify.
+        if h_end >= raw.length
+            pos = raw.length
+            break
+        end
+        const eol: *u8 = raw.data + h_end
+        if raw(eol[0]) == 13
+            pos = h_end + 2
+        else
+            pos = h_end + 1
+        end
+    end
+
+    // Body is everything after headers
+    if pos < raw.length
+        req.body = raw.slice(arena, pos, raw.length)
+    end
+
+    return req
+end
+
+@doc(
+    purpose: "A request with the given method, path and body, version HTTP/1.1 and no headers."
+    why: "Http_parseRequest is how a request comes off the wire; a handler is tested with one built directly, and a std struct's fields are set only by std. Headers are added with HttpRequest_setHeader, which stores the name the way the parser does."
+    why: "`raw` is empty: there is no request text this was parsed from."
+)
+pub fn HttpRequest_new(arena: *Arena, method: string, path: string, body: string) -> HttpRequest
+    return HttpRequest {
+        method: method,
+        path: path,
+        version: "HTTP/1.1",
+        headers: HashMap.new(arena, 16),
+        body: body,
+        raw: ""
+    }
+end
+
+@doc(
+    purpose: "Set a request header, replacing one of the same name in any case."
+    why: "The name is stored lowercase, as the parser stores it, so HttpRequest_header finds it whatever case either side wrote."
+)
+pub fn HttpRequest_setHeader(arena: *Arena, req: *HttpRequest, name: string, value: string)
+    req.headers.insert(name.toLower(arena), value)
+end
+
+@doc(
+    purpose: "A route: the method and path it answers and the name HttpRouter_match returns for it."
+    why: "HttpRouter_add is how a route enters a router; a std struct's fields are set only by std, so a route held on its own is made here."
+)
+pub fn HttpRoute_new(method: string, path: string, name: string) -> HttpRoute
+    return HttpRoute { method: method, path: path, name: name }
+end
+
+// Read a request header by name, in any case.
+@doc(
+    purpose: "Look up a request header by name, case-insensitively."
+    why: "The reader half of the parse-time normalization: names go into @field(req.headers) lowercase, so the query is lowered by the same rule rather than the caller having to know which spelling the client happened to send. This is the one obvious way to read a request header — a direct `req.headers.get(name)` is exact-match and misses every name that is not already lowercase."
+)
+pub fn HttpRequest_header(arena: *Arena, req: *HttpRequest, name: string) -> Result<string, LookupError.NoSuchKey>
+    return req.headers.get(name.toLower(arena))
+end
+
+// --- HTTP Response Building ---
+
+@doc(
+    purpose: "A response with a status and empty headers."
+    why: "Headers are a HashMap so a later set replaces rather than appends a duplicate."
+)
+pub fn HttpResponse_new(arena: *Arena, status: i64, statusText: string, body: string) -> HttpResponse
+    return HttpResponse {
+        status: status,
+        statusText: statusText,
+        headers: HashMap.new(arena, 16),
+        body: body
+    }
+end
+
+@doc(
+    purpose: "The stored spelling of a response header, found by name in any case."
+    why: "RFC 9110 5.1: field names are case-insensitive, so `content-length` and `Content-Length` are one header. The map is keyed by the spelling the caller used, so a lookup by exact key misses the other spelling; this is the one place that matches the way the standard does, and HttpResponse_setHeader and the serializer both go through it."
+)
+fn Http_response_key_for(resp: *HttpResponse, name: string) -> Result<string, LookupError.NoSuchKey>
+    const arena: *Arena = resp.headers.arena
+    const lower: string = name.toLower(arena)
+    const keys: Vec<string> = resp.headers.keys(arena)
+    for i in 0 .. keys.length
+        if keys[i].toLower(arena).eq(lower)
+            return Ok(keys[i])
+        end
+    end
+    return Error(LookupError.NoSuchKey, "no such header")
+end
+
+@doc(
+    purpose: "Set a response header."
+    why: "Replaces by name, so a caller cannot accidentally send the same header twice. The name is matched in any case, because a header is one header whatever its spelling: setting `content-type` after `Content-Type` replaces it instead of emitting both, which a client reads as a conflict."
+)
+pub fn HttpResponse_setHeader(resp: *HttpResponse, key: string, value: string)
+    const prev: Result<string> = Http_response_key_for(resp, key)
+    if prev.ok
+        _ = resp.headers.remove(prev.value)
+    end
+    resp.headers.insert(key, value)
+end
+
+@doc(
+    purpose: "Whether a response with this status may carry a message body."
+    why: "RFC 9110 §15: 1xx, 204 and 304 responses end at the header block, so they carry no Content-Length; every other status has a body, possibly empty, and that body's length is the framing."
+)
+pub fn Http_statusHasBody(status: i64) -> bool
+    return status >= 200 and status != 204 and status != 304
+end
+
+@doc(
+    purpose: "Render a response to the wire, without modifying it."
+    why: "Emits CRLF line endings — RFC 9110 requires them, and a bare LF is accepted by browsers but not by every proxy."
+    why: "A pure query: the derived Content-Length and Content-Type are written into the OUTPUT, never back into @field(resp.headers). It used to insert them, which made a serializer mutate its own argument — command-and-query at once — and left a caller's `const HttpResponse` unusable. Header ORDER moved as a result (derived first, then declared), which RFC 9110 leaves free for distinct field names."
+)
+pub fn HttpResponse_serialize(arena: *Arena, resp: *HttpResponse) -> string
+    mut sb: StringBuilder = StringBuilder.new(arena, 512)
+
+    // Status line
+    sb.append("HTTP/1.1 ")
+    sb.append(String.fromInt(arena, resp.status))
+    sb.appendChar(32) // space
+    sb.append(resp.statusText)
+    sb.append("\r\n")
+
+    // Derived headers are EMITTED, never written back. This function answers a
+    // question — it is named for one — and a query that mutates its argument is
+    // the shape CLAUDE.md rules out for the stdlib; it also made a `const
+    // HttpResponse` unusable at the call site once E_ASSIGN_CONST learned to
+    // read callee bodies. Each is emitted only when absent from `headers`, so
+    // the loop below (which walks `headers`) cannot duplicate it.
+    // RFC 9112 §6.3: a response that may carry a body ends where its
+    // Content-Length says, and without one the client reads until the server
+    // closes the connection -- so an empty 200 on a keep-alive connection must
+    // say `Content-Length: 0`, not leave the field out. The only responses with
+    // no body at all are 1xx, 204 and 304, which carry no such field.
+    if Http_statusHasBody(resp.status)
+        if not Http_response_key_for(resp, "Content-Length").ok
+            sb.append("Content-Length: ")
+            sb.append(String.fromInt(arena, resp.body.length))
+            sb.append("\r\n")
+        end
+    end
+
+    if Http_statusHasBody(resp.status) and not Http_response_key_for(resp, "Content-Type").ok
+        sb.append("Content-Type: text/plain\r\n")
+    end
+
+    // Emit headers
+    mut keys: Vec<string> = resp.headers.keys(arena)
+    for i in 0 .. keys.length
+        mut key: string = keys[i]
+        mut val_res: Result<string> = resp.headers.get(key)
+        if val_res.ok
+            sb.append(key)
+            sb.append(": ")
+            sb.append(val_res.value)
+            sb.append("\r\n")
+        end
+    end
+
+    // Blank line + body
+    sb.append("\r\n")
+    if resp.body.length > 0
+        sb.append(resp.body)
+    end
+
+    return sb.build()
+end
+
+// --- Convenience response constructors ---
+
+@doc(
+    purpose: "A 200 OK response."
+    why: "The common statuses are constructors so a handler does not hand-assemble the frequent cases."
+)
+pub fn Http_200(arena: *Arena, body: string) -> HttpResponse
+    return HttpResponse.new(arena, 200, "OK", body)
+end
+
+@doc(
+    purpose: "A 404 Not Found response."
+    why: "Constructor for a common status."
+)
+pub fn Http_404(arena: *Arena) -> HttpResponse
+    return HttpResponse.new(arena, 404, "Not Found", "404 Not Found")
+end
+
+@doc(
+    purpose: "A 400 Bad Request response."
+    why: "Constructor; the answer to input this server could not parse."
+)
+pub fn Http_400(arena: *Arena, msg: string) -> HttpResponse
+    return HttpResponse.new(arena, 400, "Bad Request", msg)
+end
+
+@doc(
+    purpose: "A 500 Internal Server Error response."
+    why: "Constructor; the answer when the handler itself failed, which must not leak the reason to the client."
+)
+pub fn Http_500(arena: *Arena, msg: string) -> HttpResponse
+    return HttpResponse.new(arena, 500, "Internal Server Error", msg)
+end
+
+// --- Router ---
+
+@doc(
+    purpose: "An empty method+path router."
+    why: "Routes are matched in insertion order, so a more specific route must be added before a broader one."
+)
+pub fn HttpRouter_new(arena: *Arena, capacity: i64) -> HttpRouter
+    return HttpRouter {
+        routes: arenaAllocTyped(arena, capacity, HttpRoute),
+        routeCount: 0,
+        capacity: capacity
+    }
+end
+
+@doc(
+    purpose: "Register a route."
+    why: "Method AND path, because the same path under a different method is a different resource."
+)
+pub fn HttpRouter_add(router: *HttpRouter, method: string, path: string, name: string)
+    if router.routeCount >= router.capacity return end
+    mut route: *HttpRoute = router.routes + router.routeCount
+    route.method = method
+    route.path = path
+    route.name = name
+    router.routeCount = router.routeCount + 1
+end
+
+@doc(
+    purpose: "Find the handler id for a request."
+    why: "Returns an id rather than a closure: closures are not first-class in Blitz, so a stored callback is an integer handle by construction."
+)
+pub fn HttpRouter_match(router: *HttpRouter, method: string, path: string) -> string
+    for i in 0 .. router.routeCount
+        mut route: *HttpRoute = router.routes + i
+        if route.method.eq(method) and route.path.eq(path)
+            return route.name
+        end
+    end
+    return ""
+end
+
+// --- Send response helper ---
+
+@doc(
+    purpose: "Serialize and send a response."
+    why: "Goes through Net_sendAll, because a partial write would truncate the response and TCP permits one."
+)
+pub fn Http_sendResponse(arena: *Arena, client: i64, resp: *HttpResponse) -> Result<void, NetError> performs net
+    const data: string = resp.serialize(arena)
+    return Net_sendAll(arena, client, data)
+end

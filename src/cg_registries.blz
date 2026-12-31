@@ -1,0 +1,756 @@
+// CodeGen sub-registries — extracted from src/codegen.blz to keep the CodeGen
+// struct under the field budget. Mirrors the tc_registries.blz pattern: each
+// registry owns its own columns + helpers.
+//
+// Every registry here is parallel columns held in Vec: an entry occupies index i
+// of each column, so the lengths are equal by construction and the `_count`
+// helper reads whichever column an entry always carries.
+
+import "std/iter.blz"
+import "src/loop_version_ir.blz"
+import "src/parser.blz"
+import "src/ty.blz"
+
+// ── InvariantRegistry ──────────────────────────────────────────────────────
+// The C names of the structs that have an `invariant` block, each paired with
+// its StructDef node so codegen can emit the check at every construction and
+// mutation site. An instance of a generic struct is one entry per
+// instantiation: `params` holds the template's type parameter names and `args`
+// the instantiation's type arguments (both "" for a plain struct), the
+// substitution its checker body is emitted under.
+//
+// The DEEP half answers for a whole value rather than one struct: `deep_names`
+// are the C types (struct or union) whose value holds a struct with an
+// invariant at any depth by value, each with a `<T>__check_deep` checker, and
+// each row of `zf_owner`/`zf_field`/`zf_cname` is one value field (a union's:
+// one variant payload) of such a type whose own type is deep too. A zero value
+// — the zeroing allocators, a field a literal leaves out — is checked through
+// them (codegen_invariant.blz).
+
+struct InvariantRegistry
+    struct_names: Vec<string>
+    struct_nodes: Vec<*ASTNode>
+    params: Vec<string>
+    targs_c: Vec<string>
+    deep_names: Vec<string>
+    deep_union: Vec<bool>
+    zf_owner: Vec<string>
+    zf_field: Vec<string>
+    zf_cname: Vec<string>
+end
+
+fn InvariantRegistry_new(arena: *Arena, cap: i64) -> *InvariantRegistry
+    mut r: *InvariantRegistry = Arena.allocInvariantRegistry(arena)
+    r.struct_names = Vec_new<string>(arena, cap)
+    r.struct_nodes = Vec_new<*ASTNode>(arena, cap)
+    r.params = Vec_new<string>(arena, cap)
+    r.targs_c = Vec_new<string>(arena, cap)
+    r.deep_names = Vec_new<string>(arena, cap)
+    r.deep_union = Vec_new<bool>(arena, cap)
+    r.zf_owner = Vec_new<string>(arena, cap)
+    r.zf_field = Vec_new<string>(arena, cap)
+    r.zf_cname = Vec_new<string>(arena, cap)
+    return r
+end
+
+fn InvariantRegistry_add(arena: *Arena, r: *InvariantRegistry, name: string, node: *ASTNode, params: string, args: string)
+    r.struct_names.push(name)
+    r.params.push(params)
+    r.targs_c.push(args)
+    // Prefix form, not `.push`: the UFCS spelling did not register the
+    // Vec<*T> monomorphization in a translation unit where no other site
+    // did, so the generic body went unemitted and GCC saw an implicit
+    // declaration. An explicit type argument always registers it.
+    Vec_push<*ASTNode>(&r.struct_nodes, node)
+end
+
+// ── GenericTemplateStore ───────────────────────────────────────────────────
+// Declared `generic struct/fn` templates by name, with the AST node kept
+// around for monomorphization at emit time.
+
+struct GenericTemplateStore
+    templates: Vec<*ASTNode>
+    names: Vec<string>
+    // The .blz file each template was declared in. An instantiation is
+    // emitted after every file's own decls, so the source map cannot read the
+    // file off the emission order; it reads it here.
+    files: Vec<string>
+    // The index of the FIRST template registered under each name — the answer
+    // CodeGen_template_index_by_name gives — so asking it is a lookup, not a
+    // scan of every template: a receiver call asks it of every MethodCall.
+    first: HashMap<string, i64>
+end
+
+// The captures of one closure site: name, C type (resolved under the
+// substitution in force when it was computed), whether it is passed by
+// reference, and whether it is passed as it is held — a capture that stands
+// for an enclosing closure parameter's own captures, which every function it
+// reaches already declares in the form it is passed in. Computed ONCE per site,
+// under the enclosing template's substitution, because the HOF instance that
+// also declares them is emitted under the HOF's own. `names` are the C names
+// every function the capture reaches declares it by — the captured binding's
+// own (ASTNode_c_name) at a call site, the instance's at a HOF instance — and
+// `keys` the names the variable table and the lexical questions know it by:
+// the binding's Blitz name, which differs from its C name when it shadows.
+struct CaptureSet
+    names: Vec<string>
+    keys: Vec<string>
+    ctypes: Vec<string>
+    byref: Vec<bool>
+    held: Vec<bool>
+end
+
+@doc(
+    purpose: "What a closure PARAMETER of a call site's HOF stands for: the parameter (by identity), the helper its call lowers to, the closure literal that helper was made from, and that closure's captures — under the helper's names at the call site, under the names the functions emitted for the instance carry them there. One per closure parameter, linked through @field(next) in the HOF's parameter order."
+    why: "A closure parameter is not a value: an instance of the HOF is made per call site, and a call of the parameter is a call of that site's helper with its captures. A closure written in the HOF's body that calls the parameter is made per instance too, and reaches the same helper by capturing those captures — so the binding is what both the instance body and the closures emitted for it read. A HOF may declare several closure parameters; each is bound on its own."
+)
+struct ClosureParamBinding
+    param: *ASTNode
+    name: string
+    helper: string
+    lit: *ASTNode
+    caps: CaptureSet
+    next: *ClosureParamBinding
+end
+
+// ── ClosureState ───────────────────────────────────────────────────────────
+// Lowering scratch for closures-as-arguments + fused iterator chains. Grouped
+// into one embedded sub-struct so CodeGen's direct field count stays under the
+// health budget. (Field names kept verbatim from their original CodeGen home —
+// accessed as `cg->cl.<field>`.)
+struct ClosureState
+    // Every closure call site in the PROGRAM (not per function) and every fused
+    // iterator chain, each paired with the id already burned into the call's
+    // emitted name. These must never truncate: the name is assigned before the
+    // recording, so a dropped entry still emits a call to `foo__cloN` whose
+    // instance is then never generated — a link error, not a degraded output.
+    closure_callsites: Vec<*ASTNode>
+    // The function / test / template body each call site lies in, by identity,
+    // parallel to closure_callsites (CodeGen_closure_enclosing).
+    closure_enclosings: Vec<*ASTNode>
+    // Per site: the enclosing template's parameter names and the
+    // instantiation's arguments ("" outside a template), and the HOF-instance
+    // name the call lowers to.
+    closure_tparams: Vec<string>
+    closure_targs: Vec<string>
+    closure_inames: Vec<string>
+    // Per site: the HOF instance it was made for ("" for a site shared by
+    // every instance of the function it lies in).
+    closure_insts: Vec<string>
+    // Call sites found inside a `generic fn` template, or whose closure calls a
+    // closure parameter of the HOF it lies in: each becomes one site per
+    // instantiation (per HOF instance), emitted as that body is
+    // (CodeGen_emit_template_closure_sites).
+    pending_calls: Vec<*ASTNode>
+    pending_encl: Vec<*ASTNode>
+    // The file each pending (template) call site was collected in, parallel
+    // to pending_calls: an expanded site names the file it was WRITTEN in.
+    pending_files: Vec<string>
+    pending_tmpl: Vec<*ASTNode>
+    // The HOF (its FunctionDef) a pending site is made per instance of — its
+    // closure calls one of that HOF's closure parameters — else null.
+    pending_hof: Vec<*ASTNode>
+    closure_id_counter: i64
+    // The closure parameters of the HOF instance being emitted, and what each
+    // stands for there, linked in parameter order (null outside every instance).
+    cur_binding: *ClosureParamBinding
+    cur_helper_ptr_captures: Vec<string>
+    // The closure literal whose helper is being emitted (null outside every
+    // helper): a by-reference capture is dereferenced only where a reference
+    // resolves to it, which is a question about this closure's own scopes.
+    cur_helper_clo: *ASTNode
+    // The call sites and chains whose per-instance expansion is in progress: a
+    // request for one of them again is a HOF instance that needs an instance
+    // of itself around a new closure — an expansion with no end.
+    bound_stack: Vec<*ASTNode>
+    iter_chains: Vec<*ASTNode>
+    // The function or test each iterator chain lies in, parallel to
+    // iter_chains: a chain closure's captures are resolved against it, exactly
+    // as a closure call site's are against closure_enclosings.
+    iter_enclosings: Vec<*ASTNode>
+    // The `generic fn` template each chain lies in (null outside every
+    // template), parallel to iter_chains. A template chain's closures may name
+    // the template's parameters, so its helpers are made per instantiation,
+    // with each instance body (CodeGen_template_iter_chains); the three
+    // iter_inst_* lists record which (chain, arguments) pair got which id.
+    iter_tmpls: Vec<*ASTNode>
+    // The HOF each chain is made per instance of (null unless a chain closure
+    // calls one of its closure parameters), parallel to iter_chains; and the
+    // instance each iter_inst_* entry was made for ("" when shared).
+    iter_hofs: Vec<*ASTNode>
+    iter_inst_chains: Vec<*ASTNode>
+    iter_inst_args: Vec<string>
+    iter_inst_insts: Vec<string>
+    iter_inst_ids: Vec<string>
+    iter_chain_id_counter: i64
+    // The .blz file each closure call site / iterator chain sits in, parallel
+    // to the two lists above. Their helpers are emitted in a pass of their own,
+    // ahead of every function body, so the source map (`#line`, and the file
+    // an overflow site names) reads the file from here. `collect_file` is the
+    // file the pre-pass is walking — the program's FileBoundary markers, in
+    // order.
+    closure_files: Vec<string>
+    iter_files: Vec<string>
+    collect_file: string
+    // Every spawn function literal given C names so far, by identity: its index
+    // here is its ordinal, the part of its id (CodeGen_spawn_lit_id) that no
+    // other literal of the program shares.
+    spawn_lits: Vec<*ASTNode>
+    // Per spawn literal above, what its task is handed: for each parameter
+    // (AST_task_params), the literal's reference that reads it.
+    spawn_reads: Vec<Vec<*ASTNode>>
+end
+
+@doc(
+    purpose: "How many names of each kind the C function being emitted has given its own temporaries and labels: overflow temporaries (@field(ovf)), match scrutinees (@field(scrut)), literal storages (@field(lit)), operand snapshots (@field(ord)), versioned loops (@field(loops)) and `old()` snapshots (@field(olds))."
+    why: "One value, so that a kind of temporary added here starts from 0 in every C function (CodeGen_names_open) and is put back with the others between the two copies of a loop."
+)
+struct CgNames
+    ovf: i64 = 0
+    scrut: i64 = 0
+    lit: i64 = 0
+    ord: i64 = 0
+    loops: i64 = 0
+    olds: i64 = 0
+end
+
+// Where emission stands, in the source and in the integer-overflow forms.
+// Grouped into one embedded sub-struct (accessed as `cg->site.<field>`) so
+// CodeGen's direct field count stays under the health budget; the two halves
+// share it because the overflow lowering's failure message names the file.
+//   src_file / line — the source map: the .blz file the decls being emitted
+//       came from (re-set at every FileBoundary marker), and the line of the
+//       node whose lowering is being written (CodeGen_map_line). Every C line
+//       written while they are set is attributed to that line: C counts lines
+//       on from the last `#line` directive, so a lowering that spans several
+//       C lines would otherwise charge its later lines — the call a stop's
+//       chain names among them — to lines past it. Empty src_file or line 0 =
+//       mapping off.
+//   mapped_file / mapped_line — what C attributes the NEXT C line to: the file
+//       and line of the directive in effect plus the newlines written since
+//       ("" above the runtime's #include: C's own numbering). A directive is
+//       written only where this differs from src_file/line.
+//   c_line — the C lines written so far, directives included: a line no node
+//       wrote (mapping off) is given back its own number, under the name
+//       CG_UNMAPPED, from the runtime's #include on.
+//   at_bol — the emission stands at the start of a C line, the only place a
+//       directive may go.
+//   frames — `<C symbol>\t<name>` for every function emitted under a symbol
+//       that is not the name its author spells it by (CodeGen_name_frame): the
+//       one mapping a stop's chain, and `blz profile`, name a frame by.
+//   ovf_mode — "checked" | "wrapping" while a form's argument is emitted,
+//       "exact" outside every form (the default: exact-or-abort, R63
+//       D1/D2). Saved and restored per form, so the innermost form governs its
+//       own parentheses.
+//   ovf_id   — the innermost `checked` form's label number.
+//   names    — the numbers of the names a C function's own temporaries and
+//       labels take (CodeGen_names_open).
+//   ovf_skip — the value node whose governed conversion is being emitted, so
+//       emitting its value does not govern it a second time.
+//   inv_owned — the struct literal an enclosing `alloc` is storing, which
+//       checks the struct's invariants on the stored value itself, so the
+//       literal does not check them a second time (codegen_invariant.blz).
+//   site_kinds — the C names of the callees that take the CALLER's site, and
+//       which: every function, generic instance and machine event declaring a
+//       `require` (R69 D4) takes the text of the call as written and its
+//       `<file>:<line>`; every other std/ body takes the call's
+//       `<file>:<line>` (codegen_contract.blz, SITE_CALL / SITE_LINE).
+//   body_std — the body being emitted is a std/ body: its checks name the
+//       site its caller handed it, `__blitz_site` (CodeGen_body_site_open).
+//   contract_fn — the declaration whose body is being emitted, by the name its
+//       author wrote: what a failing `ensure` names as the function that broke
+//       its promise.
+//   contract_decl — the name of that declaration as a `trace contracts <name>`
+//       names it: the function, generic template, struct, or the machine whose
+//       event it is; "" for one nothing can name (a closure, a spawned task).
+//   lv / lv_fast — loop versioning (loop_version.blz): the program's plans, and
+//       whether the check-free copy of a versioned loop is being emitted, which
+//       is the one place a check its precheck discharged (ASTNode.lv_ok) is left
+//       out.
+//   body_inst — the C name of the instance whose body is being emitted, when
+//       one declaration's body is emitted once per instance: a generic
+//       function's (`launch_i64`) or a closure HOF's per call site
+//       (`apply__clo2`); "" otherwise. A spawn literal there is lowered once per
+//       instance, and its task's C names carry this.
+struct EmitSite
+    src_file: string
+    // std_prefix / std_prefix_known — the canonical std/ directory
+    //     (Parser_std_prefix), read once: CodeGen_file_label names a std/ file
+    //     by its module spelling in every run-time report.
+    std_prefix: string
+    std_prefix_known: bool
+    // src_label — CodeGen_file_label of src_file, set with it: the name every
+    //     run-time report gives the file.
+    // src_quoted — what a `#line` directive names it by (CodeGen_line_name).
+    // labels / std_files — CodeGen_file_label and CodeGen_file_is_std per
+    //     spelling, each resolved once: both canonicalize the path, which is a
+    //     system call and a copy of the absolute path, and they are asked at
+    //     every stop site and every directive.
+    src_label: string = "<unknown>"
+    src_quoted: string = "\"<unknown>\""
+    labels: HashMap<string, string>
+    std_files: HashMap<string, bool>
+    line: i64 = 0
+    mapped_file: string = ""
+    mapped_line: i64 = 0
+    c_line: i64 = 0
+    at_bol: bool = true
+    frames: Vec<string>
+    ovf_mode: string
+    ovf_id: i64
+    names: CgNames
+    ovf_skip: *ASTNode
+    // The leaves of the contract comparison being emitted that are held in a
+    // temporary, and the temporary of each: its exact evaluation reads those
+    // (CodeGen_emit_wide_leaves). Empty outside one.
+    wide_leaf: Vec<*ASTNode>
+    wide_name: Vec<string>
+    inv_owned: *ASTNode
+    site_kinds: HashMap<string, i64>
+    body_std: bool
+    contract_fn: string
+    contract_decl: string
+    lv: *LvState
+    lv_fast: bool
+    // The flag a string `match` tested its scrutinee's arena generation into
+    // before its arms (live_elide.blz); "" outside one.
+    live_match_flag: string = ""
+    // The hoisted string tests known true where codegen is emitting: inside
+    // the copy of a loop its precheck entered only when they all held.
+    live_true: Vec<i64>
+    // The bindings of the match arms being emitted that are the scrutinee's own
+    // payload, read through its address, and not a copy of it: each is a `T*` in
+    // the C, so a read of one is written `(*name)` (CodeGen_arm_in_place).
+    arm_places: Vec<*ASTNode>
+    // The scrutinee of the `match` arm being emitted, whose failure's kind an
+    // operand reads (ERRK_MATCHED, src/tc_error_kind.blz); null outside one.
+    failed: *ASTNode
+    // Have the program's kinds of Error been numbered (CodeGen_kind_first)?
+    kinds_numbered: bool = false
+    // What is read of the value being taken where it is not the whole: of the `?` or
+    // `??` @field(part_of), the field access @field(part) (`(r?).a.b`); of the
+    // declaration that a destructuring reads, its block (CodeGen_visit_taken).
+    part_of: *ASTNode
+    part: *ASTNode
+    // The loop whose two copies are being emitted: its hoists are already out.
+    live_skip: *ASTNode
+    // BLITZ_TYPE_PROBE is set: every type question codegen asks of the
+    // typechecker's record is reported on stderr (codegen_typeprobe.blz).
+    type_probe: bool = false
+    body_inst: string = ""
+    // schema — the mutants a schemata build emits behind their switches
+    //     (codegen_schemata.blz); null in every other build.
+    schema: *MutSchema
+    // The operand-order plans open where emission stands (codegen_order.blz).
+    ord: CgOrderState
+    // The storages of address-taken literals the open statements need
+    // (codegen_literal.blz).
+    lits: CgLitState
+    // Set while a constant table's values are emitted (CodeGen_match_table):
+    // a name of a top-level const is written as its folded value, which a C
+    // static initializer takes and its `static const` variable is not.
+    fold_consts: bool = false
+    // Where the program's units are cut (codegen_units.blz).
+    units: UnitsPlan
+end
+
+@doc(
+    purpose: "What codegen notes while it writes the one unit, for the cut into units (codegen_units.blz): the directory they go to (@field(dir), empty when there is no cut), the .blz file emission stood in from each offset on (@field(at), @field(files)), where the `@extern` headers and the frame table are, and each `Result<T>`: the lines its declaration, and those its type and two constructors, stand in (@field(res_from) up to @field(res_to), in order) and the names of the three (@field(res_names), a run of three for each)."
+)
+struct UnitsPlan
+    dir: string
+    at: Vec<i64>
+    files: Vec<string>
+    ext_from: i64 = 0
+    ext_to: i64 = 0
+    // Within them: before the headers, and after what is compiled with their macros.
+    ext_save: i64 = 0
+    ext_back: i64 = 0
+    frames_from: i64 = 0
+    res_from: Vec<i64>
+    res_to: Vec<i64>
+    res_names: Vec<string>
+end
+
+@doc(
+    purpose: "One construct whose operands C evaluates in no fixed order, while it is emitted: where its C starts in the unit (@field(start)), its operands in the order Blitz evaluates them (@field(ops)), which of them must be evaluated before a later one (@field(bind)), and each one's C text, as offsets into the unit (@field(from)/@field(to), -1 until it is written)."
+    why: "The operand's text is what the construct's emitter wrote at its position — a `&` the position takes included — so the temporary that replaces it holds exactly the value the position received (codegen_order.blz, CodeGen_order_close)."
+)
+struct CgOrder
+    node: *ASTNode
+    start: i64
+    ops: Vec<*ASTNode>
+    bind: Vec<bool>
+    from: Vec<i64>
+    to: Vec<i64>
+end
+
+@doc(
+    purpose: "The operand-order plans open where emission stands, innermost last (@field(plans)), the builder a plan's rewritten text is made in (@field(buf)), and the lists a construct's operands and their classes are asked into (@field(ops), @field(cls)), reused by every construct."
+)
+struct CgOrderState
+    plans: Vec<*CgOrder>
+    buf: StringBuilder
+    ops: Vec<*ASTNode>
+    cls: Vec<i64>
+end
+
+@doc(
+    purpose: "The C declarations of the literal storages the statements being emitted need (@field(decls), the innermost statement's last), and how many statements are open (@field(open))."
+)
+struct CgLitState
+    open: i64
+    decls: Vec<string>
+end
+
+@doc(
+    purpose: "Where one statement's C starts in the unit (@field(at)) and how many literal storages were pending before it (@field(first)): the bracket CodeGen_lits_open opens."
+)
+struct CgLitMark
+    at: i64
+    first: i64
+end
+
+@doc(
+    purpose: "The state of a schemata build (codegen_schemata.blz): the schema's id @field(schema) the switch variables must name, the number of mutant ids @field(count), whether a mutant's own code is being emitted (@field(plain): no switch inside it), the site being emitted as written (@field(skip)), and which ids got a switch (@field(emitted))."
+)
+struct MutSchema
+    schema: string
+    count: i64
+    plain: bool
+    skip: *ASTNode
+    emitted: Vec<bool>
+end
+
+fn GenericTemplateStore_new(arena: *Arena, cap: i64) -> *GenericTemplateStore
+    mut s: *GenericTemplateStore = Arena.allocGenericTemplateStore(arena)
+    s.templates = Vec_new<*ASTNode>(arena, cap)
+    s.names = Vec_new<string>(arena, cap)
+    s.files = Vec_new<string>(arena, cap)
+    s.first = HashMap.new(arena, cap * 2 + 16)
+    return s
+end
+
+fn GenericTemplateStore_add(arena: *Arena, s: *GenericTemplateStore, name: string, tmpl: *ASTNode, file: string)
+    // Prefix form, not `.push`: the UFCS spelling did not register the
+    // Vec<*T> monomorphization in a translation unit where no other site
+    // did, so the generic body went unemitted and GCC saw an implicit
+    // declaration. An explicit type argument always registers it.
+    if s.first.has(name) == false s.first.insert(name, s.names.length) end
+    Vec_push<*ASTNode>(&s.templates, tmpl)
+    s.names.push(name)
+    s.files.push(file)
+end
+
+// ── InstantiationSet ───────────────────────────────────────────────────────
+// Queue of pending monomorphizations: (template_name, type_args). Codegen
+// drains this set when emitting generic instantiations.
+//
+// `arg_tys` holds each instance's type arguments as types, and `targs_c` the same
+// arguments as C type text joined by `,` (`string,Vec_i64`, Ty_list_c): the
+// instance's key, since two instances are one exactly when they print the same
+// C symbol. `index` finds an instance by its name and key.
+//
+// `origin_files`/`origin_lines` are where each instance was first required: the
+// site a diagnostic raised inside its body is reported at when that body is
+// code its author did not write (CodeGen_diag_locus). `collecting` and
+// `at_file`/`at_line` are the collection walk's position — the site an
+// instance registered now is charged to (CodeGen_register_instantiation).
+// `met` is each one's place in the order they were registered in, in which what is
+// wrong with them is told (CodeGen_hold), whatever order they are written in.
+
+struct InstantiationSet
+    names: Vec<string>
+    arg_tys: Vec<Vec<*Ty>>
+    targs_c: Vec<string>
+    origin_files: Vec<string>
+    origin_lines: Vec<i64>
+    met: Vec<i64>
+    collecting: bool
+    at_file: string
+    at_line: i64
+    index: HashMap<string, i64>
+    // An argument list's key -> the first instance registered with it: where a
+    // holder of the key (a closure site, an invariant, a copy's shape) reads
+    // the list's types.
+    by_args: HashMap<string, i64>
+    // The collecting walk's, one for every declaration and instance it reads.
+    walk: ASTWalk
+end
+
+fn InstantiationSet_new(arena: *Arena, cap: i64) -> *InstantiationSet
+    mut s: *InstantiationSet = Arena.allocInstantiationSet(arena)
+    s.names = Vec_new<string>(arena, cap)
+    s.arg_tys = Vec.new(arena, cap)
+    s.targs_c = Vec_new<string>(arena, cap)
+    s.origin_files = Vec_new<string>(arena, cap)
+    s.origin_lines = Vec_new<i64>(arena, cap)
+    s.met = Vec_new<i64>(arena, cap)
+    s.collecting = false
+    s.at_file = ""
+    s.at_line = 0
+    s.index = HashMap.new(arena, cap * 2 + 16)
+    s.by_args = HashMap.new(arena, cap * 2 + 16)
+    s.walk = ASTWalk.new(arena, AST_every_kind())
+    return s
+end
+
+// Add the instance of @field(name) at @field(args), first required at
+// @field(file):@field(line), unless the set holds it.
+fn InstantiationSet_add(pr: *TyPrinter, arena: *Arena, s: *InstantiationSet, name: string, args: Vec<*Ty>, file: string, line: i64)
+    const key_c: string = Ty_list_c(pr, arena, &args)
+    const key: string = InstantiationSet_key(arena, name, key_c)
+    if s.index.has(key) return end
+    s.index.insert(key, s.names.length)
+    if s.by_args.has(key_c) == false s.by_args.insert(key_c, s.names.length) end
+    s.met.push(s.names.length)
+    s.names.push(name)
+    s.arg_tys.push(args)
+    s.targs_c.push(key_c)
+    s.origin_files.push(file)
+    s.origin_lines.push(line)
+end
+
+@doc(
+    purpose: "The instances of @field(s) in the order of their keys, once all are known: the order their C is written in."
+    why: "Met first is no property of an instance: it moved with whatever else the program has, and with it the C of every one after it, so that an edit changed the C of functions it doesn't touch. Those added later, while bodies are written, follow."
+)
+fn InstantiationSet_sorted(arena: *Arena, s: *InstantiationSet) -> *InstantiationSet
+    mut keys: Vec<string> = Vec.new(arena, s.names.length)
+    mut order: Vec<i64> = Vec.new(arena, s.names.length)
+    for i in 0 .. s.names.length
+        keys.push(InstantiationSet_key(arena, s.names[i], s.targs_c[i]))
+        order.push(i)
+    end
+    order.sort(fn(a: i64, b: i64) -> i64 return keys[a].cmp(keys[b]) end)
+    mut now: *InstantiationSet = InstantiationSet_new(arena, s.names.length)
+    for k in 0 .. order.length
+        const i: i64 = order[k]
+        now.index.insert(keys[i], k)
+        if (s.by_args.get(s.targs_c[i]) ?? -1) == i now.by_args.insert(s.targs_c[i], k) end
+        now.met.push(i)
+        now.names.push(s.names[i])
+        now.arg_tys.push(s.arg_tys[i])
+        now.targs_c.push(s.targs_c[i])
+        now.origin_files.push(s.origin_files[i])
+        now.origin_lines.push(s.origin_lines[i])
+    end
+    return now
+end
+
+fn InstantiationSet_key(arena: *Arena, name: string, targs_c: string) -> string
+    return name.concat(arena, "<").concat(arena, targs_c).concat(arena, ">")
+end
+
+// ── SubstitutionContext ────────────────────────────────────────────────────
+// Active type-parameter substitutions during generic emission. Cleared
+// between instantiations.
+//
+// `bound` binds each parameter name to its type — the instance's argument
+// type, or a dependent type the checker bound (SubstitutionContext_add_ty); it
+// is what a substitution on a type reads. `param_types` is the same binding as
+// C text (`Vec_i64`, `Foo*`), for the emitters that print a bare parameter
+// written as an identifier. Both are filled together, so they cannot disagree.
+
+// `inst` is the instance list entry whose argument list is in force
+// (CodeGen_set_substitution), -1 when none is.
+struct SubstitutionContext
+    bound: TyBindings
+    param_types: Vec<string>
+    inst: i64
+    // The instance's key, the one the checker's instance walk ran under
+    // (TC_instance_key), "" outside an instance: what a call's per-instance
+    // callee is read by (ASTNode_callee_in).
+    inst_key: string
+end
+
+fn SubstitutionContext_new(arena: *Arena, cap: i64) -> *SubstitutionContext
+    mut s: *SubstitutionContext = Arena.allocSubstitutionContext(arena)
+    s.bound = TyBindings_new(arena, cap)
+    s.param_types = Vec_new<string>(arena, cap)
+    s.inst = -1
+    return s
+end
+
+// Bind @field(name) to the type @field(t); its C text is printed once (Ty_c).
+fn SubstitutionContext_add_ty(pr: *TyPrinter, arena: *Arena, s: *SubstitutionContext, name: string, t: *Ty)
+    TyBindings_add(&s.bound, name, t)
+    s.param_types.push(Ty_c(pr, arena, t))
+end
+
+// Make @field(into) the substitution @field(from) is, for a caller that puts
+// the substitution in force back after a nested one.
+fn SubstitutionContext_copy(arena: *Arena, into: *SubstitutionContext, from: *SubstitutionContext)
+    SubstitutionContext_clear(into)
+    for i in 0 .. from.bound.names.length
+        TyBindings_add(&into.bound, from.bound.names[i], from.bound.types[i])
+        into.param_types.push(from.param_types[i])
+    end
+    into.bound.deps = from.bound.deps
+    into.inst = from.inst
+end
+
+// Drop every substitution, keeping the buffers for the next instantiation.
+fn SubstitutionContext_clear(s: *SubstitutionContext)
+    TyBindings_clear(&s.bound)
+    s.param_types.clear()
+    s.inst = -1
+    s.inst_key = ""
+end
+
+// ── NameSet ────────────────────────────────────────────────────────────────
+// "Have I emitted this name yet?" Codegen's passes each walk a flat AST that
+// can repeat a declaration, so every one of them needs a membership test plus
+// an append: mangled generic instantiations, type definitions, function
+// forward declarations, and function bodies all dedup through this.
+//
+// The set no longer carries its own `arena` field — a Vec carries the arena it
+// was built with, which is exactly what the append needed it for.
+
+struct NameSet
+    items: Vec<string>
+    // Membership, by hash: every name in @field(items).
+    members: HashMap<string, i64>
+end
+
+fn NameSet_new(arena: *Arena, cap: i64) -> NameSet
+    return NameSet { items: Vec.new(arena, cap), members: HashMap.new(arena, cap * 2 + 16) }
+end
+
+fn NameSet_add(s: *NameSet, name: string)
+    s.items.push(name)
+    if s.members.has(name) == false s.members.insert(name, 1) end
+end
+
+fn NameSet_has(s: *NameSet, name: string) -> bool
+    return s.members.has(name)
+end
+
+// ── VarRegistry ────────────────────────────────────────────────────────────
+// The bindings in scope in the function being emitted, each with what its two
+// readers — the arena scans CodeGen_find_ambient_arena and
+// CodeGen_find_outliving_arena — ask of it: whether it holds an arena, by value
+// (VAR_ARENA_VALUE) or through a pointer (VAR_ARENA_PTR), and the C name it is
+// emitted under (ASTNode_c_name: its own name unless it shadows), which is what
+// a scan hands back to be written. Nothing reads a type out of it, so it keeps
+// none. Cleared at function boundaries and truncated at the end of a block.
+
+const VAR_ARENA_NONE: i64 = 0
+const VAR_ARENA_VALUE: i64 = 1
+const VAR_ARENA_PTR: i64 = 2
+
+struct VarRegistry
+    keys: Vec<string>
+    arena_kind: Vec<i64>
+    c_names: Vec<string>
+end
+
+fn VarRegistry_new(arena: *Arena, cap: i64) -> *VarRegistry
+    mut r: *VarRegistry = Arena.allocVarRegistry(arena)
+    r.keys = Vec_new<string>(arena, cap)
+    r.arena_kind = Vec_new<i64>(arena, cap)
+    r.c_names = Vec_new<string>(arena, cap)
+    return r
+end
+
+// Register @field(name), emitted as @field(c_name), declared with the C type
+// text @field(type_str) — an annotation as written (`Arena*`), or the C type
+// emitted for it.
+fn VarRegistry_register(arena: *Arena, r: *VarRegistry, name: string, c_name: string, type_str: string)
+    mut kind: i64 = VAR_ARENA_NONE
+    if type_str.eq("Arena") kind = VAR_ARENA_VALUE end
+    if type_str.eq("Arena*") or type_str.eq("*Arena") kind = VAR_ARENA_PTR end
+    VarRegistry_register_kind(r, name, c_name, kind)
+end
+
+// Register @field(name), emitted as @field(c_name), declared with the type @field(t).
+fn VarRegistry_register_ty(r: *VarRegistry, name: string, c_name: string, t: *Ty)
+    mut kind: i64 = VAR_ARENA_NONE
+    if Ty_is_named(t, "Arena") kind = VAR_ARENA_VALUE end
+    if Ty_is_arena_ptr(t) kind = VAR_ARENA_PTR end
+    VarRegistry_register_kind(r, name, c_name, kind)
+end
+
+fn VarRegistry_register_kind(r: *VarRegistry, name: string, c_name: string, kind: i64)
+    r.keys.push(name)
+    r.arena_kind.push(kind)
+    r.c_names.push(c_name)
+end
+
+// Drop the bindings registered after the first @field(n): the end of a block.
+fn VarRegistry_truncate(r: *VarRegistry, n: i64)
+    r.keys.truncate(n)
+    r.arena_kind.truncate(n)
+    r.c_names.truncate(n)
+end
+
+// Drop every binding, keeping the buffers for the next function.
+fn VarRegistry_clear(r: *VarRegistry)
+    VarRegistry_truncate(r, 0)
+end
+
+// ── StructRegistry ────────────────────────────────────────────────────────
+// Tracks ALL struct definitions (not just those with invariants —
+// InvariantRegistry already covers that subset). Used by codegen to resolve
+// field types for `?.` chains so `??` can dispatch on struct-typed LHS
+// (e.g. `user?.address?.zip ?? "default"` where zip is string-typed).
+
+struct StructRegistry
+    names: Vec<string>
+    nodes: Vec<*ASTNode>
+    // Where each name is in the columns above: its first entry.
+    index: HashMap<string, i64>
+end
+
+fn StructRegistry_new(arena: *Arena, cap: i64) -> *StructRegistry
+    mut r: *StructRegistry = Arena.allocStructRegistry(arena)
+    r.names = Vec_new<string>(arena, cap)
+    r.nodes = Vec_new<*ASTNode>(arena, cap)
+    r.index = HashMap.new(arena, cap)
+    return r
+end
+
+fn StructRegistry_add(arena: *Arena, r: *StructRegistry, name: string, node: *ASTNode)
+    if r.index.has(name) == false r.index.insert(name, r.names.length) end
+    r.names.push(name)
+    // Prefix form, not `.push`: the UFCS spelling did not register the
+    // Vec<*T> monomorphization in a translation unit where no other site
+    // did, so the generic body went unemitted and GCC saw an implicit
+    // declaration. An explicit type argument always registers it.
+    Vec_push<*ASTNode>(&r.nodes, node)
+end
+
+fn StructRegistry_lookup(r: *StructRegistry, name: string) -> *ASTNode
+    const idx: i64 = r.index.get(name) ?? -1
+    if idx < 0 return null end
+    return r.nodes[idx]
+end
+
+// --- Typed arena allocator stubs (preamble macros) ---
+// Empty bodies + CodeGen_is_ffi_builtin entries: codegen emits neither a body
+// nor a forward decl (both would macro-expand). Declared HERE because this is
+// the file that defines the returned type. Registers a signature so E_ARITY /
+// E_ARG_TYPE / E_UNKNOWN_FN apply to these call sites.
+@keeps(none) @frees(none)
+fn Arena_allocVarRegistry(arena: *Arena) -> *VarRegistry
+end
+
+@keeps(none) @frees(none)
+fn Arena_allocStructRegistry(arena: *Arena) -> *StructRegistry
+end
+
+@keeps(none) @frees(none)
+fn Arena_allocInvariantRegistry(arena: *Arena) -> *InvariantRegistry
+end
+
+@keeps(none) @frees(none)
+fn Arena_allocGenericTemplateStore(arena: *Arena) -> *GenericTemplateStore
+end
+
+@keeps(none) @frees(none)
+fn Arena_allocInstantiationSet(arena: *Arena) -> *InstantiationSet
+end
+
+@keeps(none) @frees(none)
+fn Arena_allocSubstitutionContext(arena: *Arena) -> *SubstitutionContext
+end

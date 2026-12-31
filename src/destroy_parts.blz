@@ -1,0 +1,239 @@
+// =========================================================================
+// destroy_parts.blz — what a derived cleanup reaches, said once
+// =========================================================================
+// `@derive(Destroy)` says that a value of the type is cleaned up when its arena
+// goes. Where the value is in another value, the cleanup of the one outside
+// reaches it: through a field of any struct, a `Result` that is ok, the variant
+// a union holds, an element of a `Vec`, `Deque` or `Pool`, a key or a value of a
+// `HashMap`, a generic struct's member, and any of them in another, to any depth.
+// A pointer is an alias, and ends it: what it points at has an owner of its own.
+//
+// Each type with something to clean up has one function, `<type>__destroy_deep`
+// (Destroy_fn): of a deriving struct, its author's `<S>_destroy` first; of any
+// type, then that of each of its parts (Destroy_parts), in the order they are
+// declared. Three readers ask here and nowhere else:
+//
+//   codegen       writes that function in C (CodeGen_emit_destroy_fn);
+//   the lowering  has it as a body the lifetime checker reads (Emitted_destroy);
+//   the effects   have it as a unit whose calls are its parts' (TC_generated_units).
+//
+// A resource is an owner too: where it holds something to clean up, its cleanup is
+// the author's `<R>_close` first, then its parts (Destroy_registered).
+//
+// Two values have no cleanup to run here, and are refused where the owner is declared
+// (Destroy_fault): a resource held by value, and what waits in a channel.
+//
+// Defines: DestroyPart, DestroyPartKind, Destroy_parts, Destroy_reaches,
+//          Destroy_fn, Destroy_derives, Destroy_types, Destroy_fault,
+//          Destroy_is_element, Destroy_own, Destroy_registered
+// =========================================================================
+
+import "src/arena_hint.blz"
+import "src/decl_index.blz"
+import "src/parser.blz"
+import "src/ty.blz"
+
+const DESTROY_DEEP: string = "__destroy_deep"
+
+enum DestroyPartKind
+    Field
+    Ok
+    Variant
+    VecElem
+    DequeElem
+    PoolElem
+    MapKey
+    MapValue
+end
+
+// Is a part of the kind @field(k) an element of a container's buffer?
+fn Destroy_is_element(k: DestroyPartKind) -> bool
+    match k
+        case DestroyPartKind.Field | DestroyPartKind.Ok | DestroyPartKind.Variant => return false
+        case _ => return true
+    end
+end
+
+@doc(
+    purpose: "One part of a value that a cleanup of the value goes on to: the field or the variant @field(name) (\"\" for any other @field(kind)), of the type @field(ty)."
+)
+struct DestroyPart
+    kind: DestroyPartKind
+    name: string
+    ty: *Ty
+end
+
+// Does the declaration of the type @field(t) derive Destroy? Its cleanup is its author's, then its parts'.
+fn Destroy_derives(decls: *DeclIndex, a: *Arena, t: *Ty) -> bool
+    if t == null or t.ptrs > 0 or t.args.length > 0 return false end
+    const d: *ASTNode = decls.struct_defs.get(t.base) ?? null
+    return d != null and Derive_scope_has(a, d.scope, "Destroy")
+end
+
+// The function of its author's that the cleanup of a value of the type @field(t) runs first: the destructor of a struct
+// that derives Destroy, the close of a resource, "" for any other type.
+fn Destroy_own(decls: *DeclIndex, a: *Arena, t: *Ty) -> string
+    if Destroy_derives(decls, a, t) return t.base.concat(a, "_destroy") end
+    if t == null or t.ptrs > 0 or t.args.length > 0 return "" end
+    const def: *ASTNode = ArenaHint_value_decl(decls, t)
+    if def != null and def.type == NodeType.ResourceDef return t.base.concat(a, "_close") end
+    return ""
+end
+
+@doc(
+    purpose: "The function that an arena runs on a tracked object of the declaration @field(def), or \"\" where it has no tracked allocator: the cleanup function of a struct that derives Destroy, and of a resource that holds something to clean up; the close of a resource that holds nothing."
+    why: "The one answer for what is registered: codegen hands it to the arena, and TC_cleanup_table says it to the lifetime model and the effects."
+)
+fn Destroy_registered(decls: *DeclIndex, a: *Arena, def: *ASTNode) -> string
+    if def == null return "" end
+    const t: *Ty = Ty_named(a, def.lexeme)
+    if def.type == NodeType.StructDef and Derive_scope_has(a, def.scope, "Destroy") return Destroy_fn(a, t) end
+    if def.type != NodeType.ResourceDef return "" end
+    if Destroy_parts(decls, a, t).length > 0 return Destroy_fn(a, t) end
+    return Destroy_own(decls, a, t)
+end
+
+// The name of the function that cleans up a value of the type @field(t).
+fn Destroy_fn(a: *Arena, t: *Ty) -> string
+    if t.args.length == 0 return t.base.concat(a, DESTROY_DEEP) end
+    return Ty_ident(a, t).concat(a, DESTROY_DEEP)
+end
+
+// EVIDENCE(src-destroy-parts): what a derived cleanup reaches
+@doc(
+    purpose: "The parts of a value of the type @field(t) that have something to clean up, in the order they are declared."
+    why: "What a value holds by value is read off its declaration, a generic's members as the instance binds them (ArenaHint_members_in). A container of std/ holds its elements behind a buffer pointer, so which types those are is asked where the copy asks it (Ty_copies_elements)."
+)
+fn Destroy_parts(decls: *DeclIndex, a: *Arena, t: *Ty) -> Vec<DestroyPart>
+    mut out: Vec<DestroyPart> = Vec.new(a, 2)
+    const all: Vec<DestroyPart> = Destroy_held(decls, a, t)
+    for i in 0 .. all.length
+        if Destroy_reaches(decls, a, all[i].ty) out.push(all[i]) end
+    end
+    return out
+end
+
+// Every part a value of the type @field(t) holds by value.
+fn Destroy_held(decls: *DeclIndex, a: *Arena, t: *Ty) -> Vec<DestroyPart>
+    mut out: Vec<DestroyPart> = Vec.new(a, 2)
+    if t == null or t.ptrs > 0 or t.base.length == 0 return out end
+    if Ty_is_result(t)
+        if t.args.length > 0 out.push(DestroyPart { kind: DestroyPartKind.Ok, name: "", ty: t.args[0] }) end
+        return out
+    end
+    if Ty_copies_elements(t)
+        if t.base.eq("HashMap")
+            out.push(DestroyPart { kind: DestroyPartKind.MapKey, name: "", ty: t.args[0] })
+            if t.args.length > 1 out.push(DestroyPart { kind: DestroyPartKind.MapValue, name: "", ty: t.args[1] }) end
+            return out
+        end
+        mut kind: DestroyPartKind = DestroyPartKind.VecElem
+        if t.base.eq("Deque") kind = DestroyPartKind.DequeElem end
+        if t.base.eq("Pool") kind = DestroyPartKind.PoolElem end
+        out.push(DestroyPart { kind: kind, name: "", ty: t.args[0] })
+        return out
+    end
+    const def: *ASTNode = ArenaHint_value_decl(decls, t)
+    if def == null or ArenaHint_has_value_members(def) == false return out end
+    mut of: DestroyPartKind = DestroyPartKind.Field
+    if def.type == NodeType.UnionDef of = DestroyPartKind.Variant end
+    const members: Vec<*Ty> = ArenaHint_members_in(decls, t, ArenaHint_instance_key(decls, a, t), def)
+    for i in 0 .. members.length
+        if members[i] != null out.push(DestroyPart { kind: of, name: def.children[i].lexeme, ty: members[i] }) end
+    end
+    return out
+end
+
+@doc(
+    purpose: "Has a value of the type @field(t) something to clean up, itself or a part of it?"
+    why: "Kept by the instance on the index (DeclIndex.destroys). A type met again inside its own walk adds nothing that its other parts do not, and that answer is of the walk and not of the type, so a no is kept only for the type that was asked."
+)
+fn Destroy_reaches(decls: *DeclIndex, a: *Arena, t: *Ty) -> bool
+    if t == null or t.ptrs > 0 or t.base.length == 0 return false end
+    if t.args.length == 0 and ArenaHint_is_plain(t.base) return false end
+    const key: string = ArenaHint_instance_key(decls, a, t)
+    const known: Result<bool> = decls.destroys.get(key)
+    if known.ok return known.value end
+    mut met: HashMap<string, bool> = HashMap.new(a, 8)
+    const r: bool = Destroy_reaches_in(decls, a, t, &met)
+    decls.destroys.insert(key.clone(decls.destroys.arena), r)
+    return r
+end
+
+fn Destroy_reaches_in(decls: *DeclIndex, a: *Arena, t: *Ty, met: *HashMap<string, bool>) -> bool
+    if t == null or t.ptrs > 0 or t.base.length == 0 return false end
+    if t.args.length == 0 and ArenaHint_is_plain(t.base) return false end
+    if Destroy_derives(decls, a, t) return true end
+    const key: string = ArenaHint_instance_key(decls, a, t)
+    if met.has(key) return false end
+    met.insert(key, true)
+    const all: Vec<DestroyPart> = Destroy_held(decls, a, t)
+    for i in 0 .. all.length
+        if Destroy_reaches_in(decls, a, all[i].ty, met) return true end
+    end
+    return false
+end
+
+@doc(
+    purpose: "Every type that has a cleanup function in the program, each once: the structs that derive Destroy, the resources that hold something to clean up, and the types their parts are of, to any depth."
+    why: "The one list of these functions. A type that none of them holds has none: nothing would call it."
+)
+fn Destroy_types(decls: *DeclIndex, a: *Arena) -> Vec<*Ty>
+    mut out: Vec<*Ty> = Vec.new(a, 4)
+    mut met: HashMap<string, bool> = HashMap.new(a, 16)
+    if decls.program == null return out end
+    for i in 0 .. decls.program.children.length
+        const c: *ASTNode = decls.program.children[i]
+        if Destroy_registered(decls, a, c).endsWith(DESTROY_DEEP) == false continue end
+        Destroy_types_in(decls, a, Ty_named(a, c.lexeme), &met, &out)
+    end
+    return out
+end
+
+fn Destroy_types_in(decls: *DeclIndex, a: *Arena, t: *Ty, met: *HashMap<string, bool>, out: *Vec<*Ty>)
+    const name: string = Destroy_fn(a, t)
+    if met.has(name) return end
+    met.insert(name, true)
+    out.push(t)
+    const ps: Vec<DestroyPart> = Destroy_parts(decls, a, t)
+    for i in 0 .. ps.length
+        Destroy_types_in(decls, a, ps[i].ty, met, out)
+    end
+end
+
+@doc(
+    purpose: "The first value held by value in a value of the type @field(t), at @field(path), that a cleanup can't reach: its path and its type, or \"\" for none; @field(why) says which it is, `resource` or `channel`, and the name of its type."
+    why: "A resource is closed through the pointer that its `_newTracked` registered, and a copy of it in another value would be closed a second time. What waits in a channel is in memory of the channel's own, which only a `recv` takes out."
+)
+fn Destroy_fault(decls: *DeclIndex, a: *Arena, t: *Ty, path: string, met: *HashMap<string, bool>, why: *Vec<string>) -> string
+    if t == null or t.ptrs > 0 or t.base.length == 0 return "" end
+    if t.args.length == 0 and ArenaHint_is_plain(t.base) return "" end
+    if t.base.eq("Channel") and t.args.length > 0
+        if Destroy_reaches(decls, a, t.args[0]) == false return "" end
+        why.push("channel")
+        why.push(Ty_source(a, t))
+        return path.concat(a, ": ").concat(a, Ty_source(a, t))
+    end
+    const key: string = ArenaHint_instance_key(decls, a, t)
+    if met.has(key) return "" end
+    met.insert(key, true)
+    const def: *ASTNode = ArenaHint_value_decl(decls, t)
+    if def != null and def.type == NodeType.ResourceDef
+        why.push("resource")
+        why.push(Ty_source(a, t))
+        return path.concat(a, ": ").concat(a, Ty_source(a, t))
+    end
+    // (A part that derives Destroy is judged at its own derive.)
+    const all: Vec<DestroyPart> = Destroy_held(decls, a, t)
+    for i in 0 .. all.length
+        if Destroy_derives(decls, a, all[i].ty) continue end
+        mut at: string = path
+        if all[i].kind == DestroyPartKind.Field
+            if at.length > 0 at = at.concat(a, ".") end
+            at = at.concat(a, all[i].name)
+        end
+        const got: string = Destroy_fault(decls, a, all[i].ty, at, met, why)
+        if got.length > 0 return got end
+    end
+    return ""
+end

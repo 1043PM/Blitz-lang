@@ -1,0 +1,449 @@
+// =========================================================================
+// decl_index.blz — the program's top-level declarations, found by name
+// =========================================================================
+// Every pass asks "which declaration is called X?" hundreds of thousands of
+// times per compile — for a struct's fields, a generic template, a type's
+// kind — and every one of those questions used to walk the whole Program's
+// children comparing names, a cost that grows with the program times the
+// number of questions (measured: ~25% of the self-compile). The Program is
+// complete when the typechecker receives it, so its declarations are indexed
+// once, by the same predicates the walks applied, and each question becomes a
+// hash lookup with the same answer.
+//
+// The index belongs to one Program: DeclIndex_of rebuilds it whenever the
+// program, or the number of its children, is not the one it was built from —
+// so a tree that changed can never be answered from a stale index.
+//
+// Defines: DeclIndex, DeclIndex_of, DeclIndex_for
+// Inbound: the typechecker (TC_find_struct, TC_generic_struct_def,
+//          TypeChecker_decl_kind, TypeChecker_generic_fn_template), the
+//          lifetime checker (LC_callee_decl) and codegen (CodeGen_fn_is_allocs,
+//          CodeGen_lookup_param_ty).
+// =========================================================================
+
+import "src/parser.blz"
+import "src/chars.blz"
+import "src/tc_cnames.blz"
+import "src/typechecker.blz"
+import "src/ty.blz"
+
+@doc(
+    purpose: "The top-level declarations of @field(program), by name, one map per predicate a lookup asks: the first declaration of a type kind (@field(kinded)); the first struct or resource (@field(structs)), struct (@field(struct_defs), and the last one, @field(struct_defs_last)), resource, union, struct or union, aggregate — every kind whose children are its members: a struct, a composition's struct among them, a resource and a union (@field(aggregates), read through DeclIndex_aggregate) — enum, machine, composition (@field(composes)) and top-level `const` (@field(consts)); the first generic struct template (@field(generic_structs), the GenericDef) and generic struct or union body (@field(generic_aggregates), and the GenericDef holding it, @field(generic_aggregate_defs)); the first top-level function (@field(fns)), function or `test` (@field(fn_or_test)), generic function template (@field(generic_fns)), function or `implement` method (@field(fns_or_methods)), function, generic body or method (@field(callables)) and `implement` member of any kind (@field(impl_members)), and the first `protocol` (@field(protocols), all of them in order in @field(protocol_list)) — plus the generic templates in order and whether any `test` block exists. @field(frees) is filled on demand, not here: which parameters a call of each callable may free (ArenaHint_fn_frees), a property of the bodies of this same program; @field(tys) is the parse table of the readers that ask a declared type's members through this index (ArenaHint_member_tys), so a spelling they meet again is not parsed again; @field(members) and @field(holds_arena) are filled on demand too: the member types of each aggregate instance (ArenaHint_member_tys) and whether a value of it may hold an arena (ArenaHint_type_may_hold_arena), each a property of the declarations of this same program, keyed by the instance's canonical spelling."
+    why: "Each map keeps the FIRST match in program order among exactly the declarations its walk accepted, so a program that declares a name twice, or as two kinds, is answered as before. @field(count) is the program's child count when it was built: with @field(program) it is what tells a stale index from a current one."
+)
+struct DeclIndex
+    program: *ASTNode
+    // What a key of a type is printed through (TyPrinter).
+    ty_print: *TyPrinter
+    count: i64
+    kinded: HashMap<string, *ASTNode>
+    structs: HashMap<string, *ASTNode>
+    struct_defs: HashMap<string, *ASTNode>
+    struct_defs_last: HashMap<string, *ASTNode>
+    resources: HashMap<string, *ASTNode>
+    unions: HashMap<string, *ASTNode>
+    struct_or_union: HashMap<string, *ASTNode>
+    aggregates: HashMap<string, *ASTNode>
+    enums: HashMap<string, *ASTNode>
+    machines: HashMap<string, *ASTNode>
+    composes: HashMap<string, *ASTNode>
+    consts: HashMap<string, *ASTNode>
+    generic_structs: HashMap<string, *ASTNode>
+    generic_aggregates: HashMap<string, *ASTNode>
+    generic_aggregate_defs: HashMap<string, *ASTNode>
+    generic_struct_list: Vec<*ASTNode>
+    // Where a lookup writes the declared name it reads off a C name.
+    key: StringBuilder
+    fns: HashMap<string, *ASTNode>
+    fn_or_test: HashMap<string, *ASTNode>
+    generic_fns: HashMap<string, *ASTNode>
+    generic_fn_list: Vec<*ASTNode>
+    // Every top-level declaration that declares a name (DeclIndex_decl_kind),
+    // by that name, as its index among the program's children, in order.
+    named: HashMap<string, Vec<i64>>
+    fns_or_methods: HashMap<string, *ASTNode>
+    callables: HashMap<string, *ASTNode>
+    // The callables that take a closure, by name, and every name a receiver
+    // call can write one by (`Vec_map` is `v.map`, `apply_f64` is `x.apply`,
+    // `count_if` is `v.count_if`), a chain's links among them; @field(hof_lengths)
+    // and @field(hof_firsts) have bit `length % 64` and bit `name[0] % 64` of each
+    // of those, so most names are answered with no lookup (DeclIndex_may_be_hof).
+    hofs: HashMap<string, bool>
+    hof_methods: HashMap<string, bool>
+    hof_lengths: u64
+    hof_firsts: u64
+    impl_members: HashMap<string, *ASTNode>
+    protocols: HashMap<string, *ASTNode>
+    protocol_list: Vec<*ASTNode>
+    // Each file with each one that a line of it imports (DeclIndex_import_key), read off the
+    // program the first time that it is asked: only a mistake asks (@field(imports_read)).
+    imports: HashMap<string, bool>
+    imports_read: bool
+    has_test: bool
+    frees: HashMap<string, string>
+    tys: TySpellings
+    members: HashMap<string, Vec<*Ty>>
+    holds_arena: HashMap<string, bool>
+    holds_arena_value: HashMap<string, bool>
+    // Whether a value of the instance has something a derived cleanup reaches (Destroy_reaches).
+    destroys: HashMap<string, bool>
+    // Whether a value of the instance has a Result in it (TC_holds_result).
+    holds_result: HashMap<string, bool>
+    // Whether the zero of the instance has a machine in it (TC_zero_holds_machine).
+    zero_machine: HashMap<string, bool>
+    // Filled on demand by the passes that walk what the emitted program runs
+    // (emitted_body.blz): each callable as it runs — its contract's clauses in
+    // its body — by name (@field(emitted)), and the bodies the compiler emits
+    // that no declaration spells as one, by the name their calls use: a
+    // struct's invariant checker and a machine event (@field(units), the
+    // declaration each is read off, and the machine of an event, @field(unit_owner)).
+    emitted: HashMap<string, *ASTNode>
+    units: HashMap<string, *ASTNode>
+    unit_owner: HashMap<string, *ASTNode>
+    units_built: bool
+end
+
+@doc(
+    purpose: "The DeclIndex of @field(program): @field(cached) when it was built from that program as it stands, else a fresh one."
+    why: "Every pass that asks for a declaration by name — the typechecker, the lifetime checker, codegen — keeps its own cache and asks through here, so all three answer from one construction of the same index."
+)
+fn DeclIndex_of(arena: *Arena, cached: *DeclIndex, program: *ASTNode) -> *DeclIndex
+    if cached != null and cached.program == program and cached.count == program.children.length return cached end
+    mut idx: *DeclIndex = DeclIndex.alloc(arena)
+    idx.program = program
+    idx.count = program.children.length
+    idx.kinded = HashMap.new(arena, idx.count * 2 + 16)
+    idx.structs = HashMap.new(arena, 64)
+    idx.struct_defs = HashMap.new(arena, 64)
+    idx.struct_defs_last = HashMap.new(arena, 64)
+    idx.resources = HashMap.new(arena, 16)
+    idx.unions = HashMap.new(arena, 32)
+    idx.aggregates = HashMap.new(arena, 64)
+    idx.struct_or_union = HashMap.new(arena, 64)
+    idx.enums = HashMap.new(arena, 32)
+    idx.machines = HashMap.new(arena, 16)
+    idx.composes = HashMap.new(arena, 4)
+    idx.consts = HashMap.new(arena, 64)
+    idx.generic_structs = HashMap.new(arena, 32)
+    idx.generic_aggregates = HashMap.new(arena, 32)
+    idx.generic_aggregate_defs = HashMap.new(arena, 32)
+    idx.generic_struct_list = Vec.new(arena, 16)
+    idx.fns = HashMap.new(arena, idx.count * 2 + 16)
+    idx.fn_or_test = HashMap.new(arena, idx.count * 2 + 16)
+    idx.generic_fns = HashMap.new(arena, 64)
+    idx.generic_fn_list = Vec.new(arena, 32)
+    idx.named = HashMap.new(arena, idx.count * 2 + 16)
+    idx.fns_or_methods = HashMap.new(arena, idx.count * 2 + 16)
+    idx.callables = HashMap.new(arena, idx.count * 2 + 16)
+    idx.hofs = HashMap.new(arena, 16)
+    idx.hof_methods = HashMap.new(arena, 32)
+    idx.hof_lengths = 0
+    idx.hof_firsts = 0
+    DeclIndex_note_hof_method(idx, "map")
+    DeclIndex_note_hof_method(idx, "filter")
+    DeclIndex_note_hof_method(idx, "fold")
+    DeclIndex_note_hof_method(idx, "any")
+    DeclIndex_note_hof_method(idx, "all")
+    DeclIndex_note_hof_method(idx, "for_each")
+    idx.impl_members = HashMap.new(arena, 32)
+    idx.protocols = HashMap.new(arena, 16)
+    idx.protocol_list = Vec.new(arena, 8)
+    idx.imports_read = false
+    idx.has_test = false
+    DeclIndex_ask_anew(idx, arena)
+    for i in 0 .. idx.count
+        const c: *ASTNode = program.children[i]
+        if c == null continue end
+        if DeclIndex_decl_kind(c).length > 0 DeclIndex_name_at(idx, DeclIndex_decl_named(c).lexeme, i) end
+        if c.type == NodeType.GenericDef
+            // A GenericDef's lexeme is its type-parameter list; a template is
+            // known by its body's name.
+            if c.body != null and c.body.type == NodeType.StructDef
+                DeclIndex_first(&idx.generic_structs, c.body.lexeme, c)
+                idx.generic_struct_list.push(c)
+            end
+            if c.body != null and (c.body.type == NodeType.StructDef or c.body.type == NodeType.UnionDef)
+                DeclIndex_first(&idx.generic_aggregates, c.body.lexeme, c.body)
+                DeclIndex_first(&idx.generic_aggregate_defs, c.body.lexeme, c)
+            end
+            if c.body != null and c.body.type == NodeType.FunctionDef
+                DeclIndex_first(&idx.generic_fns, c.body.lexeme, c)
+                DeclIndex_first(&idx.callables, c.body.lexeme, c.body)
+                DeclIndex_note_hof(idx, arena, c.body)
+                idx.generic_fn_list.push(c)
+            end
+            continue
+        end
+        const name: string = c.lexeme
+        if TC_node_type_kind(c).length > 0 DeclIndex_first(&idx.kinded, name, c) end
+        match c.type
+            case NodeType.StructDef =>
+                DeclIndex_first(&idx.structs, name, c)
+                DeclIndex_first(&idx.struct_defs, name, c)
+                idx.struct_defs_last.insert(name, c)
+                DeclIndex_first(&idx.struct_or_union, name, c)
+                DeclIndex_first(&idx.aggregates, name, c)
+            case NodeType.ResourceDef =>
+                DeclIndex_first(&idx.structs, name, c)
+                DeclIndex_first(&idx.resources, name, c)
+                DeclIndex_first(&idx.aggregates, name, c)
+            case NodeType.UnionDef =>
+                DeclIndex_first(&idx.unions, name, c)
+                DeclIndex_first(&idx.struct_or_union, name, c)
+                DeclIndex_first(&idx.aggregates, name, c)
+            case NodeType.EnumDef => DeclIndex_first(&idx.enums, name, c)
+            case NodeType.MachineDef => DeclIndex_first(&idx.machines, name, c)
+            case NodeType.ComposeDef => DeclIndex_first(&idx.composes, name, c)
+            case NodeType.ProtocolDef =>
+                DeclIndex_first(&idx.protocols, name, c)
+                idx.protocol_list.push(c)
+            case NodeType.VariableDecl => DeclIndex_first(&idx.consts, name, c)
+            case NodeType.TestDef =>
+                DeclIndex_first(&idx.fn_or_test, name, c)
+                idx.has_test = true
+            case NodeType.FunctionDef =>
+                DeclIndex_first(&idx.fns, name, c)
+                DeclIndex_first(&idx.fn_or_test, name, c)
+                DeclIndex_first(&idx.fns_or_methods, name, c)
+                DeclIndex_first(&idx.callables, name, c)
+                DeclIndex_note_hof(idx, arena, c)
+            case NodeType.ImplementDef =>
+                for k in 0 .. c.children.length
+                    const m: *ASTNode = c.children[k]
+                    if m == null continue end
+                    DeclIndex_first(&idx.impl_members, m.lexeme, m)
+                    if m.type != NodeType.FunctionDef continue end
+                    DeclIndex_first(&idx.fns_or_methods, m.lexeme, m)
+                    DeclIndex_first(&idx.callables, m.lexeme, m)
+                    DeclIndex_note_hof(idx, arena, m)
+                end
+            case _ =>
+        end
+    end
+    return idx
+end
+
+// Nothing asked of @field(idx) yet: everything of it that is filled on demand is empty.
+fn DeclIndex_ask_anew(idx: *DeclIndex, arena: *Arena)
+    idx.ty_print = TyPrinter_new(arena)
+    idx.key = StringBuilder.new(arena, 64)
+    idx.frees = HashMap.new(arena, 16)
+    idx.tys = TySpellings_new(arena)
+    idx.members = HashMap.new(arena, 64)
+    idx.holds_arena = HashMap.new(arena, 64)
+    idx.holds_arena_value = HashMap.new(arena, 16)
+    idx.destroys = HashMap.new(arena, 16)
+    idx.holds_result = HashMap.new(arena, 64)
+    idx.zero_machine = HashMap.new(arena, 16)
+    idx.emitted = HashMap.new(arena, 16)
+    idx.units = HashMap.new(arena, 16)
+    idx.unit_owner = HashMap.new(arena, 16)
+    idx.units_built = false
+end
+
+@doc(
+    purpose: "The index a pass after the typechecker begins with: @field(of)'s names, and none of what was asked of it."
+    why: "Which declarations a program has is settled when the typechecker has taken out what nothing names (TC_leave_out), and no pass after it renames, adds or removes one, so its names are read once. What is filled on demand is read off the bodies too, and each pass asks it of them as they are then."
+)
+fn DeclIndex_handed(arena: *Arena, of: *DeclIndex) -> *DeclIndex
+    if of == null return null end
+    mut idx: *DeclIndex = DeclIndex.alloc(arena)
+    raw(idx[0]) = raw(of[0])
+    DeclIndex_ask_anew(idx, arena)
+    return idx
+end
+
+// Record callable @field(d) in DeclIndex.hofs, and the names a receiver call
+// writes it by in DeclIndex.hof_methods, when a parameter of it takes a closure.
+// A method's name is the declaration's after its receiver's type, or before it
+// (`apply_f64`), so each part an underscore cuts is one: a name noted too many
+// only costs its reader a lookup.
+fn DeclIndex_note_hof(idx: *DeclIndex, arena: *Arena, d: *ASTNode)
+    mut takes: bool = false
+    for i in 0 .. d.children.length
+        if ASTNode_is_fn_type(d.children[i].condition) takes = true end
+    end
+    if takes == false return end
+    const name: string = d.lexeme
+    idx.hofs.insert(name, true)
+    DeclIndex_note_hof_method(idx, name)
+    for i in 1 .. name.length
+        if name[i] != CH_UNDERSCORE continue end
+        DeclIndex_note_hof_method(idx, name.slice(arena, 0, i))
+        DeclIndex_note_hof_method(idx, name.slice(arena, i + 1, name.length))
+    end
+end
+
+fn DeclIndex_note_hof_method(idx: *DeclIndex, name: string)
+    if name.length == 0 return end
+    const one: u64 = 1
+    idx.hof_methods.insert(name, true)
+    idx.hof_lengths = idx.hof_lengths | (one << (name.length % 64))
+    idx.hof_firsts = idx.hof_firsts | (one << (name[0] % 64))
+end
+
+// Can @field(name) be in DeclIndex.hofs or DeclIndex.hof_methods? Asked of every
+// call with an argument, so it reads two words and calls nothing.
+fn DeclIndex_may_be_hof(idx: *DeclIndex, name: string) -> bool
+    if name.length == 0 return false end
+    if (idx.hof_lengths >> (name.length % 64)) % 2 == 0 return false end
+    return (idx.hof_firsts >> (name[0] % 64)) % 2 == 1
+end
+
+// Record @node under @name unless an earlier declaration holds the name.
+// Record that the program's child @field(i) declares @field(name) (DeclIndex.named).
+fn DeclIndex_name_at(idx: *DeclIndex, name: string, i: i64)
+    mut at: Vec<i64> = idx.named.get(name) ?? Vec.new(idx.named.arena, 2)
+    at.push(i)
+    idx.named.insert(name, at)
+end
+
+@doc(
+    purpose: "What kind of top-level declaration @field(d) is, as a message names it — \"function\", \"generic function\", \"generic struct\", \"struct\", \"resource\", \"union\", \"enum\", \"machine\" — or \"\" for one that declares no top-level name of these."
+    why: "The kinds that share the one top-level name space DeclIndex.named indexes; a kind added later that binds a top-level name is added here, and every check that reads DeclIndex.named holds it against the others."
+)
+fn DeclIndex_decl_kind(d: *ASTNode) -> string
+    if d.type == NodeType.FunctionDef return "function" end
+    if d.type == NodeType.GenericDef and d.body != null
+        if d.body.type == NodeType.FunctionDef return "generic function" end
+        return "generic struct"
+    end
+    if d.type == NodeType.StructDef return "struct" end
+    if d.type == NodeType.ResourceDef return "resource" end
+    if d.type == NodeType.UnionDef return "union" end
+    if d.type == NodeType.EnumDef return "enum" end
+    if d.type == NodeType.MachineDef return "machine" end
+    return ""
+end
+
+// The node that carries @field(d)'s name: a generic's body, else @field(d).
+fn DeclIndex_decl_named(d: *ASTNode) -> *ASTNode
+    if d.type == NodeType.GenericDef return d.body end
+    return d
+end
+
+// The children of @field(idx)'s program that declare @field(name), by index,
+// in program order (DeclIndex.named); empty when none does.
+fn DeclIndex_named_at(idx: *DeclIndex, name: string) -> Vec<i64>
+    return idx.named.get(name) ?? Vec.new(idx.named.arena, 0)
+end
+
+// The file the program's child @field(i) is declared in: the lexeme of the
+// nearest FileBoundary before it, "" for the file being compiled.
+fn DeclIndex_file_at(idx: *DeclIndex, i: i64) -> string
+    for k in 0 .. i + 1
+        const c: *ASTNode = idx.program.children[i - k]
+        if c != null and c.type == NodeType.FileBoundary return c.lexeme end
+    end
+    return ""
+end
+
+// EVIDENCE(ast-first): a later declaration of a name does not replace the first
+fn DeclIndex_first(m: *HashMap<string, *ASTNode>, name: string, node: *ASTNode)
+    if m.has(name) == false m.insert(name, node) end
+end
+
+@doc(
+    purpose: "Is a value of type @field(t) copied by a function std/ wrote for it: is it an `@owner` of std/'s, not `@owner(noclone)`, that declares `<name>_clone`?"
+    why: "A copy that holds one calls that function, and shares what the function does: the typechecker, codegen and the lifetime checkers all ask here, of the type. A `_clone` the program wrote is not called by a copy (E_NO_COPY, `DEBT(own-clone-in-copy)`), so what one does is judged where it is called by name. A container whose elements the compiler copies (Ty_copies_elements) is copied by that rule, and std/ has no other generic owner."
+)
+fn DeclIndex_clones_itself(idx: *DeclIndex, arena: *Arena, t: *Ty) -> bool
+    if t == null or t.ptrs > 0 or t.args.length > 0 return false end
+    const sd: *ASTNode = idx.struct_defs.get(t.base) ?? null
+    if ASTNode_owner_std(sd) == false or ASTNode_owner_noclone(sd) return false end
+    return idx.callables.has(t.base.concat(arena, "_clone"))
+end
+
+@doc(
+    purpose: "The declaration whose children are the members of a value of type @field(t): a struct's fields (a composition's struct among them), a resource's fields, a union's variants (each payload a member), or the body of the generic struct or union @field(t) is an instance of — null for every other type."
+    why: "Every reader that asks what a value holds — the lifetime checker and model, the arena hints, the FFI checks of the typechecker, the lowered form — reads the members off this one answer. A reader that found the declaration through a map of its own missed a kind: the arena hints and the lifetime model read struct_or_union, which a resource is not in, so an Arena a resource holds was no arena to them and a free through it went unjudged (#1394), and an `@extern` handed a resource holding an opaque handle reached the handle's fields unrefused."
+    why: "A declaration with no members — an enum, and a machine, whose value is its state — is no aggregate: DeclIndex_is_tag answers for it."
+)
+fn DeclIndex_aggregate(idx: *DeclIndex, t: *Ty) -> *ASTNode
+    if idx == null or t == null or t.base.length == 0 return null end
+    const def: *ASTNode = idx.aggregates.get(t.base) ?? null
+    if def != null return def end
+    const gdef: *ASTNode = idx.generic_aggregate_defs.get(t.base) ?? null
+    if gdef != null return gdef.body end
+    return null
+end
+
+@doc(
+    purpose: "Is a value of the type named @field(base) a tag — an enum's member, or a machine's state — with no member and nothing behind it?"
+    why: "The one answer for the declarations that hold nothing, beside DeclIndex_aggregate for those that hold their members: a machine compiles to its state alone, an enumeration, so a reader that asked for an enum only took a machine for a type it could not read."
+)
+fn DeclIndex_is_tag(idx: *DeclIndex, base: string) -> bool
+    return idx.enums.has(base) or idx.machines.has(base)
+end
+
+@doc(
+    purpose: "Does the program declare a type named @field(base) — an aggregate (DeclIndex_aggregate: a struct, a resource, a union, a composition, a generic struct or union) or a tag (DeclIndex_is_tag: an enum, a machine)?"
+    why: "What a name that is no declared type can stand for — a type parameter, an unresolved spelling — is anything, so a reader asks this before it reads a name as a type it knows; it is the same two answers every reader of members reads, so a kind the index files is declared to all of them at once."
+)
+fn DeclIndex_names_type(idx: *DeclIndex, base: string) -> bool
+    return idx.aggregates.has(base) or idx.generic_aggregate_defs.has(base) or DeclIndex_is_tag(idx, base)
+end
+
+@doc(
+    purpose: "The DeclIndex of @field(tc)'s program, cached on the typechecker."
+)
+fn DeclIndex_for(tc: *TypeChecker) -> *DeclIndex
+    tc.decls = DeclIndex_of(tc.arena, tc.decls, tc.program)
+    return tc.decls
+end
+
+// Has the file @field(file), as its boundary names it, a line that imports the canonical path
+// @field(other)?
+fn DeclIndex_file_imports(idx: *DeclIndex, arena: *Arena, file: string, other: string) -> bool
+    if idx.imports_read == false
+        idx.imports = HashMap.new(arena, 64)
+        mut here: string = ""
+        for i in 0 .. idx.count
+            const c: *ASTNode = idx.program.children[i]
+            if c == null continue end
+            if c.type == NodeType.FileBoundary here = c.lexeme end
+            if c.type == NodeType.Import idx.imports.insert(DeclIndex_import_key(arena, here, c.lexeme), true) end
+        end
+        idx.imports_read = true
+    end
+    return idx.imports.has(DeclIndex_import_key(arena, file, other))
+end
+
+// The key in @field(imports) of the file @field(file), as its boundary names it, and the
+// canonical path @field(other) that a line of it imports.
+fn DeclIndex_import_key(arena: *Arena, file: string, other: string) -> string
+    return file.concat(arena, "\n").concat(arena, other)
+end
+
+@doc(
+    purpose: "The declaration a callee NAME resolves to in @field(decls): a function, a generic body or an `implement` method by its own name (DeclIndex.callables), or — for an instance of a generic, whose name arrives mangled (`Vec_i64_push`) — the template it was stamped from (`Vec_push`): the generic struct's member before the free function (Ty_member_of, Ty_head_of). Null when nothing resolves."
+    why: "Every pass that reads a callee's body to summarise a call — the escape summary, the stale pass's per-part summaries — resolves its name through this one rule, so a call the one reads as `Vec_push` the other cannot read as nothing and miss what `push` keeps."
+)
+fn DeclIndex_resolve_callable(decls: *DeclIndex, name: string) -> *ASTNode
+    if decls == null or name.length == 0 return null end
+    const direct: Result<*ASTNode> = decls.callables.get(name)
+    if direct.ok return direct.value end
+    if Ty_first_joint(name, 0) >= name.length return null end
+    // The member's name is the longer of the two that can have written it.
+    const member: string = Ty_member_of(&decls.key, name)
+    if decls.generic_fns.has(member) return decls.callables.get(member) ?? null end
+    const head: string = Ty_head_of(&decls.key, name)
+    if decls.generic_fns.has(head) return decls.callables.get(head) ?? null end
+    return null
+end
+
+// The generic struct declared under @field(name), its StructDef; null when
+// there is none and when there are two.
+fn DeclIndex_only_generic_struct(decls: *DeclIndex, name: string) -> *ASTNode
+    if name.length == 0 return null end
+    const first: Result<*ASTNode> = decls.generic_structs.get(name)
+    if first.ok == false return null end
+    const at: Result<Vec<i64>> = decls.named.get(name)
+    if at.ok
+        for i in 0 .. at.value.length
+            const d: *ASTNode = decls.program.children[at.value[i]]
+            if d != first.value and d.type == NodeType.GenericDef and d.body != null and d.body.type == NodeType.StructDef return null end
+        end
+    end
+    return first.value.body
+end

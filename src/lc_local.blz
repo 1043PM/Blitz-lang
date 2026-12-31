@@ -1,0 +1,360 @@
+// =========================================================================
+// lc_local.blz — shapes the lifetime checker's model leaves out, each
+// rejected by a rule read off one declaration or one expression (#924)
+// =========================================================================
+// A few shapes are refused where they are written, with the rewrite, and what
+// they would do is not followed: a cleanup that frees an arena runs inside some
+// other arena's free, wherever that free is written, and an `Arena` held in, or
+// moved out of, a place that is no binding is an arena with no name (#906, #931).
+// No program written without the checker in view writes either (#903 B):
+//
+//   - L019: a cleanup — a `@derive(Destroy)` struct's `<S>_destroy`, a
+//     resource's `<R>_close`, the functions an arena's free runs — frees no
+//     arena it is handed (asked of the lifetime model's summary of it,
+//     LcTold_cleanups) and starts no task;
+//   - L020: an `Arena` is held by value only in a binding, and handed on by
+//     value only out of one: no member of a declaration (a struct's, a
+//     resource's or a generic struct's field, a union's variant payload), no
+//     element and no type argument holds one, and none is moved out of a
+//     pointer's target. A type argument is read
+//     where the program instantiates a generic — a type it writes, a call
+//     that makes an instance of a generic function — off the typechecker's
+//     record (TC_arena_args): the lifetime passes walk a generic's body once,
+//     with its parameters unbound, so what an instance does to an `Arena` it
+//     is bound to is seen by none of them (#1125).
+//
+// Defines: LcLocal_check_cleanup, LcLocal_check_arena_places,
+//   LcLocal_check_arena_moves, LcLocal_check_arena_args
+//   LcLocal_cleanups, LcLocal_report_cleanup_free
+// Inbound: LifetimeChecker_check, LcTold_cleanups
+// =========================================================================
+
+import "src/arena_hint.blz"
+import "src/decl_index.blz"
+import "src/emitted_body.blz"
+import "src/grant.blz"
+import "src/lifetime_checker.blz"
+import "src/parser.blz"
+import "src/tc_emitted.blz"
+import "src/tc_inst_effects.blz"
+import "src/ty.blz"
+import "src/typechecker.blz"
+
+// The program's cleanups that have a body, and in @field(whats) how a message names each.
+fn LcLocal_cleanups(lc: *LifetimeChecker, tree: *ASTNode, whats: *Vec<string>) -> Vec<*ASTNode>
+    mut out: Vec<*ASTNode> = Vec.new(lc.arena, 4)
+    for i in 0 .. tree.children.length
+        const d: *ASTNode = tree.children[i]
+        if d == null continue end
+        mut fn_name: string = ""
+        mut what: string = ""
+        if d.type == NodeType.ResourceDef
+            fn_name = d.lexeme.concat(lc.arena, "_close")
+            what = "the close of resource '".concat(lc.arena, d.lexeme).concat(lc.arena, "'")
+        elif d.type == NodeType.StructDef and d.scope.length > 0 and Derive_scope_has(lc.arena, d.scope, "Destroy")
+            fn_name = d.lexeme.concat(lc.arena, "_destroy")
+            what = "the `@derive(Destroy)` cleanup of '".concat(lc.arena, d.lexeme).concat(lc.arena, "'")
+        else
+            continue
+        end
+        const f: *ASTNode = LcLocal_decl(lc, fn_name)
+        if f == null or f.body == null continue end
+        out.push(f)
+        whats.push(what)
+    end
+    return out
+end
+
+// L019 for the cleanup @field(f), which @field(what) names, that frees an arena it is handed, at
+// @field(line) (0 where no free is written in it). The model says which do (LcTold_cleanups): what a
+// function frees of its caller's is in its summary.
+fn LcLocal_report_cleanup_free(lc: *LifetimeChecker, f: *ASTNode, what: string, line: i64)
+    const a: *Arena = lc.arena
+    mut m: string = "L019: '".concat(a, f.lexeme).concat(a, "' is ").concat(a, what)
+    m = m.concat(a, ", which every reset or destroy of an arena such an object is registered on runs, inside that free; it frees an arena it is handed")
+    if line > 0 m = m.concat(a, " on line ").concat(a, String.fromInt(a, line)) end
+    m = m.concat(a, ". A cleanup frees no arena and starts no task. Fix: free that arena in the function that frees the one the object is in, after that free returns.")
+    mut at: i64 = line
+    if at <= 0 at = f.line end
+    LifetimeChecker_error(lc, "L019", m, at)
+end
+
+@doc(
+    purpose: "L019 for the cleanup @field(f), which @field(what) names, that starts a task: a `spawn` in its body, or in a function it calls through any number of calls of the program's call graph @field(graph)."
+    why: "A reset or destroy runs every cleanup registered on its arena before the memory goes, so a task a cleanup starts runs beside the free that started it (#662). No cleanup written without the checker in view does (#903 B: 0 of 34 in the usability set, 0 of the corpus's), so the rule is the cleanup's, told where it is written and never where a free runs it."
+    why: "The graph is the effect checks', with a unit for each instance of a generic: `say<i64>` of a number starts nothing, though `say<Lo>` calls a `Lo_toString` that does (#1867). A `spawn` is the call of SPAWN_OP in it."
+)
+fn LcLocal_check_cleanup(lc: *LifetimeChecker, tc: *TypeChecker, graph: *GrantGraph, f: *ASTNode, what: string)
+    const a: *Arena = lc.arena
+    // The units to look in, and which call of @field(f) led to each (-1: its own body).
+    mut units: Vec<string> = Vec.new(a, 8)
+    mut hops: Vec<string> = Vec.new(a, 8)
+    mut seen: HashMap<string, bool> = HashMap.new(a, 16)
+    units.push(f.lexeme)
+    hops.push("")
+    seen.insert(f.lexeme, true)
+    mut at: i64 = 0
+    loop
+        if at >= units.length return end
+        const name: string = TC_unit_name(tc, units[at])
+        mut body: *ASTNode = graph.body_of.get(name) ?? null
+        if at == 0 body = f end
+        const callees: Vec<string> = GrantGraph_callees(tc, graph, units[at], body, graph.edges_of.get(name) ?? "")
+        for c in 0 .. callees.length
+            const callee: string = callees[c]
+            if callee.eq(SPAWN_OP)
+                LcLocal_report_cleanup_task(lc, tc, f, what, body, hops[at])
+                return
+            end
+            if seen.has(callee) continue end
+            seen.insert(callee, true)
+            units.push(callee)
+            if at == 0 hops.push(TC_unit_name(tc, callee)) else hops.push(hops[at]) end
+        end
+        at = at + 1
+    end
+end
+
+// The L019 of LcLocal_check_cleanup: the `spawn` is in @field(body), and @field(f) reaches it by its call of
+// @field(hop) ("" where it is in its own body).
+fn LcLocal_report_cleanup_task(lc: *LifetimeChecker, tc: *TypeChecker, f: *ASTNode, what: string, body: *ASTNode, hop: string)
+    const a: *Arena = lc.arena
+    const sp: *ASTNode = LcLocal_find_spawn(body)
+    mut via: *ASTNode = sp
+    if hop.length > 0 via = Grant_body_site(tc, f, hop) end
+    mut line: i64 = f.line
+    if via != null line = via.line end
+    mut m: string = "L019: '".concat(a, f.lexeme).concat(a, "' is ").concat(a, what)
+    m = m.concat(a, ", which every reset or destroy of an arena such an object is registered on runs, inside that free; it starts a task (the `spawn`")
+    if sp != null m = m.concat(a, " on line ").concat(a, String.fromInt(a, sp.line)) end
+    if via != null and via != sp m = m.concat(a, ", through `").concat(a, LC_expr_text(a, via)).concat(a, "`") end
+    m = m.concat(a, "). A cleanup frees no arena and starts no task. Fix: start the task, and join it, outside the cleanup.")
+    LifetimeChecker_error(lc, "L019", m, line)
+end
+
+fn LcLocal_find_spawn(n: *ASTNode) -> *ASTNode
+    if n == null return null end
+    if n.type == NodeType.SpawnExpr return n end
+    mut r: *ASTNode = LcLocal_find_spawn(n.left)
+    if r == null r = LcLocal_find_spawn(n.right) end
+    if r == null r = LcLocal_find_spawn(n.condition) end
+    if r == null r = LcLocal_find_spawn(n.body) end
+    if r == null r = LcLocal_find_spawn(n.alt_body) end
+    if r != null return r end
+    for i in 0 .. n.children.length
+        const r: *ASTNode = LcLocal_find_spawn(n.children[i])
+        if r != null return r end
+    end
+    return null
+end
+
+@doc(
+    purpose: "L020 for each `Arena` handed on by value — to a by-value `Arena` parameter, into a struct literal's `Arena` field, as a binding's initial value, by an assignment or a `return` — out of a place that is no binding: a field (`o.arena`), an element (`v[i]`), a pointer's target (`*p`)."
+    why: "An `Arena` is a linear handle: the owner it is handed to frees it, and the place it came from owns nothing from then on (L004, #657). The checker follows that for a binding, whose every later use it sees; a place reached through a field or a pointer is no binding — `o.arena` after `eat(o.arena)` still reads as live and not freed, so what was allocated in it is read after `eat` destroyed it, and neither the checker nor the checked build stops it (#906). No program written without the checker in view moves an arena out of a place (#924), so the move is refused where it is written, and the analysis of moves over places is not done."
+    why: "Read off the position's declared type and the expression's shape: a call result (`Arena.new(…)`, a function returning an `Arena`) is no place, and `o.arena.destroy()` or `&o.arena` hands nothing on by value."
+)
+fn LcLocal_check_arena_moves(lc: *LifetimeChecker, tree: *ASTNode)
+    const a: *Arena = lc.arena
+    const fns: Vec<*ASTNode> = AST_function_likes(a, tree)
+    for i in 0 .. fns.length
+        LcLocal_moves_in(lc, fns[i].body)
+    end
+end
+
+fn LcLocal_moves_in(lc: *LifetimeChecker, n: *ASTNode)
+    if n == null return end
+    const a: *Arena = lc.arena
+    if n.type == NodeType.FunctionCall or n.type == NodeType.MethodCall
+        if LcLocal_is_struct_literal(n)
+            for k in 0 .. n.children.length
+                const fi: *ASTNode = n.children[k]
+                if fi == null or fi.type != NodeType.FieldInit or LcLocal_place_arena(fi.left) == false continue end
+                LcLocal_move(lc, fi.left, LcLocal_field_type(lc, a, n.value_ty, fi.lexeme), fi, LC_MOVE_FIELD)
+            end
+        else
+            for k in 0 .. ASTNode_call_slots(n)
+                const op: *ASTNode = ASTNode_call_operand(n, k)
+                if LcLocal_place_arena(op) == false continue end
+                // Every declaration the call names: an operand any of them
+                // takes by value is handed on by value.
+                for c in 0 .. ASTNode_callees_n(n)
+                    const decl: *ASTNode = LcLocal_decl(lc, ASTNode_callees_at(n, c))
+                    if decl == null or k >= decl.children.length or decl.children[k] == null or decl.children[k].condition == null continue end
+                    LcLocal_move(lc, op, Ty_of_written(a, decl.children[k].condition), n, LC_MOVE_CALL)
+                end
+            end
+        end
+    end
+    if n.type == NodeType.VariableDecl
+        mut t: *Ty = n.value_ty
+        if t == null and n.condition != null t = Ty_of_written(a, n.condition) end
+        if LcLocal_place_arena(n.right) LcLocal_move(lc, n.right, t, n, LC_MOVE_BIND) end
+    end
+    if n.type == NodeType.Assignment and n.left != null and LcLocal_place_arena(n.right)
+        LcLocal_move(lc, n.right, n.left.value_ty, n.left, LC_MOVE_ASSIGN)
+    end
+    if n.type == NodeType.ReturnStmt and LcLocal_place_arena(n.right)
+        LcLocal_move(lc, n.right, n.right.value_ty, n, LC_MOVE_RETURN)
+    end
+    LcLocal_moves_in(lc, n.left)
+    LcLocal_moves_in(lc, n.right)
+    LcLocal_moves_in(lc, n.condition)
+    LcLocal_moves_in(lc, n.body)
+    LcLocal_moves_in(lc, n.alt_body)
+    for i in 0 .. n.children.length
+        LcLocal_moves_in(lc, n.children[i])
+    end
+end
+
+// Where a value is handed on, for the text L020 names it by: a struct
+// literal's field, a call, a binding's initial value, an assignment, a return.
+const LC_MOVE_FIELD: i64 = 0
+const LC_MOVE_CALL: i64 = 1
+const LC_MOVE_BIND: i64 = 2
+const LC_MOVE_ASSIGN: i64 = 3
+const LC_MOVE_RETURN: i64 = 4
+
+// Is @field(e) an `Arena` by value read out of a place that is no binding —
+// a field, an element, a pointer's target? Read off the recorded type and the
+// shape alone, so the walk allocates nothing for any other expression.
+fn LcLocal_place_arena(e: *ASTNode) -> bool
+    if e == null or e.value_ty == null or e.value_ty.ptrs != 0 or LC_ty_is_arena_value(e.value_ty) == false return false end
+    return LC_is_projection(e) or (e.type == NodeType.UnaryOp and e.lexeme.eq("*"))
+end
+
+// L020 when the place @field(e) (LcLocal_place_arena) is put where a value of
+// type @field(t) is held — an `Arena` by value — at @field(at), a position of
+// the kind @field(kind) (LC_MOVE_*).
+fn LcLocal_move(lc: *LifetimeChecker, e: *ASTNode, t: *Ty, at: *ASTNode, kind: i64)
+    if t == null or t.ptrs != 0 or LC_ty_is_arena_value(t) == false return end
+    const a: *Arena = lc.arena
+    mut to: string = "the caller"
+    if kind == LC_MOVE_FIELD to = "the field `".concat(a, at.lexeme).concat(a, "`") end
+    if kind == LC_MOVE_CALL or kind == LC_MOVE_ASSIGN to = "`".concat(a, LC_expr_text(a, at)).concat(a, "`") end
+    if kind == LC_MOVE_BIND to = "'".concat(a, at.lexeme).concat(a, "'") end
+    mut w: string = LC_expr_text(a, e)
+    if e.type == NodeType.UnaryOp w = "*".concat(a, LC_expr_text(a, e.right)) end
+    mut m: string = "L020: `".concat(a, w).concat(a, "` hands an `Arena` on by value to ").concat(a, to)
+    m = m.concat(a, " out of a field, an element or a pointer's target, which still reads as that arena after the move: what was allocated in it is read after its new owner frees it. An `Arena` is taken by value only out of a binding. Fix: hold the arena in a binding (`mut a = Arena.new(…)`) and hand it on from there, or hand on `*Arena`.")
+    LifetimeChecker_error(lc, "L020", m, e.line)
+end
+
+@doc(
+    purpose: "L020 for each member of type `Arena` a declaration holds by value: a struct's or a resource's field, a generic struct's, a union's variant payload. A field of a type that holds one as a type argument (`Vec<Arena>`) is LcLocal_check_arena_args's, as every written type is."
+    why: "The checker knows an arena by the binding that holds it. One held in a field — or as an element of a container — is an arena it does not see allocated in, freed or moved: `h.arena.reset()` frees what `Vec.new(&h.arena, 2)` allocated and a later read of it is accepted (#931), `eat(o.arena)` moves it out and the field still reads as live (#906). No program written without the checker in view holds an `Arena` by value anywhere but a binding (0 fields and 0 type arguments in the corpus, the AI-written set and the usability set, #924), so the declaration is refused, naming the rewrite: the arena in a binding, `*Arena` in the holder."
+)
+fn LcLocal_check_arena_places(lc: *LifetimeChecker, tree: *ASTNode)
+    const a: *Arena = lc.arena
+    for i in 0 .. tree.children.length
+        // Every declaration of a type is asked, a generic's by its body: the
+        // members it spells itself.
+        const d: *ASTNode = ArenaHint_type_decl(tree.children[i])
+        if d == null continue end
+        if ArenaHint_unread_kind(d)
+            // Nothing here reads this kind's members, and the walk over a
+            // type argument's holders takes such a type to hold an `Arena`:
+            // it is refused written as it is refused as an argument.
+            mut u: string = "L020: internal: '".concat(a, d.lexeme).concat(a, "' declares a type of a kind the rule on what holds an `Arena` by value has no reading for, so it is taken to hold one. ")
+            u = u.concat(a, "The gap is the compiler's, not this declaration's: teach ArenaHint_has_value_members or ArenaHint_holds_nothing the kind, and report this.")
+            LifetimeChecker_error(lc, "L020", u, d.line)
+            continue
+        end
+        if ArenaHint_holds_nothing(d) continue end
+        const of_union: bool = d.type == NodeType.UnionDef
+        for k in 0 .. d.children.length
+            const fd: *ASTNode = d.children[k]
+            if fd == null or fd.condition == null continue end
+            const t: *Ty = Ty_of_written(a, fd.condition)
+            if t.ptrs == 0 and LC_ty_is_arena_value(t)
+                mut m: string = "L020: field '".concat(a, fd.lexeme).concat(a, "' of '").concat(a, d.lexeme)
+                mut through: string = "what is allocated through the field, freed through it (`".concat(a, fd.lexeme).concat(a, ".reset()`) or moved out of it is not followed")
+                mut keep: string = "keep `*Arena` in the field"
+                if of_union
+                    m = "L020: the payload of '".concat(a, d.lexeme).concat(a, ".").concat(a, fd.lexeme)
+                    through = "each `case ".concat(a, d.lexeme).concat(a, ".").concat(a, fd.lexeme).concat(a, "(b)` binds one more copy of the handle, and what is allocated through one, freed through another or moved out of it is not followed")
+                    keep = "keep `*Arena` in the payload"
+                end
+                m = m.concat(a, "' holds an `Arena` by value. The checker knows an arena by the binding that holds it: ").concat(a, through)
+                m = m.concat(a, ". An `Arena` is held by value only in a binding. Fix: hold the arena in a binding (`mut a = Arena.new(…)` with `defer a.destroy()`) and ").concat(a, keep).concat(a, ".")
+                LifetimeChecker_error(lc, "L020", m, fd.line)
+            end
+        end
+    end
+end
+
+@doc(
+    purpose: "L020 for each instantiation the program performs whose type argument holds an `Arena` by value (ArenaArg, the typechecker's record): a written type that applies a generic to such an argument — a field's, a parameter's, a return's, an annotation's, a literal's, at any depth — and a call that makes such an instance of a generic function, its argument written, deduced or bound by another instance."
+    why: "The lifetime passes walk a generic's body once, as written, and every rule of theirs that reads a type reads `T` there: `*d = *s` over `*T` copies a handle in the instance where `T` is `Arena` and moves no `Arena` in the body they see, so two bindings owned one arena and each destroyed it (#1125). The instance and the same function written out for `Arena` must get one verdict; the written-out one is refused by the rules on places, so the instantiation is refused where the program makes it — read off the record of instantiations, which every spelling of one passes through."
+    why: "What `holds by value` means is ArenaHint_holds_arena_value's walk of the type, so a struct, a resource, a union or an application that holds an arena at any depth is such an argument, and `*Arena` — or a struct that holds only `*Arena` — is not: the rewrite the message names."
+    why: "A call and a written type are told apart in the text, because their fixes differ: a call is respelled over the pointer (`dupa<*Arena>`, ArenaArg.fix), while a written type may be in a program with no generic of its own (`-> Result<Arena>`), where the arena stays in a binding and the type holds `*Arena` — and a function that makes one cannot hand back a pointer to it, so it returns the `Arena` bare."
+)
+fn LcLocal_check_arena_args(lc: *LifetimeChecker)
+    if lc.arena_args == null return end
+    const a: *Arena = lc.arena
+    for i in 0 .. lc.arena_args.length
+        const r: ArenaArg = lc.arena_args[i]
+        mut m: string = "L020: "
+        if r.is_call
+            m = m.concat(a, "this call instantiates `").concat(a, r.inst).concat(a, "`, which holds an `Arena` by value as a type argument")
+        else
+            m = m.concat(a, "`").concat(a, r.inst).concat(a, "` holds an `Arena` by value as a type argument")
+        end
+        if r.arg.eq("Arena") == false m = m.concat(a, " (`").concat(a, r.arg).concat(a, "` holds one)") end
+        if r.is_call
+            m = m.concat(a, ". The checker knows an arena by the binding that holds it, and reads a generic's body once, for every type argument: an arena the instance holds, copies (`*d = *s` over `*T`) or hands on is not followed when it is allocated in, freed or moved. An `Arena` is held by value only in a binding. Fix: hold each arena in a binding (`mut a = Arena.new(…)`) and instantiate the generic over ")
+            if r.fix.length > 0
+                m = m.concat(a, "the pointer: `").concat(a, r.fix).concat(a, "`.")
+            else
+                m = m.concat(a, "a type that holds `*Arena`.")
+            end
+        else
+            m = m.concat(a, ". The checker knows an arena by the binding that holds it: one held inside another value is not followed when it is allocated in, freed or moved, and every copy of that value is one more owner of the same arena. An `Arena` is held by value only in a binding. Fix: hold each arena in a binding (`mut a = Arena.new(…)`) that outlives the value, and keep `*Arena` in it. A function that makes an arena hands it back bare (`-> Arena`); one that can fail returns its `Result` of what it checked and leaves the making to its caller, or takes the caller's `*Arena`.")
+        end
+        LifetimeChecker_error(lc, "L020", m, r.line)
+    end
+end
+
+// A struct literal (`Ah { arena: a }`), which shares the call's node shape.
+fn LcLocal_is_struct_literal(e: *ASTNode) -> bool
+    if e.type != NodeType.FunctionCall return false end
+    if e.condition != null return true end
+    for i in 0 .. e.children.length
+        const c: *ASTNode = e.children[i]
+        if c != null and (c.type == NodeType.FieldInit or c.type == NodeType.SpreadField) return true end
+    end
+    return false
+end
+
+// The declaration a callee name resolves to, or null.
+fn LcLocal_decl(lc: *LifetimeChecker, callee: string) -> *ASTNode
+    const d: *ASTNode = DeclIndex_resolve_callable(lc.decls, callee)
+    if d == null return Emitted_unit(lc.decls, callee) end
+    if d.left == null and d.alt_body == null return d end
+    return Emitted_run(lc.decls, d)
+end
+
+// The type of field @field(f) of a struct of type @field(t), as the instance
+// substitutes it; null when it cannot be read. Memoised on the checker by the
+// instance's C symbol, the key asked with built in @field(a).
+fn LcLocal_field_type(lc: *LifetimeChecker, a: *Arena, t: *Ty, f: string) -> *Ty
+    if lc.decls == null or t == null return null end
+    const ask: string = Ty_ident(a, t).concat(a, "|").concat(a, f)
+    const memo: Result<*Ty> = lc.members.get(ask)
+    if memo.ok return memo.value end
+    mut out: *Ty = null
+    const def: *ASTNode = DeclIndex_aggregate(lc.decls, t)
+    if def != null and def.type != NodeType.UnionDef
+        const members: Vec<*Ty> = ArenaHint_member_tys(lc.arena, lc.decls, t)
+        for i in 0 .. def.children.length
+            const m: *ASTNode = def.children[i]
+            if m != null and m.lexeme.eq(f) and i < members.length
+                out = members[i]
+                break
+            end
+        end
+    end
+    // The key is kept as long as the table: a copy in its arena.
+    lc.members.insert(ask.clone(lc.arena), out)
+    return out
+end
+

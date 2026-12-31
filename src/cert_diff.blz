@@ -1,0 +1,936 @@
+// --- `blitz cert diff` — only the decreases between two certificates (V12 §5, R70 R8, #164) ---
+//
+// A decrease is the one thing a human is asked about: the certificate said
+// more before than it says now. This command reads two certificates and
+// reports every decrease it can see, as JSON for the agent and one line for the
+// reader, and exits 1 when there is any. Everything else — a clause added, a
+// test added, a status raised, an effect dropped, a `wrapping` / `raw` / `??`
+// site — is information, listed and never a failure.
+//
+//   blitzc cert diff <old.json> <new.json>
+//
+// THE DECREASES (V12 §5), each a `kind` of the report:
+//
+//   clause_removed      a require / ensure / invariant row of OLD is gone, and
+//                       its declaration has fewer rows of that clause now
+//   clause_changed      the row is gone and the declaration has as many rows of
+//                       that clause: its predicate changed. Nothing here proves
+//                       the new predicate implies the old, so a changed clause
+//                       is a possible loosening and is reported as one — the
+//                       author who tightened it declares the decrease
+//   status_lowered      the same row, proven before, checked at runtime now
+//   obligation_lowered  of a caller's calls of a function, fewer meet one of
+//                       its `require`s provably (`call_sites`) and more are
+//                       checked at runtime: an argument the prover no longer
+//                       discharges. Calls added, removed or reordered are
+//                       information or nothing: a call is code, not a promise
+//   test_removed        a `test` block of OLD is gone
+//   test_changed        the block's hash differs — the same stance as a clause
+//   pinned_changed      an item pinned in OLD is pinned to another hash, or is
+//                       not `ok`, in NEW
+//   pinned_unpinned     an item pinned in OLD is not pinned in NEW
+//   mutation_dropped    a declaration's mutation score (`mutation`, #163,
+//                       `blz cert --mutation`) is lower, or gone while the
+//                       function is not; the program's `adequacy.score` is
+//                       lower; or OLD carries scores and NEW none
+//   effects_widened     a function's inferred effect set gained an effect
+//   grants_widened      a module's `allow` gained an effect, or lost a constraint
+//   containment_weakened  `capabilities.enforcement_status` left `verified`
+//   entry_grant_widened   an entry point's printed grant (`grants`, `grant`;
+//                       src/grant.blz) admits more: the whole filesystem, any
+//                       host or any program where it did not, or a subtree,
+//                       host or program pattern it did not list
+//   guarantee_removed   a line of `guarantees` is gone (both sides list them)
+//   not_checked_added   a new line under `not_checked` (OLD lists them)
+//
+// WHAT IT READS. The `cert` document (src/cert.blz, src/cert.json), a rosetta
+// `cert.json` (tools/rosetta.sh, the same sections without `tests`/`pinned`)
+// and the `verify --json` / `api` envelope (the sections under `certificate`,
+// with `effects` as the per-effect `<effect>_functions` lists): every section
+// is optional, and a section one side lacks compares as empty — so a
+// certificate with no `tests` section reports no test removed, not every test.
+//
+// Defines: CertSide, CertDiff, CertDiff_load, CertDiff_run, CertDiff_main
+
+import "src/cli_flags.blz"
+import "std/json.blz"
+import "src/json_emit.blz"
+import "src/diag_ablate.blz"
+import "src/effect_kinds.blz"
+import "src/parser.blz"
+
+@doc(
+    purpose: "One certificate, read into the maps the comparison asks: contract rows by `fn\\tclause\\tpredicate` (@field(clauses) -> status, @field(clause_count) per `fn\\tclause`), call-site obligations by their identity `caller\\tfn\\tpredicate\\tordinal` (@field(obl_rows) -> status, in order in @field(obl_row_keys), when every row carries its ordinal: @field(has_ordinals)) and counted per `caller\\tfn\\tpredicate` (@field(obl_proven), @field(obl_runtime)) for a certificate whose rows carry none, tests by name (@field(tests) -> hash), pins by item (@field(pins) -> hash, @field(pin_status)), effects by fn (@field(effects) -> sorted set), modules by file (@field(allows) -> set, @field(constraints) -> `type:pattern` lines), @field(mutation) by declaration, the @field(guarantees) and @field(not_checked) lines, @field(enforcement); plus the row keys in order (@field(clause_keys) etc.) so the report walks OLD in its own order."
+)
+struct CertSide
+    path: string
+    clauses: HashMap<string, string>
+    clause_count: HashMap<string, i64>
+    clause_keys: Vec<string>
+    // What is shown of a predicate that is known by another text (`known_as`).
+    shown: HashMap<string, string>
+    // By the key of a clause that 0.13.0 wrote with other clauses' text (`was_known_as`): what it is known by now.
+    olds: HashMap<string, string>
+    // Of a clause of a template, by the same key: how many of the program's
+    // instances prove it, and which don't.
+    clause_insts: HashMap<string, string>
+    tests: HashMap<string, string>
+    test_keys: Vec<string>
+    pins: HashMap<string, string>
+    pin_status: HashMap<string, string>
+    pin_keys: Vec<string>
+    effects: HashMap<string, string>
+    effect_keys: Vec<string>
+    allows: HashMap<string, string>
+    constraints: HashMap<string, string>
+    module_keys: Vec<string>
+    mutation: HashMap<string, f64>
+    mutation_keys: Vec<string>
+    has_mutation: bool
+    adequacy: f64
+    has_adequacy: bool
+    guarantees: Vec<string>
+    has_guarantees: bool
+    not_checked: Vec<string>
+    has_not_checked: bool
+    enforcement: string
+    sites: Vec<string>
+    reach: HashMap<string, string>
+    reach_keys: Vec<string>
+    // Call-site obligations by `caller\tfn\tpredicate`: how many of the
+    // caller's calls of fn meet the clause provably, and how many are checked
+    // at runtime. Counted, not keyed per call: a call's text changes when its
+    // argument does (`h(10)` -> `h(k)`), and calls reorder.
+    obl_proven: HashMap<string, i64>
+    obl_runtime: HashMap<string, i64>
+    obligation_keys: Vec<string>
+    has_call_sites: bool
+    // Each call-site row by its identity — the caller, the callee, the clause
+    // and the call's ordinal among the caller's calls of the callee — when
+    // every row of the side carries an ordinal.
+    obl_rows: HashMap<string, string>
+    obl_row_keys: Vec<string>
+    has_ordinals: bool
+end
+
+@doc(
+    purpose: "The report: the @field(kinds) / @field(items) / @field(details) of every decrease, the same three columns for the information items (@field(info_kinds), @field(info_items), @field(info_details)), and the two sides' paths."
+)
+struct CertDiff
+    arena: *Arena
+    old_path: string
+    new_path: string
+    kinds: Vec<string>
+    items: Vec<string>
+    details: Vec<string>
+    info_kinds: Vec<string>
+    info_items: Vec<string>
+    info_details: Vec<string>
+end
+
+fn CertSide_new(arena: *Arena, path: string) -> CertSide
+    return CertSide {
+        path: path,
+        clauses: HashMap.new(arena, 64),
+        clause_count: HashMap.new(arena, 64),
+        clause_keys: Vec.new(arena, 64),
+        shown: HashMap.new(arena, 8),
+        olds: HashMap.new(arena, 8),
+        clause_insts: HashMap.new(arena, 64),
+        tests: HashMap.new(arena, 32),
+        test_keys: Vec.new(arena, 32),
+        pins: HashMap.new(arena, 16),
+        pin_status: HashMap.new(arena, 16),
+        pin_keys: Vec.new(arena, 16),
+        effects: HashMap.new(arena, 512),
+        effect_keys: Vec.new(arena, 512),
+        allows: HashMap.new(arena, 8),
+        constraints: HashMap.new(arena, 8),
+        module_keys: Vec.new(arena, 8),
+        mutation: HashMap.new(arena, 16),
+        mutation_keys: Vec.new(arena, 16),
+        has_mutation: false,
+        adequacy: 0.0,
+        has_adequacy: false,
+        guarantees: Vec.new(arena, 8),
+        has_guarantees: false,
+        not_checked: Vec.new(arena, 8),
+        has_not_checked: false,
+        enforcement: "",
+        sites: Vec.new(arena, 4),
+        reach: HashMap.new(arena, 4),
+        reach_keys: Vec.new(arena, 4),
+        obl_proven: HashMap.new(arena, 64),
+        obl_runtime: HashMap.new(arena, 64),
+        obligation_keys: Vec.new(arena, 64),
+        has_call_sites: false,
+        obl_rows: HashMap.new(arena, 64),
+        obl_row_keys: Vec.new(arena, 64),
+        has_ordinals: false
+    }
+end
+
+// A map entry set from a JSON row: the first value for a key wins, so a
+// duplicate row (two files declaring one name) reads as one.
+fn CertSide_put(m: *HashMap<string, string>, keys: *Vec<string>, key: string, value: string)
+    if m.has(key) return end
+    m.insert(key, value)
+    keys.push(key)
+end
+
+// True when the element @name is in the comma-joined set @set.
+fn CertDiff_in_set(arena: *Arena, set: string, name: string) -> bool
+    const parts: Vec<string> = set.split(arena, ",")
+    for i in 0 .. parts.length
+        if parts[i].eq(name) return true end
+    end
+    return false
+end
+
+// The elements of @a that are not in @b, comma-joined; "" when none.
+fn CertDiff_set_minus(arena: *Arena, a: string, b: string) -> string
+    const parts: Vec<string> = a.split(arena, ",")
+    mut out: string = ""
+    for i in 0 .. parts.length
+        const n: string = parts[i]
+        if n.length == 0 continue end
+        if CertDiff_in_set(arena, b, n) continue end
+        if out.length > 0 out = out.concat(arena, ",") end
+        out = out.concat(arena, n)
+    end
+    return out
+end
+
+@doc(
+    purpose: "What the grant object @field(g) admits, as newline-joined atoms: `files:read:*` / `files:write:*`, `network:*`, `processes:*` for the whole of a kind, `files:read:<pattern>` / `files:write:<pattern>` / `network:<pattern>` / `processes:<pattern>` for each listed grant."
+    why: "A grant widens exactly when the newer side holds an atom the older does not cover, so reducing both sides to atoms makes that one set difference — a scope word ranked by hand would need a table of which word is wider than which."
+    why: "A file grant's access is part of what it admits: a subtree that was read and is now written is wider (R73 D1). Each covered pattern has its own access (`access` on the bound) and the uncovered part has `open_access`; a certificate written before the access kind was read off the leaves has neither, and printed every file grant `read+write`, so a missing one reads as that. A pattern that starts with `**` admits every path, so its atom is `*`, the whole filesystem's."
+)
+fn CertDiff_grant_atoms(arena: *Arena, g: *JSONNode) -> string
+    mut sb = StringBuilder.new(arena, 64)
+    const files: *JSONNode = JSON_get(g, "files")
+    const fscope: string = JSON_getString(JSON_get(files, "scope"))
+    mut faccess: string = JSON_getString(JSON_get(files, "access"))
+    if faccess.length == 0 faccess = "read+write" end
+    if fscope.eq("whole_filesystem")
+        mut oaccess: string = JSON_getString(JSON_get(files, "open_access"))
+        if oaccess.length == 0 oaccess = faccess end
+        CertDiff_file_atoms(&sb, oaccess, "*")
+    end
+    if fscope.eq("whole_filesystem") or fscope.eq("listed")
+        const bounds: *JSONNode = JSON_get(files, "bounds")
+        mut nb: i64 = 0
+        if bounds != null nb = JSON_count(bounds) end
+        for i in 0 .. nb
+            const bound: *JSONNode = JSON_index(bounds, i)
+            mut pattern: string = JSON_getString(JSON_get(bound, "pattern"))
+            if pattern.startsWith("**") pattern = "*" end
+            mut access: string = JSON_getString(JSON_get(bound, "access"))
+            if access.length == 0 access = faccess end
+            CertDiff_file_atoms(&sb, access, pattern)
+        end
+    end
+    const net: *JSONNode = JSON_get(g, "network")
+    const nscope: string = JSON_getString(JSON_get(net, "scope"))
+    if nscope.eq("any_host")
+        sb.append("network:*\n")
+    elif nscope.eq("listed")
+        const hb: *JSONNode = JSON_get(net, "bounds")
+        mut nh: i64 = 0
+        if hb != null nh = JSON_count(hb) end
+        for i in 0 .. nh
+            sb.append("network:")
+            sb.append(JSON_getString(JSON_get(JSON_index(hb, i), "pattern")))
+            sb.append("\n")
+        end
+    end
+    const pscope: string = JSON_getString(JSON_get(g, "processes"))
+    if pscope.eq("any_program")
+        sb.append("processes:*\n")
+    elif pscope.eq("listed")
+        const pb: *JSONNode = JSON_get(JSON_get(g, "programs"), "bounds")
+        mut np: i64 = 0
+        if pb != null np = JSON_count(pb) end
+        for i in 0 .. np
+            sb.append("processes:")
+            sb.append(JSON_getString(JSON_get(JSON_index(pb, i), "pattern")))
+            sb.append("\n")
+        end
+    end
+    return sb.build()
+end
+
+// The atoms one file grant of access @access over @pattern admits: a read, and
+// a write when the access says so.
+fn CertDiff_file_atoms(sb: *StringBuilder, access: string, pattern: string)
+    sb.append("files:read:")
+    sb.append(pattern)
+    sb.append("\n")
+    if access.contains("write")
+        sb.append("files:write:")
+        sb.append(pattern)
+        sb.append("\n")
+    end
+end
+
+// Record the grant object @g of one entry point on @side, keyed by its file and entry.
+fn CertSide_put_grant(arena: *Arena, side: *CertSide, g: *JSONNode)
+    if g == null or JSON_type(g) != JSONType_Object return end
+    const key: string = JSON_getString(JSON_get(g, "file")).concat(arena, ":").concat(arena, JSON_getString(JSON_get(g, "entry")))
+    CertSide_put(&side.reach, &side.reach_keys, key, CertDiff_grant_atoms(arena, g))
+end
+
+// The strings of a JSON array of strings, in order; empty for anything else.
+fn CertDiff_strings(arena: *Arena, node: *JSONNode) -> Vec<string>
+    mut out: Vec<string> = Vec.new(arena, 8)
+    if node == null or JSON_type(node) != JSONType_Array return out end
+    for i in 0 .. JSON_count(node)
+        const s: string = JSON_getString(JSON_index(node, i))
+        if s.length > 0 out.push(s) end
+    end
+    return out
+end
+
+// The text that the predicate of the certificate's row @field(row) is known by, and what @field(side) shows of it.
+fn CertSide_pred(side: *CertSide, row: *JSONNode) -> string
+    const shown: string = JSON_getString(JSON_get(row, "predicate"))
+    const known: string = JSON_getString(JSON_get(row, "known_as"))
+    if known.length == 0 return shown end
+    if side.shown.has(known) == false side.shown.insert(known, shown) end
+    return known
+end
+
+// The predicate @field(known) as a reader is told of it: as the program writes it, where either certificate has that.
+fn CertDiff_pred_text(o: *CertSide, n: *CertSide, known: string) -> string
+    return n.shown.get(known) ?? (o.shown.get(known) ?? known)
+end
+
+// The pin id of a contract row: `struct:X` for an invariant, `machine:M` for a
+// transition's `M.t`, `fn:X` otherwise — the ids `blz spec pin` takes.
+fn CertDiff_contract_item(arena: *Arena, owner: string, clause: string) -> string
+    if clause.eq("invariant") return "struct:".concat(arena, owner) end
+    const dot: i64 = owner.indexOf(".")
+    if dot > 0 return "machine:".concat(arena, owner.slice(arena, 0, dot)) end
+    return "fn:".concat(arena, owner)
+end
+
+@doc(
+    purpose: "Read the certificate at @field(path) into a CertSide, whichever of the three shapes it is in; an Error naming the file and the reason when it cannot be read or parsed."
+    why: "One reader for every document that calls itself a certificate, so the comparison never depends on which command wrote a side."
+)
+@path(path)
+fn CertDiff_load(arena: *Arena, path: string) -> Result<CertSide>
+    const fr: Result<string> = File.read(arena, path)
+    if const Error(e) = fr return Error(e, f"cannot read {path}: {e}") end
+    const pr: Result<*JSONNode> = JSON_parse(arena, fr.value)
+    if const Error(e) = pr return Error(e, f"{path} is not JSON: {e}") end
+    mut root: *JSONNode = pr.value
+    if root == null or JSON_type(root) != JSONType_Object return Error(JSONError.Malformed, f"{path} is not a JSON object") end
+    // The `verify --json` / `api` envelope carries the certificate inside.
+    const inner: *JSONNode = JSON_get(root, "certificate")
+    if inner != null and JSON_type(inner) == JSONType_Object root = inner end
+    mut side: CertSide = CertSide_new(arena, path)
+
+    const contracts: *JSONNode = JSON_get(root, "contracts")
+    if contracts != null
+        for i in 0 .. JSON_count(contracts)
+            const row: *JSONNode = JSON_index(contracts, i)
+            const owner: string = JSON_getString(JSON_get(row, "fn"))
+            const clause: string = JSON_getString(JSON_get(row, "clause"))
+            const pred: string = CertSide_pred(&side, row)
+            if owner.length == 0 or clause.length == 0 continue end
+            const was: string = JSON_getString(JSON_get(row, "was_known_as"))
+            if was.length > 0 side.olds.insert(f"{owner}\t{clause}\t{was}", pred) end
+            const key: string = owner.concat(arena, "\t").concat(arena, clause).concat(arena, "\t").concat(arena, pred)
+            if side.clauses.has(key) continue end
+            CertSide_put(&side.clauses, &side.clause_keys, key, JSON_getString(JSON_get(row, "status")))
+            const of: *JSONNode = JSON_get(row, "instances")
+            if of != null
+                mut text: string = f" (proven in {JSON_getInt(JSON_get(row, "proven_in"))} of {JSON_getInt(of)} instances"
+                const rest: string = JSON_getString(JSON_get(row, "checked_in"))
+                if rest.length > 0 text = f"{text}; checked in {rest}" end
+                side.clause_insts.insert(key, text.concat(arena, ")"))
+            end
+            const ckey: string = owner.concat(arena, "\t").concat(arena, clause)
+            const n: i64 = side.clause_count.get(ckey) ?? 0
+            if side.clause_count.has(ckey)
+                _ = side.clause_count.set(ckey, n + 1)
+            else
+                side.clause_count.insert(ckey, 1)
+            end
+        end
+    end
+    const call_sites: *JSONNode = JSON_get(root, "call_sites")
+    if call_sites != null
+        side.has_call_sites = true
+        side.has_ordinals = true
+        for i in 0 .. JSON_count(call_sites)
+            const row: *JSONNode = JSON_index(call_sites, i)
+            const caller: string = JSON_getString(JSON_get(row, "caller"))
+            const callee: string = JSON_getString(JSON_get(row, "fn"))
+            if caller.length == 0 or callee.length == 0 continue end
+            const pred: string = CertSide_pred(&side, row)
+            const key: string = f"{caller}\t{callee}\t{pred}"
+            const ord: *JSONNode = JSON_get(row, "ordinal")
+            if ord == null
+                side.has_ordinals = false
+            else
+                const rkey: string = f"{key}\t{JSON_getInt(ord)}"
+                if side.obl_rows.has(rkey) == false
+                    side.obl_rows.insert(rkey, JSON_getString(JSON_get(row, "status")))
+                    side.obl_row_keys.push(rkey)
+                end
+            end
+            if side.obl_proven.has(key) == false
+                side.obl_proven.insert(key, 0)
+                side.obl_runtime.insert(key, 0)
+                side.obligation_keys.push(key)
+            end
+            if JSON_getString(JSON_get(row, "status")).eq("proven")
+                _ = side.obl_proven.set(key, (side.obl_proven.get(key) ?? 0) + 1)
+            else
+                _ = side.obl_runtime.set(key, (side.obl_runtime.get(key) ?? 0) + 1)
+            end
+        end
+    end
+    const tests: *JSONNode = JSON_get(root, "tests")
+    if tests != null
+        for i in 0 .. JSON_count(tests)
+            const row: *JSONNode = JSON_index(tests, i)
+            const name: string = JSON_getString(JSON_get(row, "name"))
+            if name.length == 0 continue end
+            CertSide_put(&side.tests, &side.test_keys, name, JSON_getString(JSON_get(row, "hash")))
+        end
+    end
+    const pinned: *JSONNode = JSON_get(root, "pinned")
+    if pinned != null
+        for i in 0 .. JSON_count(pinned)
+            const row: *JSONNode = JSON_index(pinned, i)
+            const item: string = JSON_getString(JSON_get(row, "item"))
+            if item.length == 0 continue end
+            CertSide_put(&side.pins, &side.pin_keys, item, JSON_getString(JSON_get(row, "hash")))
+            mut st: string = JSON_getString(JSON_get(row, "status"))
+            if st.length == 0 st = "ok" end
+            if side.pin_status.has(item) == false side.pin_status.insert(item, st) end
+        end
+    end
+    const effects: *JSONNode = JSON_get(root, "effects")
+    if effects != null and JSON_type(effects) == JSONType_Object
+        if JSON_get(effects, "pure_functions") != null
+            // The api shape: one `<effect>_functions` list per effect; a
+            // function's set is every list that names it.
+            for k in 0 .. JSON_count(effects)
+                const key: string = JSON_key(effects, k)
+                if key.endsWith("_functions") == false continue end
+                const eff: string = key.slice(arena, 0, key.length - 10)
+                const names: Vec<string> = CertDiff_strings(arena, JSON_value(effects, k))
+                for ni in 0 .. names.length
+                    const fname: string = names[ni]
+                    if side.effects.has(fname)
+                        if eff.eq("pure") continue end
+                        const had: string = side.effects.get(fname) ?? ""
+                        if had.length == 0
+                            _ = side.effects.set(fname, eff)
+                        else
+                            _ = side.effects.set(fname, had.concat(arena, ",").concat(arena, eff))
+                        end
+                    else
+                        if eff.eq("pure")
+                            CertSide_put(&side.effects, &side.effect_keys, fname, "")
+                        else
+                            CertSide_put(&side.effects, &side.effect_keys, fname, eff)
+                        end
+                    end
+                end
+            end
+            for ki in 0 .. side.effect_keys.length
+                const fname: string = side.effect_keys[ki]
+                _ = side.effects.set(fname, Effect_set_sorted(arena, side.effects.get(fname) ?? ""))
+            end
+        else
+            for k in 0 .. JSON_count(effects)
+                const fname: string = JSON_key(effects, k)
+                CertSide_put(&side.effects, &side.effect_keys, fname, Effect_set_sorted(arena, JSON_getString(JSON_value(effects, k))))
+            end
+        end
+    end
+    const caps: *JSONNode = JSON_get(root, "capabilities")
+    if caps != null
+        side.enforcement = JSON_getString(JSON_get(caps, "enforcement_status"))
+        const modules: *JSONNode = JSON_get(caps, "modules")
+        if modules != null
+            for i in 0 .. JSON_count(modules)
+                const row: *JSONNode = JSON_index(modules, i)
+                const file: string = JSON_getString(JSON_get(row, "file"))
+                if file.length == 0 or side.allows.has(file) continue end
+                CertSide_put(&side.allows, &side.module_keys, file, Effect_set_sorted(arena, JSON_getString(JSON_get(row, "allowed_effects"))))
+                mut cons: string = ""
+                const clist: *JSONNode = JSON_get(row, "constraints")
+                if clist != null
+                    for ci in 0 .. JSON_count(clist)
+                        const con: *JSONNode = JSON_index(clist, ci)
+                        const line: string = JSON_getString(JSON_get(con, "type")).concat(arena, ":").concat(arena, JSON_getString(JSON_get(con, "pattern")))
+                        if cons.length > 0 cons = cons.concat(arena, "\n") end
+                        cons = cons.concat(arena, line)
+                    end
+                end
+                side.constraints.insert(file, cons)
+            end
+        end
+    end
+    // The printed grant: `grants` in the `cert` document, `grant` in the
+    // `api` certificate and a rosetta cert.json (src/grant.blz).
+    const grants: *JSONNode = JSON_get(root, "grants")
+    if grants != null and JSON_type(grants) == JSONType_Array
+        for i in 0 .. JSON_count(grants)
+            CertSide_put_grant(arena, &side, JSON_index(grants, i))
+        end
+    end
+    CertSide_put_grant(arena, &side, JSON_get(root, "grant"))
+    const mutation: *JSONNode = JSON_get(root, "mutation")
+    if mutation != null and JSON_type(mutation) == JSONType_Object
+        side.has_mutation = true
+        for k in 0 .. JSON_count(mutation)
+            const name: string = JSON_key(mutation, k)
+            if side.mutation.has(name) continue end
+            side.mutation.insert(name, JSON_getFloat(JSON_value(mutation, k)))
+            side.mutation_keys.push(name)
+        end
+    end
+    // The program's whole score (`blz cert --mutation`): `adequacy.score`.
+    const adequacy: *JSONNode = JSON_get(root, "adequacy")
+    if adequacy != null and JSON_type(adequacy) == JSONType_Object
+        const score: *JSONNode = JSON_get(adequacy, "score")
+        if score != null and JSON_type(score) == JSONType_Number
+            side.has_adequacy = true
+            side.adequacy = JSON_getFloat(score)
+        end
+    end
+    // A side with no such section says nothing about it, which is not the
+    // same as saying it is empty: only a side that lists them is compared.
+    side.has_guarantees = JSON_get(root, "guarantees") != null
+    side.guarantees = CertDiff_strings(arena, JSON_get(root, "guarantees"))
+    side.has_not_checked = JSON_get(root, "not_checked") != null
+    side.not_checked = CertDiff_strings(arena, JSON_get(root, "not_checked"))
+    // Escape-hatch sites, when a certificate counts them: information only.
+    const sites: *JSONNode = JSON_get(root, "sites")
+    if sites != null and JSON_type(sites) == JSONType_Object
+        for k in 0 .. JSON_count(sites)
+            const name: string = JSON_key(sites, k)
+            const n: i64 = JSON_getInt(JSON_value(sites, k))
+            side.sites.push(f"{name}={n}")
+        end
+    end
+    return Ok(side)
+end
+
+fn CertDiff_decrease(d: *CertDiff, kind: string, item: string, detail: string)
+    d.kinds.push(kind)
+    d.items.push(item)
+    d.details.push(detail)
+end
+
+fn CertDiff_info(d: *CertDiff, kind: string, item: string, detail: string)
+    d.info_kinds.push(kind)
+    d.info_items.push(item)
+    d.info_details.push(detail)
+end
+
+// A clause status's strength: proven above checked at runtime; a require is
+// caller-enforced and has no higher form, so it never lowers.
+fn CertDiff_rank(status: string) -> i64
+    if status.eq("proven") return 2 end
+    if status.eq("runtime") or status.eq("caller_enforced") return 1 end
+    return 0
+end
+
+fn CertDiff_has_line(v: *Vec<string>, s: string) -> bool
+    for i in 0 .. v.length
+        if v[i].eq(s) return true end
+    end
+    return false
+end
+
+@doc(
+    purpose: "Compare @field(o) (the old certificate) with @field(n) (the new) into @field(d): every decrease of the kinds the file header lists, and the information items."
+    why: "Walks OLD's rows in OLD's order, so the report reads in the order the specification was written; each kind is one loop over one section, so a new decrease kind is one more loop, not a change to the others."
+)
+fn CertDiff_run(d: *CertDiff, o: *CertSide, n: *CertSide)
+    const arena: *Arena = d.arena
+    // Clauses: removed, changed, lowered.
+    for i in 0 .. o.clause_keys.length
+        const key: string = o.clause_keys[i]
+        const cols: Vec<string> = key.split(arena, "\t")
+        const owner: string = cols[0]
+        const clause: string = cols[1]
+        mut pred: string = ""
+        if cols.length > 2 pred = CertDiff_pred_text(o, n, cols[2]) end
+        const item: string = CertDiff_contract_item(arena, owner, clause)
+        const ckey: string = owner.concat(arena, "\t").concat(arena, clause)
+        if n.clauses.has(key) == false
+            const before: i64 = o.clause_count.get(ckey) ?? 0
+            const after: i64 = n.clause_count.get(ckey) ?? 0
+            if after < before
+                CertDiff_decrease(d, "clause_removed", item, f"{clause} `{pred}` of {owner} removed")
+            elif n.olds.has(key)
+                CertDiff_decrease(d, "clause_changed", item, f"{clause} `{pred}` of {owner} is now known as `{n.olds.get(key) ?? pred}`: a certificate of 0.13.0 leaves out what groups a clause, a closure's body, and what sets a brace of an f-string's text apart, so it can't say whether this one changed. Read the clause, and make OLD again with this compiler")
+            else
+                CertDiff_decrease(d, "clause_changed", item, f"{clause} `{pred}` of {owner} changed (nothing proves the new clause is not looser)")
+            end
+            continue
+        end
+        const was: string = o.clauses.get(key) ?? ""
+        const now: string = n.clauses.get(key) ?? ""
+        if CertDiff_rank(was) > CertDiff_rank(now)
+            // What changed it, where that is the program's own types: the instance.
+            const by: string = n.clause_insts.get(key) ?? ""
+            CertDiff_decrease(d, "status_lowered", item, f"{clause} `{pred}` of {owner}: {was} -> {now}{by}")
+        elif CertDiff_rank(now) > CertDiff_rank(was)
+            CertDiff_info(d, "status_raised", item, f"{clause} `{pred}` of {owner}: {was} -> {now}")
+        end
+    end
+    for i in 0 .. n.clause_keys.length
+        const key: string = n.clause_keys[i]
+        if o.clauses.has(key) continue end
+        const cols: Vec<string> = key.split(arena, "\t")
+        mut pred: string = ""
+        if cols.length > 2 pred = CertDiff_pred_text(o, n, cols[2]) end
+        const ckey: string = cols[0].concat(arena, "\t").concat(arena, cols[1])
+        const before: i64 = o.clause_count.get(ckey) ?? 0
+        const after: i64 = n.clause_count.get(ckey) ?? 0
+        if after > before
+            CertDiff_info(d, "clause_added", CertDiff_contract_item(arena, cols[0], cols[1]), f"{cols[1]} `{pred}` of {cols[0]} added")
+        end
+    end
+    // Call-site obligations. A side with no `call_sites` section says nothing
+    // about its calls. Where both sides name each row by its identity, a row
+    // proven in OLD and checked at runtime in NEW is lowered, whatever its
+    // call's text became (`h(10)` -> `h(k)`); a row only in one side is a call
+    // added or removed, information. An edit above a call moves its line and
+    // leaves its identity, so it compares nothing.
+    const both_sites: bool = o.has_call_sites and n.has_call_sites
+    if both_sites and o.has_ordinals and n.has_ordinals
+        CertDiff_rows(d, arena, o, n)
+    else
+        CertDiff_counts(d, arena, o, n, both_sites)
+    end
+    // Tests: removed, changed; added is information.
+    for i in 0 .. o.test_keys.length
+        const name: string = o.test_keys[i]
+        const item: string = "test:".concat(arena, name)
+        if n.tests.has(name) == false
+            CertDiff_decrease(d, "test_removed", item, f"{TestDef_label(arena, name)} removed")
+            continue
+        end
+        const was: string = o.tests.get(name) ?? ""
+        const now: string = n.tests.get(name) ?? ""
+        if was.length > 0 and now.length > 0 and was.eq(now) == false
+            CertDiff_decrease(d, "test_changed", item, f"{TestDef_label(arena, name)} changed ({was} -> {now}; nothing proves the edited test is not weaker)")
+        end
+    end
+    for i in 0 .. n.test_keys.length
+        const name: string = n.test_keys[i]
+        if o.tests.has(name) continue end
+        CertDiff_info(d, "test_added", "test:".concat(arena, name), f"{TestDef_label(arena, name)} added")
+    end
+    // Pins: changed, not ok, unpinned; a new pin is information.
+    for i in 0 .. o.pin_keys.length
+        const item: string = o.pin_keys[i]
+        const was: string = o.pins.get(item) ?? ""
+        if n.pins.has(item) == false
+            CertDiff_decrease(d, "pinned_unpinned", item, f"{item} was pinned to {was} and is no longer pinned")
+            continue
+        end
+        const now: string = n.pins.get(item) ?? ""
+        const st: string = n.pin_status.get(item) ?? "ok"
+        if was.eq(now) == false
+            CertDiff_decrease(d, "pinned_changed", item, f"{item} was pinned to {was} and is pinned to {now} now")
+        elif st.eq("ok") == false
+            CertDiff_decrease(d, "pinned_changed", item, f"{item} is pinned to {was} and is {st} now")
+        end
+    end
+    for i in 0 .. n.pin_keys.length
+        const item: string = n.pin_keys[i]
+        if o.pins.has(item) continue end
+        const to: string = n.pins.get(item) ?? ""
+        CertDiff_info(d, "pinned_added", item, f"{item} is now pinned to {to}")
+    end
+    // Mutation scores (#163, `blz cert --mutation`): lower is a decrease, and
+    // so is a score that is no longer measured — for a function that is still
+    // there, or for the whole certificate.
+    if o.has_mutation and n.has_mutation == false
+        CertDiff_decrease(d, "mutation_dropped", "mutation", "OLD carries mutation scores and NEW none: what the evidence demands of the code is no longer measured (`blz cert --mutation`)")
+    end
+    if o.has_adequacy and n.has_adequacy and n.adequacy < o.adequacy
+        CertDiff_decrease(d, "mutation_dropped", "adequacy", f"the program's mutation score dropped: {o.adequacy} -> {n.adequacy}")
+    end
+    if o.has_mutation and n.has_mutation
+        for i in 0 .. o.mutation_keys.length
+            const name: string = o.mutation_keys[i]
+            if n.mutation.has(name) == false
+                if n.effects.has(name)
+                    CertDiff_decrease(d, "mutation_dropped", "fn:".concat(arena, name), f"{name} had a mutation score of {o.mutation.get(name) ?? 0.0} and has none now")
+                end
+                continue
+            end
+            const was: f64 = o.mutation.get(name) ?? 0.0
+            const now: f64 = n.mutation.get(name) ?? 0.0
+            if now < was
+                CertDiff_decrease(d, "mutation_dropped", "fn:".concat(arena, name), f"mutation score of {name} dropped: {was} -> {now}")
+            end
+        end
+    end
+    // Effects: a function whose set gained an effect.
+    for i in 0 .. o.effect_keys.length
+        const name: string = o.effect_keys[i]
+        if n.effects.has(name) == false continue end
+        const was: string = o.effects.get(name) ?? ""
+        const now: string = n.effects.get(name) ?? ""
+        const gained: string = CertDiff_set_minus(arena, now, was)
+        const lost: string = CertDiff_set_minus(arena, was, now)
+        if gained.length > 0
+            CertDiff_decrease(d, "effects_widened", "fn:".concat(arena, name), f"effects of {name} widened by {gained} ({was} -> {now})")
+        elif lost.length > 0
+            CertDiff_info(d, "effects_narrowed", "fn:".concat(arena, name), f"effects of {name} narrowed by {lost}")
+        end
+    end
+    // Grants: a module allowing more, or constrained less.
+    for i in 0 .. o.module_keys.length
+        const file: string = o.module_keys[i]
+        const item: string = "module:".concat(arena, file)
+        if n.allows.has(file) == false
+            CertDiff_info(d, "grant_removed", item, f"module {file} no longer declares an allow")
+            continue
+        end
+        const was: string = o.allows.get(file) ?? ""
+        const now: string = n.allows.get(file) ?? ""
+        const gained: string = CertDiff_set_minus(arena, now, was)
+        if gained.length > 0
+            CertDiff_decrease(d, "grants_widened", item, f"allow of {file} widened by {gained} ({was} -> {now})")
+        end
+        const ocons: Vec<string> = (o.constraints.get(file) ?? "").split(arena, "\n")
+        const ncons: string = n.constraints.get(file) ?? ""
+        const nlist: Vec<string> = ncons.split(arena, "\n")
+        for ci in 0 .. ocons.length
+            const con: string = ocons[ci]
+            if con.length == 0 continue end
+            if CertDiff_has_line(&nlist, con) continue end
+            CertDiff_decrease(d, "grants_widened", item, f"constraint {con} of {file} removed")
+        end
+    end
+    // Containment.
+    if o.enforcement.eq("verified") and n.enforcement.eq("verified") == false
+        mut now: string = n.enforcement
+        if now.length == 0 now = "(absent)" end
+        CertDiff_decrease(d, "containment_weakened", "containment", f"enforcement_status: verified -> {now}")
+    end
+    // An entry point's grant admitting more than it did.
+    for i in 0 .. n.reach_keys.length
+        const key: string = n.reach_keys[i]
+        if o.reach.has(key) == false continue end
+        const was: Vec<string> = (o.reach.get(key) ?? "").split(arena, "\n")
+        const now: Vec<string> = (n.reach.get(key) ?? "").split(arena, "\n")
+        const item: string = "grant:".concat(arena, key)
+        for k in 0 .. now.length
+            const atom: string = now[k]
+            if atom.length == 0 or CertDiff_has_line(&was, atom) continue end
+            // The whole of the atom's kind: `network:*`, or for a file atom
+            // the whole filesystem at the same access, `files:read:*`.
+            mut colon: i64 = atom.indexOf(":")
+            if atom.startsWith("files:")
+                const rest: string = atom.slice(arena, colon + 1, atom.length)
+                colon = colon + 1 + rest.indexOf(":")
+            end
+            const whole: string = atom.slice(arena, 0, colon + 1).concat(arena, "*")
+            if CertDiff_has_line(&was, whole) continue end
+            CertDiff_decrease(d, "entry_grant_widened", item, f"the grant of {key} now admits {atom}")
+        end
+        for k in 0 .. was.length
+            if was[k].length == 0 or CertDiff_has_line(&now, was[k]) continue end
+            CertDiff_info(d, "entry_grant_narrowed", item, f"the grant of {key} no longer admits {was[k]}")
+        end
+    end
+    // The account: a guarantee gone, something new that is not checked.
+    for i in 0 .. o.guarantees.length
+        if o.has_guarantees == false or n.has_guarantees == false break end
+        if CertDiff_has_line(&n.guarantees, o.guarantees[i]) continue end
+        CertDiff_decrease(d, "guarantee_removed", "guarantee:".concat(arena, o.guarantees[i]), f"guarantee \"{o.guarantees[i]}\" removed")
+    end
+    for i in 0 .. n.not_checked.length
+        if o.has_not_checked == false break end
+        if CertDiff_has_line(&o.not_checked, n.not_checked[i]) continue end
+        CertDiff_decrease(d, "not_checked_added", "not_checked:".concat(arena, n.not_checked[i]), f"\"{n.not_checked[i]}\" is now listed as not checked")
+    end
+    // Escape hatches are information, never weakening (R70 R8).
+    for i in 0 .. n.sites.length
+        CertDiff_info(d, "sites", "sites", n.sites[i])
+    end
+end
+
+@doc(
+    purpose: "Compare the call-site obligations of @field(o) and @field(n) per caller, callee and clause, for a side whose rows carry no ordinal: lowered when fewer of its calls are proven and more are runtime checks — an argument the prover no longer discharges. Calls only added or only removed, and calls reordered, are information or nothing."
+    why: "A certificate written before rows carried their identity names no call, so only the counts compare; a proven call and a runtime one trading places is invisible to them, which is what the identity (CertDiff_rows) sees."
+)
+fn CertDiff_counts(d: *CertDiff, arena: *Arena, o: *CertSide, n: *CertSide, both_sites: bool)
+    for i in 0 .. o.obligation_keys.length
+        if both_sites == false break end
+        const key: string = o.obligation_keys[i]
+        const cols: Vec<string> = key.split(arena, "\t")
+        if cols.length < 3 continue end
+        const item: string = "fn:".concat(arena, cols[0])
+        const what: string = f"require `{CertDiff_pred_text(o, n, cols[2])}` of {cols[1]} in {cols[0]}"
+        const op: i64 = o.obl_proven.get(key) ?? 0
+        const orun: i64 = o.obl_runtime.get(key) ?? 0
+        const np: i64 = n.obl_proven.get(key) ?? 0
+        const nrun: i64 = n.obl_runtime.get(key) ?? 0
+        const was: string = f"{op} of {op + orun} calls proven"
+        const now: string = f"{np} of {np + nrun}"
+        if np < op and nrun > orun
+            CertDiff_decrease(d, "obligation_lowered", item, f"{what}: {was} -> {now}")
+        elif np > op
+            CertDiff_info(d, "obligation_raised", item, f"{what}: {was} -> {now}")
+        elif np + nrun < op + orun
+            CertDiff_info(d, "call_site_removed", item, f"{what}: {was} -> {now}")
+        elif np + nrun > op + orun
+            CertDiff_info(d, "call_site_added", item, f"{what}: {was} -> {now}")
+        end
+    end
+    for i in 0 .. n.obligation_keys.length
+        if both_sites == false break end
+        const key: string = n.obligation_keys[i]
+        if o.obl_proven.has(key) continue end
+        const cols: Vec<string> = key.split(arena, "\t")
+        if cols.length < 3 continue end
+        const np: i64 = n.obl_proven.get(key) ?? 0
+        const nrun: i64 = n.obl_runtime.get(key) ?? 0
+        CertDiff_info(d, "call_site_added", "fn:".concat(arena, cols[0]), f"require `{CertDiff_pred_text(o, n, cols[2])}` of {cols[1]} in {cols[0]}: {np} of {np + nrun} calls proven")
+    end
+end
+
+@doc(
+    purpose: "Compare the call-site rows of @field(o) and @field(n) by their identity — `caller\\tfn\\tpredicate\\tordinal`: proven in OLD and a runtime check in NEW is `obligation_lowered`; a runtime check made proven is information, as is a row only one side has (a call added or removed)."
+    why: "The identity names the call by its place among its caller's calls of the callee, never by its line or its text: an edit above the call moves its line, and a changed argument (`h(10)` -> `h(k)`) leaves it the same call, whose lowering is the decrease."
+)
+fn CertDiff_rows(d: *CertDiff, arena: *Arena, o: *CertSide, n: *CertSide)
+    for i in 0 .. o.obl_row_keys.length
+        const key: string = o.obl_row_keys[i]
+        const cols: Vec<string> = key.split(arena, "\t")
+        if cols.length < 4 continue end
+        const item: string = "fn:".concat(arena, cols[0])
+        const what: string = f"require `{CertDiff_pred_text(o, n, cols[2])}` of {cols[1]} in {cols[0]}, call {cols[3]}"
+        const was: string = o.obl_rows.get(key) ?? ""
+        if n.obl_rows.has(key) == false
+            CertDiff_info(d, "call_site_removed", item, f"{what}: {was} -> gone")
+            continue
+        end
+        const now: string = n.obl_rows.get(key) ?? ""
+        if was.eq("proven") and now.eq("proven") == false
+            CertDiff_decrease(d, "obligation_lowered", item, f"{what}: {was} -> {now}")
+        elif was.eq("proven") == false and now.eq("proven")
+            CertDiff_info(d, "obligation_raised", item, f"{what}: {was} -> {now}")
+        end
+    end
+    for i in 0 .. n.obl_row_keys.length
+        const key: string = n.obl_row_keys[i]
+        if o.obl_rows.has(key) continue end
+        const cols: Vec<string> = key.split(arena, "\t")
+        if cols.length < 4 continue end
+        const now: string = n.obl_rows.get(key) ?? ""
+        CertDiff_info(d, "call_site_added", "fn:".concat(arena, cols[0]), f"require `{CertDiff_pred_text(o, n, cols[2])}` of {cols[1]} in {cols[0]}, call {cols[3]}: {now}")
+    end
+end
+
+fn CertDiff_emit_rows(kinds: *Vec<string>, items: *Vec<string>, details: *Vec<string>)
+    for i in 0 .. kinds.length
+        if i > 0 print(",") end
+        print("{")
+        JSON_emitKeyStr("kind", kinds[i])
+        print(",")
+        JSON_emitKeyStr("item", items[i])
+        print(",")
+        JSON_emitKeyStr("detail", details[i])
+        print("}")
+    end
+end
+
+fn CertDiff_usage_fail(code: string, msg: string) -> i64
+    print("{")
+    JSON_emitToolIdent()
+    JSON_emitKeyBool("success", false)
+    print(",\"error\":{")
+    JSON_emitKeyStr("type", "UsageError")
+    print(",")
+    JSON_emitKeyStr("code", code)
+    print(",")
+    JSON_emitKeyStr("message", msg)
+    println("}}")
+    eprintln(msg)
+    return 1
+end
+
+// Entry point. argv: 0=prog 1=cert 2=diff 3=<old.json> 4=<new.json>
+@doc(
+    purpose: "The `cert diff` command: one JSON document on stdout — `decreases`, `information`, `decrease_count` — and one line per decrease plus a summary on stderr; exit 1 on any decrease, and E_CERT_FILE (exit 1) for a side that cannot be read."
+    why: "JSON on stdout for the agent and the gate (tools/src_cert.sh reads `decreases[].item`), the lines on stderr for the reader, so neither consumer parses the other's output."
+)
+fn CertDiff_main(arena: *Arena) -> i64
+    const cl: CliArgs = Cli_parse(arena, "cert diff", 3)
+    const problem: string = Cli_problem(arena, &cl, 2, "<old.json> <new.json>")
+    if Cli_refuses(arena, problem)
+        return CertDiff_usage_fail(Ablate_code_of(arena, problem), problem)
+    end
+    if cl.positionals.length < 2
+        return CertDiff_usage_fail("E_CERT_FILE", "E_CERT_FILE: usage: blitzc cert diff <old.json> <new.json>")
+    end
+    const old_path: string = cl.positionals[0]
+    const new_path: string = cl.positionals[1]
+    const old_r: Result<CertSide> = CertDiff_load(arena, old_path)
+    mut o: CertSide = CertSide_new(arena, old_path)
+    if old_r.ok
+        o = old_r.value
+    elif Ablate_drops(arena, "CertDiff", "E_CERT_FILE") == false
+        return CertDiff_usage_fail("E_CERT_FILE", f"E_CERT_FILE: {old_r.error}")
+    end
+    const nr: Result<CertSide> = CertDiff_load(arena, new_path)
+    mut n: CertSide = CertSide_new(arena, new_path)
+    if nr.ok
+        n = nr.value
+    elif Ablate_drops(arena, "CertDiff", "E_CERT_FILE") == false
+        return CertDiff_usage_fail("E_CERT_FILE", f"E_CERT_FILE: {nr.error}")
+    end
+    mut d: CertDiff = CertDiff {
+        arena: arena,
+        old_path: old_path,
+        new_path: new_path,
+        kinds: Vec.new(arena, 16),
+        items: Vec.new(arena, 16),
+        details: Vec.new(arena, 16),
+        info_kinds: Vec.new(arena, 16),
+        info_items: Vec.new(arena, 16),
+        info_details: Vec.new(arena, 16)
+    }
+    CertDiff_run(&d, &o, &n)
+    print("{")
+    JSON_emitToolIdent()
+    JSON_emitKeyStr("old", old_path)
+    print(",")
+    JSON_emitKeyStr("new", new_path)
+    print(",\"decreases\":[")
+    CertDiff_emit_rows(&d.kinds, &d.items, &d.details)
+    print("],\"information\":[")
+    CertDiff_emit_rows(&d.info_kinds, &d.info_items, &d.info_details)
+    print("],")
+    JSON_emitKeyInt("decrease_count", d.kinds.length)
+    println("}")
+    const nd: i64 = d.kinds.length
+    const ni: i64 = d.info_kinds.length
+    if nd == 0
+        eprintln(f"cert diff: no decrease from {old_path} to {new_path} ({ni} information item(s))")
+        return 0
+    end
+    eprintln(f"cert diff: {nd} decrease(s) from {old_path} to {new_path} ({ni} information item(s)):")
+    for i in 0 .. nd
+        eprintln(f"    {d.kinds[i]}\t{d.items[i]}\t{d.details[i]}")
+    end
+    return 1
+end

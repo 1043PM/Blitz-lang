@@ -1,0 +1,266 @@
+// =========================================================================
+// tc_copy.blz — what a deep copy of a value would do, asked where one is made
+// =========================================================================
+// A deep copy is made in four places: a container's `clone` and a channel's send
+// and receive (std/'s bodies, through `__deep_clone_into`), a `@derive(Clone)`, and
+// a `spawn`'s arguments. Each asks the one walk here of the type it copies, bound
+// to the instance that makes the copy, at every depth:
+//   - does some value in it have no copy (E_NO_COPY, and at a derive
+//     E_DERIVE_FIELD)? One whose `_clone` the program wrote has none here: the copy
+//     does not call it.
+//   - which `_clone` functions does the copy call, derived or std/'s own? They are
+//     the maker's callees.
+//
+// The walk is the copy's own (CodeGen_dc_shape): a container's elements, a Result's
+// value, a struct's fields, a union's payloads; a type of std/ that clones itself,
+// and a struct that derives Clone, end it at their function.
+//
+// Defines: CopyScan, TC_copy_scan, TC_copy_why, TC_copy_fix, TC_copy_calls,
+//          TC_note_copy, TC_has_own_clone, TC_derived_scan, TC_report_copies, TC_shared_pointer
+
+import "src/arena_hint.blz"
+import "src/decl_index.blz"
+import "src/parser.blz"
+import "src/pkg_qualify.blz"
+import "src/tc_bounds.blz"
+import "src/tc_clone.blz"
+import "src/tc_emitted.blz"
+import "src/tc_hints.blz"
+import "src/tc_templates.blz"
+import "src/tc_transit.blz"
+import "src/tc_typeresolve.blz"
+import "src/ty.blz"
+import "src/typechecker.blz"
+import "std/hashset.blz"
+
+// Why a value has no copy.
+enum CopyFault
+    None
+    Once        // it is released once: a resource, a handle
+    NoClone     // `@owner(noclone)`
+    Undeclared  // `@owner`, and no `_clone` of it is declared
+    Own         // the program declares its `_clone`, which a copy does not call
+end
+
+struct CopyScan
+    why: CopyFault
+    at: string              // the way to the value that has no copy
+    ty: string              // and its type
+    decl: string            // the name of that type's declaration
+    calls: Vec<string>      // the `_clone`s the copy calls, each once
+    seen: Vec<string>
+end
+
+fn TC_copy_scan(tc: *TypeChecker, t: *Ty, path: string) -> CopyScan
+    mut s: CopyScan = CopyScan { why: CopyFault.None, at: "", ty: "", decl: "", calls: Vec.new(tc.arena, 2), seen: Vec.new(tc.arena, 4) }
+    TC_copy_walk(tc, t, path, &s)
+    return s
+end
+
+fn TC_copy_fail(tc: *TypeChecker, s: *CopyScan, why: CopyFault, path: string, t: *Ty) -> bool
+    s.why = why
+    s.at = path
+    s.ty = Ty_source(tc.arena, t)
+    s.decl = t.base
+    return false
+end
+
+fn TC_copy_call(tc: *TypeChecker, s: *CopyScan, base: string)
+    const name: string = base.concat(tc.arena, "_clone")
+    if ArenaHint_name_in(&s.calls, name) == false s.calls.push(name) end
+end
+
+@doc(
+    purpose: "Add to @field(s) what a deep copy of a value of the type @field(t), at @field(path), does; false where the walk met a value that has no copy, which ends it."
+    why: "A value released once is judged before anything else: a copy is a second owner of what is released. A pointer is shared, unless its struct derives Clone, whose pointee the copy makes again."
+)
+fn TC_copy_walk(tc: *TypeChecker, t: *Ty, path: string, s: *CopyScan) -> bool
+    if t == null or t.base.length == 0 return true end
+    const decls: *DeclIndex = DeclIndex_for(tc)
+    if t.ptrs > 0
+        const pd: *ASTNode = decls.struct_defs.get(t.base) ?? null
+        if t.ptrs == 1 and t.args.length == 0 and pd != null and TypeChecker_scope_has_clone(tc, pd.scope) TC_copy_call(tc, s, t.base) end
+        return true
+    end
+    if TC_released_once(tc, t.base) return TC_copy_fail(tc, s, CopyFault.Once, path, t) end
+    if Ty_copies_elements(t) or Ty_is_result(t)
+        for i in 0 .. t.args.length
+            if TC_copy_walk(tc, t.args[i], path, s) == false return false end
+        end
+        return true
+    end
+    const def: *ASTNode = ArenaHint_value_decl(decls, t)
+    if DeclIndex_clones_itself(decls, tc.arena, t)
+        TC_copy_call(tc, s, t.base)
+        return true
+    end
+    if def != null and def.type == NodeType.StructDef and TypeChecker_scope_has_clone(tc, def.scope)
+        TC_copy_call(tc, s, t.base)
+        return true
+    end
+    // A `_clone` the program wrote for the type, whatever kind it is: a copy calls none.
+    // DEBT(own-clone-in-copy): #1584 lowers the copy as the calls it makes.
+    if ASTNode_owner_noclone(def) == false and TC_has_own_clone(tc, t.base) return TC_copy_fail(tc, s, CopyFault.Own, path, t) end
+    if ASTNode_owner(def)
+        if ASTNode_owner_noclone(def) return TC_copy_fail(tc, s, CopyFault.NoClone, path, t) end
+        return TC_copy_fail(tc, s, CopyFault.Undeclared, path, t)
+    end
+    if def == null or ArenaHint_has_value_members(def) == false return true end
+    const key: string = ArenaHint_instance_key(decls, tc.arena, t)
+    if ArenaHint_name_in(&s.seen, key) return true end
+    s.seen.push(key)
+    const members: Vec<*Ty> = ArenaHint_members_in(decls, t, key, def)
+    for i in 0 .. members.length
+        if TC_copy_walk(tc, members[i], path.concat(tc.arena, ".").concat(tc.arena, def.children[i].lexeme), s) == false return false end
+    end
+    return true
+end
+
+@doc(
+    purpose: "The first pointer a derived copy of a value of the type @field(t), at @field(path), would share with it, as `<path>: <Type>`, or \"\" when it shares none."
+    why: "What the copy makes again is what TC_copy_walk follows; every other pointer is one address in two values. An arena is where storage is, not storage, so a pointer to one is no answer. A type that clones itself says what its copy holds, and is not entered; a struct that derives Clone is, since its copy shares what its fields do."
+)
+fn TC_shared_pointer(tc: *TypeChecker, t: *Ty, path: string, seen: *Vec<string>) -> string
+    if t == null or t.base.length == 0 return "" end
+    const decls: *DeclIndex = DeclIndex_for(tc)
+    if t.ptrs > 0 or t.base.eq("ptr")
+        if t.ptrs == 1 and t.base.eq("Arena") return "" end
+        const pd: *ASTNode = decls.struct_defs.get(t.base) ?? null
+        if t.ptrs == 1 and t.args.length == 0 and pd != null and TypeChecker_scope_has_clone(tc, pd.scope)
+            return TC_shared_pointer(tc, Ty_pointee(tc.arena, t), path.concat(tc.arena, ".*"), seen)
+        end
+        return path.concat(tc.arena, ": ").concat(tc.arena, Ty_source(tc.arena, t))
+    end
+    if Ty_copies_elements(t) or Ty_is_result(t)
+        for i in 0 .. t.args.length
+            const inner: string = TC_shared_pointer(tc, t.args[i], path, seen)
+            if inner.length > 0 return inner end
+        end
+        return ""
+    end
+    if DeclIndex_clones_itself(decls, tc.arena, t) return "" end
+    const def: *ASTNode = ArenaHint_value_decl(decls, t)
+    if def == null or ArenaHint_has_value_members(def) == false return "" end
+    const key: string = ArenaHint_instance_key(decls, tc.arena, t)
+    if ArenaHint_name_in(seen, key) return "" end
+    seen.push(key)
+    const members: Vec<*Ty> = ArenaHint_members_in(decls, t, key, def)
+    for i in 0 .. members.length
+        const inner: string = TC_shared_pointer(tc, members[i], path.concat(tc.arena, ".").concat(tc.arena, def.children[i].lexeme), seen)
+        if inner.length > 0 return inner end
+    end
+    return ""
+end
+
+@doc(
+    purpose: "What the copy @field(s) describes would copy and why it may not, for a diagnostic, with @field(copy) the word for the copy."
+)
+fn TC_copy_why(arena: *Arena, s: *CopyScan, copy: string) -> string
+    mut m: string = "`".concat(arena, s.at)
+    if s.at.eq(s.ty) == false m = m.concat(arena, ": ").concat(arena, s.ty) end
+    match s.why
+        case CopyFault.Once => return m.concat(arena, "`, which is released once, and the ").concat(arena, copy).concat(arena, " would release it again")
+        case CopyFault.NoClone => return m.concat(arena, "`, and `").concat(arena, s.ty).concat(arena, "` is `@owner(noclone)`: it owns its storage and declares that it has no copy")
+        case CopyFault.Undeclared => return m.concat(arena, "`, and `").concat(arena, s.ty).concat(arena, "` is `@owner` and declares no `").concat(arena, s.decl).concat(arena, "_clone` a copy made here can call, so the ").concat(arena, copy).concat(arena, " would share its storage")
+        case CopyFault.Own => return m.concat(arena, "`, and a ").concat(arena, copy).concat(arena, " does not call the `").concat(arena, s.decl).concat(arena, "_clone` this program declares")
+        case CopyFault.None => return ""
+    end
+end
+
+// What to write where the copy @field(s) may not be made.
+fn TC_copy_fix(arena: *Arena, s: *CopyScan) -> string
+    if s.why == CopyFault.Own return "Write the copy: a loop that pushes `x.clone(arena)` for each ".concat(arena, s.decl).concat(arena, ", there or in a `clone` of the outer type. Or hold it by pointer, which a copy shares.") end
+    return "Hold it by pointer, which a copy shares, or hand the value over instead of copying it."
+end
+
+@doc(
+    purpose: "Give the copy @field(s), made at @field(node), its callees: each `_clone` it calls is one of the node's."
+    why: "The function that makes the copy performs what those functions perform, and no call node spells them. In an instance walk the record is that instance's."
+)
+fn TC_copy_calls(tc: *TypeChecker, s: *CopyScan, node: *ASTNode)
+    for i in 0 .. s.calls.length
+        TC_emit_call(tc, node, s.calls[i])
+    end
+end
+
+@doc(
+    purpose: "The copy a call of `__deep_clone_into` (@field(node)) makes: its callees, and the value in it that has no copy, kept for TC_report_copies."
+    why: "Only a body of std/ names the intrinsic, and what it copies is its caller's: the fault is the instantiation's, so it is told where that is made and not at std/'s line. A channel's payload is L007's first, and what that refuses is said once."
+)
+fn TC_note_copy(tc: *TypeChecker, node: *ASTNode)
+    if tc.inst == null or node.children.length == 0 return end
+    const t: *Ty = TC_inst_ty(tc, TC_resolve_expr_type(tc, node.children[0]))
+    if t == null return end
+    mut s: CopyScan = TC_copy_scan(tc, t, Ty_source(tc.arena, t))
+    TC_copy_calls(tc, &s, node)
+    if s.why == CopyFault.None return end
+    // A handle sent by itself is handed over, as one passed to a task is: L016
+    // follows who releases it.
+    if tc.current_func.startsWith("Channel_") and TC_release_fn_of(tc, t.base).length > 0 return end
+    mut visiting: Vec<string> = Vec.new(tc.arena, 4)
+    if tc.current_func.startsWith("Channel_") and TC_transit_fault(tc, t, "Channel", &visiting).length > 0 return end
+    tc.instances.copy_fault = TC_copy_why(tc.arena, &s, "copy")
+    tc.instances.copy_fix = TC_copy_fix(tc.arena, &s)
+end
+
+@doc(
+    purpose: "E_NO_COPY for the instantiation @field(k), when its walk met a copy of a value that has none (TemplateInstances.copy_fault), at the place that makes it."
+)
+fn TC_report_copies(tc: *TypeChecker, k: i64)
+    const fault: string = tc.instances.copy_fault
+    if fault.length == 0 return end
+    tc.instances.copy_fault = ""
+    const shown: string = TC_instance_display(tc, tc.instances.inst_names[k], Ty_list_source(tc.arena, &tc.instances.inst_arg_tys[k]))
+    const m: string = "E_NO_COPY: `".concat(tc.arena, shown).concat(tc.arena, "` copies what it is handed, and would copy ").concat(tc.arena, fault).concat(tc.arena, ".")
+    const file: string = tc.current_file
+    tc.current_file = tc.instances.inst_files[k]
+    const line: i64 = tc.instances.inst_lines[k]
+    TypeChecker_error_with_fix(tc, m, line, TCHintAction_hint(), line, "", "", tc.instances.copy_fix)
+    tc.current_file = file
+end
+
+@doc(
+    purpose: "Does the program declare a `clone` of the type named @field(base): a function, a generic one or an `implement` method, `<base>_clone` in the module that declares it, that takes a value of that type or a pointer to one, in any place?"
+    why: "The name and the type say whose copy it is, whatever its signature: only a struct's is held to one (E_STANDIN_SIG). A private function's name carries its module, so it is found by the type it takes and not by a name put together here. The table is made once, of every such function."
+)
+fn TC_has_own_clone(tc: *TypeChecker, base: string) -> bool
+    if tc.instances == null or tc.program == null return false end
+    if tc.instances.own_clones_built == false
+        tc.instances.own_clones_built = true
+        for i in 0 .. tc.program.children.length
+            const d: *ASTNode = tc.program.children[i]
+            if d == null continue end
+            if d.type == NodeType.ImplementDef
+                for k in 0 .. d.children.length
+                    TC_note_own_clone(tc, d.children[k])
+                end
+            else
+                TC_note_own_clone(tc, d)
+            end
+        end
+    end
+    return tc.instances.own_clones.contains(base)
+end
+
+fn TC_note_own_clone(tc: *TypeChecker, d: *ASTNode)
+    mut f: *ASTNode = d
+    if d != null and d.type == NodeType.GenericDef f = d.body end
+    if f == null or f.type != NodeType.FunctionDef or f.lexeme.endsWith("_clone") == false or f.children.length == 0 return end
+    const name: string = PkgQ_source_name(tc.arena, f.lexeme)
+    for i in 0 .. f.children.length
+        const of: *Ty = TC_denotes(tc, f.children[i].condition)
+        if of == null or of.ptrs > 1 continue end
+        // The type's name carries its module as the function's does.
+        if name.eq(PkgQ_source_name(tc.arena, of.base).concat(tc.arena, "_clone")) tc.instances.own_clones.insert(of.base) end
+    end
+end
+
+// What the derived clone of the struct @field(d) copies: each of its fields.
+fn TC_derived_scan(tc: *TypeChecker, d: *ASTNode) -> CopyScan
+    mut s: CopyScan = TC_copy_scan(tc, null, "")
+    for f in 0 .. d.children.length
+        if d.children[f].condition == null continue end
+        TC_copy_walk(tc, TC_denotes(tc, d.children[f].condition), d.lexeme.concat(tc.arena, ".").concat(tc.arena, d.children[f].lexeme), &s)
+    end
+    return s
+end

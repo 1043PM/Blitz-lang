@@ -1,0 +1,2093 @@
+// pkg.blz — package-manager data layer.
+//
+// Owns: the strict TOML subset (closed header whitelist, `\"`/`\\` escapes
+// only, duplicate-key/table rejection), the manifest (blitz.toml) and
+// lockfile (blitz.lock) structs, semver version parsing + compatibility
+// units, the reserved-name policy, MVS resolution, and package import
+// resolution.
+//
+// Import-cycle constraint: this file must NEVER import src/parser.blz —
+// the parser imports pkg.blz for lock-gated import resolution.
+
+import "std/os.blz"
+import "std/crypto.blz"
+import "src/diag_ablate.blz"
+
+// Why the package manager stopped: a manifest, a lock, a log, a name or a
+// version that isn't written as its form asks (Malformed), or a well-written
+// request that it must not carry out (Refused). What a person does next differs:
+// correct the text, or ask for something else.
+enum PkgError
+    Malformed
+    Refused
+end
+
+// ── Compiler version ─────────────────────────────────────────────────────
+
+@doc(
+    purpose: "The compiler's own version — surfaced by `blz --version` and compared against manifests' `blitz` language-line field."
+    why: "A function, not a global, so every module can read it without init-order concerns. Pre-1.0 the 0.MINOR component names a language LINE (feature set): manifests are checked for an exact line match in BOTH directions, because a too-new compiler breaks old packages just as hard as a too-old one."
+    why: "The line is typed here by hand, behind a gate: tools/std_surface.sh keeps std/'s `pub` surface in std/surface.txt, and once a line is released (frozen) `blz check` fails a change that removes or alters one of its entries while this still names that line."
+)
+fn Blitz_version() -> string
+    return "0.13.1"
+end
+
+@doc(
+    purpose: "The line plus a build identity: `0.13.1+442.gf7d9bf48`, or the line alone when @field(build) is empty."
+    why: "Semver's `+` build metadata: what follows it never takes part in a comparison, so a manifest's `blitz = \"0.13\"` and PkgVersion_parse keep reading Blitz_version(), and only a reader of `--version` or a `--json` document sees which build answered. A pure function of its two inputs, so the composition is tested without a linked identity."
+)
+fn Blitz_identity(arena: *Arena, line: string, build: string) -> string
+    if build.length == 0 return line end
+    return line.concat(arena, "+").concat(arena, build)
+end
+
+@doc(
+    purpose: "What this compiler IS — the language line plus what the build was made from — for `blz --version` and every JSON document's `version`."
+    why: "The line is typed (Blitz_version) and the build is linked (OS.buildId: what blitz.sh rebuild read off git when it linked this binary), so no commit depends on someone editing a string (#234). A compiler linked without an identity — a release rebuilt from its output.c, a clean release tag — answers the bare line, which equals the tag."
+)
+fn Blitz_build_id(arena: *Arena) -> string
+    return Blitz_identity(arena, Blitz_version(), OS.buildId())
+end
+
+// ── Reserved names ───────────────────────────────────────────────────────
+
+@doc(
+    purpose: "Reject package names that collide with import roots, repo conventions, or the package manager's own vocabulary."
+    why: "A package named 'std' would shadow the stdlib via the package import root — supply-chain substitution. Enforced at manifest parse, at install over the whole resolved closure, at publish, and in tarball layout validation (the four points where a hostile name can enter)."
+)
+fn Pkg_is_reserved_name(name: string) -> bool
+    match name
+        case "std" | "blitz" | "test" | "lib" | "src"
+             | "build" | "pkg" | "deps" | "registry" | "lock" => return true
+        case _ => return false
+    end
+end
+
+@doc(
+    purpose: "Validate a package name: 3..32 chars, [a-z0-9_-], starts with a letter, not reserved."
+    why: "One charset for package names, manifest keys, and lock table headers keeps the TOML subset's identifier rule single. Lowercase-only kills the case-confusion squatting vector (jsonKit vs jsonkit) at the format level."
+)
+fn Pkg_validate_name(name: string) -> Result<bool>
+    const n: i64 = name.length
+    if n < 3 or n > 32
+        return Error(PkgError.Malformed, "package name must be 3..32 characters")
+    end
+    const first: i64 = name[0]
+    if first < 97 or first > 122
+        return Error(PkgError.Malformed, "package name must start with a lowercase letter")
+    end
+    for i in 0 .. n
+        const c: i64 = name[i]
+        mut ok_char: bool = false
+        if c >= 97 and c <= 122 ok_char = true end
+        if c >= 48 and c <= 57 ok_char = true end
+        if c == 95 or c == 45 ok_char = true end
+        if not ok_char
+            return Error(PkgError.Malformed, "package name may only contain [a-z0-9_-]")
+        end
+    end
+    if Pkg_is_reserved_name(name)
+        return Error(PkgError.Malformed, "package name is reserved")
+    end
+    if name.eq("end") and Pkg_lock_has_end()
+        return Error(PkgError.Malformed, "package name is reserved: [end] closes blitz.lock")
+    end
+    return Ok(true)
+end
+
+// ── Versions ─────────────────────────────────────────────────────────────
+
+// No @derive(Show): the useful rendering is "1.4.2", not the derived
+// "PkgVersion { major: 1, ... }" — so PkgVersion_toString below is written by
+// hand, standing in for the deriver with its signature, and `{v}` in an
+// f-string renders through it.
+@derive(Equal, Clone)
+struct PkgVersion
+    major: i64
+    minor: i64
+    patch: i64
+end
+
+// Strict non-negative decimal: non-empty, all digits, no leading zero (except
+// "0" itself), and at most 18 digits — 18 nines (999999999999999999) is safely
+// below i64 max, so String_toInt cannot overflow into a negative/garbage value.
+fn Pkg_component_is_numeric(s: string) -> bool
+    const n: i64 = s.length
+    if n == 0 or n > 18 return false end
+    for i in 0 .. n
+        const c: i64 = s[i]
+        if c < 48 or c > 57 return false end
+    end
+    if n > 1 and s[0] == 48 return false end
+    return true
+end
+
+@doc(
+    purpose: "Parse a strict MAJOR.MINOR.PATCH version. No pre-release tags, no build metadata, no partial forms."
+    why: "Manifests declare exact minimums and the lockfile pins exact versions — there is no range syntax, so the version grammar has exactly one shape. Pre-release churn happens via 0.x compatibility units instead of -rc tags."
+)
+fn PkgVersion_parse(arena: *Arena, s: string) -> Result<PkgVersion>
+    const parts: Vec<string> = String.split(arena, s, ".")
+    if parts.length != 3
+        return Error(PkgError.Malformed, "version must be MAJOR.MINOR.PATCH (e.g. \"1.4.2\")")
+    end
+    for i in 0 .. 3
+        if not Pkg_component_is_numeric(parts[i])
+            return Error(PkgError.Malformed, "version components must be numeric — pre-release tags are not supported")
+        end
+    end
+    const maj = String.toInt(parts[0])?
+    const min = String.toInt(parts[1])?
+    const pat = String.toInt(parts[2])?
+    return Ok(PkgVersion { major: maj, minor: min, patch: pat })
+end
+
+fn PkgVersion_cmp(a: PkgVersion, b: PkgVersion) -> i64
+    if a.major != b.major
+        if a.major < b.major return -1 end
+        return 1
+    end
+    if a.minor != b.minor
+        if a.minor < b.minor return -1 end
+        return 1
+    end
+    if a.patch != b.patch
+        if a.patch < b.patch return -1 end
+        return 1
+    end
+    return 0
+end
+
+@doc(
+    purpose: "True when two versions belong to the same compatibility unit — the scope within which MVS may auto-raise."
+    why: "The unit is the major version, EXCEPT major 0 where the unit is 0.MINOR: per semver any 0.x minor bump may break, and a young ecosystem is entirely 0.x. Treating all of major-0 as one unit would make the resolver silently pick breaking versions."
+)
+fn PkgVersion_same_unit(a: PkgVersion, b: PkgVersion) -> bool
+    if a.major != b.major return false end
+    if a.major == 0
+        return a.minor == b.minor
+    end
+    return true
+end
+
+fn PkgVersion_toString(self: *PkgVersion, arena: *Arena) -> string
+    return f"{self.major}.{self.minor}.{self.patch}"
+end
+
+// ── Manifest / lock data model ───────────────────────────────────────────
+
+@derive(Clone)
+struct PkgDep
+    name: string
+    version: PkgVersion
+end
+
+@derive(Clone)
+struct PkgPathDep
+    name: string
+    path: string
+end
+
+@doc(
+    purpose: "Parsed blitz.toml. blitz_major/blitz_minor carry the required `blitz` language-line field (MAJOR.MINOR, no patch)."
+    why: "pins live in the manifest struct but are only honored for the ROOT manifest during resolution (Cargo [patch] semantics) — a dependency's pins are parsed and ignored, never silently applied. @field(pins)"
+)
+struct PkgManifest
+    name: string
+    version: PkgVersion
+    license: string
+    repo: string
+    blitz_major: i64
+    blitz_minor: i64
+    authors: Vec<string>
+    deps: Vec<PkgDep>
+    path_deps: Vec<PkgPathDep>
+    pins: Vec<PkgDep>
+    mirrors: Vec<string>
+end
+
+@derive(Clone)
+struct PkgLockEntry
+    name: string
+    version: PkgVersion
+    sha256: string
+    source: string
+end
+
+struct PkgLock
+    entries: Vec<PkgLockEntry>
+    ended: bool                 // a bare [end] closes it
+    asked: Vec<PkgDep>          // its line on what blitz.toml asked for (PkgLock_say_asked); empty: it has none
+    asked_pins: Vec<PkgDep>
+end
+
+fn PkgManifest_find_dep(m: *PkgManifest, name: string) -> Result<PkgDep>
+    for i in 0 .. m.deps.length
+        if String.eq(m.deps[i].name, name)
+            return Ok(m.deps[i])
+        end
+    end
+    return Error(LookupError.NoSuchKey, "dependency not declared in [deps]")
+end
+
+fn PkgLock_find(l: *PkgLock, name: string) -> Result<PkgLockEntry>
+    for i in 0 .. l.entries.length
+        if String.eq(l.entries[i].name, name)
+            return Ok(l.entries[i])
+        end
+    end
+    return Error(LookupError.NoSuchKey, "package not in lockfile")
+end
+
+// ── TOML subset: values ──────────────────────────────────────────────────
+
+union PkgVal
+    VStr(string)
+    VInt(i64)
+    VBool(bool)
+    VArr(Vec<string>)
+end
+
+// A parsed quoted string plus the index just past its closing quote.
+struct PkgStrSpan
+    text: string
+    end_idx: i64
+end
+
+fn Pkg_err(arena: *Arena, label: string, lineno: i64, msg: string) -> string
+    return f"{label}:{lineno}: {msg}"
+end
+
+// True when line[idx..] is blank or a `#` comment — the only legal tails
+// after a complete value or header.
+fn Pkg_rest_is_blank_or_comment(line: string, idx: i64) -> bool
+    const n: i64 = line.length
+    mut i: i64 = idx
+    loop
+        if i >= n return true end
+        const c: i64 = line[i]
+        if c == 35 return true end
+        if c != 32 and c != 9 return false end
+        i = i + 1
+    end
+end
+
+@doc(
+    purpose: "Parse a basic string starting at the opening quote. Escapes: exactly \\\" and \\\\; anything else is a parse error."
+    why: "An unknown escape must be an ERROR, never silently kept or stripped — that guarantees any string this parser accepts is byte-identical under a standard TOML parser, which is the whole point of the 'strict subset' claim."
+)
+fn Pkg_parse_string_at(arena: *Arena, label: string, lineno: i64, line: string, start: i64) -> Result<PkgStrSpan>
+    const n: i64 = line.length
+    mut sb = StringBuilder.new(arena, 32)
+    mut i: i64 = start + 1
+    loop
+        if i >= n
+            return Error(PkgError.Malformed, Pkg_err(arena, label, lineno, "unterminated string"))
+        end
+        const c: u8 = line[i]
+        if c == 34
+            return Ok(PkgStrSpan { text: sb.build(), end_idx: i + 1 })
+        end
+        if c == 92
+            if i + 1 >= n
+                return Error(PkgError.Malformed, Pkg_err(arena, label, lineno, "unterminated string"))
+            end
+            const e: i64 = line[i + 1]
+            if e == 34
+                sb.appendChar(34)
+            elif e == 92
+                sb.appendChar(92)
+            else
+                const bad: string = line.slice(arena, i, i + 2)
+                return Error(PkgError.Malformed, Pkg_err(arena, label, lineno, f"unsupported escape {bad} — only \\\" and \\\\ are valid"))
+            end
+            i = i + 2
+        else
+            sb.appendChar(c)
+            i = i + 1
+        end
+    end
+end
+
+fn Pkg_skip_spaces(line: string, idx: i64) -> i64
+    const n: i64 = line.length
+    mut i: i64 = idx
+    loop
+        if i >= n return i end
+        const c: i64 = line[i]
+        if c != 32 and c != 9 return i end
+        i = i + 1
+    end
+end
+
+@doc(
+    purpose: "Parse the value side of `key = value`: quoted string, single-line array of strings, integer, or true/false."
+    why: "Every construct OUTSIDE the subset is rejected with an error NAMING it (inline tables, multiline strings, floats, dates) — silent reinterpretation is the failure mode the subset exists to prevent."
+)
+fn Pkg_parse_value(arena: *Arena, label: string, lineno: i64, line: string, start: i64) -> Result<PkgVal>
+    const n: i64 = line.length
+    const i: i64 = Pkg_skip_spaces(line, start)
+    if i >= n
+        return Error(PkgError.Malformed, Pkg_err(arena, label, lineno, "missing value after '='"))
+    end
+    const c: i64 = line[i]
+    if c == 34
+        const span = Pkg_parse_string_at(arena, label, lineno, line, i)?
+        if not Pkg_rest_is_blank_or_comment(line, span.end_idx)
+            return Error(PkgError.Malformed, Pkg_err(arena, label, lineno, "unexpected text after string value"))
+        end
+        return Ok(PkgVal.VStr(span.text))
+    end
+    if c == 91
+        mut arr: Vec<string> = Vec.new(arena, 4)
+        mut j: i64 = Pkg_skip_spaces(line, i + 1)
+        // Empty array: []
+        if j < n and line[j] == 93
+            if not Pkg_rest_is_blank_or_comment(line, j + 1)
+                return Error(PkgError.Malformed, Pkg_err(arena, label, lineno, "unexpected text after array"))
+            end
+            return Ok(PkgVal.VArr(arr))
+        end
+        loop
+            if j >= n or line[j] != 34
+                return Error(PkgError.Malformed, Pkg_err(arena, label, lineno, "arrays may only contain strings"))
+            end
+            const span = Pkg_parse_string_at(arena, label, lineno, line, j)?
+            arr.push(span.text)
+            j = Pkg_skip_spaces(line, span.end_idx)
+            if j >= n
+                return Error(PkgError.Malformed, Pkg_err(arena, label, lineno, "unterminated array — arrays are single-line"))
+            end
+            const sep: i64 = line[j]
+            if sep == 93
+                if not Pkg_rest_is_blank_or_comment(line, j + 1)
+                    return Error(PkgError.Malformed, Pkg_err(arena, label, lineno, "unexpected text after array"))
+                end
+                return Ok(PkgVal.VArr(arr))
+            end
+            if sep != 44
+                return Error(PkgError.Malformed, Pkg_err(arena, label, lineno, "expected ',' or ']' in array"))
+            end
+            j = Pkg_skip_spaces(line, j + 1)
+        end
+    end
+    if c == 123
+        return Error(PkgError.Malformed, Pkg_err(arena, label, lineno, "inline tables are not supported in the blitz.toml subset"))
+    end
+    // true / false
+    if c == 116 or c == 102
+        mut j: i64 = i
+        loop
+            if j >= n break end
+            const cc: i64 = line[j]
+            if cc < 97 or cc > 122 break end
+            j = j + 1
+        end
+        const word: string = line.slice(arena, i, j)
+        if not Pkg_rest_is_blank_or_comment(line, j)
+            return Error(PkgError.Malformed, Pkg_err(arena, label, lineno, "unexpected text after value"))
+        end
+        if word.eq("true") return Ok(PkgVal.VBool(true)) end
+        if word.eq("false") return Ok(PkgVal.VBool(false)) end
+        return Error(PkgError.Malformed, Pkg_err(arena, label, lineno, f"unrecognized value '{word}'"))
+    end
+    // integer (digits only; a '.' means float — outside the subset)
+    if c >= 48 and c <= 57
+        mut j: i64 = i
+        loop
+            if j >= n break end
+            const cc: i64 = line[j]
+            if cc < 48 or cc > 57 break end
+            j = j + 1
+        end
+        if j < n and line[j] == 46
+            return Error(PkgError.Malformed, Pkg_err(arena, label, lineno, "floats are not supported in the blitz.toml subset"))
+        end
+        if not Pkg_rest_is_blank_or_comment(line, j)
+            return Error(PkgError.Malformed, Pkg_err(arena, label, lineno, "unexpected text after integer"))
+        end
+        const digits: string = line.slice(arena, i, j)
+        if not Pkg_component_is_numeric(digits)
+            return Error(PkgError.Malformed, Pkg_err(arena, label, lineno, "integer is malformed, has a leading zero, or is too large (max 18 digits)"))
+        end
+        const iv = digits.toInt()?
+        return Ok(PkgVal.VInt(iv))
+    end
+    return Error(PkgError.Malformed, Pkg_err(arena, label, lineno, "unsupported value — the subset allows strings, string arrays, integers, and booleans"))
+end
+
+// ── TOML subset: keys and headers ────────────────────────────────────────
+
+fn Pkg_valid_key_charset(key: string) -> bool
+    const n: i64 = key.length
+    if n == 0 return false end
+    for i in 0 .. n
+        const c: i64 = key[i]
+        mut ok_char: bool = false
+        if c >= 97 and c <= 122 ok_char = true end
+        if c >= 48 and c <= 57 ok_char = true end
+        if c == 95 or c == 45 ok_char = true end
+        if not ok_char return false end
+    end
+    return true
+end
+
+// Extract the header name from a `[header]` line (spaces/comment tail allowed).
+fn Pkg_parse_header(arena: *Arena, label: string, lineno: i64, line: string) -> Result<string>
+    const n: i64 = line.length
+    mut close: i64 = -1
+    for i in 0 .. n
+        if line[i] == 93
+            close = i
+            break
+        end
+    end
+    if close < 0
+        return Error(PkgError.Malformed, Pkg_err(arena, label, lineno, "unterminated table header"))
+    end
+    if not Pkg_rest_is_blank_or_comment(line, close + 1)
+        return Error(PkgError.Malformed, Pkg_err(arena, label, lineno, "unexpected text after table header"))
+    end
+    const inner: string = String.trim(arena, line.slice(arena, 1, close))
+    if inner.startsWith("[")
+        return Error(PkgError.Malformed, Pkg_err(arena, label, lineno, "[[array-of-tables]] is not supported in the blitz.toml subset"))
+    end
+    if inner.length == 0
+        return Error(PkgError.Malformed, Pkg_err(arena, label, lineno, "empty table header"))
+    end
+    return Ok(inner)
+end
+
+fn Pkg_vec_contains_str(v: *Vec<string>, s: string) -> bool
+    for i in 0 .. v.length
+        if String.eq(v[i], s) return true end
+    end
+    return false
+end
+
+// ── Manifest parser ──────────────────────────────────────────────────────
+
+@doc(
+    purpose: "Parse blitz.toml source text into a PkgManifest. label prefixes every error (e.g. \"blitz.toml:12: ...\")."
+    why: "Closed header whitelist — [package], [deps], [deps.paths], [pin], [registry] — matched LITERALLY: [deps.paths] is a whitelisted spelling, not general nested-table support; any other dotted or unknown header errors by name. Required fields: name, version, blitz (the language line). @field(label)"
+    why: "A name in both [deps] and [deps.paths] is an error (one name, one source), and every dep/pin/path name passes Pkg_validate_name, so a hostile name is rejected at parse time — the earliest of the four enforcement points."
+)
+fn Pkg_parse_manifest(arena: *Arena, label: string, src: string) -> Result<PkgManifest>
+    mut m: PkgManifest = PkgManifest {
+        name: "",
+        version: PkgVersion { major: 0, minor: 0, patch: 0 },
+        license: "",
+        repo: "",
+        blitz_major: -1,
+        blitz_minor: -1,
+        authors: Vec.new(arena, 4),
+        deps: Vec.new(arena, 8),
+        path_deps: Vec.new(arena, 4),
+        pins: Vec.new(arena, 4),
+        mirrors: Vec.new(arena, 4)
+    }
+    mut has_version: bool = false
+    mut seen_keys: Vec<string> = Vec.new(arena, 16)
+    mut seen_tables: Vec<string> = Vec.new(arena, 8)
+    mut table: string = ""
+
+    const lines: Vec<string> = src.split(arena, "\n")
+    for li in 0 .. lines.length
+        const lineno: i64 = li + 1
+        const line: string = String.trim(arena, lines[li])
+        if line.length == 0 continue end
+        if line[0] == 35 continue end
+
+        if line[0] == 91
+            const h = Pkg_parse_header(arena, label, lineno, line)?
+            mut known: bool = false
+            if String.eq(h, "package") known = true end
+            if String.eq(h, "deps") known = true end
+            if String.eq(h, "deps.paths") known = true end
+            if String.eq(h, "pin") known = true end
+            if String.eq(h, "registry") known = true end
+            if not known
+                return Error(PkgError.Malformed, Pkg_err(arena, label, lineno, f"unknown table [{h}] — the manifest allows [package], [deps], [deps.paths], [pin], [registry]"))
+            end
+            if Pkg_vec_contains_str(&seen_tables, h)
+                return Error(PkgError.Malformed, Pkg_err(arena, label, lineno, f"duplicate table [{h}]"))
+            end
+            seen_tables.push(h)
+            table = h
+            continue
+        end
+
+        // key = value
+        const eq_pos: i64 = line.indexOf("=")
+        if eq_pos < 0
+            return Error(PkgError.Malformed, Pkg_err(arena, label, lineno, "expected 'key = value' or a [table] header"))
+        end
+        const key: string = String.trim(arena, line.slice(arena, 0, eq_pos))
+        if not Pkg_valid_key_charset(key)
+            return Error(PkgError.Malformed, Pkg_err(arena, label, lineno, "invalid key — keys use [a-z0-9_-]"))
+        end
+        if table.length == 0
+            return Error(PkgError.Malformed, Pkg_err(arena, label, lineno, "key outside any table"))
+        end
+        const dedup: string = table.concat(arena, "|".concat(arena, key))
+        if Pkg_vec_contains_str(&seen_keys, dedup)
+            return Error(PkgError.Malformed, Pkg_err(arena, label, lineno, f"duplicate key '{key}' in [{table}]"))
+        end
+        seen_keys.push(dedup)
+        const val = Pkg_parse_value(arena, label, lineno, line, eq_pos + 1)?
+
+        if table.eq("package")
+            const r = Pkg_apply_package_key(arena, label, lineno, &m, key, val)?
+            if r has_version = true end
+        elif table.eq("deps")
+            const nv = Pkg_name_version_entry(arena, label, lineno, key, val)?
+            const clash = PkgManifest_find_path_dep(&m, key)
+            if clash.ok
+                return Error(PkgError.Malformed, Pkg_err(arena, label, lineno, f"'{key}' is in both [deps] and [deps.paths] — one name, one source"))
+            end
+            m.deps.push(nv)
+        elif table.eq("deps.paths")
+            const pd = Pkg_path_dep_entry(arena, label, lineno, key, val)?
+            const clash2 = PkgManifest_find_dep(&m, key)
+            if clash2.ok
+                return Error(PkgError.Malformed, Pkg_err(arena, label, lineno, f"'{key}' is in both [deps] and [deps.paths] — one name, one source"))
+            end
+            m.path_deps.push(pd)
+        elif table.eq("pin")
+            const pv = Pkg_name_version_entry(arena, label, lineno, key, val)?
+            m.pins.push(pv)
+        else
+            // [registry]
+            if key.eq("mirrors")
+                match val
+                    case PkgVal.VArr(a) =>
+                        for i in 0 .. a.length
+                            m.mirrors.push(a[i].trim(arena))
+                        end
+                    case _ =>
+                        return Error(PkgError.Malformed, Pkg_err(arena, label, lineno, "mirrors must be an array of URLs"))
+                end
+            else
+                return Error(PkgError.Malformed, Pkg_err(arena, label, lineno, f"unknown key '{key}' in [registry]"))
+            end
+        end
+    end
+
+    if m.name.length == 0
+        return Error(PkgError.Malformed, f"{label}: missing required [package] name")
+    end
+    if not has_version
+        return Error(PkgError.Malformed, f"{label}: missing required [package] version")
+    end
+    if m.blitz_major < 0
+        return Error(PkgError.Malformed, f"{label}: missing required [package] blitz — the language line this package targets (e.g. blitz = \"0.6\")")
+    end
+    return Ok(m)
+end
+
+fn PkgManifest_find_path_dep(m: *PkgManifest, name: string) -> Result<PkgPathDep>
+    for i in 0 .. m.path_deps.length
+        if String.eq(m.path_deps[i].name, name)
+            return Ok(m.path_deps[i])
+        end
+    end
+    return Error(LookupError.NoSuchKey, "not a path dep")
+end
+
+fn Pkg_val_as_string(arena: *Arena, label: string, lineno: i64, key: string, val: PkgVal) -> Result<string>
+    match val
+        case PkgVal.VStr(s) =>
+            return Ok(s)
+        case _ =>
+            return Error(PkgError.Malformed, Pkg_err(arena, label, lineno, f"'{key}' must be a string"))
+    end
+end
+
+// Returns true when the key was `version` (the caller tracks the required-field flag).
+fn Pkg_apply_package_key(arena: *Arena, label: string, lineno: i64, m: *PkgManifest, key: string, val: PkgVal) -> Result<bool>
+    if key.eq("name")
+        const s = Pkg_val_as_string(arena, label, lineno, key, val)?
+        const v = Pkg_validate_name(s)
+        if const Error(e) = v
+            return Error(e, Pkg_err(arena, label, lineno, e))
+        end
+        m.name = s
+        return Ok(false)
+    end
+    if key.eq("version")
+        const s = Pkg_val_as_string(arena, label, lineno, key, val)?
+        const ver = PkgVersion_parse(arena, s)
+        if const Error(e) = ver
+            return Error(e, Pkg_err(arena, label, lineno, e))
+        end
+        m.version = ver.value
+        return Ok(true)
+    end
+    if key.eq("license")
+        m.license = Pkg_val_as_string(arena, label, lineno, key, val)?
+        return Ok(false)
+    end
+    if key.eq("repo")
+        m.repo = Pkg_val_as_string(arena, label, lineno, key, val)?
+        return Ok(false)
+    end
+    if key.eq("blitz")
+        const s = Pkg_val_as_string(arena, label, lineno, key, val)?
+        const parts: Vec<string> = String.split(arena, s, ".")
+        if parts.length != 2
+            return Error(PkgError.Malformed, Pkg_err(arena, label, lineno, "blitz names a language LINE — use MAJOR.MINOR (e.g. \"0.6\"), not a full version"))
+        end
+        if not Pkg_component_is_numeric(parts[0]) or not Pkg_component_is_numeric(parts[1])
+            return Error(PkgError.Malformed, Pkg_err(arena, label, lineno, "blitz language line components must be numeric"))
+        end
+        const bmaj = String.toInt(parts[0])?
+        const bmin = String.toInt(parts[1])?
+        m.blitz_major = bmaj
+        m.blitz_minor = bmin
+        return Ok(false)
+    end
+    if key.eq("authors")
+        match val
+            case PkgVal.VArr(a) =>
+                m.authors = a
+                return Ok(false)
+            case _ =>
+                return Error(PkgError.Malformed, Pkg_err(arena, label, lineno, "authors must be an array of strings"))
+        end
+    end
+    return Error(PkgError.Malformed, Pkg_err(arena, label, lineno, f"unknown key '{key}' in [package]"))
+end
+
+// Shared shape of [deps] and [pin] entries: name = "exact.version".
+fn Pkg_name_version_entry(arena: *Arena, label: string, lineno: i64, key: string, val: PkgVal) -> Result<PkgDep>
+    const nv = Pkg_validate_name(key)
+    if const Error(e) = nv
+        return Error(e, Pkg_err(arena, label, lineno, e))
+    end
+    const s = Pkg_val_as_string(arena, label, lineno, key, val)?
+    const ver = PkgVersion_parse(arena, s)
+    if const Error(e) = ver
+        return Error(e, Pkg_err(arena, label, lineno, e))
+    end
+    return Ok(PkgDep { name: key, version: ver.value })
+end
+
+fn Pkg_path_dep_entry(arena: *Arena, label: string, lineno: i64, key: string, val: PkgVal) -> Result<PkgPathDep>
+    const nv = Pkg_validate_name(key)
+    if const Error(e) = nv
+        return Error(e, Pkg_err(arena, label, lineno, e))
+    end
+    const s = Pkg_val_as_string(arena, label, lineno, key, val)?
+    if s.length == 0
+        return Error(PkgError.Malformed, Pkg_err(arena, label, lineno, "path dep must not be empty"))
+    end
+    return Ok(PkgPathDep { name: key, path: s })
+end
+
+// ── Lockfile parser ──────────────────────────────────────────────────────
+
+@doc(
+    purpose: "Parse blitz.lock: one [name] table per package, each with required version, sha256, source."
+    why: "The lock is machine-written but still STRICTLY validated on read — it is the trust anchor, so a hand-tampered or truncated lock must fail loudly, not resolve partially. Table names pass the same reserved-name policy as manifests (defense in depth)."
+    why: "A lock cut between two tables is well formed, and each pin it lost would be taken anew from whatever the mirror serves. What was cut is a prefix of the whole, so a last table, [end], tells every cut, and says nothing that two merged branches would disagree on."
+)
+fn Pkg_parse_lock(arena: *Arena, label: string, src: string) -> Result<PkgLock>
+    return Pkg_parse_lock_as(arena, label, src, Pkg_lock_has_end())
+end
+
+@doc(
+    purpose: "Whether the compiler's line writes [end] at the end of a blitz.lock, and so refuses one without it."
+    why: "0.13.0 refuses the table, and a patch release writes no file that an earlier release of its line can't read: line 0.13 reads it and leaves it out. A later line that took a lock without it would take one that was cut, for the two are the same bytes."
+    why: "The same lines have no package called end, whose table would be this one. Line 0.13 had it, and keeps it."
+)
+fn Pkg_lock_has_end() -> bool
+    return not Blitz_version().startsWith("0.13.")
+end
+
+// Whether a lock holds comments and nothing else. It lost what it pinned, which an
+// import of a package that blitz.toml declares has to hear, and no other import has:
+// `import "std/math.blz"` is resolved beside it as if there were none.
+fn Pkg_lock_is_blank(arena: *Arena, src: string) -> bool
+    const lines: Vec<string> = src.split(arena, "\n")
+    for i in 0 .. lines.length
+        const line: string = lines[i].trim(arena)
+        if line.length > 0 and line[0] != 35 return false end
+    end
+    return true
+end
+
+@doc(
+    purpose: "@Pkg_parse_lock for a line that writes [end] when @field(must_end), or for one that only reads it."
+    why: "Nothing but a comment follows [end]: a package after it would be one that the file does not cover, so it is refused on every line."
+    why: "Line 0.13 may have a package of that name: there an [end] that holds a key is its table."
+)
+fn Pkg_parse_lock_as(arena: *Arena, label: string, src: string, must_end: bool) -> Result<PkgLock>
+    mut l: PkgLock = PkgLock { entries: Vec.new(arena, 8), ended: false, asked: Vec.new(arena, 1), asked_pins: Vec.new(arena, 1) }
+    mut cur_name: string = ""
+    mut cur_version: PkgVersion = PkgVersion { major: 0, minor: 0, patch: 0 }
+    mut cur_sha: string = ""
+    mut cur_source: string = ""
+    mut cur_has_version: bool = false
+    mut cur_lineno: i64 = 0
+    mut seen_tables: Vec<string> = Vec.new(arena, 8)
+    mut seen_keys: Vec<string> = Vec.new(arena, 16)
+    mut ended: bool = false
+    mut asked_lines: i64 = 0
+
+    const lines: Vec<string> = src.split(arena, "\n")
+    for li in 0 .. lines.length
+        const lineno: i64 = li + 1
+        const line: string = String.trim(arena, lines[li])
+        if line.length == 0 continue end
+        if line[0] == 35
+            if line.startsWith(PKG_ASKED)
+                asked_lines = asked_lines + 1
+                if const Error(e) = Pkg_parse_asked(arena, &l, line) return Error(e, Pkg_err(arena, label, lineno, e)) end
+            end
+            continue
+        end
+        if ended
+            if must_end or line[0] == 91
+                return Error(PkgError.Malformed, Pkg_err(arena, label, lineno, "something follows [end], which closes the lockfile"))
+            end
+            ended = false
+            cur_name = "end"
+        end
+
+        if line[0] == 91
+            // Close out the previous entry before starting a new one.
+            if cur_name.length > 0
+                const fin = Pkg_lock_finalize(arena, label, cur_lineno, cur_name, cur_version, cur_has_version, cur_sha, cur_source)?
+                l.entries.push(fin)
+            end
+            const h = Pkg_parse_header(arena, label, lineno, line)?
+            if h.eq("end")
+                if Pkg_vec_contains_str(&seen_tables, h)
+                    return Error(PkgError.Malformed, Pkg_err(arena, label, lineno, "duplicate package [end] in lockfile"))
+                end
+                seen_tables.push(h)
+                ended = true
+                cur_name = ""
+                cur_version = PkgVersion { major: 0, minor: 0, patch: 0 }
+                cur_sha = ""
+                cur_source = ""
+                cur_has_version = false
+                cur_lineno = lineno
+                continue
+            end
+            const nv = Pkg_validate_name(h)
+            if const Error(e) = nv
+                return Error(e, Pkg_err(arena, label, lineno, e))
+            end
+            if Pkg_vec_contains_str(&seen_tables, h)
+                return Error(PkgError.Malformed, Pkg_err(arena, label, lineno, f"duplicate package [{h}] in lockfile"))
+            end
+            seen_tables.push(h)
+            cur_name = h
+            cur_version = PkgVersion { major: 0, minor: 0, patch: 0 }
+            cur_sha = ""
+            cur_source = ""
+            cur_has_version = false
+            cur_lineno = lineno
+            continue
+        end
+
+        const eq_pos: i64 = line.indexOf("=")
+        if eq_pos < 0
+            return Error(PkgError.Malformed, Pkg_err(arena, label, lineno, "expected 'key = value' or a [package] header"))
+        end
+        const key: string = String.trim(arena, line.slice(arena, 0, eq_pos))
+        if cur_name.length == 0
+            return Error(PkgError.Malformed, Pkg_err(arena, label, lineno, "key outside any [package] table"))
+        end
+        const dedup: string = cur_name.concat(arena, "|".concat(arena, key))
+        if Pkg_vec_contains_str(&seen_keys, dedup)
+            return Error(PkgError.Malformed, Pkg_err(arena, label, lineno, f"duplicate key '{key}' in [{cur_name}]"))
+        end
+        seen_keys.push(dedup)
+        const val = Pkg_parse_value(arena, label, lineno, line, eq_pos + 1)?
+        const s = Pkg_val_as_string(arena, label, lineno, key, val)?
+
+        if key.eq("version")
+            const ver = PkgVersion_parse(arena, s)
+            if const Error(e) = ver
+                return Error(e, Pkg_err(arena, label, lineno, e))
+            end
+            cur_version = ver.value
+            cur_has_version = true
+        elif key.eq("sha256")
+            cur_sha = s
+        elif key.eq("source")
+            cur_source = s
+        else
+            return Error(PkgError.Malformed, Pkg_err(arena, label, lineno, f"unknown key '{key}' in lockfile entry [{cur_name}]"))
+        end
+    end
+
+    if cur_name.length > 0
+        const fin = Pkg_lock_finalize(arena, label, cur_lineno, cur_name, cur_version, cur_has_version, cur_sha, cur_source)?
+        l.entries.push(fin)
+    end
+    // `blitz install` writes no lock without a package, so one that names none
+    // lost what it held.
+    if l.entries.length == 0
+        return Error(PkgError.Malformed, f"{label}: the file was cut: it pins no package, and `blitz install` writes no such file — restore it from version control, for nothing else pins what is fetched")
+    end
+    if must_end and not ended
+        return Error(PkgError.Malformed, f"{label}: the file does not end with [end]: it was cut, or line 0.13 wrote it — restore it from version control; if it is whole there, add [end] as its last line")
+    end
+    l.ended = ended
+    // Two are of a merge: neither speaks of the packages that came of it.
+    if asked_lines > 1
+        l.asked = Vec.new(arena, 1)
+        l.asked_pins = Vec.new(arena, 1)
+    end
+    for i in 0 .. l.asked.length
+        if not PkgLock_find(&l, l.asked[i].name).ok
+            return Error(PkgError.Malformed, f"{label}: it says that blitz.toml asked for {l.asked[i].name}, and doesn't pin it: it was cut or edited — restore it from version control")
+        end
+    end
+    return Ok(l)
+end
+
+fn Pkg_lock_finalize(arena: *Arena, label: string, lineno: i64, name: string, version: PkgVersion, has_version: bool, sha: string, source: string) -> Result<PkgLockEntry>
+    if not has_version
+        return Error(PkgError.Malformed, Pkg_err(arena, label, lineno, f"lockfile entry [{name}] is missing 'version'"))
+    end
+    if sha.length == 0
+        return Error(PkgError.Malformed, Pkg_err(arena, label, lineno, f"lockfile entry [{name}] is missing 'sha256'"))
+    end
+    if source.length == 0
+        return Error(PkgError.Malformed, Pkg_err(arena, label, lineno, f"lockfile entry [{name}] is missing 'source'"))
+    end
+    return Ok(PkgLockEntry { name: name, version: version, sha256: sha, source: source })
+end
+
+// ── MVS resolution ───────────────────────────────────────────────────────
+
+// The set of manifests the resolver can see. The install driver grows it
+// iteratively: resolve → fetch whatever `missing` names → add → re-resolve.
+// Tests build it synthetically.
+struct PkgUniverse
+    manifests: Vec<PkgManifest>
+    unread: Vec<PkgUnread>
+    floor: Vec<PkgDep>       // no lower version of these is selected, unless [pin] says so
+    selection: bool = false  // one version of a name, which speaks whatever version is asked for
+end
+
+// A version whose package was asked for and can't be used, and why: it isn't there, it
+// isn't the one that the lock pins, or it was refused. What it needs isn't known, and
+// it is an error only where that version is needed.
+struct PkgUnread
+    name: string
+    version: PkgVersion
+    why: string
+end
+
+fn PkgUnread_is(u: *PkgUnread, name: string, version: PkgVersion) -> bool
+    return u.name.eq(name) and PkgVersion_cmp(u.version, version) == 0
+end
+
+fn PkgUniverse_new(arena: *Arena) -> PkgUniverse
+    return PkgUniverse { manifests: Vec.new(arena, 8), unread: Vec.new(arena, 1), floor: Vec.new(arena, 1) }
+end
+
+fn PkgUniverse_add(u: *PkgUniverse, m: PkgManifest)
+    u.manifests.push(m)
+end
+
+fn PkgUniverse_find(u: *PkgUniverse, name: string, version: PkgVersion) -> Result<PkgManifest>
+    for i in 0 .. u.manifests.length
+        if String.eq(u.manifests[i].name, name)
+            if PkgVersion_cmp(u.manifests[i].version, version) == 0
+                return Ok(u.manifests[i])
+            end
+        end
+    end
+    return Error(LookupError.NoSuchKey, "manifest not in universe")
+end
+
+// Whether a version's package was read, or can't be.
+fn PkgUniverse_tried(u: *PkgUniverse, name: string, version: PkgVersion) -> bool
+    for i in 0 .. u.unread.length
+        if u.unread[i].is(name, version) return true end
+    end
+    return PkgUniverse_find(u, name, version).ok
+end
+
+// A requirement edge with provenance — who asked for it (for N002 messages).
+// by_name is "your project" for the root manifest's own deps.
+struct PkgReq
+    name: string
+    version: PkgVersion
+    by_name: string
+    by_version: PkgVersion
+end
+
+struct PkgResolution
+    resolved: Vec<PkgDep>
+    missing: Vec<PkgDep>
+end
+
+// The compat-unit label used in N002 messages: "0.MINOR" for major 0
+// (pre-1.0 units), plain "MAJOR" otherwise.
+fn PkgVersion_unit_str(arena: *Arena, v: PkgVersion) -> string
+    if v.major == 0
+        return f"0.{v.minor}"
+    end
+    return f"{v.major}"
+end
+
+fn Pkg_find_pin(root: *PkgManifest, name: string) -> Result<PkgDep>
+    for i in 0 .. root.pins.length
+        if String.eq(root.pins[i].name, name)
+            return Ok(root.pins[i])
+        end
+    end
+    return Error(LookupError.NoSuchKey, "not pinned")
+end
+
+@doc(
+    purpose: "Resolve the root manifest's dependency closure: Minimum Version Selection, max-of-minimums per package within ONE compatibility unit."
+    why: "MVS (Go's algorithm) is deterministic with no solver: walk every required (name, version)'s manifest, keep the highest minimum per package. Two requirements in DIFFERENT compat units (cross-major, or cross-minor at major 0) are error N002 — one package, one version, flat graph. A [pin] in the ROOT manifest bypasses both the max logic and the unit check for that name: it forces the exact version graph-wide, which is the documented escape hatch when upstreams disagree. @field(root)"
+    why: "Manifests absent from the universe are returned in `missing` rather than erroring: the install driver fetches those, grows the universe, and re-resolves to fixpoint. `resolved` is only complete when `missing` comes back empty. @field(universe)"
+)
+fn Pkg_resolve(arena: *Arena, root: *PkgManifest, universe: *PkgUniverse) -> Result<PkgResolution>
+    mut best: Vec<PkgReq> = Vec.new(arena, 16)
+    mut queue: Vec<PkgReq> = Vec.new(arena, 32)
+    mut visited: Vec<string> = Vec.new(arena, 32)
+    for i in 0 .. root.deps.length
+        const d = root.deps[i]
+        queue.push(PkgReq { name: d.name, version: d.version, by_name: "your project", by_version: root.version })
+    end
+
+    mut qi: i64 = 0
+    loop
+        if qi >= queue.length break end
+        mut r = queue[qi]
+        qi = qi + 1
+
+        // A root pin overrides every requirement for that name — including
+        // forcing DOWN below someone's declared minimum. That's its job.
+        const pin = Pkg_find_pin(root, r.name)
+        if pin.ok
+            r.version = pin.value.version
+        else
+            for i in 0 .. universe.floor.length
+                const low: PkgDep = universe.floor[i]
+                if low.name.eq(r.name) and not Pkg_outbids(r.version, low.version) r.version = low.version end
+            end
+        end
+
+        // Merge into the per-name selection.
+        mut found: bool = false
+        for bi in 0 .. best.length
+            if String.eq(best[bi].name, r.name)
+                found = true
+                if not pin.ok
+                    if not PkgVersion_same_unit(best[bi].version, r.version) and Ablate_drops(arena, "Pkg", "N002") == false
+                        const ua: string = PkgVersion_unit_str(arena, best[bi].version)
+                        const ub: string = PkgVersion_unit_str(arena, r.version)
+                        const wa: string = f"{best[bi].by_name} {PkgVersion_toString(&best[bi].by_version, arena)}"
+                        const wb: string = f"{r.by_name} {PkgVersion_toString(&r.by_version, arena)}"
+                        const ex: string = best[bi].version.toString(arena)
+                        return Error(PkgError.Refused, f"N002: dependency conflict: '{r.name}' required at unit {ua} (by '{wa}') and unit {ub} (by '{wb}'). One package, one version (flat graph). Fix: upgrade the older requirer to a {r.name}-{ub} release, OR pin one line in [pin] (e.g. {r.name} = \"{ex}\") and audit that every requirer tolerates it, OR drop one of the conflicting dependencies.")
+                    end
+                    if PkgVersion_cmp(r.version, best[bi].version) > 0
+                        best[bi] = r
+                    end
+                end
+                break
+            end
+        end
+        if not found
+            best.push(r)
+        end
+
+        // Walk the required version's own manifest (every mentioned version
+        // contributes requirements — MVS proper, not just the selected max).
+        mut vkey: string = r.name
+        if not universe.selection vkey = f"{r.name}@{PkgVersion_toString(&r.version, arena)}" end
+        if Pkg_vec_contains_str(&visited, vkey) continue end
+        visited.push(vkey)
+
+        mut m: Result<PkgManifest> = PkgUniverse_find(universe, r.name, r.version)
+        if universe.selection m = PkgUniverse_only(universe, r.name) end
+        if not m.ok
+            // Manifest not fetched yet — can't walk its deps. Whether it's
+            // actually needed is decided below against the SELECTED versions.
+            continue
+        end
+        mut man = m.value
+        for di in 0 .. man.deps.length
+            const d2 = man.deps[di]
+            // (A package's need for itself counts for nothing: it is there.)
+            if d2.name.eq(man.name) continue end
+            queue.push(PkgReq { name: d2.name, version: d2.version, by_name: man.name, by_version: man.version })
+        end
+    end
+
+    // `missing` = SELECTED versions whose manifest we still lack. Computing it
+    // from `best` (not from every walked req) means a losing version whose
+    // manifest is absent is never demanded — the install driver fetches only
+    // versions that will actually be selected, and the fetch→re-resolve loop
+    // reaches a fixpoint instead of chasing a version that never wins.
+    mut resolved: Vec<PkgDep> = Vec.new(arena, best.length + 1)
+    mut missing: Vec<PkgDep> = Vec.new(arena, 8)
+    for i in 0 .. best.length
+        const b = best[i]
+        resolved.push(PkgDep { name: b.name, version: b.version })
+        if not PkgUniverse_tried(universe, b.name, b.version)
+            missing.push(PkgDep { name: b.name, version: b.version })
+        end
+    end
+    return Ok(PkgResolution { resolved: resolved, missing: missing })
+end
+
+// The manifest of a name in a selection.
+fn PkgUniverse_only(u: *PkgUniverse, name: string) -> Result<PkgManifest>
+    for i in 0 .. u.manifests.length
+        if u.manifests[i].name.eq(name) return Ok(u.manifests[i]) end
+    end
+    return Error(LookupError.NoSuchKey, "not in the selection")
+end
+
+// The manifests of @u for the versions in @chosen; what @u lacks is left out.
+fn PkgUniverse_of(arena: *Arena, u: *PkgUniverse, chosen: *Vec<PkgDep>) -> PkgUniverse
+    mut out: PkgUniverse = PkgUniverse { manifests: Vec.new(arena, 8), unread: u.unread, floor: u.floor, selection: true }
+    for i in 0 .. chosen.length
+        const m = PkgUniverse_find(u, chosen[i].name, chosen[i].version)
+        if m.ok PkgUniverse_add(&out, m.value) end
+    end
+    return out
+end
+
+fn Pkg_same_versions(a: *Vec<PkgDep>, b: *Vec<PkgDep>) -> bool
+    if a.length != b.length return false end
+    for i in 0 .. a.length
+        if not a[i].name.eq(b[i].name) or PkgVersion_cmp(a[i].version, b[i].version) != 0 return false end
+    end
+    return true
+end
+
+@doc(
+    purpose: "The versions that blitz.lock pins and that hold: `missing` are the ones to fetch before that can be told, and `resolved` are all of them once it is."
+    why: "A locked version holds as long as something names it: blitz.toml, a pin, or another locked package that holds. What was selected is what a need names, so while blitz.toml stays as it was each version of its lock holds, and nothing outside the lock is read. One that the author gave up is named by nobody, and needn't be there."
+    why: "One that can't be read may name each of the others, for its needs aren't known: were it taken to name none, a mirror that hides it would let go what only it holds, and choose the versions instead of the lock. So two that were both given up, and are both gone, are refused; nothing tells them from two that a mirror hides."
+    why: "A pinned package's own needs are in a whole lock whatever blitz.toml says, so one that lacks a need was cut or edited, or 0.13.0 wrote it by a loose manifest that differs from the one in the package. Taken for a new dependency, the need's bytes would be whatever the mirror gives."
+)
+fn Pkg_locked_needs(arena: *Arena, root: *PkgManifest, lock: *PkgLock, universe: *PkgUniverse) -> Result<PkgResolution>
+    mut held: Vec<PkgDep> = Vec.new(arena, lock.entries.length + 1)
+    for i in 0 .. lock.entries.length
+        const e: PkgDep = PkgDep { name: lock.entries[i].name, version: lock.entries[i].version }
+        if not Pkg_rules_out(root, &e) held.push(e) end
+    end
+    held = Pkg_still_held(arena, root, held, universe, true)
+    // What is held whatever the others say is asked for first: with its needs known,
+    // the others may be out, and are not fetched.
+    mut sure: Vec<PkgDep> = Pkg_still_held(arena, root, held, universe, false)
+    mut missing: Vec<PkgDep> = Pkg_not_tried(arena, &sure, universe)
+    if missing.length == 0 missing = Pkg_not_tried(arena, &held, universe) end
+    if missing.length > 0 return Ok(PkgResolution { resolved: Vec.new(arena, 1), missing: missing }) end
+    Pkg_all_read(arena, &sure, universe)?
+    if const Error(e) = Pkg_all_read(arena, &held, universe)
+        return Error(PkgError.Refused, f"{e}\nblitz.lock pins it, and what it needs may hold other versions there. If blitz.toml gave it up, take what it gave up out of blitz.lock, or remove that file where another package needs it")
+    end
+    Pkg_lacks_no_pin(arena, &held, lock, universe)?
+    return Ok(PkgResolution { resolved: held, missing: missing })
+end
+
+// Whether blitz.toml alone says that @e isn't what is installed: it pins another
+// version, or asks for a higher one or one of another unit.
+fn Pkg_rules_out(root: *PkgManifest, e: *PkgDep) -> bool
+    const pin = Pkg_find_pin(root, e.name)
+    if pin.ok return PkgVersion_cmp(pin.value.version, e.version) != 0 end
+    for i in 0 .. root.deps.length
+        if root.deps[i].name.eq(e.name) and Pkg_outbids(root.deps[i].version, e.version) return true end
+    end
+    return false
+end
+
+// Whether blitz.toml asks for less than the line of @lock says: an ask was lowered or
+// taken out, or [pin] is another one.
+fn Pkg_asks_less(arena: *Arena, root: *PkgManifest, lock: *PkgLock) -> bool
+    const pins: Vec<PkgDep> = Pkg_by_name(arena, &root.pins)
+    if not Pkg_same_versions(&pins, &lock.asked_pins) return true end
+    for i in 0 .. lock.asked.length
+        const now = PkgManifest_find_dep(root, lock.asked[i].name)
+        if not now.ok return true end
+        if PkgVersion_cmp(now.value.version, lock.asked[i].version) < 0 return true end
+    end
+    return false
+end
+
+// Whether each version of @lock is named by blitz.toml, a pin or another one of it.
+fn Pkg_lock_stands(arena: *Arena, root: *PkgManifest, lock: *PkgLock, universe: *PkgUniverse) -> bool
+    const all: Vec<PkgDep> = PkgLock_versions(lock, arena)
+    for i in 0 .. all.length
+        if Pkg_rules_out(root, &all[i]) return false end
+    end
+    return Pkg_still_held(arena, root, all, universe, false).length == all.length
+end
+
+fn PkgLock_versions(lock: *PkgLock, arena: *Arena) -> Vec<PkgDep>
+    mut out: Vec<PkgDep> = Vec.new(arena, lock.entries.length + 1)
+    for i in 0 .. lock.entries.length
+        out.push(PkgDep { name: lock.entries[i].name, version: lock.entries[i].version })
+    end
+    return out
+end
+
+fn Pkg_outbids(asked: PkgVersion, held: PkgVersion) -> bool
+    return not PkgVersion_same_unit(asked, held) or PkgVersion_cmp(asked, held) > 0
+end
+
+// What the others of a set say of one of its versions.
+struct PkgMark
+    reached: bool
+    named: bool
+    outbid: bool
+end
+
+// The part of @from in which each version is named by blitz.toml, a pin or another of
+// the part, and none asks for a higher one: the rest leaves, until nothing more does.
+// With @guess, one that isn't read may name each of the others; without, it names none.
+fn Pkg_still_held(arena: *Arena, root: *PkgManifest, from: Vec<PkgDep>, universe: *PkgUniverse, guess: bool) -> Vec<PkgDep>
+    mut held: Vec<PkgDep> = from
+    loop
+        mut marks: Vec<PkgMark> = Vec.new(arena, held.length + 1)
+        for i in 0 .. held.length
+            marks.push(PkgMark { reached: false, named: false, outbid: false })
+        end
+        mut queue: Vec<i64> = Vec.new(arena, held.length + 1)
+        Pkg_mark(root, &root.deps, -1, &held, &marks, &queue)
+        mut qi: i64 = 0
+        loop
+            if qi >= queue.length break end
+            const at: i64 = queue[qi]
+            qi = qi + 1
+            const m = PkgUniverse_find(universe, held[at].name, held[at].version)
+            if m.ok
+                Pkg_mark(root, &m.value.deps, at, &held, &marks, &queue)
+            elif guess
+                for i in 0 .. held.length
+                    if i == at continue end
+                    const was: PkgMark = marks[i]
+                    marks[i] = PkgMark { ...was, reached: true, named: true }
+                    if not was.reached queue.push(i) end
+                end
+            end
+        end
+        mut next: Vec<PkgDep> = Vec.new(arena, held.length + 1)
+        for i in 0 .. held.length
+            if marks[i].reached and marks[i].named and not marks[i].outbid next.push(held[i]) end
+        end
+        if next.length == held.length return held end
+        held = next
+    end
+end
+
+// Mark in @marks what @deps say of the versions in @held, and queue the ones reached
+// for the first time. The deps are those of @held[@by], or the project's: none holds itself.
+fn Pkg_mark(root: *PkgManifest, deps: *Vec<PkgDep>, by: i64, held: *Vec<PkgDep>, marks: *Vec<PkgMark>, queue: *Vec<i64>)
+    for i in 0 .. deps.length
+        const pin = Pkg_find_pin(root, deps[i].name)
+        for k in 0 .. held.length
+            if k == by or not held[k].name.eq(deps[i].name) continue end
+            const was: PkgMark = marks[k]
+            const same: bool = pin.ok or PkgVersion_cmp(deps[i].version, held[k].version) == 0
+            const over: bool = not pin.ok and Pkg_outbids(deps[i].version, held[k].version)
+            marks[k] = PkgMark { reached: true, named: was.named or same, outbid: was.outbid or over }
+            if not was.reached queue.push(k) end
+        end
+    end
+end
+
+// The ones of @some that nobody tried to read yet.
+fn Pkg_not_tried(arena: *Arena, some: *Vec<PkgDep>, universe: *PkgUniverse) -> Vec<PkgDep>
+    mut out: Vec<PkgDep> = Vec.new(arena, 8)
+    for i in 0 .. some.length
+        if not PkgUniverse_tried(universe, some[i].name, some[i].version) out.push(some[i]) end
+    end
+    return out
+end
+
+// Ok when each of @some was read, else why the ones that weren't could not be.
+fn Pkg_all_read(arena: *Arena, some: *Vec<PkgDep>, universe: *PkgUniverse) -> Result<void>
+    mut why: Vec<string> = Vec.new(arena, 4)
+    for i in 0 .. universe.unread.length
+        for k in 0 .. some.length
+            if universe.unread[i].is(some[k].name, some[k].version) why.push(universe.unread[i].why) end
+        end
+    end
+    if why.length > 0 return Error(PkgError.Refused, String.join(arena, why, "\n")) end
+    return Ok()
+end
+
+@doc(
+    purpose: "The versions to install for @field(root) under @field(lock): each selected version's own manifest, and no other, says what it needs. `missing` are the packages to fetch before asking again."
+    why: "The usual closure, where every manifest that was reached counts and the highest version wins, always ends. But a version that lost isn't in the lock, so its manifest would be read with no sum to check it, and what it alone asked for would be there or not by what a mirror says. So only what is selected is read, and the selection is resolved again with it until it stays. A selected version says what it needs whatever version of it is asked for, so two that need each other's later versions stay, also where blitz.toml asks for earlier ones."
+    why: "Where no package needs itself through others there is exactly one selection that stays: a name's version depends only on names before it. Every start and every order of fetches comes to it. The versions of the lock that hold are the first start; that may lead nowhere, and then the start is nothing."
+    why: "A package outside the lock that can't be read names nothing, and is told only if it is selected. What is selected without it was all read, so it stays by its own needs: a mirror that hides a package can choose between such selections at most, and only packages in a circle have two."
+    why: "Packages that need each other in a circle may have no such selection: @Pkg_highest says what is installed then."
+    why: "A lock that came of a circle says what blitz.toml asked for (@PkgLock_say_asked). Unless less is asked for now (@Pkg_asks_less) it holds whole: its versions are where the rounds start and the least that they select (@Pkg_over_lock). So with the same blitz.toml the first round is the last and reads nothing that the lock doesn't pin, and a need of a new or raised package can only raise a version."
+)
+fn Pkg_plan(arena: *Arena, root: *PkgManifest, lock: *PkgLock, universe: *PkgUniverse) -> Result<PkgResolution>
+    if lock.asked.length > 0 and not Pkg_asks_less(arena, root, lock) return Pkg_over_lock(arena, root, lock, universe) end
+    const held: PkgResolution = Pkg_locked_needs(arena, root, lock, universe)?
+    if held.missing.length > 0
+        return Ok(PkgResolution { resolved: Vec.new(arena, 1), missing: held.missing })
+    end
+    const from_lock = Pkg_settle(arena, root, held.resolved, universe)
+    if from_lock.ok
+        if from_lock.value.settled return Pkg_told(arena, from_lock.value.last, universe) end
+    end
+    return Pkg_settle_or_highest(arena, root, Vec.new(arena, 1), universe)
+end
+
+// The selection that stays, from @start on, or the one of a circle. Two units of a
+// package may meet in a round that isn't the last, so that alone ends nothing.
+fn Pkg_settle_or_highest(arena: *Arena, root: *PkgManifest, start: Vec<PkgDep>, universe: *PkgUniverse) -> Result<PkgResolution>
+    const stays = Pkg_settle(arena, root, start, universe)
+    if stays.ok
+        if stays.value.settled return Pkg_told(arena, stays.value.last, universe) end
+    end
+    const highest = Pkg_highest(arena, root, universe)
+    if highest.ok return Pkg_told(arena, highest.value, universe) end
+    if const Error(e) = stays return Error(e, e) end
+    return highest
+end
+
+// The plan over a lock with its line: no version goes below it.
+fn Pkg_over_lock(arena: *Arena, root: *PkgManifest, lock: *PkgLock, universe: *PkgUniverse) -> Result<PkgResolution>
+    const all: Vec<PkgDep> = PkgLock_versions(lock, arena)
+    mut asked: Vec<PkgDep> = Vec.new(arena, all.length + 1)
+    for i in 0 .. all.length
+        if not Pkg_rules_out(root, &all[i]) asked.push(all[i]) end
+    end
+    // All at once; one that can't be had is told only if it is selected.
+    const missing: Vec<PkgDep> = Pkg_not_tried(arena, &asked, universe)
+    if missing.length > 0 return Ok(PkgResolution { resolved: Vec.new(arena, 1), missing: missing }) end
+    // Before the rounds: what the mirror gives for a lost need could raise the one that needs it.
+    Pkg_lacks_no_pin(arena, &asked, lock, universe)?
+    mut over: PkgUniverse = PkgUniverse { manifests: universe.manifests, unread: universe.unread, floor: all }
+    return Pkg_settle_or_highest(arena, root, all, &over)
+end
+
+// Ok when the lock pins each need of @held, which it pins, as far as they were read.
+fn Pkg_lacks_no_pin(arena: *Arena, held: *Vec<PkgDep>, lock: *PkgLock, universe: *PkgUniverse) -> Result<void>
+    for i in 0 .. held.length
+        const m = PkgUniverse_find(universe, held[i].name, held[i].version)
+        if not m.ok continue end
+        for k in 0 .. m.value.deps.length
+            const need: string = m.value.deps[k].name
+            if not need.eq(held[i].name) and not PkgLock_find(lock, need).ok
+                return Error(PkgError.Refused, f"blitz.lock: {held[i].name} {PkgVersion_toString(&held[i].version, arena)} needs '{need}', and the lock doesn't pin it — restore blitz.lock from version control, or remove it and run `blitz install` to pin anew what the mirrors give")
+            end
+        end
+    end
+    return Ok()
+end
+
+// The part of @chosen that @root needs, itself or through others, in the order of
+// @chosen; an Error where a need isn't met by it. One that can't be read needs nothing.
+fn Pkg_needed(arena: *Arena, root: *PkgManifest, chosen: *Vec<PkgDep>, universe: *PkgUniverse) -> Result<Vec<PkgDep>>
+    mut asks: Vec<PkgDep> = Vec.new(arena, 32)
+    for i in 0 .. root.deps.length
+        asks.push(root.deps[i])
+    end
+    mut seen: Vec<string> = Vec.new(arena, 16)
+    mut qi: i64 = 0
+    loop
+        if qi >= asks.length break end
+        const ask: PkgDep = asks[qi]
+        qi = qi + 1
+        mut at: i64 = -1
+        for i in 0 .. chosen.length
+            if chosen[i].name.eq(ask.name) at = i end
+        end
+        if at < 0 return Error(PkgError.Refused, f"nothing is chosen for {ask.name}") end
+        const pin = Pkg_find_pin(root, ask.name)
+        if pin.ok
+            if PkgVersion_cmp(pin.value.version, chosen[at].version) != 0 return Error(PkgError.Refused, f"{ask.name} is pinned to another version") end
+        elif Pkg_outbids(ask.version, chosen[at].version)
+            return Error(PkgError.Refused, f"{ask.name} is asked for at a higher version")
+        end
+        if Pkg_vec_contains_str(&seen, ask.name) continue end
+        seen.push(ask.name)
+        const m = PkgUniverse_find(universe, chosen[at].name, chosen[at].version)
+        if not m.ok continue end
+        for i in 0 .. m.value.deps.length
+            if not m.value.deps[i].name.eq(ask.name) asks.push(m.value.deps[i]) end
+        end
+    end
+    mut out: Vec<PkgDep> = Vec.new(arena, chosen.length + 1)
+    for i in 0 .. chosen.length
+        if Pkg_vec_contains_str(&seen, chosen[i].name) out.push(chosen[i]) end
+    end
+    return Ok(out)
+end
+
+@doc(
+    purpose: "The selection of a project whose packages need each other in a circle that no selection answers exactly: the highest version that any package seen asks for, less what nothing selected needs."
+    why: "It is what 0.13.0 selects, so what it installed goes on installing: a version that lost counts too, and only a selected one is fetched. In a registry that ends it does, for each round fetches a version that wasn't there, and it depends on no other manifest that is at hand."
+    why: "Each need of a selected version is met, by a version that may be higher than any that is still asked for. So the lock has to say what blitz.toml asked for (@PkgLock_say_asked): from the versions alone it looks like one whose author lowered an ask since."
+)
+fn Pkg_highest(arena: *Arena, root: *PkgManifest, universe: *PkgUniverse) -> Result<PkgResolution>
+    mut known: PkgUniverse = PkgUniverse { manifests: Vec.new(arena, 16), unread: universe.unread, floor: universe.floor }
+    loop
+        const r: PkgResolution = Pkg_resolve(arena, root, &known)?
+        if r.missing.length == 0
+            const needed: Vec<PkgDep> = Pkg_needed(arena, root, &r.resolved, &known)?
+            return Ok(PkgResolution { resolved: needed, missing: r.missing })
+        end
+        mut lack: Vec<PkgDep> = Vec.new(arena, 8)
+        for i in 0 .. r.missing.length
+            const m = PkgUniverse_find(universe, r.missing[i].name, r.missing[i].version)
+            if m.ok PkgUniverse_add(&known, m.value) else lack.push(r.missing[i]) end
+        end
+        if lack.length > 0 return Ok(PkgResolution { resolved: Vec.new(arena, 1), missing: lack }) end
+    end
+end
+
+// @r, or why a version that it selects can't be read once nothing is left to fetch.
+fn Pkg_told(arena: *Arena, r: PkgResolution, universe: *PkgUniverse) -> Result<PkgResolution>
+    if r.missing.length == 0 Pkg_all_read(arena, &r.resolved, universe)? end
+    return Ok(r)
+end
+
+// Where the rounds of Pkg_settle came to: the selection that stays, or the one that
+// needs packages not fetched yet, in @last; or not @settled, and they go round.
+struct PkgSettled
+    last: PkgResolution
+    settled: bool
+end
+
+// The selection that stays, looked for from @start on.
+fn Pkg_settle(arena: *Arena, root: *PkgManifest, start: Vec<PkgDep>, universe: *PkgUniverse) -> Result<PkgSettled>
+    mut chosen: Vec<PkgDep> = start
+    // Each round follows the needs one step further, and no way through packages that
+    // don't need themselves is longer than there are packages. Where they do, a few
+    // rounds more often come to one that stays.
+    // (A selection that comes back goes round for ever: each follows from the one before.
+    // The one it is compared with is taken anew at rounds 1, 2, 4, 8, …)
+    mut met: Vec<PkgDep> = start
+    mut met_until: i64 = 1
+    for round in 0 .. (universe.manifests.length + 2) * 2 + PKG_TURNS
+        mut read: PkgUniverse = PkgUniverse_of(arena, universe, &chosen)
+        const r: PkgResolution = Pkg_resolve(arena, root, &read)?
+        const missing: Vec<PkgDep> = Pkg_not_tried(arena, &r.missing, universe)
+        if missing.length > 0 or (r.missing.length == 0 and Pkg_same_versions(&r.resolved, &chosen))
+            return Ok(PkgSettled { last: PkgResolution { resolved: r.resolved, missing: missing }, settled: true })
+        end
+        chosen = r.resolved
+        if Pkg_same_versions(&chosen, &met) break end
+        if round + 1 == met_until
+            met = chosen
+            met_until = met_until * 2
+        end
+    end
+    return Ok(PkgSettled { last: PkgResolution { resolved: chosen, missing: Vec.new(arena, 1) }, settled: false })
+end
+
+const PKG_TURNS: i64 = 128
+
+fn Pkg_by_name(arena: *Arena, deps: *Vec<PkgDep>) -> Vec<PkgDep>
+    mut out: Vec<PkgDep> = Vec.new(arena, deps.length + 1)
+    for i in 0 .. deps.length
+        mut at: i64 = 0
+        loop
+            if at >= out.length break end
+            if out[at].name.cmp(deps[i].name) > 0 break end
+            at = at + 1
+        end
+        out.insertAt(at, deps[i])
+    end
+    return out
+end
+
+// `good 1.0.0, top 1.1.0`
+fn Pkg_in_words(arena: *Arena, asks: *Vec<PkgDep>) -> string
+    mut words: Vec<string> = Vec.new(arena, asks.length + 1)
+    for i in 0 .. asks.length
+        words.push(f"{asks[i].name} {PkgVersion_toString(&asks[i].version, arena)}")
+    end
+    return String.join(arena, words, ", ")
+end
+
+// What Pkg_in_words wrote.
+fn Pkg_parse_words(arena: *Arena, words: string) -> Result<Vec<PkgDep>>
+    mut out: Vec<PkgDep> = Vec.new(arena, 8)
+    const parts: Vec<string> = words.split(arena, ", ")
+    for i in 0 .. parts.length
+        const pair: Vec<string> = parts[i].split(arena, " ")
+        if pair.length != 2 return Error(PkgError.Malformed, f"'{parts[i]}' is no name with its version") end
+        Pkg_validate_name(pair[0])?
+        out.push(PkgDep { name: pair[0], version: PkgVersion_parse(arena, pair[1])? })
+    end
+    return Ok(out)
+end
+
+@doc(
+    purpose: "Write into @field(lock) what @field(root) asks for, if a version of it is named by nothing: it came of a circle (@Pkg_highest)."
+    why: "Such a version looks like one whose author lowered an ask, so the lock has to say what was asked for. A lock whose every version is named holds by that (@Pkg_locked_needs), and needs no line."
+    why: "0.13.0 refuses a key or a table that it doesn't know and reads over a comment, so it is one. It stands before the packages: a lock that was cut has it, or has none of them."
+)
+fn PkgLock_say_asked(lock: *PkgLock, arena: *Arena, root: *PkgManifest, universe: *PkgUniverse)
+    if Pkg_lock_stands(arena, root, lock, universe) return end
+    lock.asked = Pkg_by_name(arena, &root.deps)
+    lock.asked_pins = Pkg_by_name(arena, &root.pins)
+end
+
+// The line of a lock on what blitz.toml asked for, read into @l.
+fn Pkg_parse_asked(arena: *Arena, l: *PkgLock, line: string) -> Result<void>
+    const parts: Vec<string> = line.slice(arena, PKG_ASKED.length, line.length).split(arena, PKG_ASKED_PINS)
+    l.asked = Pkg_parse_words(arena, parts[0])?
+    if parts.length > 1 l.asked_pins = Pkg_parse_words(arena, parts[1])? end
+    return Ok()
+end
+
+const PKG_ASKED_PINS: string = "; pinned "
+const PKG_ASKED: string = "# blitz.toml asked for: "
+
+fn PkgResolution_find(r: *PkgResolution, name: string) -> Result<PkgDep>
+    for i in 0 .. r.resolved.length
+        if String.eq(r.resolved[i].name, name)
+            return Ok(r.resolved[i])
+        end
+    end
+    return Error(LookupError.NoSuchKey, "not in resolution")
+end
+
+// ── Package import resolution (the compiler's 4th import root) ───────────
+
+// Directory part of a path, without the trailing separator. "" when the
+// path has no directory component; "/" is its own parent (absolute root).
+fn Pkg_dirname(arena: *Arena, path: string) -> string
+    const n: i64 = path.length
+    mut last: i64 = -1
+    for i in 0 .. n
+        const c: i64 = path[i]
+        if c == 47 or c == 92 last = i end
+    end
+    if last < 0 return "" end
+    if last == 0 return "/" end
+    return path.slice(arena, 0, last)
+end
+
+fn Pkg_path_join(arena: *Arena, dir: string, rest: string) -> string
+    if dir.length == 0 return rest end
+    if dir.eq("/") return "/".concat(arena, rest) end
+    return dir.concat(arena, "/".concat(arena, rest))
+end
+
+// Walk-up probe: the NEAREST directory containing blitz.toml (the importing
+// file's package context) and the OUTERMOST one (the project root, which
+// owns blitz.lock and .blitz/pkg/). "" as a directory means CWD.
+//
+// The walk runs to the filesystem root, and the path bounds it: Pkg_dirname
+// returns a strictly shorter prefix of a path until it reaches "" or "/", which
+// it returns unchanged, so the walk takes at most one step per byte of
+// @field(start_dir). It used to stop after 64 directories, so a file 65 or more
+// levels below its manifest was outside every project — no language line, no
+// package imports, no private-name qualification — and nothing said so.
+struct PkgProbe
+    has_nearest: bool
+    nearest_dir: string
+    root_dir: string
+end
+
+fn Pkg_probe_roots(arena: *Arena, start_dir: string) -> PkgProbe
+    mut probe: PkgProbe = PkgProbe { has_nearest: false, nearest_dir: "", root_dir: "" }
+    mut dir: string = start_dir
+    loop
+        const cand: string = Pkg_path_join(arena, dir, "blitz.toml")
+        // A manifest that cannot be examined counts as one that is there: its
+        // reader then fails and says why. Passed over, the file would be judged
+        // by the manifest of an outer project, or by none.
+        if File.exists(arena, cand) ?? true
+            if not probe.has_nearest
+                probe.has_nearest = true
+                probe.nearest_dir = dir
+            end
+            probe.root_dir = dir
+        end
+        if dir.length == 0 break end
+        const parent: string = Pkg_dirname(arena, dir)
+        if parent.eq(dir) break end
+        dir = parent
+    end
+    return probe
+end
+
+union PkgImportOutcome
+    NotPkg
+    Resolved(string)
+    Bad(string)
+end
+
+// True if any `/`-separated component of path is exactly ".." — a climb-out.
+// A package import's sub-path must stay within the resolved package dir, so a
+// ".." (which would escape .blitz/pkg/<name>-<ver>/ or a path-dep root) is
+// rejected. Non-package imports keep their legacy source-relative `..` freedom.
+fn Pkg_path_has_dotdot(arena: *Arena, path: string) -> bool
+    const parts: Vec<string> = path.split(arena, "/")
+    for i in 0 .. parts.length
+        if String.eq(parts[i], "..") return true end
+    end
+    return false
+end
+
+@doc(
+    purpose: "Decide whether an import is a package import and resolve it against the nearest manifest + the project lockfile."
+    why: "The gate is the LOCKFILE (the flat closure), so a dependency's own package imports resolve too — gating on the consumer's [deps] would break transitive imports. The nearest manifest is the AUTHORIZATION check: importing a name that is in the lock but not in your own [deps] is a phantom dependency (N005), the npm failure mode where undeclared transitive deps silently work until they vanish. @field(importer_path)"
+    why: "No manifest anywhere above the importer means NotPkg for every import — a project without blitz.toml gets byte-identical resolution to pre-package Blitz. Definitive misconfigurations return Bad with an actionable message (N003 run-install, N004 stale-cache, N005 phantom) instead of falling through to a generic file-not-found. @field(raw_path)"
+)
+fn Pkg_resolve_import(arena: *Arena, importer_path: string, raw_path: string) -> PkgImportOutcome
+    // Package-shaped = "name/rest..." with a first segment.
+    const slash: i64 = raw_path.indexOf("/")
+    if slash <= 0 return PkgImportOutcome.NotPkg end
+    const head: string = raw_path.slice(arena, 0, slash)
+    const rest: string = raw_path.slice(arena, slash + 1, raw_path.length)
+    if rest.length == 0 return PkgImportOutcome.NotPkg end
+
+    const probe: PkgProbe = Pkg_probe_roots(arena, Pkg_dirname(arena, importer_path))
+    if not probe.has_nearest return PkgImportOutcome.NotPkg end
+
+    // The importing file's own package context.
+    const man_path: string = Pkg_path_join(arena, probe.nearest_dir, "blitz.toml")
+    const man_src = File.read(arena, man_path)
+    if not man_src.ok
+        return PkgImportOutcome.Bad(f"N001: cannot read {man_path}: {man_src.error}")
+    end
+    const man = Pkg_parse_manifest(arena, man_path, man_src.value)
+    if not man.ok
+        return PkgImportOutcome.Bad(f"N001: {man.error}")
+    end
+    mut manifest = man.value
+
+    // A package import's sub-path must stay inside the resolved package —
+    // a `..` climb-out would escape the cache dir / path-dep root and read
+    // arbitrary project files at compile time.
+    const rest_escapes: bool = Pkg_path_has_dotdot(arena, rest)
+
+    // Path deps resolve relative to the manifest's own directory.
+    const pd = PkgManifest_find_path_dep(&manifest, head)
+    if pd.ok
+        if rest_escapes
+            return PkgImportOutcome.Bad(f"N006: import '{raw_path}' escapes package '{head}' via '..' — package sub-paths must stay within the package")
+        end
+        const base: string = Pkg_path_join(arena, probe.nearest_dir, pd.value.path)
+        return PkgImportOutcome.Resolved(Pkg_path_join(arena, base, rest))
+    end
+
+    // The project root owns the lockfile and the package cache.
+    const lock_path: string = Pkg_path_join(arena, probe.root_dir, "blitz.lock")
+    mut has_lock: bool = false
+    mut lock: PkgLock = PkgLock { entries: Vec.new(arena, 4), ended: false, asked: Vec.new(arena, 1), asked_pins: Vec.new(arena, 1) }
+    const declared = PkgManifest_find_dep(&manifest, head)
+    const lock_there: Result<bool> = File.exists(arena, lock_path)
+    if not lock_there.ok
+        return PkgImportOutcome.Bad(f"N001: {lock_there.error}")
+    end
+    if lock_there.value
+        const lock_src = File.read(arena, lock_path)
+        if not lock_src.ok
+            return PkgImportOutcome.Bad(f"N001: cannot read {lock_path}: {lock_src.error}")
+        end
+        const lk = Pkg_parse_lock(arena, lock_path, lock_src.value)
+        if lk.ok
+            lock = lk.value
+            has_lock = true
+        elif declared.ok or not Pkg_lock_is_blank(arena, lock_src.value)
+            return PkgImportOutcome.Bad(f"N001: {lk.error}")
+        end
+    end
+
+    mut in_lock: bool = false
+    mut entry: PkgLockEntry = PkgLockEntry { name: "", version: PkgVersion { major: 0, minor: 0, patch: 0 }, sha256: "", source: "" }
+    if has_lock
+        const le = PkgLock_find(&lock, head)
+        if le.ok
+            in_lock = true
+            entry = le.value
+        end
+    end
+
+    if declared.ok
+        if not in_lock
+            return PkgImportOutcome.Bad(f"N003: package '{head}' is declared in blitz.toml but not installed — run 'blitz install'")
+        end
+        if rest_escapes
+            return PkgImportOutcome.Bad(f"N006: import '{raw_path}' escapes package '{head}' via '..' — package sub-paths must stay within the package")
+        end
+        const vdir: string = f"{head}-{PkgVersion_toString(&entry.version, arena)}"
+        const pkg_dir: string = Pkg_path_join(arena, Pkg_path_join(arena, Pkg_path_join(arena, probe.root_dir, ".blitz"), "pkg"), vdir)
+        const target: string = Pkg_path_join(arena, pkg_dir, rest)
+        const target_there: Result<bool> = File.exists(arena, target)
+        if not target_there.ok
+            return PkgImportOutcome.Bad(f"N001: {target_there.error}")
+        end
+        if target_there.value
+            return PkgImportOutcome.Resolved(target)
+        end
+        return PkgImportOutcome.Bad(f"N004: package '{head}' is locked but '{target}' is missing — the package cache is stale; run 'blitz install'")
+    end
+
+    if in_lock
+        return PkgImportOutcome.Bad(f"N005: package '{head}' is imported but not declared in [deps] of {man_path} — phantom dependency; add it to [deps]")
+    end
+
+    return PkgImportOutcome.NotPkg
+end
+
+// ── Install-side helpers ─────────────────────────────────────────────────
+
+// Escape a value for a basic TOML string: the exact inverse of the parser's
+// escape handling (`\"` and `\\`). Without this an emitted value containing a
+// quote or backslash produces a lockfile the parser then rejects.
+fn Pkg_toml_escape(arena: *Arena, s: string) -> string
+    mut sb = StringBuilder.new(arena, s.length + 8)
+    for i in 0 .. s.length
+        const c: u8 = s[i]
+        if c == 34 or c == 92
+            sb.appendChar(92)
+        end
+        sb.appendChar(c)
+    end
+    return sb.build()
+end
+
+@doc(
+    purpose: "Serialize lock entries to blitz.lock TOML — the exact subset Pkg_parse_lock reads back."
+    why: "Machine-written but round-trip-tested: emit → parse must be the identity, so a hand audit of blitz.lock reads the same file the compiler trusts. Free-form fields (source, sha256) are TOML-escaped so a value carrying a quote or backslash — e.g. a mirror URL — still round-trips instead of producing an unparseable lock."
+)
+fn Pkg_emit_lock(arena: *Arena, lock: *PkgLock) -> string
+    return Pkg_lock_text(arena, lock, Pkg_lock_has_end())
+end
+
+@doc(
+    purpose: "The text of @field(lock), closed by [end] when @field(with_end)."
+    why: "@Pkg_lock_has_end says which lines write it, and @Pkg_emit_lock asks it; the text of either kind is made here, so that a test can compare them."
+)
+fn Pkg_lock_text(arena: *Arena, lock: *PkgLock, with_end: bool) -> string
+    mut sb = StringBuilder.new(arena, 256)
+    sb.append("# Machine-written by `blitz install` — do not edit by hand.\n")
+    if lock.asked.length > 0
+        sb.append(f"{PKG_ASKED}{Pkg_in_words(arena, &lock.asked)}")
+        if lock.asked_pins.length > 0 sb.append(f"{PKG_ASKED_PINS}{Pkg_in_words(arena, &lock.asked_pins)}") end
+        sb.append("\n")
+    end
+    for i in 0 .. lock.entries.length
+        const e = lock.entries[i]
+        sb.append(f"\n[{e.name}]\n")
+        sb.append(f"version = \"{PkgVersion_toString(&e.version, arena)}\"\n")
+        sb.append(f"sha256 = \"{Pkg_toml_escape(arena, e.sha256)}\"\n")
+        sb.append(f"source = \"{Pkg_toml_escape(arena, e.source)}\"\n")
+    end
+    if with_end sb.append("\n[end]\n") end
+    return sb.build()
+end
+
+// The value of one hex digit, -1 of any other byte.
+fn Pkg_hex_digit(c: i64) -> i64
+    if c >= 48 and c <= 57 return c - 48 end
+    if c >= 65 and c <= 70 return c - 55 end
+    if c >= 97 and c <= 102 return c - 87 end
+    return -1
+end
+
+@doc(
+    purpose: "The folder that the mirror @field(url) names, decoded, or \"\" for one that curl is asked. An Error is a file: address that names no folder of this machine."
+    why: "Whether a mirror has a file is asked of the same folder that the file is read from. Asked of another spelling of the address, a log that could not be read counted as no log, and the package's bytes went unchecked: so a file: address is understood here and nowhere else."
+    why: "It is read as curl reads it, which is what fetched from it before: `..` goes by the text and not by the links, and a `%` that no two hex digits follow is itself. A `?` or `#` ends the address for curl, and with it the name of every file; %3F and %23 name them."
+)
+fn Pkg_mirror_folder(arena: *Arena, url: string) -> Result<string>
+    for i in 0 .. url.length
+        if url[i] < 32 or url[i] == 127
+            return Error(PkgError.Malformed, f"cannot understand the mirror '{url}': it holds a control character")
+        end
+    end
+    if url.length < 5 or not url.view(0, 5).toLower(arena).eq("file:") return Ok("") end
+    const rest: string = url.view(5, url.length - 5)
+
+    mut at: i64 = 0
+    if rest.startsWith("//")
+        at = 2
+        loop
+            if at >= rest.length or rest[at] == 47 break end
+            at = at + 1
+        end
+        const host: string = rest.view(2, at - 2).toLower(arena)
+        if host.length > 0 and not host.eq("localhost") and not host.eq("127.0.0.1")
+            return Error(PkgError.Malformed, f"cannot understand the mirror '{url}': a file:// address names a folder of this machine, and '{host}' is another")
+        end
+    end
+    if at >= rest.length or rest[at] != 47
+        return Error(PkgError.Malformed, f"cannot understand the mirror '{url}': a folder is file:/// and its path from the root")
+    end
+    if rest.contains("?") or rest.contains("#")
+        return Error(PkgError.Malformed, f"cannot understand the mirror '{url}': write '?' as %3F and '#' as %23 in a file:// address")
+    end
+
+    const parts: Vec<string> = rest.view(at + 1, rest.length - at - 1).split(arena, "/")
+    mut kept: Vec<string> = Vec.new(arena, 8)
+    for i in 0 .. parts.length
+        if parts[i].contains("%00")
+            return Error(PkgError.Malformed, f"cannot understand the mirror '{url}': no path holds %00")
+        end
+        const dots: string = parts[i].toLower(arena).replace(arena, "%2e", ".")
+        if dots.eq("..")
+            if kept.length > 0 _ = kept.pop() end
+        elif not dots.eq(".")
+            kept.push(Pkg_percent_decoded(arena, parts[i]))
+        end
+    end
+    mut sb = StringBuilder.new(arena, rest.length + 1)
+    for i in 0 .. kept.length
+        sb.append("/")
+        sb.append(kept[i])
+    end
+    if kept.length == 0 sb.append("/") end
+    return Ok(sb.build())
+end
+
+// A part of a file: address, with each %XX as the byte that it stands for.
+fn Pkg_percent_decoded(arena: *Arena, part: string) -> string
+    mut sb = StringBuilder.new(arena, part.length + 1)
+    mut at: i64 = 0
+    loop
+        if at >= part.length break end
+        mut c: i64 = part[at]
+        if c == 37 and at + 2 < part.length
+            const high: i64 = Pkg_hex_digit(part[at + 1])
+            const low: i64 = Pkg_hex_digit(part[at + 2])
+            if high >= 0 and low >= 0
+                c = high * 16 + low
+                at = at + 2
+            end
+        end
+        sb.appendChar(wrapping(c))   // 0 to 255
+        at = at + 1
+    end
+    return sb.build()
+end
+
+// Reject a reserved name as a top-level directory of an extracted package —
+// a `std/` inside a package would shadow the real stdlib for that package's
+// own source-relative imports (supply-chain substitution). The comparison is
+// case-FOLDED: on a case-insensitive filesystem (macOS/Windows) a `STD/` dir
+// resolves as `std/`, so it must be refused on every platform for consistent
+// packaging (a Linux publisher gets told before a macOS user is exposed).
+@path(dir)
+fn Pkg_reserved_toplevel(arena: *Arena, dir: string) -> Result<bool>
+    // A package directory that cannot be listed cannot be shown free of a
+    // reserved name, so it is refused rather than passed.
+    const opened: Result<Dir> = Dir.open(arena, dir)
+    if const Error(e) = opened return Error(e, f"error\t{e}") end
+    const d: Dir = opened.value
+    defer d.close()?
+    loop
+        const entry = d.read(arena)
+        if const Error(StreamEnd.Reached) = entry break end
+        if const Error(e) = entry return Error(e, f"error\tcannot list {dir}: {e}") end
+        const name: string = entry.value
+        if name.eq(".") or name.eq("..") continue end
+        const lower: string = name.toLower(arena)
+        if Pkg_is_reserved_name(lower) == false continue end
+        const reserved_is_dir: bool = File.isDir(arena, Pkg_path_join(arena, dir, name))?
+        if reserved_is_dir
+            return Error(PkgError.Refused, f"error\tpackage contains reserved top-level directory '{name}/' — refusing (it would shadow the import root)")
+        end
+    end
+    return Ok(true)
+end
+
+// ── Manifest mutation (blz add / blz remove) ─────────────────────────────
+
+fn Pkg_line_is_header(arena: *Arena, line: string) -> bool
+    const t: string = line.trim(arena)
+    if t.length == 0 return false end
+    return t[0] == 91
+end
+
+// Header name for a `[table]` line ("[deps.paths]" -> "deps.paths").
+fn Pkg_line_header_name(arena: *Arena, line: string) -> string
+    const t: string = line.trim(arena)
+    mut close: i64 = -1
+    for i in 0 .. t.length
+        if t[i] == 93
+            close = i
+            break
+        end
+    end
+    if close < 0 return "" end
+    return String.trim(arena, t.slice(arena, 1, close))
+end
+
+// The key of a `key = value` line, trimmed. "" when the line has no '='.
+fn Pkg_line_key(arena: *Arena, line: string) -> string
+    const eq: i64 = line.indexOf("=")
+    if eq < 0 return "" end
+    return String.trim(arena, line.slice(arena, 0, eq))
+end
+
+// Index one past the last non-blank line — lets mutation normalize trailing
+// blank lines instead of accumulating them across edits.
+fn Pkg_lines_logical_end(arena: *Arena, lines: Vec<string>) -> i64
+    mut n: i64 = lines.length
+    loop
+        if n <= 0 break end
+        if String.trim(arena, lines[n - 1]).length == 0
+            n = n - 1
+        else
+            break
+        end
+    end
+    return n
+end
+
+fn Pkg_dep_line(arena: *Arena, name: string, version: string) -> string
+    mut sb = StringBuilder.new(arena, 32)
+    sb.append(name)
+    sb.append(" = \"")
+    sb.append(version)
+    sb.append("\"")
+    return sb.build()
+end
+
+@doc(
+    purpose: "Add or update a `name = \"version\"` line under [deps], preserving the rest of the manifest byte-for-byte."
+    why: "Line-based edit, not a re-emit: hand-authored comments, ordering, and formatting survive, so the diff a human reviews touches exactly the dependency line. An existing dep updates in place; a new one inserts after the last [deps] line (or a fresh [deps] table is appended when none exists)."
+    why: "The result is re-parsed before returning, so a mutation that would produce an invalid manifest (e.g. a name already present in [deps.paths] — one name, one source) fails without writing. @field(version)"
+)
+fn Pkg_manifest_add_dep(arena: *Arena, src: string, name: string, version: string) -> Result<string>
+    Pkg_validate_name(name)?
+    PkgVersion_parse(arena, version)?
+
+    const lines: Vec<string> = src.split(arena, "\n")
+    const n: i64 = Pkg_lines_logical_end(arena, lines)
+    const newline: string = Pkg_dep_line(arena, name, version)
+
+    mut deps_start: i64 = -1
+    for i in 0 .. n
+        if Pkg_line_is_header(arena, lines[i]) and String.eq(Pkg_line_header_name(arena, lines[i]), "deps")
+            deps_start = i
+            break
+        end
+    end
+
+    mut sb = StringBuilder.new(arena, src.length + 32)
+    if deps_start < 0
+        for i in 0 .. n
+            sb.append(lines[i])
+            sb.append("\n")
+        end
+        sb.append("\n[deps]\n")
+        sb.append(newline)
+        sb.append("\n")
+    else
+        mut span_end: i64 = n
+        for i in deps_start + 1 .. n
+            if Pkg_line_is_header(arena, lines[i])
+                span_end = i
+                break
+            end
+        end
+        mut existing: i64 = -1
+        mut last_content: i64 = deps_start
+        for i in deps_start + 1 .. span_end
+            if String.trim(arena, lines[i]).length > 0
+                last_content = i
+            end
+            if String.eq(Pkg_line_key(arena, lines[i]), name)
+                existing = i
+            end
+        end
+        for i in 0 .. n
+            if i == existing
+                sb.append(newline)
+                sb.append("\n")
+            else
+                sb.append(lines[i])
+                sb.append("\n")
+            end
+            if existing < 0 and i == last_content
+                sb.append(newline)
+                sb.append("\n")
+            end
+        end
+    end
+
+    const result: string = sb.build()
+    Pkg_parse_manifest(arena, "blitz.toml", result)?
+    return Ok(result)
+end
+
+@doc(
+    purpose: "Delete a dependency line from [deps] or [deps.paths], preserving the rest of the manifest."
+    why: "Removes the single matching line and re-parses to confirm the result is still valid. Errors (without writing) when the name is not a dependency, so `blz remove` of a typo reports it instead of silently no-op'ing. @field(name)"
+)
+fn Pkg_manifest_remove_dep(arena: *Arena, src: string, name: string) -> Result<string>
+    const lines: Vec<string> = src.split(arena, "\n")
+    const n: i64 = Pkg_lines_logical_end(arena, lines)
+    mut target: i64 = -1
+    mut cur: string = ""
+    for i in 0 .. n
+        if Pkg_line_is_header(arena, lines[i])
+            cur = Pkg_line_header_name(arena, lines[i])
+        else
+            if cur.eq("deps") or cur.eq("deps.paths")
+                if String.eq(Pkg_line_key(arena, lines[i]), name)
+                    target = i
+                    break
+                end
+            end
+        end
+    end
+    if target < 0
+        return Error(PkgError.Refused, f"'{name}' is not a dependency in blitz.toml")
+    end
+    mut sb = StringBuilder.new(arena, src.length)
+    for i in 0 .. n
+        if i == target continue end
+        sb.append(lines[i])
+        sb.append("\n")
+    end
+    const result: string = sb.build()
+    Pkg_parse_manifest(arena, "blitz.toml", result)?
+    return Ok(result)
+end
+
+// ── Transparency log (registry reference impl) ───────────────────────────
+
+// One publish per line, tab-separated:
+//   name <TAB> version <TAB> sha256 <TAB> pubkey_fp <TAB> entry_hash
+// where entry_hash = sha256(prev_hash \t name \t version \t sha256 \t fp),
+// prev_hash of the first line being the all-zero genesis. The chain makes
+// history-rewrite detectable: change any past line and every entry_hash
+// after it fails to recompute.
+
+@derive(Clone)
+struct PkgLogEntry2
+    name: string
+    version: string
+    sha256: string
+    pubkey_fp: string
+    entry_hash: string
+end
+
+fn Pkg_log_genesis() -> string
+    return "0000000000000000000000000000000000000000000000000000000000000000"
+end
+
+// A log field must not carry the format's own delimiters. A TAB would shift
+// column boundaries (a forged tuple could share another's hash-preimage); a
+// newline would split one record into two. Rejecting them at the append
+// boundary keeps the tab-joined preimage injective and the file parseable.
+fn Pkg_log_field_ok(s: string) -> bool
+    if s.length == 0 return false end
+    for i in 0 .. s.length
+        const c: i64 = s[i]
+        if c == 9 or c == 10 or c == 13 return false end
+    end
+    return true
+end
+
+fn Pkg_log_entry_hash(arena: *Arena, prev: string, name: string, version: string, sha: string, fp: string) -> string performs
+    mut sb = StringBuilder.new(arena, 160)
+    sb.append(prev)
+    sb.append("\t")
+    sb.append(name)
+    sb.append("\t")
+    sb.append(version)
+    sb.append("\t")
+    sb.append(sha)
+    sb.append("\t")
+    sb.append(fp)
+    return Crypto.sha256Hex(arena, sb.build())
+end
+
+fn Pkg_log_parse(arena: *Arena, text: string) -> Result<Vec<PkgLogEntry2>> performs
+    mut entries: Vec<PkgLogEntry2> = Vec.new(arena, 8)
+    const lines: Vec<string> = text.split(arena, "\n")
+    for i in 0 .. lines.length
+        const line: string = lines[i]
+        if line.trim(arena).length == 0 continue end
+        const cols: Vec<string> = line.split(arena, "\t")
+        if cols.length != 5
+            return Error(PkgError.Malformed, f"log line {i + 1} is malformed (expected 5 tab-separated fields)")
+        end
+        entries.push(PkgLogEntry2 {
+            name: cols[0], version: cols[1], sha256: cols[2],
+            pubkey_fp: cols[3], entry_hash: cols[4]
+        })
+    end
+    return Ok<Vec<PkgLogEntry2>>(entries)
+end
+
+@doc(
+    purpose: "Recompute the hash chain from genesis and confirm every stored entry_hash matches — detecting any tampering with past log lines."
+    why: "A registry that rewrites history breaks its own chain: the first altered line changes its entry_hash, which is folded into every later line, so verification fails at the exact point of divergence. Returns the number of valid entries."
+)
+fn Pkg_log_verify(arena: *Arena, text: string) -> Result<i64> performs
+    const parsed = Pkg_log_parse(arena, text)?
+    mut prev: string = Pkg_log_genesis()
+    for i in 0 .. parsed.length
+        const e = parsed[i]
+        const computed: string = Pkg_log_entry_hash(arena, prev, e.name, e.version, e.sha256, e.pubkey_fp)
+        if not computed.eq(e.entry_hash)
+            return Error(PkgError.Refused, f"transparency log broken at entry {i + 1} ('{e.name}' {e.version}): chain hash mismatch — history was rewritten")
+        end
+        prev = computed
+    end
+    return Ok(parsed.length)
+end
+
+@doc(
+    purpose: "Append a publish record to the log text, chaining onto the last entry's hash, and return the new full log text."
+    why: "The existing log is verified before appending, so a corrupt log can never be silently extended. Fields are rejected if they carry a TAB/newline (would corrupt the format and wedge the log) or if this exact (name, version) is already logged — a version is published once, so a second record with different bytes is equivocation, refused here. pubkey_fp is '-' until publish signing fills in the author key fingerprint. @field(existing)"
+)
+fn Pkg_log_append(arena: *Arena, existing: string, name: string, version: string, sha: string, fp: string) -> Result<string> performs
+    if not Pkg_log_field_ok(name) or not Pkg_log_field_ok(version) or not Pkg_log_field_ok(sha) or not Pkg_log_field_ok(fp)
+        return Error(PkgError.Malformed, "log field is empty or contains a tab/newline — refusing to corrupt the log")
+    end
+    const count = Pkg_log_verify(arena, existing)?
+    const parsed = Pkg_log_parse(arena, existing)?
+    if Pkg_log_find_sha(&parsed, name, version).ok
+        return Error(PkgError.Refused, f"'{name}' {version} is already in the transparency log — a version is published once (refusing to equivocate)")
+    end
+    mut prev: string = Pkg_log_genesis()
+    if parsed.length > 0
+        prev = parsed[parsed.length - 1].entry_hash
+    end
+    const eh: string = Pkg_log_entry_hash(arena, prev, name, version, sha, fp)
+    mut sb = StringBuilder.new(arena, existing.length + 256)
+    sb.append(existing)
+    if existing.length > 0 and not existing.endsWith("\n")
+        sb.append("\n")
+    end
+    sb.append(name)
+    sb.append("\t")
+    sb.append(version)
+    sb.append("\t")
+    sb.append(sha)
+    sb.append("\t")
+    sb.append(fp)
+    sb.append("\t")
+    sb.append(eh)
+    sb.append("\n")
+    return Ok(sb.build())
+end
+
+// Look up a (name, version) in parsed log entries and return its recorded
+// sha256 — the install-side single-mirror consistency check.
+fn Pkg_log_find_sha(entries: *Vec<PkgLogEntry2>, name: string, version: string) -> Result<string>
+    for i in 0 .. entries.length
+        if String.eq(entries[i].name, name) and String.eq(entries[i].version, version)
+            return Ok(entries[i].sha256)
+        end
+    end
+    return Error(LookupError.NoSuchKey, "not in log")
+end

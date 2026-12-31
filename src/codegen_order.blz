@@ -1,0 +1,750 @@
+// Operand order — the emitted program evaluates a construct's operands in the
+// order Blitz states, wherever that order can be observed.
+//
+// Blitz evaluates the operands of a construct left to right — a call's
+// receiver, then its arguments; a pipeline's piped value, then the call's
+// written arguments; a struct literal's fields as written; an operator's left
+// side, then its right — and a store's right side before its place. The
+// lifetime checker reads a program in that order (vir_lower.blz). C fixes none of these: a call's arguments, an initializer
+// list, the two sides of `+` or `==` and the two sides of `=` are evaluated in
+// an order C leaves to the compiler, and gcc on x86-64 runs a call's last
+// argument first. So a construct whose order can be observed is emitted with
+// its earlier operands bound to temporaries first:
+//
+//     f(a(), b())   →   ({ __auto_type __exact_o1 = (a()); f(__exact_o1, b()); })
+//
+// THE CRITERION. Each operand has a class, read off the expression and the
+// facts the compiler already holds — literals and folded constants, the
+// typechecker's types, the range pass's proven operations, the bindings a
+// declaration exposes (CodeGen_order_mark_program):
+//   K  a constant: evaluating it reads nothing that can change
+//   S  a read of a binding no operand can write — a local or parameter whose
+//      address is never taken, that is never a receiver passed by address and
+//      never named by a closure — and of value fields of one
+//   R  a read of memory an operand may write or free (through a pointer,
+//      however it is spelled — `p.f`, `(*p).f`, `*p`, `raw(p[i])` —, or a
+//      binding that is exposed); it has no stop of the language's own. A read through
+//      a null pointer is a crash, outside what the language defines, and which
+//      of it and a neighbouring stop a build reaches first is not fixed: the
+//      order covers writes, output, allocation and the stops the language
+//      reports (R102, "A read through a null pointer")
+//   T  writes nothing and may stop the program (an element access, a governed
+//      integer operation, a string's bytes, a conversion that can fail)
+//   W  anything else: a call — whatever the callee's effect row says, since
+//      the rows do not record memory writes, allocation, frees or printing —,
+//      an allocation, an f-string, a `?`, an `await`
+// Two operands are ORDERED — evaluating them in the other order can be
+// observed — when neither is K or S, and one is W or both are T: a write
+// beside anything that reads or writes, and two stops (the one reported is
+// the earlier). An operand is bound exactly when it is ordered with a LATER
+// one; the operands left in place are pairwise unordered, so the order C picks
+// among them cannot be seen. An operand C reads by address (`&x`) is bound by
+// its address, and not at all when the place is a local's: its address cannot
+// change.
+//
+// THE MECHANISM. One plan per construct (CgOrder): opened before the
+// construct's C (CodeGen_order_open), each bound operand's C text recorded as
+// it is written (CodeGen_order_from / CodeGen_order_to, from CodeGen_visit_expr
+// — every operand of every construct is written through it), and the text
+// rewritten when the construct is done (CodeGen_order_close): the operand's
+// text becomes a temporary's initializer and the temporary takes its place. The
+// emitter of each construct is unchanged; what it wrote is what the temporary
+// holds. The operator lowering's own temporary (CodeGen_emit_ovf_call) asks the
+// same question (CodeGen_order_conflict).
+//
+// Defines:
+//   CodeGen_order_mark_program — the bindings each declaration exposes
+//   CodeGen_order_class        — an operand's class
+//   CodeGen_order_conflict     — are two classes ordered?
+//   CodeGen_order_open / _close, CodeGen_order_from / _to, CodeGen_order_stmt_open
+
+import "src/intrinsics.blz"
+import "src/cg_registries.blz"
+import "src/codegen.blz"
+import "src/codegen_spawn.blz"
+import "src/contract_verifier.blz"
+import "src/codegen_invariant.blz"
+import "src/codegen_overflow.blz"
+import "src/codegen_schemata.blz"
+import "src/codegen_typeresolve.blz"
+import "src/operand_place.blz"
+import "src/parser.blz"
+import "src/tc_call.blz"
+import "src/tc_failure.blz"
+import "src/tc_typeresolve.blz"
+import "src/ty.blz"
+
+const ORD_K: i64 = 0
+const ORD_S: i64 = 1
+const ORD_R: i64 = 2
+const ORD_T: i64 = 3
+const ORD_W: i64 = 4
+
+// ── The bindings a declaration exposes ─────────────────────────────────────
+
+@doc(
+    purpose: "Mark, in every function, transition and test of @field(tree), each Identifier that names a binding an operand may write while another is evaluated (ASTAnnex.ord_exposed)."
+    why: "Blitz has no mutable global and no assignment inside an expression, so an operand writes a binding only through its address: a written `&x` (or `&x.f`), a receiver passed by address (`x.push(…)`, `x.f.reset()`), a closure that captures it by reference, or a call the emitted program makes that no call node spells and that hands its address on (`f\"{x}\"` calls `K_toString(&x, …)`, which may keep it: ASTAnnex.emit_calls). An `Arena` value auto-referenced into an `*Arena` slot (`freeit(a)`) is a fourth way that needs no mark: an `Arena` is a handle, so a read of one by value moves it (L004), and the only operand beside the move that can reach the same arena is one that borrows the moved handle in the same call — a program that reads freed memory in either order (R102: each part taken out alone). A binding none of these reach in its whole declaration keeps its value while the operands beside it run, so reading it is S (CodeGen_order_class). Keyed by name over the declaration: a name bound twice is exposed if either is, which can only bind more."
+)
+fn CodeGen_order_mark_program(cg: *CodeGen, tree: *ASTNode)
+    mut by_addr: NameSet = NameSet.new(cg.arena, 8)
+    CodeGen_order_value_kinds_by_addr(cg, tree, &by_addr)
+    // Each declaration's names are its own: they live in a scratch arena,
+    // reset once the declaration's identifiers are marked.
+    mut scratch = Arena.new(64 * 1024)
+    defer scratch.destroy()
+    CodeGen_order_mark_decls(cg, tree, &by_addr, &scratch)
+end
+
+fn CodeGen_order_mark_decls(cg: *CodeGen, tree: *ASTNode, by_addr: *NameSet, scratch: *Arena)
+    mut walk: ASTWalk = ASTWalk.new(cg.arena, AST_kind_bit(NodeType.FunctionDef) | AST_kind_bit(NodeType.TransitionDef) | AST_kind_bit(NodeType.TestDef))
+    walk.from(tree)
+    loop
+        const d: *ASTNode = walk.next()
+        if d == null return end
+        walk.skip()
+        mut names: NameSet = NameSet.new(scratch, 16)
+        CodeGen_order_collect(cg, d, &names, by_addr, CodeGen_order_exposing_kinds(), false)
+        if names.items.length > 0 CodeGen_order_mark(cg, d, &names) end
+        scratch.reset()
+    end
+end
+
+// Is @field(base) a value kind — a string, a number, a bool — whose receiver
+// is passed by value unless the method's parameter is a pointer to it?
+fn CodeGen_order_value_kind(base: string) -> bool
+    return base.eq("string") or base.eq("bool") or TC_is_numeric_scalar(base)
+end
+
+@doc(
+    purpose: "Collect into @field(out) the name of every function of @field(n) that takes a pointer to a value kind — or to a type parameter, which can be one — in its first or second parameter, the slots a receiver fills."
+    why: "A value-kind receiver (`s.concat(a, t)`, `n.abs()`) is passed by value, which exposes nothing, unless its method declares a pointer there (`twice(x: *f64)` makes `n.twice()` pass `&n`, TC_passes_by_address). Read off every declaration in the program, so a method no such declaration can be (CodeGen_order_may_take_addr) is known not to expose its receiver's binding."
+)
+fn CodeGen_order_value_kinds_by_addr(cg: *CodeGen, n: *ASTNode, out: *NameSet)
+    CodeGen_order_kinds_walk(cg, n, "", out)
+end
+
+// The walk of CodeGen_order_value_kinds_by_addr; @field(tparams) is the
+// enclosing generic's type parameters joined by `,` (GenericDef's lexeme). A
+// pointer to a type parameter there can be a pointer to any value kind, which
+// it records as every kind at once (`*`).
+fn CodeGen_order_kinds_walk(cg: *CodeGen, n: *ASTNode, tparams: string, out: *NameSet)
+    if n == null return end
+    if n.type == NodeType.GenericDef
+        CodeGen_order_kinds_walk(cg, n.body, n.lexeme, out)
+        return
+    end
+    if n.type == NodeType.FunctionDef
+        for i in 0 .. n.children.length
+            if i > 1 break end
+            const prm: *ASTNode = n.children[i]
+            if prm == null or prm.condition == null continue end
+            const pt: *Ty = Ty_of_written(cg.arena, prm.condition)
+            if pt == null or pt.ptrs == 0 continue end
+            const takes: bool = CodeGen_order_value_kind(pt.base) or (pt.args.length == 0 and CodeGen_order_names_tparam(tparams, pt.base))
+            if takes and out.has(n.lexeme) == false out.add(n.lexeme) end
+        end
+        return
+    end
+    CodeGen_order_kinds_walk(cg, n.left, tparams, out)
+    CodeGen_order_kinds_walk(cg, n.right, tparams, out)
+    CodeGen_order_kinds_walk(cg, n.body, tparams, out)
+    CodeGen_order_kinds_walk(cg, n.alt_body, tparams, out)
+    for i in 0 .. n.children.length
+        CodeGen_order_kinds_walk(cg, n.children[i], tparams, out)
+    end
+end
+
+// Can the method @field(method), called on a value-kind receiver, be one of the
+// functions @field(by_addr) holds — every name it resolves to contains it
+// (`String_<m>`, `<m>_<type>`, `bool_<m>`, a generic `<m>`)?
+fn CodeGen_order_may_take_addr(by_addr: *NameSet, method: string) -> bool
+    for i in 0 .. by_addr.items.length
+        if by_addr.items[i].indexOf(method) >= 0 return true end
+    end
+    return false
+end
+
+// Is @field(name) one of the type parameters @field(tparams) (`K,V`)?
+fn CodeGen_order_names_tparam(tparams: string, name: string) -> bool
+    if tparams.length == 0 or name.length == 0 return false end
+    mut start: i64 = 0
+    for i in 0 .. (tparams.length + 1)
+        if i == tparams.length or tparams[i] == 44
+            mut a: i64 = start
+            mut b: i64 = i
+            loop
+                if a >= b or tparams[a] != 32 break end
+                a = a + 1
+            end
+            loop
+                if b <= a or tparams[b - 1] != 32 break end
+                b = b - 1
+            end
+            if b - a == name.length
+                mut same: bool = true
+                for k in 0 .. name.length
+                    if tparams[a + k] != name[k] same = false end
+                end
+                if same return true end
+            end
+            start = i + 1
+        end
+    end
+    return false
+end
+
+// The binding a place @field(recv) — a receiver, the operand of `&` — is rooted
+// in when the place lies in that binding's own storage, reached through value
+// fields only: `x` of `x.f.g`. Null through a pointer or an element (the place
+// is memory the binding points at, not the binding) and for a place rooted in
+// no binding.
+fn CodeGen_order_storage_root(cg: *CodeGen, recv: *ASTNode) -> *ASTNode
+    mut r: *ASTNode = recv
+    loop
+        if r == null return null end
+        const rt: *Ty = r.value_ty
+        if r.type == NodeType.Identifier
+            if rt != null and rt.ptrs > 0 return null end
+            return r
+        end
+        if r.type != NodeType.BinaryOp or r.lexeme.eq(".") == false return null end
+        const lt: *Ty = r.left.value_ty
+        if lt != null and lt.ptrs > 0 return null end
+        r = r.left
+    end
+end
+
+// Add the name of the binding @field(n) to @field(names), copied into the
+// set's own arena, which is reset when its declaration is done.
+fn CodeGen_order_expose(names: *NameSet, n: *ASTNode)
+    if n != null and n.type == NodeType.Identifier and names.has(n.lexeme) == false names.add(n.lexeme.clone(names.items.arena)) end
+end
+
+// The names whose address the emitted call @field(call) hands on.
+fn CodeGen_order_collect_handed(cg: *CodeGen, call: *ASTNode, names: *NameSet)
+    for i in 0 .. call.children.length
+        const c: *ASTNode = call.children[i]
+        if c != null and c.type == NodeType.UnaryOp and c.lexeme.eq("&") CodeGen_order_expose(names, CodeGen_order_storage_root(cg, c.right)) end
+    end
+end
+
+// The collect walk: every name @field(n) exposes, into @field(names).
+// @field(in_closure) is true inside a closure literal's body.
+fn CodeGen_order_collect(cg: *CodeGen, n: *ASTNode, names: *NameSet, by_addr: *NameSet, names_kinds: u64, in_closure: bool)
+    if n == null return end
+    const t: NodeType = n.type
+    if n.annex != null and in_closure == false
+        for i in 0 .. n.annex.emit_calls.length
+            CodeGen_order_collect_handed(cg, n.annex.emit_calls[i], names)
+        end
+        for i in 0 .. n.annex.own_calls.length
+            CodeGen_order_collect_handed(cg, n.annex.own_calls[i], names)
+        end
+    end
+    if t == NodeType.Identifier
+        if in_closure CodeGen_order_expose(names, n) end
+        return
+    end
+    // Only an `&`, a receiver, a closure and an emitted call expose a binding: a
+    // subtree whose kinds are known (ASTNode.kinds) and hold none is not walked.
+    if in_closure == false and n.kinds != 0 and (n.kinds & names_kinds) == 0 return end
+    if t == NodeType.UnaryOp and n.lexeme.eq("&")
+        // `&x` is the binding's own storage whatever its type; `&x.f` is when
+        // the field lies in it.
+        if n.right != null and n.right.type == NodeType.Identifier
+            CodeGen_order_expose(names, n.right)
+        else
+            CodeGen_order_expose(names, CodeGen_order_storage_root(cg, n.right))
+        end
+    end
+    if t == NodeType.MethodCall and n.left != null
+        const rt: *Ty = n.left.value_ty
+        if rt == null or rt.ptrs > 0 or CodeGen_order_value_kind(rt.base) == false or CodeGen_order_may_take_addr(by_addr, n.lexeme)
+            CodeGen_order_expose(names, CodeGen_order_storage_root(cg, n.left))
+        end
+    end
+    mut inner: bool = in_closure
+    if t == NodeType.FunctionLiteral inner = true end
+    CodeGen_order_collect(cg, n.left, names, by_addr, names_kinds, inner)
+    CodeGen_order_collect(cg, n.right, names, by_addr, names_kinds, inner)
+    CodeGen_order_collect(cg, n.condition, names, by_addr, names_kinds, inner)
+    CodeGen_order_collect(cg, n.body, names, by_addr, names_kinds, inner)
+    CodeGen_order_collect(cg, n.alt_body, names, by_addr, names_kinds, inner)
+    for i in 0 .. n.children.length
+        CodeGen_order_collect(cg, n.children[i], names, by_addr, names_kinds, inner)
+    end
+end
+
+// The node kinds that can expose a binding (ASTNode.kinds bits): `&`, a method
+// call's receiver, a closure literal, a call no node spells (AST_emits_bit).
+fn CodeGen_order_exposing_kinds() -> u64
+    return AST_kind_bit(NodeType.UnaryOp) | AST_kind_bit(NodeType.MethodCall) | AST_kind_bit(NodeType.FunctionLiteral) | AST_emits_bit()
+end
+
+// The mark walk: every Identifier of @field(decl) whose name is in @field(names).
+fn CodeGen_order_mark(cg: *CodeGen, decl: *ASTNode, names: *NameSet)
+    mut walk: ASTWalk = ASTWalk.new(names.items.arena, AST_kind_bit(NodeType.Identifier))
+    walk.from(decl)
+    loop
+        const n: *ASTNode = walk.next()
+        if n == null return end
+        // What an identifier holds is its type, which reads no binding.
+        walk.skip()
+        const x: string = n.lexeme
+        // A declaration that exposes many names looks each identifier up by
+        // hash, so the walk stays linear in the declaration's size whatever
+        // its names are.
+        if names.items.length > 8
+            if names.has(x)
+                mut far: *ASTAnnex = ASTNode_annex(cg.arena, n)
+                far.ord_exposed = true
+            end
+            continue
+        end
+        // Most expose a few: those are compared in place, length and first
+        // byte first, rather than hashed for every identifier.
+        for i in 0 .. names.items.length
+            const y: string = names.items[i]
+            if y.length == x.length and x.length > 0 and y[0] == x[0] and y.eq(x)
+                mut ann: *ASTAnnex = ASTNode_annex(cg.arena, n)
+                ann.ord_exposed = true
+                break
+            end
+        end
+    end
+end
+
+// ── The criterion ──────────────────────────────────────────────────────────
+
+fn CodeGen_order_max(a: i64, b: i64) -> i64
+    if a > b return a end
+    return b
+end
+
+@doc(
+    purpose: "The class of the operand @field(n) — K, S, R, T or W (the file header) — for the instance being emitted."
+    why: "An arena handed on by value is moved out of the place it was in, which a build that checks writes (__BLZ_MOVED), so such an operand is W whatever it is read from: `first(a, a)` gives the arena to the first parameter in every build, whichever argument the C compiler takes first (#1775)."
+    why: "Each class is a claim about every execution, so each is read off what the compiler knows rather than off a name: a literal or a folded constant is K; an identifier is S unless its declaration exposes it (CodeGen_order_mark_program); a dereference (`*p`), a field through a pointer, an optional link or a raw subscript reads memory (R) whatever yields the pointer, and what is read off one of them — a value field, a conversion, an operator over it — is at least that; a checked element access, a string's `.data`, a governed integer operation the range pass did not prove (ASTNode.ovf_proven) and a governed conversion may stop (T); a value constructor — a struct literal with no invariant to check, a variant, `Ok`/`Error` — is its operands. Anything else, every call included, is W: an effect row says nothing of the memory a function writes, the arena it allocates in or frees, or what it prints (`println` performs no effect at all)."
+)
+fn CodeGen_order_class(cg: *CodeGen, n: *ASTNode) -> i64
+    if n == null return ORD_K end
+    // An arena handed on by value leaves the place it was in without one.
+    if CodeGen_moves_arena(cg, n) return ORD_W end
+    mut c: i64 = CodeGen_order_class_of(cg, n)
+    if c < ORD_T and CodeGen_ovf_conversion(cg, n) c = ORD_T end
+    return c
+end
+
+fn CodeGen_order_class_of(cg: *CodeGen, n: *ASTNode) -> i64
+    const t: NodeType = n.type
+    if t == NodeType.NumberLiteral or t == NodeType.StringLiteral or t == NodeType.FunctionLiteral return ORD_K end
+    if t == NodeType.Identifier
+        // `true`, a type argument, `ambient` and every other name no operand
+        // can write are S: like K, they are ordered with nothing.
+        if ASTNode_ord_exposed(n) return ORD_R end
+        return ORD_S
+    end
+    if t == NodeType.OldExpr return ORD_S end
+    if t == NodeType.BinaryOp return CodeGen_order_binop_class(cg, n) end
+    if t == NodeType.UnaryOp
+        if TC_is_untyped_const(n) return ORD_K end
+        const op: string = n.lexeme
+        if op.eq("&") return CodeGen_order_addr_class(cg, n.right) end
+        if op.eq("?") or op.eq("await") return ORD_W end
+        mut u: i64 = CodeGen_order_class(cg, n.right)
+        // `*e` reads the memory `e` points at, whatever yields `e`.
+        if op.eq("*") return CodeGen_order_max(u, ORD_R) end
+        if u < ORD_T and op.eq("-") and CodeGen_ovf_governed_type(cg, n).length > 0 u = ORD_T end
+        return u
+    end
+    if t == NodeType.OverflowForm and n.children.length == 1 return CodeGen_order_class(cg, n.children[0]) end
+    if t == NodeType.FunctionCall and CodeGen_order_is_value_ctor(cg, n)
+        mut v: i64 = ORD_K
+        for i in 0 .. n.children.length
+            mut ch: *ASTNode = n.children[i]
+            if ch.type == NodeType.FieldInit or ch.type == NodeType.SpreadField ch = ch.left end
+            v = CodeGen_order_max(v, CodeGen_order_class(cg, ch))
+            if v == ORD_W return v end
+        end
+        return v
+    end
+    return ORD_W
+end
+
+fn CodeGen_order_binop_class(cg: *CodeGen, n: *ASTNode) -> i64
+    const op: string = n.lexeme
+    if op.length == 1 and op[0] == 46
+        if CodeGen_ident_is_namespace(cg, n.left) return ORD_K end
+        const l: i64 = CodeGen_order_class(cg, n.left)
+        const lt: *Ty = CodeGen_recv_type(cg, n.left)
+        if lt == null or lt.ptrs > 0 return CodeGen_order_max(l, ORD_R) end
+        // A string's bytes are read under its arena generation's check.
+        if lt.args.length == 0 and n.right != null and n.right.lexeme.eq("data") and lt.base.eq("string") return CodeGen_order_max(l, ORD_T) end
+        return l
+    end
+    if TC_is_untyped_const(n) return ORD_K end
+    mut c: i64 = CodeGen_order_class(cg, n.left)
+    if c < ORD_W c = CodeGen_order_max(c, CodeGen_order_class(cg, n.right)) end
+    if c == ORD_W return c end
+    if op.eq("[]")
+        if n.in_raw return CodeGen_order_max(c, ORD_R) end
+        return ORD_T
+    end
+    if op.eq("->") or op.eq("?.") return CodeGen_order_max(c, ORD_R) end
+    if c < ORD_T and CodeGen_ovf_governed_type(cg, n).length > 0 return ORD_T end
+    return c
+end
+
+// The class of computing the address of the place @field(n) (`&n`): K for a
+// local's storage — a binding, a value field of one — whose address never
+// changes; the class of the pointer read for a place behind one; T for an
+// element (its index is checked) and for `*e`, whose pointer a checked build
+// tests for memory freed since (`stale: …`), after a right side that may have
+// freed it; W for anything else.
+fn CodeGen_order_addr_class(cg: *CodeGen, n: *ASTNode) -> i64
+    if n == null return ORD_W end
+    if n.type == NodeType.Identifier return ORD_K end
+    if n.type == NodeType.UnaryOp and n.lexeme.eq("*") return CodeGen_order_max(CodeGen_order_class(cg, n.right), ORD_T) end
+    if n.type == NodeType.BinaryOp and n.lexeme.eq(".") and n.right != null and n.right.type == NodeType.Identifier
+        const lt: *Ty = CodeGen_recv_type(cg, n.left)
+        if lt == null return ORD_W end
+        if lt.ptrs > 0 return CodeGen_order_class(cg, n.left) end
+        return CodeGen_order_addr_class(cg, n.left)
+    end
+    if n.type == NodeType.BinaryOp and n.lexeme.eq("[]") return CodeGen_order_class(cg, n) end
+    return ORD_W
+end
+
+// Is the call @field(n) a value constructor whose only work is its operands:
+// a struct literal no invariant or composition checks, a union variant, or
+// `Ok`/`Error`?
+fn CodeGen_order_is_value_ctor(cg: *CodeGen, n: *ASTNode) -> bool
+    if TC_call_is_struct_literal(n)
+        return CodeGen_inv_literal_needs_check(cg, CodeGen_struct_literal_c_type(cg, n), n) == false
+    end
+    if ASTNode_is_variant(n) return true end
+    return TC_fail_is_any_ctor(n)
+end
+
+@doc(
+    purpose: "Can evaluating two operands of classes @field(a) and @field(b) in the other order be observed?"
+    why: "A constant or a read of storage no operand writes (K, S) yields the same value and does the same nothing whenever it runs. Of the rest, two that each only read (R, T) see the same memory either way, and only two possible stops (T, T) differ — in which is reported. A write (W) beside any of them can change what the other reads, or happen before or after the other's stop."
+)
+fn CodeGen_order_conflict(a: i64, b: i64) -> bool
+    if a <= ORD_S or b <= ORD_S return false end
+    if a == ORD_W or b == ORD_W return true end
+    return a == ORD_T and b == ORD_T
+end
+
+// ── The plan ───────────────────────────────────────────────────────────────
+
+// Is @field(node) a call of an assert intrinsic, whose lowering binds its
+// operands in order itself (CodeGen_emit_assert_intrinsic)?
+fn CodeGen_order_is_assert(node: *ASTNode) -> bool
+    if node.left == null or node.left.type != NodeType.Identifier return false end
+    return Intrinsic_assert_form(node.left.lexeme) != AssertForm.None
+end
+
+
+
+@doc(
+    purpose: "Fill @field(ops) with the operands of @field(node), in the order Blitz evaluates them, when the C codegen writes for it evaluates them in an order C leaves open; empty when it writes them in sequence or has fewer than two."
+    why: "One list per construct: a call's arguments; a method call's receiver, then its arguments (a namespace call has no receiver); a pipeline's piped value, then the call's written arguments, wherever the piped value lands among the C arguments; a struct literal's fields as written; the two sides of an operator. The lowerings that already sequence their operands in C statements — a checked element access, a governed `/ % << >>`, the default mode's governed operator (which asks CodeGen_order_conflict itself), an `assertEq`, a spread literal, a fused iterator chain — and the operators that evaluate one side only when the other allows (`and`, `or`, `??`) take none."
+)
+fn CodeGen_order_operands(cg: *CodeGen, node: *ASTNode, ops: *Vec<*ASTNode>)
+    ops.clear()
+    const t: NodeType = node.type
+    if t == NodeType.FunctionCall
+        if CodeGen_order_is_assert(node) return end
+        for i in 0 .. node.children.length
+            mut ch: *ASTNode = node.children[i]
+            if ch.type == NodeType.SpreadField
+                ops.clear()
+                return
+            end
+            if ch.type == NodeType.FieldInit ch = ch.left end
+            if ch != null ops.push(ch) end
+        end
+        return
+    end
+    if t == NodeType.MethodCall
+        if node.scope.length > 0 and CodeGen_iter_is_terminal(node.lexeme) return end
+        if node.left != null and CodeGen_ident_is_namespace(cg, node.left) == false ops.push(node.left) end
+        for i in 0 .. node.children.length
+            ops.push(node.children[i])
+        end
+        return
+    end
+    if t == NodeType.Pipeline
+        if node.left != null ops.push(node.left) end
+        if node.right != null and (node.right.type == NodeType.FunctionCall or node.right.type == NodeType.MethodCall)
+            for i in 0 .. node.right.children.length
+                ops.push(node.right.children[i])
+            end
+        end
+        return
+    end
+    if t == NodeType.BinaryOp
+        const op: string = node.lexeme
+        if op.length == 1 and op[0] == 46 return end
+        // The operators of more than one byte that take no plan.
+        if op.length > 1
+            if op.eq("->") or op.eq("?.") or op.eq("and") or op.eq("or") or op.eq("??") return end
+            if op.eq("[]") and node.in_raw == false return end
+        end
+        const gt: string = CodeGen_ovf_governed_type(cg, node)
+        if gt.length > 0
+            if cg.site.ovf_mode.eq("exact") return end
+            if op.eq("+") == false and op.eq("-") == false and op.eq("*") == false return end
+        end
+        ops.push(node.left)
+        ops.push(node.right)
+        return
+    end
+    return
+end
+
+// How many operands @field(node) can have — 0 for a kind no plan is for —, so
+// the many nodes that have fewer than two are not asked further.
+fn CodeGen_order_operand_bound(node: *ASTNode) -> i64
+    const t: NodeType = node.type
+    if t == NodeType.FunctionCall return node.children.length end
+    if t == NodeType.MethodCall return node.children.length + 1 end
+    if t == NodeType.Pipeline
+        if node.right == null return 1 end
+        return node.right.children.length + 1
+    end
+    if t == NodeType.BinaryOp return 2 end
+    return 0
+end
+
+@doc(
+    purpose: "Open the operand-order plan of @field(node) when one of its operands must be evaluated before a later one (CodeGen_order_conflict): record where its C starts and which operands to bind, and push it; null — nothing recorded — when every operand can stay in place."
+    why: "Asked once per construct, before its emitter writes anything, so the plan's start is the construct's first byte. The binding is decided here, from the classes: operand i is bound exactly when it is ordered with some later operand j, which is what makes the operands left in place pairwise unordered."
+)
+fn CodeGen_order_open(cg: *CodeGen, node: *ASTNode) -> *CgOrder
+    // A field access, the commonest node there is, has one operand.
+    if node.type == NodeType.BinaryOp
+        const op: string = node.lexeme
+        if op.length == 1 and op[0] == 46 return null end
+    end
+    if CodeGen_order_operand_bound(node) < 2 return null end
+    // A node a schemata build writes behind a switch is written once per
+    // branch, and each branch orders its own operands (CodeGen_order_node).
+    if cg.site.schema != null and CodeGen_mut_switches(cg, node) return null end
+    // A lowering that writes its node a second time from inside its first
+    // writing (a governed conversion around the operation) is inside the plan
+    // the first writing opened.
+    for p in 0 .. cg.site.ord.plans.length
+        if cg.site.ord.plans[p].node == node return null end
+    end
+    // The operands and their classes are asked of every construct, and most
+    // need no plan: they are made in two lists every construct reuses.
+    mut ops: *Vec<*ASTNode> = &cg.site.ord.ops
+    CodeGen_order_operands(cg, node, ops)
+    if ops.length < 2 return null end
+    mut cls: *Vec<i64> = &cg.site.ord.cls
+    cls.clear()
+    for i in 0 .. ops.length
+        cls.push(CodeGen_order_class(cg, ops[i]))
+    end
+    return CodeGen_order_plan(cg, node, ops, cls)
+end
+
+@doc(
+    purpose: "Open the plan of the store @field(node) (`place = value`): Blitz evaluates its right side, then its place, then stores — the order the lifetime checker reads it in — while C evaluates the two sides of `=` in either order."
+    why: "The place's class is the class of computing its address (CodeGen_order_addr_class): nothing for a local, the pointer read for a field behind one, the checked index of an element, the call that yields the struct a field is written through. The right side is bound when that is ordered with it."
+)
+fn CodeGen_order_stmt_open(cg: *CodeGen, node: *ASTNode) -> *CgOrder
+    if node.left == null or node.right == null return null end
+    mut ops: *Vec<*ASTNode> = &cg.site.ord.ops
+    ops.clear()
+    ops.push(node.right)
+    ops.push(node.left)
+    mut cls: *Vec<i64> = &cg.site.ord.cls
+    cls.clear()
+    cls.push(CodeGen_order_class(cg, node.right))
+    cls.push(CodeGen_order_addr_class(cg, node.left))
+    return CodeGen_order_plan(cg, node, ops, cls)
+end
+
+// Operand @field(i) of @field(cls) is ordered with a later one.
+fn CodeGen_order_binds(cls: *Vec<i64>, i: i64) -> bool
+    for j in (i + 1) .. cls.length
+        if CodeGen_order_conflict(cls[i], cls[j]) return true end
+    end
+    return false
+end
+
+// The plan of @field(node) over the operands @field(ops) of classes
+// @field(cls) — copied, since both lists are reused — or null when no operand
+// is ordered with a later one.
+fn CodeGen_order_plan(cg: *CodeGen, node: *ASTNode, ops: *Vec<*ASTNode>, cls: *Vec<i64>) -> *CgOrder
+    mut any: bool = false
+    for i in 0 .. ops.length
+        if CodeGen_order_binds(cls, i) any = true end
+    end
+    if any == false return null end
+    mut o: *CgOrder = CgOrder.alloc(cg.arena)
+    o.node = node
+    o.start = cg.out.length
+    o.ops = Vec.new(cg.arena, ops.length)
+    o.bind = Vec.new(cg.arena, ops.length)
+    for i in 0 .. ops.length
+        o.ops.push(ops[i])
+        o.bind.push(CodeGen_order_binds(cls, i))
+    end
+    o.from = Vec.new(cg.arena, ops.length)
+    o.to = Vec.new(cg.arena, ops.length)
+    for i in 0 .. ops.length
+        o.from.push(0 - 1)
+        o.to.push(0 - 1)
+    end
+    cg.site.ord.plans.push(o)
+    return o
+end
+
+@doc(
+    purpose: "Emit @field(node) as one branch of a schemata switch writes it — CodeGen_visit_expr_node — inside the plan of its own operands."
+    why: "Each branch of a switch is the C its own build would emit: it orders its own operands, and nothing of one branch is evaluated when the other is taken. The grant check and arena record CodeGen_visit_expr writes around a call stay outside the switch, written once, as they were."
+)
+fn CodeGen_order_node(cg: *CodeGen, node: *ASTNode)
+    const plan: *CgOrder = CodeGen_order_open(cg, node)
+    CodeGen_visit_expr_node(cg, node)
+    if plan != null CodeGen_order_close(cg, plan) end
+end
+
+// The plan on the stack that binds @field(node), and the operand's index in it
+// — searched innermost first; -1 index when none does.
+fn CodeGen_order_find(cg: *CodeGen, node: *ASTNode) -> i64
+    mut p: i64 = cg.site.ord.plans.length - 1
+    loop
+        if p < 0 break end
+        const o: *CgOrder = cg.site.ord.plans[p]
+        for i in 0 .. o.ops.length
+            if o.ops[i] == node and o.bind[i] return p * 65536 + i end
+        end
+        p = p - 1
+    end
+    return 0 - 1
+end
+
+@doc(
+    purpose: "Before @field(node) is written: when it is an operand a plan binds and has no text yet, note where its text starts; the key to pass CodeGen_order_to, -1 when there is none."
+    why: "Called from CodeGen_visit_expr, the one entry every construct writes its operands through, so no emitter names the plan. A bound operand has one text: a second writing of it inside the same plan would stay in place and run again after the temporary did, so it is reported as a compiler defect (CodeGen_order_unwritten) rather than emitted. A construct whose node is written twice — a schemata switch's two branches — gives each writing a plan of its own (CodeGen_order_node), so neither shares an operand with the other."
+)
+fn CodeGen_order_from(cg: *CodeGen, node: *ASTNode) -> i64
+    if cg.site.ord.plans.length == 0 return 0 - 1 end
+    const key: i64 = CodeGen_order_find(cg, node)
+    if key < 0 return key end
+    mut o: *CgOrder = cg.site.ord.plans[key / 65536]
+    const i: i64 = key % 65536
+    if o.from[i] >= 0
+        CodeGen_order_unwritten(cg, node)
+        return 0 - 1
+    end
+    o.from[i] = cg.out.length
+    return key
+end
+
+// After the operand CodeGen_order_from keyed @field(key) is written: note where
+// its text ends.
+fn CodeGen_order_to(cg: *CodeGen, key: i64)
+    if key < 0 return end
+    mut o: *CgOrder = cg.site.ord.plans[key / 65536]
+    o.to[key % 65536] = cg.out.length
+end
+
+@doc(
+    purpose: "Close the plan @field(o), the innermost one: rewrite the construct's C — from the plan's start to the end of the unit — as a statement expression that first binds each bound operand's text to a temporary, in Blitz's order, then evaluates the construct with each temporary in its operand's place."
+    why: "The temporary is declared `__auto_type` from the very text the position received, so it has that text's C type and the position receives the same value: no conversion, promotion or copy differs from the construct as it was written. The `__exact_` prefix is what tools/lint_auto_type.sh admits such a temporary by: its type is not a binding's type C chose, it is the type of the expression it stands for."
+    why: "An operand the position takes the address of (`&x`, the `&` an emitter writes before a receiver or an arena) is bound by its address; a local's address is a constant, so such an operand is not bound at all. A bound operand whose text was never written is a lowering that evaluates it outside CodeGen_visit_expr — a compiler defect, reported as one rather than emitted in an order nobody checked."
+)
+fn CodeGen_order_close(cg: *CodeGen, o: *CgOrder)
+    cg.site.ord.plans.truncate(cg.site.ord.plans.length - 1)
+    const whole: string = cg.out.build()
+    const stop: i64 = cg.out.length
+    // The operands that are bound, with their text spans: [from, to).
+    mut bi: Vec<i64> = Vec.new(cg.arena, o.ops.length)
+    mut bf: Vec<i64> = Vec.new(cg.arena, o.ops.length)
+    mut bt: Vec<i64> = Vec.new(cg.arena, o.ops.length)
+    for i in 0 .. o.ops.length
+        if o.bind[i] == false continue end
+        mut f: i64 = o.from[i]
+        mut e: i64 = o.to[i]
+        if f < 0 or e < f or f < o.start or e > stop
+            CodeGen_order_unwritten(cg, o.ops[i])
+            return
+        end
+        // An operand written by address.
+        mut by_addr: bool = false
+        if e > f and whole[f] == 38 and (e == f + 1 or whole[f + 1] != 38) by_addr = true end
+        if by_addr == false and f > o.start and whole[f - 1] == 38 and (f - 1 == o.start or whole[f - 2] != 38)
+            by_addr = true
+            f = f - 1
+        end
+        if by_addr and Operand_fixed_place(cg.arena, o.ops[i], &cg.substitution.bound) continue end
+        bi.push(i)
+        bf.push(f)
+        bt.push(e)
+    end
+    if bi.length == 0 return end
+    // The spans in text order, to replace; no two may overlap.
+    mut order: Vec<i64> = Vec.new(cg.arena, bi.length)
+    for k in 0 .. bi.length
+        mut at: i64 = order.length
+        for m in 0 .. order.length
+            if at == order.length and bf[order[m]] > bf[k] at = m end
+        end
+        order.insertAt(at, k)
+    end
+    for m in 1 .. order.length
+        if bf[order[m]] < bt[order[m - 1]]
+            CodeGen_order_unwritten(cg, o.ops[bi[order[m]]])
+            return
+        end
+    end
+    mut names: Vec<string> = Vec.new(cg.arena, bi.length)
+    // The rewritten text is built in one scratch builder every plan reuses,
+    // from views of the unit — no copy of an operand but the one written.
+    mut sb: *StringBuilder = &cg.site.ord.buf
+    sb.clear()
+    if o.node.type == NodeType.BinaryOp and o.node.lexeme.eq("[]") sb.append("(*") end
+    sb.append("({ ")
+    for k in 0 .. bi.length
+        cg.site.names.ord = cg.site.names.ord + 1
+        const nm: string = "__exact_o".concat(cg.arena, String.fromInt(cg.arena, cg.site.names.ord))
+        names.push(nm)
+        sb.append("__auto_type ")
+        sb.append(nm)
+        sb.append(" = (")
+        sb.append(whole.view(bf[k], bt[k] - bf[k]))
+        sb.append("); ")
+    end
+    // A raw subscript is a place — `raw(p[i]) = v` writes it — and a statement
+    // expression's value is not one, so its address is the value and the
+    // place is read back through it.
+    const place: bool = o.node.type == NodeType.BinaryOp and o.node.lexeme.eq("[]")
+    if place sb.append("&(") end
+    mut pos: i64 = o.start
+    for m in 0 .. order.length
+        const k: i64 = order[m]
+        sb.append(whole.view(pos, bf[k] - pos))
+        sb.append(names[k])
+        pos = bt[k]
+    end
+    sb.append(whole.view(pos, stop - pos))
+    if place sb.append("); }))") else sb.append("; })") end
+    const text: string = sb.build()
+    cg.out.truncate(o.start)
+    cg.out.append(text)
+    cg.site.at_bol = text.length > 0 and text[text.length - 1] == 10
+end
+
+// A bound operand with no text of its own in the construct: report the lowering.
+fn CodeGen_order_unwritten(cg: *CodeGen, n: *ASTNode)
+    mut m: string = "internal: the operand `".concat(cg.arena, ContractVerifier_expr_str(cg.arena, n))
+    m = m.concat(cg.arena, "` must be evaluated before a later one, and the lowering of its construct wrote it outside CodeGen_visit_expr, so its order cannot be kept.")
+    CodeGen_error(cg, n.line, m, "  hint: a compiler defect — report it with the source line.")
+end

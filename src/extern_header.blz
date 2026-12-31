@@ -1,0 +1,805 @@
+// =========================================================================
+// extern_header.blz — what a C header the program binds may not name
+// =========================================================================
+// A header an `@extern` names is compiled in the runtime's translation unit, so
+// its C could call what the program's Blitz cannot. A name is the runtime's to
+// use, and not a header's, when it is
+//
+//   - an FFI function std/ declares without `pub` (Extern_names): the channel's
+//     two-step operations, the task start, the raw file leaves. A program's
+//     call of one is E_PRIVATE;
+//   - anything else lib/ defines at file scope — a function, a variable, a
+//     type, a macro — unless std/ declares it `pub` or lib/ marks it
+//     `// blitz:public` on the line that defines it. So a name the runtime
+//     gains is its own until someone says otherwise. A name of the platform's
+//     that lib/ supplies where it has none is marked `// blitz:libc`, and is
+//     no name of the runtime's;
+//   - any identifier that starts with `__blitz_`, `__BLZ_` or `__clo_`, the
+//     names that lib/ and code generation make, whatever it names: a field,
+//     or a name a macro pastes together.
+//
+// What the lifetime model reads of an arena the runtime made stands on std/'s
+// bodies being the only callers of those functions (lc_model.blz, "The
+// runtime's own arenas"), so a header that names one is E_EXTERN_STD_PRIVATE at
+// its line.
+//
+// The header's SOURCE is read, as C tokens before any expansion: a public name
+// of the runtime may itself be a macro over a reserved one (`println` is
+// `__blitz_println_auto`), and a header that writes `println` names nothing
+// reserved. Read are the quoted header a binding names and, from each, the
+// quoted headers it includes. Not read: a `<...>` header; an `#include` whose
+// file is a macro, spelled `%:include`, or after a byte-order mark; one beside
+// a symlink into another directory; a name `##` pastes together; what follows a
+// lone carriage return after `//`, or a raw string that holds a quote. For
+// std/'s own names those are caught by the C-side guard
+// (CodeGen_extern_guard_open); for the rest they are not. Neither sees a name
+// in an `__asm__("name")` label. DEBT(lc-model-runtime-arenas) says what closes it.
+//
+// A header may call a public name of the runtime's, and an `@extern` binds none
+// of its names, public or not (Extern_defines): the C name would be the runtime's.
+//
+// Defines: ExternNames, HeaderUse, Extern_lib_dir, Extern_names, Extern_header_uses, Extern_is_runtimes,
+//          Extern_defines
+// Inbound: TC_check_extern_header, TC_check_extern_symbol (tc_ffi.blz)
+
+import "src/error_kinds.blz"
+import "src/lexer.blz"
+import "src/pkg.blz"
+import "src/ffi_registry.blz"
+import "src/tc_registries.blz"
+import "src/extern_known.blz"
+import "std/os.blz"
+
+// The names a C header the program binds may not write.
+struct ExternNames
+    // The FFI functions std/ declares without `pub`, in name order, each once.
+    private: Vec<string>
+    // Every other name lib/ defines at file scope and does not mark public; asked
+    // through Extern_is_runtimes, since ExternKnown_own answers where @field(known) is set.
+    own: *StringSet
+    // The names lib/ defines that a header may write, asked through Extern_defines.
+    open: *StringSet
+    known: bool
+end
+
+@doc(
+    purpose: "The directory of the runtime's C headers: `$BLITZ_HOME/lib`, or, where that is unset, the lib/ beside the std/ this compile resolved (@field(std_dir))."
+    why: "It is the one the driver hands the C compiler (`-I $BLITZ_HOME/lib`), so what is read is what the program's headers are compiled with, and canonical, as a bound header's path is. std/ alone may be the working directory's (Parser_std_dir)."
+)
+@path(std_dir)
+fn Extern_lib_dir(arena: *Arena, std_dir: string) -> string performs env, fs
+    const home: string = OS.getenv(arena, "BLITZ_HOME")
+    mut dir: string = Pkg_path_join(arena, Pkg_dirname(arena, std_dir), "lib")
+    if home.length > 0 dir = Pkg_path_join(arena, home, "lib") end
+    return Path_canonical(arena, dir) ?? dir
+end
+
+// A name a header may not write, and where it writes it.
+struct HeaderUse
+    file: string
+    line: i64
+    name: string
+end
+
+@doc(
+    purpose: "The names a C header may not write (ExternNames), read off every file of @field(std_dir) and every header of @field(lib_dir). Private: each `fn <name>` of std/ no `pub` precedes whose name is an FFI builtin; a name any file declares `pub` is not one. Own: what lib/ defines (Extern_lib_names), less what std/ declares `pub`."
+    why: "Every file of std/ is read, imported by the program or not: the runtime defines all of them in every emitted program, and `spawn` reaches one with no import at all."
+    why: "Read as tokens, the way Prelude_source_has_test reads a source: a declaration is `fn` and its name, wherever its line breaks and spaces fall. A directory that cannot be listed, or a file of it that cannot be read, is the Error: part of the set is not the set."
+)
+@path(std_dir, lib_dir)
+fn Extern_names_read(arena: *Arena, std_dir: string, lib_dir: string) -> Result<ExternNames>
+    mut out: ExternNames = ExternNames { private: Vec.new(arena, 32), own: StringSet.new(arena, 4096), open: StringSet.new(arena, 256), known: false }
+    mut scratch: Arena = Arena.new(4194304)
+    defer scratch.destroy()
+    const public: *StringSet = StringSet.new(&scratch, 512)
+    mut private: Vec<string> = Vec.new(&scratch, 32)
+    const d: Dir = Dir.open(&scratch, std_dir)?
+    defer _ = d.close()
+    loop
+        const entry = d.read(&scratch)
+        if const Error(StreamEnd.Reached) = entry break end
+        const fname: string = entry?
+        if fname.endsWith(".blz") == false continue end
+        const src: string = File.read(&scratch, std_dir.concat(&scratch, "/").concat(&scratch, fname))?
+        Extern_ffi_names(&scratch, src, public, &private)
+    end
+    for i in 0 .. private.length
+        if StringSet_contains(public, private[i]) continue end
+        Extern_add_sorted(arena, &out.private, private[i])
+    end
+    mut defined: Vec<string> = Vec.new(&scratch, 2048)
+    const l: Dir = Dir.open(&scratch, lib_dir)?
+    defer _ = l.close()
+    loop
+        const entry = l.read(&scratch)
+        if const Error(StreamEnd.Reached) = entry break end
+        const name: string = entry?
+        if name.endsWith(".h") == false continue end
+        Extern_lib_names(&scratch, lib_dir.concat(&scratch, "/").concat(&scratch, name), &defined, public)?
+    end
+    for i in 0 .. defined.length
+        mut of: *StringSet = out.own
+        if StringSet_contains(public, defined[i]) of = out.open end
+        if StringSet_contains(of, defined[i]) == false StringSet_add(arena, of, defined[i].clone(arena)) end
+    end
+    return Ok(out)
+end
+
+@doc(
+    purpose: "What Extern_names_read finds in @field(std_dir) and @field(lib_dir)."
+    why: "It is a function of their texts and of the FFI registry. What the texts say is a table where they are the ones the compiler was built beside (Extern_sum), src/extern_known.blz, and the registry is asked here and in Extern_is_runtimes, so no table holds an answer of it. Any other text, and a file that can't be read, is read as it always was."
+)
+@path(std_dir, lib_dir)
+fn Extern_names(arena: *Arena, std_dir: string, lib_dir: string) -> Result<ExternNames>
+    if (Extern_sum(arena, std_dir, lib_dir) ?? 0) == EXTERN_KNOWN_SUM
+        const declared: Vec<string> = ExternKnown_private(arena)
+        mut private: Vec<string> = Vec.new(arena, 32)
+        for i in 0 .. declared.length
+            if CodeGen_is_ffi_builtin(declared[i]) private.push(declared[i]) end
+        end
+        return Ok(ExternNames { private: private, own: StringSet.new(arena, 1), open: StringSet.new(arena, 1), known: true })
+    end
+    return Extern_names_read(arena, std_dir, lib_dir)
+end
+
+// A sum over the texts Extern_names_read reads, whatever order the directories give them in.
+@path(std_dir, lib_dir)
+fn Extern_sum(arena: *Arena, std_dir: string, lib_dir: string) -> Result<i64>
+    mut scratch: Arena = Arena.new(4194304)
+    defer scratch.destroy()
+    mut sum: i64 = 0
+    const d: Dir = Dir.open(&scratch, std_dir)?
+    defer _ = d.close()
+    loop
+        const entry = d.read(&scratch)
+        if const Error(StreamEnd.Reached) = entry break end
+        const name: string = entry?
+        if name.endsWith(".blz") == false continue end
+        sum = wrapping(sum + (File.read(&scratch, std_dir.concat(&scratch, "/").concat(&scratch, name))?).keyHash())
+    end
+    const l: Dir = Dir.open(&scratch, lib_dir)?
+    defer _ = l.close()
+    loop
+        const entry = l.read(&scratch)
+        if const Error(StreamEnd.Reached) = entry break end
+        const name: string = entry?
+        if name.endsWith(".h") == false continue end
+        // (Told apart from a file of std/ with the same text.)
+        sum = wrapping(sum + 3 * (File.read(&scratch, lib_dir.concat(&scratch, "/").concat(&scratch, name))?).keyHash())
+    end
+    return Ok(sum)
+end
+
+// Is @field(name) one lib/ defines at file scope and does not mark public?
+fn Extern_is_runtimes(names: *ExternNames, name: string) -> bool
+    if names.known
+        const own: i64 = ExternKnown_own(name)
+        return own == 1 or (own == 2 and CodeGen_is_ffi_builtin(name) == false)
+    end
+    return StringSet_contains(names.own, name)
+end
+
+// What E_FFI_REDECL says, after its code, of the binding @field(name), as its author wrote it, of the C name @field(symbol), which is @field(whose).
+fn Extern_redecl_text(arena: *Arena, name: string, symbol: string, whose: string) -> string
+    mut m: string = "the `@extern` `".concat(arena, name)
+    m = m.concat(arena, "` binds the C name '").concat(arena, symbol).concat(arena, "', which is ").concat(arena, whose)
+    return m.concat(arena, ". The call would reach that one and never a library's.")
+end
+
+// Is @field(name) one lib/ defines at file scope, whether a header may write it or not?
+fn Extern_defines(names: *ExternNames, name: string) -> bool
+    if names.known return ExternKnown_own(name) != 0 end
+    return StringSet_contains(names.own, name) or StringSet_contains(names.open, name)
+end
+
+@doc(
+    purpose: "Add each FFI builtin the Blitz source @field(src) declares to @field(public) when `pub` precedes its `fn`, else to @field(private)."
+    why: "Only the lines that hold `fn` or `pub`, and the one after a line that ends in either, are read as tokens: no token of Blitz goes past its line's end (a string literal is an error there), so the others can hold no part of a declaration's opening (#1833)."
+)
+fn Extern_ffi_names(arena: *Arena, src: string, public: *StringSet, private: *Vec<string>)
+    // The current token is judged by the two before it.
+    mut after_pub: bool = false
+    mut after_fn: bool = false
+    mut fn_is_pub: bool = false
+    mut from: i64 = 0
+    loop
+        if from >= src.length break end
+        mut may: bool = false
+        const i: i64 = Extern_line_end(src, from, &may)
+        if may or after_pub or after_fn
+            mut lx = Lexer.new(arena, src.view(from, i - from))
+            loop
+                const tok: Token = Lexer_nextToken(&lx)
+                if tok.type == TokenType.EOF break end
+                if after_fn and tok.type == TokenType.Identifier and CodeGen_is_ffi_builtin(tok.lexeme)
+                    if fn_is_pub
+                        StringSet_add(arena, public, tok.lexeme)
+                    else
+                        private.push(tok.lexeme)
+                    end
+                end
+                after_fn = tok.type == TokenType.Keyword and tok.lexeme.eq("fn")
+                if after_fn fn_is_pub = after_pub end
+                after_pub = tok.type == TokenType.Keyword and tok.lexeme.eq("pub")
+            end
+        end
+        from = i + 1
+    end
+end
+
+// Where the line of @field(src) that starts at @field(from) ends; @field(may) is set when
+// `fn`, or the `pu` of `pub`, is in it.
+fn Extern_line_end(src: string, from: i64, may: *bool) -> i64
+    mut last: u8 = 10
+    for i in from .. src.length
+        const b: u8 = src[i]
+        if b == 10 return i end
+        if (b == 110 and last == 102) or (b == 117 and last == 112) raw(may[0]) = true end
+        last = b
+    end
+    return src.length
+end
+
+// A copy of @field(name) in @field(names), kept in byte order with each name once.
+fn Extern_add_sorted(arena: *Arena, names: *Vec<string>, name: string)
+    for i in 0 .. names.length
+        const c: i64 = names[i].cmp(name)
+        if c == 0 return end
+        if c > 0
+            names.insertAt(i, name.clone(arena))
+            return
+        end
+    end
+    names.push(name.clone(arena))
+end
+
+// --- A C source, read one character at a time ------------------------------
+
+// A cursor over a C source. A backslash before a line end joins the two lines
+// wherever it falls (C99 5.1.1.2), so no reader above this one sees it.
+struct CText
+    src: string
+    at: i64
+    line: i64
+end
+
+const C_END: i64 = -1
+const C_NL: i64 = 10
+
+// The next character, not taken; C_END past the last.
+fn CText_peek(c: *CText) -> i64
+    loop
+        if c.at >= c.src.length return C_END end
+        const b: i64 = c.src[c.at]
+        if b != 92 return b end
+        mut nl: i64 = c.at + 1
+        if nl < c.src.length and c.src[nl] == 13 nl = nl + 1 end
+        if nl >= c.src.length or c.src[nl] != C_NL return b end
+        c.at = nl + 1
+        c.line = c.line + 1
+    end
+end
+
+fn CText_take(c: *CText) -> i64
+    const b: i64 = CText_peek(c)
+    if b == C_END return b end
+    c.at = c.at + 1
+    if b == C_NL c.line = c.line + 1 end
+    return b
+end
+
+fn CText_is_digit(b: i64) -> bool
+    return b >= 48 and b <= 57
+end
+
+// A character of an identifier that is not its first digit: a letter, `_`,
+// `$`, or a byte of a wider character.
+fn CText_is_letter(b: i64) -> bool
+    return (b >= 97 and b <= 122) or (b >= 65 and b <= 90) or b == 95 or b == 36 or b >= 128
+end
+
+enum CKind
+    End
+    // A line's end, which ends a directive.
+    Line
+    Word
+    Number
+    // A string or character literal: its text, without the quotes.
+    Quoted
+    Comment
+    // One character, @field(CToken.ch).
+    Mark
+end
+
+struct CToken
+    kind: CKind
+    ch: i64
+    text: string
+    line: i64
+end
+
+// The next token, white space passed over.
+fn CText_next(arena: *Arena, c: *CText) -> CToken
+    CText_blanks(c)
+    mut b: i64 = CText_take(c)
+    loop
+        if b != 32 and (b < 9 or b > 13 or b == C_NL) break end
+        b = CText_take(c)
+    end
+    if b == C_END return CToken { kind: CKind.End, ch: b, text: "", line: c.line } end
+    if b == C_NL return CToken { kind: CKind.Line, ch: b, text: "", line: c.line } end
+    const line: i64 = c.line
+    const from: i64 = c.at - 1
+    if b == 34 or b == 39
+        CText_literal(c, b)
+        return CToken { kind: CKind.Quoted, ch: b, text: CText_span(arena, c, from + 1, b, line), line: line }
+    end
+    if CText_is_digit(b) or CText_is_letter(b)
+        // A number takes the letters after it (`0x1F`, `10LL`).
+        loop
+            CText_word(c)
+            const n: i64 = CText_peek(c)
+            if CText_is_digit(n) == false and CText_is_letter(n) == false break end
+            CText_take(c)
+        end
+        mut kind: CKind = CKind.Word
+        if CText_is_digit(b) kind = CKind.Number end
+        return CToken { kind: kind, ch: b, text: CText_span(arena, c, from, C_END, line), line: line }
+    end
+    if b == 47 and CText_comment(c)
+        return CToken { kind: CKind.Comment, ch: b, text: CText_span(arena, c, from, C_END, line), line: line }
+    end
+    return CToken { kind: CKind.Mark, ch: b, text: "", line: line }
+end
+
+// The text from @field(from) to the cursor, its joined lines joined, without
+// the quote @field(closing) that ends it (C_END: none). Where no line was
+// joined it is a view of the source.
+fn CText_span(arena: *Arena, c: *CText, from: i64, closing: i64, line: i64) -> string
+    mut text: string = c.src.view(from, c.at - from)
+    if c.line != line
+        mut k: CText = CText { src: text, at: 0, line: 0 }
+        mut sb: StringBuilder = StringBuilder.new(arena, 32)
+        loop
+            const b: i64 = CText_take(&k)
+            if b == C_END break end
+            sb.appendChar(wrapping(b))
+        end
+        text = sb.build()
+    end
+    if closing != C_END and text.length > 0 and text[text.length - 1] == closing return text.view(0, text.length - 1) end
+    return text
+end
+
+// Past the rest of a string or character literal, its opening quote
+// @field(quote) taken. It ends at the line's end when nothing closes it (an
+// apostrophe in an `#error`).
+fn CText_literal(c: *CText, quote: i64)
+    loop
+        CText_run(c, quote)
+        const b: i64 = CText_peek(c)
+        if b == C_END or b == C_NL break end
+        CText_take(c)
+        if b == quote break end
+        if b == 92
+            const escaped: i64 = CText_peek(c)
+            if escaped == C_END or escaped == C_NL break end
+            CText_take(c)
+        end
+    end
+end
+
+// Past a comment whose `/` is taken; false when it is no comment.
+fn CText_comment(c: *CText) -> bool
+    const second: i64 = CText_peek(c)
+    if second == 47
+        loop
+            // To the line's end, or to the backslash that joins the next line.
+            const n: i64 = c.src.view(c.at, c.src.length - c.at).indexOf("\n")
+            if n < 0
+                c.at = c.src.length
+                break
+            end
+            c.at = c.at + n
+            mut last: i64 = c.at - 1
+            if last >= 0 and c.src[last] == 13 last = last - 1 end
+            if last < 0 or c.src[last] != 92 break end
+            c.at = c.at + 1
+            c.line = c.line + 1
+        end
+        return true
+    end
+    if second != 42 return false end
+    CText_take(c)
+    mut star: bool = false
+    loop
+        if star == false CText_run(c, 42) end
+        const b: i64 = CText_take(c)
+        if b == C_END break end
+        if star and b == 47 break end
+        star = b == 42
+    end
+    return true
+end
+
+// Past the digits and letters of a word, up to its end or a joined line.
+fn CText_word(c: *CText)
+    const s: string = c.src
+    for i in c.at .. s.length
+        const b: u8 = s[i]
+        if b != 95 and (b < 97 or b > 122) and (b < 65 or b > 90) and (b < 48 or b > 57) and b != 36 and b < 128
+            c.at = i
+            return
+        end
+    end
+    if s.length > c.at c.at = s.length end
+end
+
+// Past the spaces and tabs before the next token.
+fn CText_blanks(c: *CText)
+    const s: string = c.src
+    for i in c.at .. s.length
+        if s[i] != 32 and s[i] != 9
+            c.at = i
+            return
+        end
+    end
+    if s.length > c.at c.at = s.length end
+end
+
+// Past what a directive's line holds up to its end, a backslash, a quote or a `/`.
+fn CText_plain(c: *CText)
+    const s: string = c.src
+    for i in c.at .. s.length
+        const b: u8 = s[i]
+        if b == C_NL or b == 92 or b == 34 or b == 39 or b == 47
+            c.at = i
+            return
+        end
+    end
+    if s.length > c.at c.at = s.length end
+end
+
+// Past the characters up to a line's end, a backslash or @field(stop): a stretch
+// with nothing in it for CText_take to notice.
+fn CText_run(c: *CText, stop: i64)
+    const s: string = c.src
+    for i in c.at .. s.length
+        const b: u8 = s[i]
+        if b == C_NL or b == 92 or b == stop
+            c.at = i
+            return
+        end
+    end
+    if s.length > c.at c.at = s.length end
+end
+
+@doc(
+    purpose: "Pass over what the reader @field(r) has no use for inside the braces of a file-scope body: up to the brace that closes it, a `#` that may open a directive, or a comment on line @field(named), each left to be read as a token. @field(line_start) is whether nothing but white space stands on the line yet; answers the same for where it stops."
+    why: "Two thirds of the runtime's headers are the insides of functions, which define nothing at file scope, and every program with an `@extern` reads them on every compile (#1833). Braces and parentheses are counted as LibReader_take counts them, so a header that doesn't balance is still the Error it was."
+)
+fn CText_skip_body(c: *CText, r: *LibReader, named: i64, line_start: bool) -> bool
+    const n: i64 = c.src.length
+    const s: string = c.src
+    mut fresh: bool = line_start
+    mut i: i64 = c.at
+    loop
+        if i >= n break end
+        const b: u8 = s[i]
+        // The letters, and what C writes with neither meaning here.
+        if b > 125 or (b > 47 and b < 92) or (b > 92 and b < 123)
+            fresh = false
+            i = i + 1
+            continue
+        end
+        if b == 32 or b == 9
+            i = i + 1
+            continue
+        end
+        if b == C_NL
+            c.line = c.line + 1
+            fresh = true
+            i = i + 1
+            continue
+        end
+        // A joined line, or a character of no use: the caller's reader takes it.
+        if b == 92 or (b == 35 and fresh) or (b == 125 and r.braces == 1) break end
+        if b == 47
+            // A comment, or a division: a comment on the line that names what it
+            // marks is read, any other passed over.
+            const line: i64 = c.line
+            c.at = i + 1
+            const next: i64 = CText_peek(c)
+            if (next == 47 or next == 42) and line == named
+                c.line = line
+                break
+            end
+            if CText_comment(c) == false fresh = false end
+            i = c.at
+            continue
+        end
+        if b == 34 or b == 39
+            c.at = i + 1
+            CText_literal(c, b)
+            i = c.at
+            fresh = false
+            continue
+        end
+        if b == 123 r.braces = r.braces + 1 end
+        if b == 125 r.braces = r.braces - 1 end
+        if b == 40 r.parens = r.parens + 1 end
+        if b == 41 r.parens = r.parens - 1 end
+        if b > 32 or b < 9 or b > 13 fresh = false end
+        i = i + 1
+    end
+    c.at = i
+    return fresh
+end
+
+// --- The names lib/ defines ------------------------------------------------
+
+// A reader of file-scope definitions: the three tokens before the current one,
+// and how deep in braces and parentheses it stands.
+struct LibReader
+    p1: CToken
+    p2: CToken
+    p3: CToken
+    braces: i64
+    parens: i64
+    // Inside an initializer, whose names are uses.
+    init: bool
+    // Inside the braces of a file-scope `enum`.
+    enumerators: bool
+    // Inside a declaration that says `extern`: it names what another object
+    // defines — the linker, the platform — and defines nothing.
+    declares: bool
+end
+
+fn CToken_is(t: *CToken, ch: i64) -> bool
+    return t.kind == CKind.Mark and t.ch == ch
+end
+
+fn CToken_is_word(t: *CToken, w: string) -> bool
+    return t.kind == CKind.Word and t.text.eq(w)
+end
+
+@doc(
+    purpose: "Every name the runtime header @field(path) defines at file scope, added to @field(defined), and to @field(public) when a comment on the line that defines it says `blitz:public`. One whose comment says `blitz:libc` is the platform's, and is left out."
+    why: "A definition is read off its shape: the name a `#define` gives; a name a `(` follows and a type precedes (a function); one a `;`, `,`, `=` or `[` follows and a type, a `*`, a `,` or a `}` precedes (a variable, a typedef); a tag before its `{`; an enumerator; the `(*name)` of a pointer to a function. Every branch of an `#if` is read, since which is compiled is the C compiler's to say."
+    why: "A header whose braces or parentheses do not balance read so is the Error: what is at file scope in it is not known."
+)
+@path(path)
+fn Extern_lib_names(arena: *Arena, path: string, defined: *Vec<string>, public: *StringSet) -> Result<void>
+    mut c: CText = CText { src: File.read(arena, path)?, at: 0, line: 1 }
+    const none: CToken = CToken { kind: CKind.End, ch: C_END, text: "", line: 0 }
+    mut r: LibReader = LibReader { p1: none, p2: none, p3: none, braces: 0, parens: 0, init: false, enumerators: false, declares: false }
+    // The names the current line defines.
+    mut here: Vec<string> = Vec.new(arena, 4)
+    mut here_line: i64 = 0
+    mut line_start: bool = true
+    loop
+        if r.braces > 0 and r.enumerators == false line_start = CText_skip_body(&c, &r, here_line, line_start) end
+        mut t: CToken = CText_next(arena, &c)
+        if t.kind == CKind.End break end
+        if t.kind == CKind.Line
+            line_start = true
+            continue
+        end
+        if t.kind == CKind.Comment
+            if t.line == here_line and t.text.contains("blitz:public")
+                for i in 0 .. here.length
+                    StringSet_add(arena, public, here[i])
+                end
+            elif t.line == here_line and t.text.contains("blitz:libc")
+                defined.truncate(defined.length - here.length)
+                here.truncate(0)
+            end
+            continue
+        end
+        mut name: string = ""
+        if line_start and CToken_is(&t, 35)
+            // A directive: the name a `#define` gives, then its line's rest,
+            // up to a comment, which the turn above reads.
+            const word: CToken = CText_next(arena, &c)
+            if CToken_is_word(&word, "define") name = CText_next(arena, &c).text end
+            CText_skip_line(&c)
+        elif CToken_is_word(&t, "__attribute__")
+            CText_skip_parens(arena, &c)
+            continue
+        else
+            // `int n __BLZ_INIT(0);` is `int n = 0;` (lib/preamble.h).
+            if CToken_is_word(&t, "__BLZ_INIT") t = CToken { kind: CKind.Mark, ch: 61, text: "", line: t.line } end
+            name = LibReader_defines(&r, &t)
+            LibReader_take(&r, &t)
+        end
+        line_start = false
+        if name.length == 0 continue end
+        if here_line != t.line
+            here.truncate(0)
+            here_line = t.line
+        end
+        here.push(name)
+        defined.push(name)
+    end
+    if r.braces != 0 or r.parens != 0 return Error(SourceError.Malformed, "the names its file scope defines could not be read: its braces do not balance") end
+    return Ok()
+end
+
+// The name the token @field(t), met after those of @field(r), shows to be
+// defined at file scope; "" for none.
+fn LibReader_defines(r: *LibReader, t: *CToken) -> string
+    if r.p1.kind != CKind.Word or t.kind != CKind.Mark return "" end
+    const w: string = r.p1.text
+    const typed: bool = r.p2.kind == CKind.Word or CToken_is(&r.p2, 42)
+    if r.enumerators and r.braces == 1 and r.parens == 0
+        // `,` `=` `}` after a name that opens the list or follows a `,`.
+        if (t.ch == 44 or t.ch == 61 or t.ch == 125) and (CToken_is(&r.p2, 123) or CToken_is(&r.p2, 44)) return w end
+        return ""
+    end
+    if r.braces != 0 or r.init or r.declares return "" end
+    if r.parens == 1
+        // `(*name)`.
+        if t.ch == 41 and CToken_is(&r.p2, 42) and CToken_is(&r.p3, 40) return w end
+        return ""
+    end
+    if r.parens != 0 return "" end
+    match t.ch
+        // `(`
+        case 40 =>
+            if typed return w end
+        // `;` `,` `=` `[`
+        case 59 | 44 | 61 | 91 =>
+            if typed or CToken_is(&r.p2, 44) or CToken_is(&r.p2, 125) return w end
+        // `{`
+        case 123 =>
+            if CToken_is_word(&r.p2, "struct") or CToken_is_word(&r.p2, "union") or CToken_is_word(&r.p2, "enum") return w end
+        case _ => return ""
+    end
+    return ""
+end
+
+fn LibReader_take(r: *LibReader, t: *CToken)
+    const top: bool = r.braces == 0 and r.parens == 0
+    if CToken_is(t, 40)
+        r.parens = r.parens + 1
+    elif CToken_is(t, 41)
+        r.parens = r.parens - 1
+    elif CToken_is(t, 123)
+        if r.braces == 0 and (CToken_is_word(&r.p1, "enum") or CToken_is_word(&r.p2, "enum")) r.enumerators = true end
+        r.braces = r.braces + 1
+    elif CToken_is(t, 125)
+        r.braces = r.braces - 1
+        if r.braces == 0 r.enumerators = false end
+    elif top and CToken_is(t, 61)
+        r.init = true
+    elif top and CToken_is(t, 44)
+        r.init = false
+    elif top and CToken_is(t, 59)
+        r.init = false
+        r.declares = false
+    elif top and CToken_is_word(t, "extern")
+        r.declares = true
+    end
+    r.p3 = r.p2
+    r.p2 = r.p1
+    r.p1 = *t
+end
+
+// To the end of a directive's line, or to the comment that ends it.
+fn CText_skip_line(c: *CText)
+    loop
+        CText_plain(c)
+        const b: i64 = CText_peek(c)
+        if b == C_END or b == C_NL return end
+        if b == 47 and c.at + 1 < c.src.length and (c.src[c.at + 1] == 47 or c.src[c.at + 1] == 42) return end
+        CText_take(c)
+        if b == 34 or b == 39 CText_literal(c, b) end
+    end
+end
+
+// Past a parenthesized group.
+fn CText_skip_parens(arena: *Arena, c: *CText)
+    mut depth: i64 = 0
+    loop
+        const t: CToken = CText_next(arena, c)
+        if t.kind == CKind.End return end
+        if CToken_is(&t, 40) depth = depth + 1 end
+        if CToken_is(&t, 41) depth = depth - 1 end
+        if depth == 0 and t.kind != CKind.Line return end
+    end
+end
+
+// --- The names a header writes ---------------------------------------------
+
+// Where the reader is in a preprocessing directive.
+enum HeaderDirective
+    None
+    Hash
+    Include
+end
+
+@doc(
+    purpose: "Every use, in the C header @field(path) and the quoted headers it includes, of a name the program's C may not write: one of @field(names), or any that Extern_is_reserved answers. One per name and file, at its first line, added to @field(out)."
+    why: "An included file is the one next to the header that includes it. One that is not there is C's to find on its search path — the runtime's own or the system's — and is not the program's source. Nor is a file under @field(runtime_dir), the runtime's lib/, however a header reaches it."
+    why: "The text is read whatever an `#if` around it says: which branch is compiled depends on the C compiler and its flags, which this compiler does not choose."
+)
+@path(path)
+fn Extern_header_uses(arena: *Arena, path: string, runtime_dir: string, names: *ExternNames, seen: *StringSet, out: *Vec<HeaderUse>) -> Result<void>
+    if StringSet_contains(seen, path) return Ok() end
+    StringSet_add(arena, seen, path)
+    if runtime_dir.length > 0 and path.startsWith(runtime_dir) return Ok() end
+    mut c: CText = CText { src: File.read(arena, path)?, at: 0, line: 1 }
+    const found: *StringSet = StringSet.new(arena, 8)
+    mut dir: HeaderDirective = HeaderDirective.None
+    mut line_start: bool = true
+    loop
+        const t: CToken = CText_next(arena, &c)
+        if t.kind == CKind.End break end
+        // A comment neither starts a line nor ends a directive.
+        if t.kind == CKind.Comment continue end
+        if t.kind == CKind.Line
+            line_start = true
+            dir = HeaderDirective.None
+            continue
+        end
+        const opens_line: bool = line_start
+        const was: HeaderDirective = dir
+        line_start = false
+        dir = HeaderDirective.None
+        if CToken_is(&t, 35) and opens_line
+            dir = HeaderDirective.Hash
+        elif t.kind == CKind.Quoted and t.ch == 34 and was == HeaderDirective.Include
+            Extern_included(arena, path, t.text, runtime_dir, names, seen, out)?
+        elif CToken_is(&t, 60) and was == HeaderDirective.Include
+            // A `<...>` file name is no identifier.
+            CText_skip_line(&c)
+        elif t.kind == CKind.Word
+            if was == HeaderDirective.Hash and (t.text.eq("include") or t.text.eq("include_next") or t.text.eq("import"))
+                dir = HeaderDirective.Include
+            elif Extern_is_reserved(t.text) or Extern_is_own(names, t.text)
+                if StringSet_contains(found, t.text) == false
+                    StringSet_add(arena, found, t.text)
+                    out.push(HeaderUse { file: path, line: t.line, name: t.text })
+                end
+            end
+        end
+    end
+    return Ok()
+end
+
+// Is @field(name) one lib/ or std/ keeps to the runtime?
+fn Extern_is_own(names: *ExternNames, name: string) -> bool
+    return Extern_is_runtimes(names, name) or Extern_listed(&names.private, name)
+end
+
+// The header @field(named) that the one at @field(from) includes in quotes, read in its turn.
+@path(from)
+fn Extern_included(arena: *Arena, from: string, named: string, runtime_dir: string, names: *ExternNames, seen: *StringSet, out: *Vec<HeaderUse>) -> Result<void>
+    mut joined: string = named
+    if named.startsWith("/") == false joined = Pkg_path_join(arena, Pkg_dirname(arena, from), named) end
+    const canon: Result<string> = Path_canonical(arena, joined)
+    if canon.ok == false return Ok() end
+    return Extern_header_uses(arena, canon.value, runtime_dir, names, seen, out)
+end
+
+// Is @field(name) in a namespace of the runtime's or of code generation: `__blitz_`,
+// `__BLZ_`, or a closure's helper, `__clo_`? The last `_` is asked for apart: a string of
+// src/ that ends in one is read as the start of names codegen emits
+// (tools/lint_string_site.py), and this one starts none.
+fn Extern_is_reserved(name: string) -> bool
+    if name.startsWith("__") == false return false end
+    const word: string = name.view(2, name.length - 2)
+    return Extern_begins(word, "blitz") or Extern_begins(word, "BLZ") or Extern_begins(word, "clo")
+end
+
+// Does @field(name) go past @field(word) with a `_`?
+fn Extern_begins(name: string, word: string) -> bool
+    return name.length > word.length and name.startsWith(word) and name[word.length] == 95
+end
+
+fn Extern_listed(names: *Vec<string>, name: string) -> bool
+    for i in 0 .. names.length
+        if names[i].eq(name) return true end
+    end
+    return false
+end

@@ -1,0 +1,338 @@
+// Expression types, as the TYPECHECKER recorded them.
+//
+// Codegen does not derive an expression's type: it reads the record the
+// typechecker leaves on every node it walks (ASTNode.value_ty), under the
+// generic substitution being emitted, and converts it once to codegen's C-side
+// spelling. R72 measured the derivations this replaced.
+//
+// Defines:
+//   CodeGen_zero_init_is_struct — `mut x: T = 0` where T is a struct/string
+//                                 aggregate (needs `{0}`, not `= 0`)
+//   CodeGen_recorded_ty         — the record, generic substitution applied
+//   CodeGen_expr_ty             — an expression's type as C can declare it
+//   CodeGen_ty_c                — C type text for a typechecker-recorded type
+//   CodeGen_binding_c_type      — the C type a binding is DECLARED with, or E_DECL_TYPE
+//   CodeGen_recorded_c_type     — a node's record as C type text
+//   CodeGen_recv_type / CodeGen_node_c_type — the record for a receiver / a node
+//   CodeGen_expr_is_lvalue      — can the expression's address be taken?
+//   CodeGen_resolve_expr_type   — the record in codegen's spelling, or ""
+//   CodeGen_expr_is_result      — does an expression evaluate to a Result?
+//
+
+import "src/codegen.blz"
+import "src/codegen_generics.blz"
+import "src/codegen_types.blz"
+import "src/codegen_typeprobe.blz"
+import "src/operand_place.blz"
+import "src/parser.blz"
+import "src/tc_registries.blz"
+import "src/ty.blz"
+
+// Detect `mut x: T = 0` where T monomorphizes to a struct/string.
+// C accepts `int64_t x = 0;` and `Foo* x = 0;` (null pointer) but rejects
+// `string x = 0;` and `Foo x = 0;` — those need an aggregate zero `{0}`.
+// Used at VariableDecl emission to substitute the init when needed.
+// Generic-body example: `mut out: T = 0` inside `Channel_recv<T>` lowers
+// to `string out = 0;` after T=string substitution, which GCC rejects.
+fn CodeGen_zero_init_is_struct(cg: *CodeGen, type_node: *ASTNode, init_node: *ASTNode) -> bool
+    if type_node == null or init_node == null return false end
+    if init_node.type != NodeType.NumberLiteral return false end
+    if init_node.lexeme.eq("0") == false return false end
+    const t: string = CodeGen_type_node_text(cg, type_node)
+    if t.length == 0 return false end
+    // Pointers: `T* x = 0;` is valid (null pointer).
+    if CodeGen_node_ty(cg, type_node).ptrs > 0 return false end
+    // C primitive scalars: `= 0` works.
+    if Ty_is_scalar(t) or t.eq("int") or t.eq("void") return false end
+    // An ENUM lowers to a C enum, and `Color c = 0;` is valid C — so it belongs
+    // with the scalars above, not with the aggregates below.
+    if CodeGen_enum_lookup(cg, t) != null return false end
+
+    // EVERYTHING ELSE IS AN AGGREGATE. The polarity here is the fix: this used
+    // to enumerate what IS one — `string`, `Result_*`, a StructRegistry hit, a
+    // generic instantiation — and return false otherwise, so a type nobody had
+    // anticipated fell through to `= 0` and reached GCC as "invalid
+    // initializer". A UNION was exactly that type: not a StructDef, not
+    // `Result_`, not a generic instantiation, so `Channel<Msg>` emitted
+    // `Msg out = 0;`.
+    //
+    // That is the SECOND time this defect shipped. The list previously grew to
+    // cover generic instantiations and `Result_*` after each broke in turn —
+    // enumerating shapes instead of deriving the property, so it came back one
+    // type over, which is the failure mode Golden Rule #8 names outright.
+    //
+    // The property is C's, not Blitz's, and it is closed: `= 0` initializes an
+    // arithmetic type or a pointer, and nothing else. Those are all listed
+    // above and are a fixed set the language cannot grow at runtime, so
+    // defaulting to `{0}` here means the next type nobody anticipated fails
+    // CLOSED — as valid C that zero-initializes — instead of open.
+    return true
+end
+
+@doc(
+    purpose: "C type of union variant `<Union>_<Variant>`'s payload, or \"\" when the name is not a payload-carrying variant."
+    why: "The answer must be the C type the payload MEMBER was emitted with, so it is computed from the variant's declared type node with the same two arms CodeGen_emit_union spells that member with (CodeGen_type_node_c_name): mangle when the node carries generic arguments, else resolve the name. Read that way, the type a match binding is registered under and the type of the member it is read out of cannot disagree. @field(full_name)"
+    why: "The typechecker's UnionVariantRegistry holds the same payload as its full canonical Blitz type (`Vec<i64>`, `Vec<i64>*`) — the spelling the or-pattern rule compares and the variant diagnostics print. That is a Blitz type, not a C name: deriving the member's C type from it here would be a second conversion that has to keep agreeing with the emitter's, where the type node is the emitter's own input."
+)
+fn CodeGen_union_payload_c_type(cg: *CodeGen, full_name: string) -> string
+    mut tn: *ASTNode = CodeGen_union_payload_type_node(cg, full_name)
+    return CodeGen_type_node_text(cg, tn)
+end
+
+// The declared payload TYPE NODE of `<Union>_<Variant>`, or null when the name
+// is not a payload-carrying variant (a no-payload variant, or `Ok`/`Error`,
+// whose parent lookup answers nothing). The single source both the C-name
+// reader above and the COLLECT pass read, so the type a match binding is
+// registered under and the type its member was emitted with come from one node.
+fn CodeGen_union_payload_type_node(cg: *CodeGen, full_name: string) -> *ASTNode
+    if full_name.length == 0 return null end
+    const parent: string = UnionVariantRegistry_parent(cg.tc.union_variants_reg, full_name)
+    if parent.length == 0 return null end
+    const variant: string = full_name.slice(cg.arena, parent.length + 1, full_name.length)
+    mut ud: *ASTNode = CodeGen_find_uniondef(cg, parent)
+    if ud == null return null end
+    for vi in 0 .. ud.children.length
+        mut v: *ASTNode = ud.children[vi]
+        if v != null and v.type == NodeType.UnionVariant and v.lexeme.eq(variant)
+            return v.condition
+        end
+    end
+    return null
+end
+
+
+@doc(
+    purpose: "Whether the value of @field(node) is a pointer (`*T`), by the typechecker's record under the substitution in force."
+    why: "Asked at every binary operator, raw subscript and call codegen emits, so it builds nothing: CodeGen_recorded_ty allocates the substituted type on each call inside a generic instance, which this question does not need — a `*T` is a pointer whatever T is bound to, and a bare type parameter is one exactly when its binding is. (Asked through CodeGen_recorded_ty, the release self-compile took 17% more page faults: R116 §2.)"
+)
+fn CodeGen_value_is_ptr(cg: *CodeGen, node: *ASTNode) -> bool
+    if node == null or node.value_ty == null return false end
+    const t: *Ty = node.value_ty
+    if t.ptrs > 0 return true end
+    if t.args.length > 0 return false end
+    if t.dep > 0
+        const part: *Ty = TyBindings_dependent(&cg.substitution.bound, t)
+        return part != null and part.ptrs > 0
+    end
+    for i in 0 .. cg.substitution.bound.names.length
+        if cg.substitution.bound.names[i].eq(t.base)
+            const b: *Ty = TyBindings_type(&cg.substitution.bound, i)
+            return b != null and b.ptrs > 0
+        end
+    end
+    return false
+end
+
+// The alias of the tracked pointer binding @field(name): the same pointer with
+// its tag taken off, declared where the binding is (CodeGen_emit_ptr_alias).
+fn CodeGen_ptr_alias(cg: *CodeGen, name: string) -> string
+    return "__exact_pu_".concat(cg.arena, name)
+end
+
+@doc(
+    purpose: "In a `--checked` compile, emit the address the pointer @field(operand) holds, checked as the plan of @field(node), the node that reads through it, says (live_elide.blz). A tracked binding is read from its alias: alone where an earlier check covers this one (lv_plan = -1), after `__BLZ_CK` where it takes its check (1), after `__BLZ_CKF(__gl<id>, …)` under a loop's hoisted test. Any other pointer is `__BLZ_PD(<operand>)`: one call."
+    why: "A plan is the pointer's only when the operand is a pointer binding: the same field on a value string's read is the string check's (CodeGen_live_call), and a name has one type."
+)
+fn CodeGen_emit_deref(cg: *CodeGen, node: *ASTNode, operand: *ASTNode)
+    if operand != null and operand.type == NodeType.Identifier and node.lv_plan != 0 and CodeGen_value_is_ptr(cg, operand)
+        const al: string = CodeGen_ptr_alias(cg, ASTNode_c_name(operand))
+        if node.lv_plan == 0 - 1
+            CodeGen_emit(cg, al)
+        elif node.lv_plan == 1
+            CodeGen_emit4(cg, "(__BLZ_CK(", ASTNode_c_name(operand), "), ", al)
+            CodeGen_emit(cg, ")")
+        else
+            CodeGen_emit4(cg, "(__BLZ_CKF(__gl", String.fromInt(cg.arena, 0 - node.lv_plan - 2), ", ", ASTNode_c_name(operand))
+            CodeGen_emit3(cg, "), ", al, ")")
+        end
+        return
+    end
+    // A pointer loaded from a field of a tracked binding that an earlier
+    // dereference checked, and that the field still holds (live_elide.blz,
+    // "FIELD LOADS"): its address alone.
+    if node.lv_plan == 2 and operand != null and operand.type == NodeType.BinaryOp
+        CodeGen_emit(cg, "__BLZ_PM(")
+        CodeGen_visit_expr(cg, operand)
+        CodeGen_emit(cg, ")")
+        return
+    end
+    CodeGen_emit(cg, "__BLZ_PD(")
+    if operand != null CodeGen_visit_expr(cg, operand) end
+    CodeGen_emit(cg, ")")
+end
+
+@doc(
+    purpose: "In a `--checked` compile, declare the alias of the pointer binding @field(name) when live_elide.blz marked its binding node @field(home) (lv_plan = -1): `__auto_type __exact_pu_<name> = __BLZ_PM(<name>);`, the binding's own type with the tag taken off."
+    why: "`__exact_` (tools/lint_auto_type.sh): the initializer is the binding itself through a cast to its own type, so C's deduction is the Blitz type."
+)
+fn CodeGen_emit_ptr_alias(cg: *CodeGen, home: *ASTNode, name: string)
+    if home == null or home.lv_plan != 0 - 1 or CodeGen_tags(cg) == false return end
+    CodeGen_indent(cg)
+    CodeGen_emit4(cg, "__auto_type ", CodeGen_ptr_alias(cg, name), " = __BLZ_PM(", name)
+    CodeGen_emit_line(cg, ");")
+end
+
+// The aliases of the pointer parameters of @field(f) that live_elide.blz tracks
+// (a checked compile), at the top of its body: ahead of everything the body
+// and the contract's clauses read. Every emitter that opens the body of a
+// FunctionDef calls it — the plain one, a generic instance's, a closure-taking
+// function's instance — since all three emit the same marked declaration.
+fn CodeGen_emit_param_aliases(cg: *CodeGen, f: *ASTNode)
+    if f == null or CodeGen_tags(cg) == false return end
+    for ai in 0 .. f.children.length
+        if f.children[ai] != null and f.children[ai].type == NodeType.Identifier
+            CodeGen_emit_ptr_alias(cg, f.children[ai], ASTNode_c_name(f.children[ai]))
+        end
+    end
+end
+
+@doc(
+    purpose: "The type the TYPECHECKER recorded for @field(node) (ASTNode.value_ty), with the current generic substitution applied at every depth."
+    why: "A node inside a `generic fn` body is shared by every instantiation, so the typechecker records it in the template's own spelling (`T`, `Vec<T>`) and the concrete type exists only here, under the substitution codegen is emitting with. Outside a template the substitution is empty and the recorded type passes through unchanged."
+    why: "It substitutes with Ty_subst under codegen's bindings, the one substitution every other reader of the record uses, so a parameter is replaced wherever it appears (`Vec<T>` is `Vec<Vec_i64>`, not `Vec<T>`) and exactly once: the answer is already substituted, so a caller that converts it to C reads the RECORD through CodeGen_ty_c instead of handing this answer to a second substitution."
+)
+fn CodeGen_recorded_ty(cg: *CodeGen, node: *ASTNode) -> *Ty
+    if node == null or node.value_ty == null return null end
+    if cg.substitution.bound.names.length == 0 return node.value_ty end
+    return Ty_subst(cg.arena, node.value_ty, &cg.substitution.bound)
+end
+
+// The slot type the typechecker recorded on @field(node) (ASTNode.slot_ty),
+// substituted like CodeGen_recorded_ty; null when none was recorded.
+fn CodeGen_slot_ty(cg: *CodeGen, node: *ASTNode) -> *Ty
+    if node == null or node.slot_ty == null return null end
+    if cg.substitution.bound.names.length == 0 return node.slot_ty end
+    return Ty_subst(cg.arena, node.slot_ty, &cg.substitution.bound)
+end
+
+
+@doc(
+    purpose: "The C type text for a type the TYPECHECKER recorded (`i64`, `Foo*`, `Result<Vec<i64>>`, `T` inside a template), under the current generic substitution — or \"\" when there is none to give."
+    why: "The one conversion every declaration of a Blitz binding goes through, so the C variable carries the type the checker judged every use of it against. Type parameters are replaced wherever they appear, not only at the top — `Vec<T>` inside a template is `Vec_i64` in the i64 instance — and the result is printed as C type text by Ty_c, the one printer every spelling conversion uses, so a declared and an inferred binding of one type spell it identically."
+    why: "`null` and `void` are not types a variable can have, so they answer \"\" and the caller reports a diagnostic rather than declaring one. @field(t)"
+)
+fn CodeGen_ty_c(cg: *CodeGen, t: *Ty) -> string
+    if t == null return "" end
+    if t.ptrs == 0 and t.args.length == 0 and (t.base.eq("null") or t.base.eq("void")) return "" end
+    return Ty_c(cg.ty_print, cg.arena, Ty_subst(cg.arena, t, &cg.substitution.bound))
+end
+
+@doc(
+    purpose: "The C type to DECLARE a Blitz binding with — the type the typechecker recorded for it (@field(t)) — or, when there is none, an E_DECL_TYPE diagnostic naming the binding."
+    why: "C must never choose a binding's type. `__auto_type` reads it off the initializer's C expression, and C types that expression by its own rules: the literal `0` is a 32-bit `int`, a comparison is an `int`, an enum constant is an `int`, `u8 + u8` is promoted to `int`. So `mut total = 0` accumulated past 2^31 wrapped, where Blitz — which checked every use of `total` as an i64 — promised it would not. Every declaration of a binding therefore goes through this one question, and a binding the checker could not type stops the build here, with a code, instead of compiling to whatever C deduces."
+    why: "The placeholder returned on failure is not a C type, so even output written past the error cannot compile. @field(what) names the kind of binding in the message."
+)
+fn CodeGen_binding_c_type(cg: *CodeGen, t: *Ty, name: string, line: i64, what: string) -> string
+    const ct: string = CodeGen_ty_c(cg, t)
+    if ct.length > 0 return ct end
+    mut m: string = "E_DECL_TYPE: cannot declare ".concat(cg.arena, what)
+    m = m.concat(cg.arena, " '").concat(cg.arena, name)
+    m = m.concat(cg.arena, "': the type checker resolved no type for it")
+    if t != null
+        m = m.concat(cg.arena, " (it has `").concat(cg.arena, Ty_source(cg.arena, t)).concat(cg.arena, "`, which no variable can hold)")
+    end
+    m = m.concat(cg.arena, ".")
+    const h: string = "  hint: a binding takes its type from its annotation, or from its initializer when there is none.\n    Annotate it (`const x: i64 = ...`). If the initializer is a `?` on a Result<void>, there is no value\n    to bind — write the call as a statement: `f(x)?`."
+    CodeGen_error(cg, line, m, h)
+    return "__blitz_untyped"
+end
+
+@doc(
+    purpose: "The C type to DECLARE the binding @field(node) stands for — the type the typechecker recorded for that node, substituted once — or, when there is none, CodeGen_binding_c_type's E_DECL_TYPE naming the binding."
+    why: "Every declaration that takes its type from a node's record reads it here, so the record is substituted exactly once (CodeGen_recorded_c_type) and no caller hands an already-substituted type to a second substitution. @field(name), @field(line) and @field(what) word the diagnostic."
+)
+fn CodeGen_node_binding_c_type(cg: *CodeGen, node: *ASTNode, name: string, line: i64, what: string) -> string
+    const ct: string = CodeGen_recorded_c_type(cg, node)
+    if ct.length > 0 return ct end
+    return CodeGen_binding_c_type(cg, CodeGen_recorded_ty(cg, node), name, line, what)
+end
+
+// @field(t) under the current generic substitution — itself outside a
+// generic instance. Exactly a base that IS a parameter is replaced, at every
+// depth (Ty_subst), and a pointer parameter's stars add to the use's.
+fn CodeGen_subst_ty(cg: *CodeGen, t: *Ty) -> *Ty
+    if t == null or cg.substitution.bound.names.length == 0 return t end
+    return Ty_subst(cg.arena, t, &cg.substitution.bound)
+end
+
+@doc(
+    purpose: "The C type of the value @field(node) yields, as the typechecker recorded it (ASTNode.value_ty through CodeGen_ty_c), or \"\" when nothing was recorded."
+    why: "A lowering that DECLARES a temporary holding an expression's value needs that expression's type as C text, generic parameters substituted at every depth — the same conversion a binding's declaration goes through, so the two cannot disagree."
+)
+fn CodeGen_recorded_c_type(cg: *CodeGen, node: *ASTNode) -> string
+    if node == null return "" end
+    return CodeGen_ty_c(cg, node.value_ty)
+end
+
+@doc(
+    purpose: "The type of @field(node)'s value as the typechecker recorded it (its value_ty, generic substitution applied), or \"\" when nothing was recorded."
+    why: "The question a field access asks of its receiver is only \"is this a pointer?\", which the checker's spelling and the C one answer the same way (a trailing `*`), so it reads the record as it is."
+)
+fn CodeGen_recv_type(cg: *CodeGen, node: *ASTNode) -> *Ty
+    return CodeGen_recorded_ty(cg, node)
+end
+
+@doc(
+    purpose: "The C type of @field(node)'s value: the typechecker's record (CodeGen_recorded_c_type), or \"\" when nothing was recorded."
+    why: "It used to fall back, for an identifier, to the type codegen had registered for the binding by name. The type probe (R72) measured that fallback over the whole corpus and it was never taken: the expression pass records every identifier it reads, the root of a `p?.f` chain included. An unrecorded node answers \"\" and the caller reports it with a code."
+)
+fn CodeGen_node_c_type(cg: *CodeGen, node: *ASTNode) -> string
+    if node == null return "" end
+    return CodeGen_recorded_c_type(cg, node)
+end
+
+// Does @field(node) denote an object whose address can be taken, in the instance
+// being emitted (Operand_is_place)?
+fn CodeGen_expr_is_lvalue(cg: *CodeGen, node: *ASTNode) -> bool
+    return Operand_is_place(cg.arena, node, &cg.substitution.bound)
+end
+
+@doc(
+    purpose: "The type of the value @field(node) yields, in codegen's C-side spelling (`Foo*`, `Vec_i64`, `Result_void`), as the TYPECHECKER recorded it under the current generic substitution — or \"\" when nothing was recorded."
+    why: "Codegen used to answer this by its own derivation — 186 lines re-deriving a type from registries keyed by name — while the typechecker had already decided it for every expression it walked, so two passes answered one question and a position where they disagreed reached GCC naming a symbol nothing emitted (R72). There is one answer now: the record, converted once to codegen's spelling by the conversion a binding's declaration uses (CodeGen_ty_c)."
+    why: "\"\" is not a guess: a consumer that needs a type reports its own coded diagnostic when there is none."
+)
+fn CodeGen_resolve_expr_type(cg: *CodeGen, node: *ASTNode) -> string
+    if node == null return "" end
+    const t: string = Ty_c(cg.ty_print, cg.arena, CodeGen_expr_ty(cg, node))
+    CodeGen_type_probe(cg, "resolve_expr", node, t)
+    return t
+end
+
+// EVIDENCE(ast-record): codegen reads the recorded type
+@doc(
+    purpose: "The type the typechecker recorded for @field(node) in the instance being emitted — the tree CodeGen_resolve_expr_type prints as C — or null when it recorded none, or one no C variable can have (`null`, `void`)."
+    why: "A reader that asks a question of an expression's type (is it a pointer, an `Arena`, a Result, a struct this unit declares) asks the tree, never the C text it prints to: a byte test on the text answered for one spelling, and a C name read back as a type cannot be."
+)
+fn CodeGen_expr_ty(cg: *CodeGen, node: *ASTNode) -> *Ty
+    if node == null or node.value_ty == null return null end
+    const t: *Ty = node.value_ty
+    if t.ptrs == 0 and t.args.length == 0 and (t.base.eq("null") or t.base.eq("void")) return null end
+    if cg.substitution.bound.names.length == 0 return t end
+    return Ty_subst(cg.arena, t, &cg.substitution.bound)
+end
+
+@doc(
+    purpose: "Is @field(node) a NAMESPACE receiver — `String` in `String.concat(...)`, `Grade` in `Grade.High` — rather than a value?"
+    why: "A namespace is an uppercase-initial identifier that names no VALUE binding: not a local, not a parameter, not a global const. The case alone used to decide it, at five codegen sites, while the typechecker (TC_namespace_call_name, the effect resolver) already excluded value bindings — so the two passes disagreed about every uppercase value. `KNOWN.abs()` on a global const typechecked as `abs_i64(KNOWN)` and was emitted as `KNOWN_abs()`; `Q.a` on a local `const Q: P` was emitted as the flattened name `Q_a`; `V.push(1)` on a `Vec` local as `V_push`. Every one reached GCC as an undeclared name the author never wrote. One predicate, read by every site that makes the decision."
+    why: "The typechecker's TC_ident_is_namespace states the same rule over its scope — `X.y` is a type member exactly when `X` names no value — and the member resolution it drives (`Shape.Circle`, `Door.Open`) is read off it, so a value receiver and a type member are told apart by one rule in both passes."
+)
+fn CodeGen_ident_is_namespace(cg: *CodeGen, node: *ASTNode) -> bool
+    if node == null or node.type != NodeType.Identifier return false end
+    if node.lexeme.length == 0 return false end
+    const c0: i64 = node.lexeme[0]
+    if c0 < 65 or c0 > 90 return false end
+    // EVIDENCE(ast-namespace): a name with a recorded type is not taken for a type name
+    if node.value_ty != null return false end
+    if GlobalConstRegistry_kind(cg.tc.global_consts, node.lexeme).length > 0 return false end
+    return true
+end
+
+@doc(
+    purpose: "Does @field(node) EVALUATE to a Result — the question `??` asks to pick its Result-style or pointer-style lowering, and a match asks to pick the `.ok` arms?"
+    why: "Read off the typechecker's record like every other type question. It used to be decided per expression shape — a binding by name, a call by its registered return, a generic by reconstructing its instance, a `??` by recursing on both sides — each shape a place to answer differently from the checker, and an unanswered one silently took the POINTER lowering (`invalid operands to binary !=` at GCC)."
+    why: "Asked of the type's base (Ty_is_result), never of its C name: a program's own `Result_set` struct spells its C name like an instance of the preamble's `Result`, and only the tree tells them apart."
+)
+fn CodeGen_expr_is_result(cg: *CodeGen, node: *ASTNode) -> bool
+    return Ty_is_result(CodeGen_expr_ty(cg, node))
+end

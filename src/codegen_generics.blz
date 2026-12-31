@@ -1,0 +1,1140 @@
+// Generic monomorphization for the codegen.
+//
+// Cluster scope:
+//   - Resolve type-parameter substitutions during emission of generic templates.
+//   - Mangle type expressions (Vec<*Foo> → Vec_ptr_Foo) consistently for parser
+//     pre-mangled call lexemes and codegen-emitted struct/function names.
+//   - Discover generic instantiations across the program (`Vec<i64>`, `Result<*T>`).
+//   - Emit monomorphized struct + function bodies once per (template, args) pair.
+//
+// Mangling rule: a Blitz type-arg lexeme `Foo*` (C-suffix '*' from the parser)
+// becomes `ptr_Foo` when used as a C identifier component. Multi-pointer
+// (`Foo**`) → `ptr_ptr_Foo`. Multi-arg (`Foo*,Bar*`) → `ptr_Foo_ptr_Bar`.
+// It is Ty_ident's (src/ty.blz), printed from the type a node denotes in the
+// instance (CodeGen_node_ty); mirrored in parser_expr.blz at the pre-mangling
+// sites so call lexemes match codegen-emitted definitions.
+//
+// Defines: CodeGen_type_node_text, CodeGen_node_ty, CodeGen_targ_tys, CodeGen_emit_type_node,
+//          CodeGen_written_generic_name, CodeGen_register_instantiation,
+//          CodeGen_type_arg_string, CodeGen_key_tys,
+//          CodeGen_type_arg_string_subst, CodeGen_collect_instantiations_from,
+//          CodeGen_collect_transitive, CodeGen_set_substitution,
+//          CodeGen_find_struct_template, CodeGen_generic_struct_name,
+//          CodeGen_generic_struct_value_deps, CodeGen_emit_generic_struct_inst,
+//          CodeGen_emit_generic_struct, CodeGen_emit_generic_function,
+//          CodeGen_mangle_generic_func, CodeGen_lookup_generic_param_ty,
+//          CodeGen_template_param_ty, CodeGen_template_arg_wants_arena_ref,
+//          CodeGen_deduce_slot, CodeGen_deduce_targs_from_args,
+//          CodeGen_slot_tys, CodeGen_call_targs,
+//          CodeGen_generic_fn_call_template
+//
+// External callers in codegen.blz core:
+//   - CodeGen_visit_stmt → CodeGen_type_node_text
+//   - CodeGen_emit_function → CodeGen_type_node_text
+//   - CodeGen_visit_expr → CodeGen_written_generic_name
+//   - CodeGen_visit (orchestrator) → collect_instantiations_from, collect_transitive,
+//     emit_generic_struct, emit_generic_function, mangle_generic_func, set_substitution
+
+import "src/cg_registries.blz"
+import "src/chars.blz"
+import "src/codegen.blz"
+import "src/codegen_contract.blz"
+import "src/codegen_function.blz"
+import "src/codegen_invariant.blz"
+import "src/codegen_overflow.blz"
+import "src/codegen_spawn.blz"
+import "src/codegen_typeresolve.blz"
+import "src/codegen_types.blz"
+import "src/parser.blz"
+import "src/parser_expr.blz"
+import "src/pkg_qualify.blz"
+import "src/tc_generic_call.blz"
+import "src/tc_call.blz"
+import "src/tc_templates.blz"
+import "src/tc_typeresolve.blz"
+import "src/ty.blz"
+
+@doc(
+    purpose: "The C type text of the written type node @field(type_node) in the instance being emitted: the type it denotes with the substitution in force applied (CodeGen_node_ty), printed by Ty_c — `Vec_i64` for `Vec<T>` under T=i64, `Foo**` for `T*` under T=`Foo*`."
+    why: "The one printer of a written type, so a declaration, a signature, a field and a payload member spell one type alike: a parameter is replaced at any depth and the pointer levels add, and an argument's own pointers become `ptr_` (Ty_ident). It used to be a mangler of the node's text with the binding's C text spliced in, which agreed with Ty_c only because each of its rules copied one of Ty_c's. Nesting deeper than 32 levels is reported, as before, rather than printed. @field(cg)"
+)
+fn CodeGen_type_node_text(cg: *CodeGen, type_node: *ASTNode) -> string
+    if type_node == null return "" end
+    if CodeGen_type_node_depth(type_node) > 32
+        CodeGen_error(cg, type_node.line, "E_TYPE_NEST: generic type arguments nested deeper than 32 levels. Flatten the type (e.g. name an intermediate struct) — nesting this deep is almost always generated code or a mistake.", "")
+        return "__blitz_type_nest_too_deep"
+    end
+    return Ty_c(cg.ty_print, cg.arena, CodeGen_node_ty(cg, type_node))
+end
+
+// How deeply the written type node @field(n) nests type arguments.
+fn CodeGen_type_node_depth(n: *ASTNode) -> i64
+    mut most: i64 = 0
+    mut a: *ASTNode = n.left
+    loop
+        if a == null break end
+        const d: i64 = CodeGen_type_node_depth(a) + 1
+        if d > most most = d end
+        a = a.right
+    end
+    return most
+end
+
+// Emit a type expression node: uses mangling if it has type args, else substitution
+fn CodeGen_emit_type_node(cg: *CodeGen, type_node: *ASTNode)
+    if type_node == null return end
+    CodeGen_emit(cg, CodeGen_type_node_text(cg, type_node))
+end
+
+@doc(
+    purpose: "Emit a function-like body's C return type and record that SAME type as cg.current_result_ty; a missing return type is `Result<void>`."
+    why: "`?`, contract violations, Ok/Error inference and the defer-captured `__blitz_result` all read current_result_ty, so it is the type the body returns in this instance (Result<i64>), never the source lexeme (Result). Every emitter of a function, generic instance, closure helper or closure-HOF instance goes through here, so none can record a different type than it emitted. @field(ret)"
+)
+fn CodeGen_emit_return_type(cg: *CodeGen, ret: *ASTNode)
+    if ret == null
+        cg.current_result_ty = Ty_applied(cg.arena, TY_RESULT, Ty_named(cg.arena, "void"))
+        CodeGen_emit(cg, Ty_c(cg.ty_print, cg.arena, cg.current_result_ty))
+        return
+    end
+    CodeGen_emit(cg, CodeGen_type_node_text(cg, ret))
+    cg.current_result_ty = CodeGen_node_ty(cg, ret)
+end
+
+@doc(
+    purpose: "The C name of @field(ident), a name written with type arguments (`Vec_new<K>`, `max<T>`, a generic struct literal's callee), under the active substitution: the parser's mangled lexeme rebuilt from its recorded parts — the name before `targ_at`, the arguments' block mangled again from the argument nodes with each parameter replaced by its binding (CodeGen_subst_targ_mangle), and the rest. Its lexeme as it stands when it carries no type arguments, or no substitution is active: the parser wrote it as the instance's C name (Ty_segment)."
+    why: "Rebuilt from the argument NODES, never by re-substituting segments of the mangled string: a segment of a type the program declares can spell a parameter, and `Vec_new<My_T>` inside `count_one<T>` was re-substituted as `Vec_My_i64_new` and reached GCC as an implicit declaration. A node is a parameter or is not, whatever its name contains."
+)
+fn CodeGen_written_generic_name(cg: *CodeGen, ident: *ASTNode) -> string
+    if ident == null return "" end
+    if ASTNode_targ_at(ident) <= 0 or ident.left == null or cg.substitution.bound.names.length == 0 return ident.lexeme end
+    const old_block: string = Mangle_targ_block(cg.arena, ident.left)
+    if ASTNode_targ_at(ident) + old_block.length > ident.lexeme.length return ident.lexeme end
+    mut sb: StringBuilder = StringBuilder.new(cg.arena, 32)
+    mut a: *ASTNode = ident.left
+    loop
+        if a == null break end
+        Ty_write_joint(&sb)
+        sb.append(CodeGen_subst_targ_mangle(cg, a))
+        a = a.right
+    end
+    const block: string = sb.build()
+    const head: string = Ty_unsegment(cg.arena, ident.lexeme.slice(cg.arena, 0, ASTNode_targ_at(ident)))
+    const rest: string = ident.lexeme.slice(cg.arena, ASTNode_targ_at(ident) + old_block.length, ident.lexeme.length)
+    mut tail: string = ""
+    if rest.length > 1 tail = Ty_unsegment(cg.arena, rest.slice(cg.arena, 1, rest.length)) end
+    return Ty_instance_name(cg.arena, head, block, tail)
+end
+
+@doc(
+    purpose: "One type-argument node @field(n) as the parser mangles it into a written generic name (Mangle_targ_node) — base, its own arguments after `_`, a `ptr_` per `*` — in the instance being emitted: Ty_ident of the type it denotes with the substitution in force."
+    why: "The parser's rule is Ty_ident's, applied here to the substituted type, so a name rebuilt in an instance is the name the instance is emitted under, and only a node that is a parameter is rewritten."
+)
+fn CodeGen_subst_targ_mangle(cg: *CodeGen, n: *ASTNode) -> string
+    return Ty_ident(cg.arena, CodeGen_node_ty(cg, n))
+end
+
+@doc(
+    purpose: "Register the instance of generic template @field(name) at @field(args), the types in the instance being emitted (InstantiationSet keeps one per C symbol), charged to the site that requires it."
+    why: "The site is where a diagnostic raised inside the instance's body is reported when that body is std's (CodeGen_diag_locus), so it is the program's own position whenever one is known: inside another instance's body — scanned for nested instances or emitted — it is THAT instance's site, since the body's own lines are the template's; on the collection walk it is the node being visited; during emission, where emission stands."
+)
+fn CodeGen_register_instantiation(cg: *CodeGen, name: string, args: Vec<*Ty>)
+    mut file: string = cg.site.src_file
+    mut line: i64 = cg.site.line
+    const within: i64 = cg.substitution.inst
+    if within >= 0
+        file = cg.instantiations.origin_files[within]
+        line = cg.instantiations.origin_lines[within]
+    elif cg.instantiations.collecting
+        file = cg.instantiations.at_file
+        line = cg.instantiations.at_line
+    end
+    InstantiationSet_add(cg.ty_print, cg.arena, cg.instantiations, name, args, file, line)
+end
+
+// The type the written type node @field(n) denotes in the instance being
+// emitted: the typechecker's denoted type (TC_denotes) with the substitution in
+// force applied.
+fn CodeGen_node_ty(cg: *CodeGen, n: *ASTNode) -> *Ty
+    const t: *Ty = TC_denotes(cg.tc, n)
+    if cg.substitution.bound.names.length == 0 return t end
+    return Ty_subst(cg.arena, t, &cg.substitution.bound)
+end
+
+// The registering half of CodeGen_targ_tys, for a caller that needs no types.
+fn CodeGen_register_targs(cg: *CodeGen, first: *ASTNode)
+    mut a: *ASTNode = first
+    loop
+        if a == null break end
+        if a.left != null CodeGen_register_instantiation(cg, Ty_base_name(TC_denotes(cg.tc, a)), CodeGen_targ_tys(cg, a.left)) end
+        a = a.right
+    end
+end
+
+@doc(
+    purpose: "The types the written type-argument chain @field(first) (each argument linked through `.right`) denotes in the instance being emitted, registering first the instance of every argument written with arguments of its own, innermost first."
+    why: "An argument's own instance must exist before the instance it is an argument of is emitted, and the order instances are registered in is the order their typedefs are emitted in — so a written `Vec<Vec<i64>>` registers `Vec<i64>` before the outer one, as the chain is read."
+)
+fn CodeGen_targ_tys(cg: *CodeGen, first: *ASTNode) -> Vec<*Ty>
+    CodeGen_register_targs(cg, first)
+    mut out: Vec<*Ty> = Vec_new<*Ty>(cg.arena, 2)
+    mut a: *ASTNode = first
+    loop
+        if a == null break end
+        out.push(CodeGen_node_ty(cg, a))
+        a = a.right
+    end
+    return out
+end
+
+// Build the type arg string from the left-chain of an Identifier with type args
+fn CodeGen_type_arg_string(cg: *CodeGen, arg_node: *ASTNode) -> string
+    if arg_node == null return "" end
+    mut result: string = arg_node.lexeme
+    mut next: *ASTNode = arg_node.right
+    loop
+        if next == null break end
+        result = result.concat(cg.arena, ",")
+        result = result.concat(cg.arena, next.lexeme)
+        next = next.right
+    end
+    return result
+end
+
+// CodeGen_targ_tys as an instantiation's argument list in C type text
+// (`i64,Vec_i64`), registering the nested instances it does.
+fn CodeGen_type_arg_string_subst(cg: *CodeGen, arg_node: *ASTNode) -> string
+    if arg_node == null return "" end
+    mut tys: Vec<*Ty> = CodeGen_targ_tys(cg, arg_node)
+    return Ty_list_c(cg.ty_print, cg.arena, &tys)
+end
+
+@doc(
+    purpose: "True when @field(node) has a `condition` and its kind keeps a TYPE expression there (ASTNode_kind_condition_is_type, the field table's `condition` column as code) — an annotation, a return type, a struct literal's type, a union variant's payload."
+    why: "`condition` is multiplexed: an `if` and a `match` keep their scrutinee EXPRESSION there, a contract its predicate, a match arm its pattern. The instantiation scan read any node's `condition` whose `left` was set as a type with arguments, so `if pos(3)` — a call, whose `left` is its callee — registered the bogus instantiation `pos<pos>` and emitted `pos pos_pos(pos x)`, and `match n.abs()` did the same through the receiver. Which field means what is a property of the node KIND, answered beside the parser that fills it: a list of kinds kept here left out UnionVariant, so a generic type written only as a union payload was never instantiated."
+)
+fn CodeGen_condition_is_type(node: *ASTNode) -> bool
+    if node == null or node.condition == null return false end
+    return ASTNode_kind_condition_is_type(node.type)
+end
+
+
+@doc(
+    purpose: "Register the instance the written type node @field(t) names when it applies a generic template (or the preamble's `Result`) to arguments, with the instances its arguments name before it."
+    why: "A written type is one shape wherever it is written — an annotation, a return type, a payload, a runtime macro's type argument — so one rule registers what it names. The name is the written type's base, every pointer level aside, so `**Box<u16>` registers the `Box_u16` its signature is emitted with."
+)
+fn CodeGen_collect_written_type(cg: *CodeGen, t: *ASTNode)
+    if t == null or t.left == null return end
+    const base: string = Ty_base_name(Ty_of_written(cg.arena, t))
+    // Also check built-in "Result" as an implicit generic (preamble macros)
+    mut is_template: bool = CodeGen_template_index_by_name(cg, base) >= 0
+    if is_template == false and base.eq("Result")
+        is_template = true
+    end
+    if is_template
+        CodeGen_register_instantiation(cg, base, CodeGen_targ_tys(cg, t.left))
+    end
+end
+
+// Scan an AST node tree for type expressions that reference generic templates.
+// Applies active substitution context so nested instantiations get the concrete args.
+fn CodeGen_collect_instantiations_from(cg: *CodeGen, root: *ASTNode)
+    // It stops at every node: each says where the walk is (@field(at_line)).
+    cg.instantiations.walk.from(root)
+    loop
+        const node: *ASTNode = cg.instantiations.walk.next()
+        if node == null return end
+        // The walk's position, which an instance registered here is charged to.
+        if node.type == NodeType.FileBoundary cg.instantiations.at_file = node.lexeme end
+        if node.line > 0 cg.instantiations.at_line = node.line end
+        // A protocol emits nothing: its signatures are written against `Self`, and
+        // each `implement` block's methods — emitted like any fn — carry the
+        // concrete types an instance is needed for. Walking it registered
+        // `Vec<Self>` as an instance of a type no C program can declare.
+        if node.type == NodeType.ProtocolDef
+            cg.instantiations.walk.skip()
+            continue
+        end
+        // `checked(e)` builds a `Result<P>` that no annotation may spell — `const r =
+        // checked(a * b)` names none — so the form registers the instance it needs.
+        if node.type == NodeType.OverflowForm and node.lexeme.eq("checked")
+            const ovp: string = CodeGen_ovf_payload(cg, node)
+            if ovp.length > 0
+                mut ovl: Vec<*Ty> = Vec_new<*Ty>(cg.arena, 1)
+                ovl.push(Ty_named(cg.arena, ovp))
+                CodeGen_register_instantiation(cg, "Result", ovl)
+            end
+        end
+        // Check type expressions: on the node kinds whose `condition` IS a type
+        // (CodeGen_condition_is_type), a type with arguments may name a template.
+        if CodeGen_condition_is_type(node) CodeGen_collect_written_type(cg, node.condition) end
+        // So may a runtime macro's TYPE argument (`sizeof(Vec<i64>)`), the slot the
+        // checker recorded on it.
+        if node.type == NodeType.Identifier and node.slot_ty != null and Ty_is_type_slot(node.slot_ty)
+            CodeGen_collect_written_type(cg, node)
+        end
+
+        // A receiver call on a generic template — `v.push(9)` on a `Vec<i64>`,
+        // `n.abs()` on an i64, `p.with(5)` on a plain struct — names no type
+        // arguments; it performs the instance its receiver and arguments bind
+        // (CodeGen_dot_call_targs, the checker's rule asked of the same records),
+        // and the body is registered here so the emit path names one that exists.
+        // The receiver's type is the typechecker's record, whatever the receiver's
+        // shape — a binding, a field at any depth, a call result, a chain link.
+        if node.type == NodeType.MethodCall and node.left != null
+            const dti: i64 = CodeGen_dot_template_index(cg, node, cg.instantiations.at_file)
+            if dti >= 0
+                const dargs: Vec<*Ty> = CodeGen_dot_call_tys(cg, node, dti)
+                if dargs.length > 0
+                    CodeGen_register_instantiation(cg, cg.generic_store.names[dti], dargs)
+                end
+            end
+        end
+
+        // A generic call written with NO type arguments performs the instance its
+        // slot names, or its arguments deduce (CodeGen_call_targs) — the checker's
+        // answer, asked of the same slot record — so the body exists by the time the
+        // emit path names it. Both spellings: the prefix `Vec_filled(a, 3, 5)` and
+        // the namespace `Vec.filled(a, 3, 5)`.
+        if node.type == NodeType.FunctionCall and (node.left == null or node.left.left == null)
+            const dti: i64 = CodeGen_template_index_by_name(cg, node.lexeme)
+            if dti >= 0
+                const dargs: Vec<*Ty> = CodeGen_call_tys(cg, node, dti, 0 - 1)
+                if dargs.length > 0
+                    CodeGen_register_instantiation(cg, node.lexeme, dargs)
+                end
+            end
+        end
+        if node.type == NodeType.MethodCall and node.left != null and node.left.type == NodeType.Identifier
+            // A static call on a type parameter bound to a generic instance: the
+            // method template at the instance's own arguments.
+            mut pti_slot: i64 = 0 - 1
+            const pinst: string = CodeGen_param_static_instance(cg, node, &pti_slot)
+            if pinst.length > 0
+                CodeGen_register_instantiation(cg, cg.generic_store.names[pti_slot], Ty_args_list(cg.arena, CodeGen_namespace_bound(cg, node.left)))
+            end
+            const ntname: string = CodeGen_module_member(cg, cg.instantiations.at_file, CodeGen_namespace_text(cg, node.left).concat(cg.arena, "_").concat(cg.arena, node.lexeme))
+            const nti: i64 = CodeGen_template_index_by_name(cg, ntname)
+            if nti >= 0 and CodeGen_ident_is_namespace(cg, node.left)
+                const nargs: Vec<*Ty> = CodeGen_call_tys(cg, node, nti, 0 - 1)
+                if nargs.length > 0
+                    CodeGen_register_instantiation(cg, ntname, nargs)
+                end
+            end
+        end
+
+        // A spawn's target is a call like any other, so a generic target written
+        // without type arguments deduces them by the rule above, and the instance
+        // is registered here. The trampoline and the call site name it by the same
+        // deduction under the substitution in force (CodeGen_spawn_target_name) —
+        // it reads only the typechecker's record, never a binding table — so a
+        // spawn in a generic body names each instance's own worker.
+        if node.type == NodeType.SpawnExpr and node.right != null and node.right.type == NodeType.FunctionCall
+            mut scall: *ASTNode = node.right
+            if scall.left != null and scall.left.left == null
+                const sti: i64 = CodeGen_template_index_by_name(cg, scall.lexeme)
+                if sti >= 0
+                    mut stmpl: *ASTNode = cg.generic_store.templates[sti]
+                    const sargs: Vec<*Ty> = CodeGen_deduce_tys_from_args(cg, scall, sti)
+                    if sargs.length > 0 and stmpl != null and stmpl.body != null and stmpl.body.type == NodeType.FunctionDef
+                        CodeGen_register_instantiation(cg, scall.lexeme, sargs)
+                    end
+                end
+            end
+        end
+
+        // Function calls / struct inits: parser stores type args on node->left->left
+        // (parsePrimary sets expr->left=type_args, then FunctionCall wraps expr in .left)
+        if node.type == NodeType.FunctionCall and node.left != null and node.left.left != null
+            const ti: i64 = CodeGen_template_index_for_call(cg, node)
+            if ti >= 0
+                CodeGen_register_instantiation(cg, cg.generic_store.names[ti], CodeGen_targ_tys(cg, node.left.left))
+            end
+        end
+    end
+end
+
+
+
+@doc(
+    purpose: "Where the function template named @field(tname) splits into `S` and its member name: the length of the LONGEST proper underscore-delimited prefix that names a generic STRUCT template, or 0 when it is standalone."
+    why: "`S_member` is the namespace of the struct that names the most of it — `Vec_box_get` is `Vec_box`'s, not `Vec`'s — and every place that mangles, matches or registers an instance asks this one function, so the call, the template and the emitted body cannot split a name two ways. Parser_struct_prefix_in is the same rule over the program's struct names."
+)
+fn CodeGen_method_struct_cut(cg: *CodeGen, tname: string) -> i64
+    mut up: i64 = tname.length - 1
+    loop
+        if up < 1 break end
+        if tname[up] == 95
+            const si: i64 = cg.generic_store.first.get(tname.slice(cg.arena, 0, up)) ?? -1
+            if si >= 0 and cg.generic_store.templates[si].body != null and cg.generic_store.templates[si].body.type == NodeType.StructDef
+                return up
+            end
+        end
+        up = up - 1
+    end
+    return 0
+end
+
+// The C name template `ti` mangles to for these already-mangled type args.
+// Three shapes, because the parser mangles three ways: a struct gives
+// "Pair_i64", a method-style fn splices the args after the first segment
+// ("Vec_i64_new"), a standalone fn appends them ("max_i64").
+fn CodeGen_mangled_instance_name(cg: *CodeGen, ti: i64, mangled_arg: string) -> string
+    if ti < 0 or ti >= cg.generic_store.names.length return "" end
+    mut tmpl: *ASTNode = cg.generic_store.templates[ti]
+    if tmpl == null or tmpl.body == null return "" end
+    return CodeGen_instance_c_name(cg, cg.generic_store.names[ti], tmpl.body.type == NodeType.StructDef, mangled_arg)
+end
+
+@doc(
+    purpose: "The C symbol of the instance of template @field(tname) — a generic struct when @field(is_struct) — whose type arguments, as identifier components (Ty_tys_ident), are @field(margs): `Pair_i64` for a struct, `Vec_i64_push` for a member of the generic struct `Vec` (CodeGen_method_struct_cut's split), `max_i64` for any other function. Each name part is a segment (Ty_segment): `rd_ptr<i64>` is `rd_0ptr_i64`, `Vec<i64>.insert_at` is `Box_i64_put_0at`."
+    why: "The one rule an instance is named by, so the name a call emits, the name its body is declared under and the name a template is recognized by cannot split a template two ways; there were three copies of it."
+)
+fn CodeGen_instance_c_name(cg: *CodeGen, tname: string, is_struct: bool, margs: string) -> string
+    const block: string = Ty_arg_block(cg.arena, margs)
+    if is_struct == false
+        const cut: i64 = CodeGen_method_struct_cut(cg, tname)
+        if cut > 0
+            return Ty_instance_name(cg.arena, tname.slice(cg.arena, 0, cut), block, tname.slice(cg.arena, cut + 1, tname.length))
+        end
+    end
+    return Ty_instance_name(cg.arena, tname, block, "")
+end
+
+@doc(
+    purpose: "How the author spells the instance of the generic @field(tname) whose arguments are @field(targs): `S<A>.member` for a member of the generic struct `S` (`Vec<i64>.push`), `name<A>` for any other template (`max<i64>`, `Box<i64>`); \"\" when the typechecker recorded no such instantiation."
+    why: "The arguments are read off the typechecker's record of the instantiation (its argument types), matched to this one by the mangling that named the instance, because an instantiation list's C text has nested generics already mangled (`Vec_i64`) and the identifier spelling is not invertible (src/ty.blz). Where the type arguments go is CodeGen_method_struct_cut's split, the one the instance's C symbol was made by — so the name and the symbol cannot split a template two ways, and nothing here reads the symbol's text."
+)
+fn CodeGen_instance_spelling(cg: *CodeGen, tname: string, targs: Vec<*Ty>, is_struct: bool) -> string
+    if cg.tc.instances == null return "" end
+    mut found: i64 = 0 - 1
+    mut want: string = ""
+    for k in 0 .. cg.tc.instances.inst_names.length
+        if cg.tc.instances.inst_is_struct[k] != is_struct or cg.tc.instances.inst_names[k].eq(tname) == false continue end
+        if want.length == 0 want = Ty_tys_ident(cg.arena, &targs) end
+        const got: string = Ty_tys_ident(cg.arena, &cg.tc.instances.inst_arg_tys[k])
+        if got.eq(want)
+            found = k
+            break
+        end
+    end
+    if found < 0 return "" end
+    // The record's arguments, each written as the author writes a type.
+    mut args: string = ""
+    for i in 0 .. cg.tc.instances.inst_arg_tys[found].length
+        if i > 0 args = args.concat(cg.arena, ", ") end
+        args = args.concat(cg.arena, Ty_source(cg.arena, cg.tc.instances.inst_arg_tys[found][i]))
+    end
+    // Spelled as the author spells it: a module's private member of a generic
+    // struct (`Std_m__Vec_copyRun`) is still `Vec<T>.copyRun` to its reader,
+    // whatever split its C name took.
+    const shown: string = PkgQ_source_name(cg.arena, tname)
+    if is_struct == false
+        const cut: i64 = CodeGen_method_struct_cut(cg, shown)
+        if cut > 0
+            mut m: string = shown.slice(cg.arena, 0, cut).concat(cg.arena, "<").concat(cg.arena, args)
+            return m.concat(cg.arena, ">.").concat(cg.arena, shown.slice(cg.arena, cut + 1, shown.length))
+        end
+    end
+    return shown.concat(cg.arena, "<").concat(cg.arena, args).concat(cg.arena, ">")
+end
+
+// The generic template index whose name is exactly `name`, or -1.
+fn CodeGen_template_index_by_name(cg: *CodeGen, name: string) -> i64
+    return cg.generic_store.first.get(name) ?? -1
+end
+
+// The UnionDef node named `name`, or null. The union counterpart of
+// CodeGen_find_structdef, and the same search: unions are top-level children of
+// the merged program tree.
+fn CodeGen_find_uniondef(cg: *CodeGen, name: string) -> *ASTNode
+    if cg.program == null return null end
+    return CodeGen_decls(cg).unions.get(name) ?? null
+end
+
+
+// The StructDef named `name` — from StructRegistry when it is populated, and
+// from the program tree when it is not.
+//
+// The registry is filled by the type-emission pass, which runs AFTER instantiation
+// collection, so a registry-only lookup answers nothing during collect. Both
+// passes have to reach the same definition or the one that names an instance and
+// the one that registers its body disagree.
+fn CodeGen_find_structdef(cg: *CodeGen, name: string) -> *ASTNode
+    mut sd: *ASTNode = StructRegistry_lookup(cg.structs, name)
+    if sd != null return sd end
+    if cg.program == null return null end
+    return CodeGen_decls(cg).struct_defs.get(name) ?? null
+end
+
+// The declared type of parameter `idx` of generic template `ti`, or null when the
+// template declares no such parameter.
+//
+// The by-INDEX counterpart of CodeGen_lookup_generic_param_ty, which can
+// only answer a call that WROTE its type arguments: it recovers the template by
+// reconstructing each candidate's mangled name and comparing against the call's
+// lexeme, so a call carrying the bare template name has nothing to match on.
+// The inference path has already resolved the template by name, so the index is
+// the thing to key on there.
+//
+// Reading a parameter type without applying the substitution is sound only
+// because every caller compares the answer against a CONCRETE type: a parameter
+// declared in terms of a type parameter (`v: *Vec<T>`) reads back as written and
+// matches nothing, while `arena: *Arena` reads the same for every instantiation.
+fn CodeGen_template_param_ty(cg: *CodeGen, ti: i64, idx: i64) -> *Ty
+    if ti < 0 or ti >= cg.generic_store.names.length return null end
+    mut tmpl: *ASTNode = cg.generic_store.templates[ti]
+    if tmpl == null or tmpl.body == null return null end
+    if tmpl.body.type != NodeType.FunctionDef return null end
+    if idx < 0 or idx >= tmpl.body.children.length return null end
+    return Ty_of_written(cg.arena, tmpl.body.children[idx].condition)
+end
+
+// CodeGen_autoref_arena_arg's rule for a call that omitted its type arguments:
+// true when `arg` is a value-`Arena` identifier landing in a slot generic
+// template `ti` declares `*Arena`, so the call site emits the `&`.
+//
+// Without this, the two spellings CLAUDE.md tells an author to write —
+// `Vec.new(arena, 4)` and `Vec_new(arena, 4)` against the canonical
+// `mut arena = Arena.new(...)` — reach GCC as `incompatible type for
+// argument 1 of 'Vec_i64_new'`, naming a mangled symbol the author never typed.
+fn CodeGen_template_arg_wants_arena_ref(cg: *CodeGen, ti: i64, arg: *ASTNode, idx: i64) -> bool
+    if arg == null or arg.type != NodeType.Identifier return false end
+    // A recorded slot is CodeGen_visit_expr's `&` (CodeGen_slot_autoref).
+    if CodeGen_slot_autoref(cg, arg) return false end
+    if Ty_is_named(CodeGen_expr_ty(cg, arg), "Arena") == false return false end
+    return Ty_is_arena_ptr(CodeGen_template_param_ty(cg, ti, idx))
+end
+
+// What written argument `i` of generic call `node` — filling parameter
+// `i + first`, `first` being 1 for a receiver call whose receiver fills
+// parameter 0 — deduces for template `ti`'s whole type-parameter list — in the form an instantiation is registered under
+// ("i64", "Vec_i64", "string,i64") — or "" when that slot yields nothing.
+//
+// The per-slot question of argument deduction. The collect pass
+// (CodeGen_deduce_targs_from_args), the emit pass (CodeGen_call_targs)
+// and the typechecker (TC_call_targs, which decides whether E_TARG_CTX
+// fires) each walk the slots in order and take the FIRST that yields — every
+// typed slot before any literal one (CodeGen_deduce_tys_of_kind: a typed
+// argument's type is a fact, a literal's a default) — and each asks every slot
+// this same question. A pass that stopped at the first slot of
+// the right SHAPE instead — as both codegen passes once did — named an instance
+// the checker had deduced from a later slot, or none at all.
+//
+// Three kinds of slot deduce, and a template parameter's declaration decides which:
+//   - a BARE `T` — the template's whole parameter list, so exactly one type
+//     parameter — filled by a LITERAL: the literal's type is the argument
+//     (ASTNode_literal_type_name; the restriction to a literal is the rule).
+//   - a `*T` filled by an address-of: `&e` gives the type of `e`.
+//   - `Base<the template's own parameters, in order>` filled by a binding, a call
+//     or a receiver call, or the address-of one: the argument's type, when its base — pointer stars
+//     included — is the parameter's, carries the whole list. The matched argument
+//     binds every parameter at once, so a deduction is never partial.
+// The argument's type is the one the TYPECHECKER resolved for it and stamped on
+// the node (value_ty, TC_record_value_type) — the type TC_deduce_slot_type
+// answers from — with the substitution in force applied, so all three passes read
+// one type rather than each reconstructing it from registries of its own.
+fn CodeGen_deduce_slot(cg: *CodeGen, node: *ASTNode, ti: i64, i: i64, recv: i64) -> Vec<*Ty>
+    mut none: Vec<*Ty> = Vec_new<*Ty>(cg.arena, 1)
+    if ti < 0 or ti >= cg.generic_store.names.length return none end
+    mut tmpl: *ASTNode = cg.generic_store.templates[ti]
+    if tmpl == null or tmpl.body == null return none end
+    if tmpl.body.type != NodeType.FunctionDef return none end
+    const params: string = tmpl.lexeme
+    if params.length == 0 return none end
+    const pi: i64 = Call_written_param(i, recv)
+    if i >= node.children.length or pi >= tmpl.body.children.length return none end
+    mut arg: *ASTNode = node.children[i]
+    mut p: *ASTNode = tmpl.body.children[pi]
+    if arg == null or p == null or p.condition == null return none end
+    if p.condition.left == null
+        const declared: *Ty = TC_denotes(cg.tc, p.condition)
+        // `&e` filling a `*T`: the type of `e` (TC_pointee_targ).
+        if Ty_is_param_pointer(declared, params) and arg.type == NodeType.UnaryOp and arg.lexeme.eq("&") and arg.right != null
+            const pointee: *Ty = CodeGen_recorded_ty(cg, arg.right)
+            if pointee != null none.push(pointee) end
+            return none
+        end
+        if Ty_is_named(declared, params) == false return none end
+        const lit: string = ASTNode_literal_type_name(arg)
+        if lit.length > 0 none.push(Ty_named(cg.arena, lit)) end
+        return none
+    end
+    if String.eq(CodeGen_type_arg_string(cg, p.condition.left), params) == false return none end
+    // `&e` carries its operand's type one star deeper (TC_deduce_slot_type).
+    mut e: *ASTNode = arg
+    mut stars: i64 = 0
+    if e.type == NodeType.UnaryOp and e.lexeme.eq("&") and e.right != null
+        e = e.right
+        stars = 1
+    end
+    if e.type != NodeType.Identifier and e.type != NodeType.FunctionCall and e.type != NodeType.MethodCall return none end
+    mut at: *Ty = CodeGen_recorded_ty(cg, e)
+    if at == null return none end
+    if stars > 0 at = Ty_with_ptrs(cg.arena, at, at.ptrs + stars) end
+    if Ty_same_shape(at, TC_denotes(cg.tc, p.condition)) == false return none end
+    return Ty_args_list(cg.arena, at)
+end
+
+// The generic FUNCTION template a call instantiates, or -1: a call written with
+// type arguments is identified by its mangled name, one written without them by
+// the template name it still carries.
+fn CodeGen_generic_fn_call_template(cg: *CodeGen, call: *ASTNode) -> i64
+    if call == null or call.type != NodeType.FunctionCall return 0 - 1 end
+    mut ti: i64 = 0 - 1
+    if call.left != null and call.left.left != null
+        ti = CodeGen_template_index_for_call(cg, call)
+    else
+        ti = CodeGen_template_index_by_name(cg, call.lexeme)
+    end
+    if ti < 0 return 0 - 1 end
+    mut tmpl: *ASTNode = cg.generic_store.templates[ti]
+    if tmpl == null or tmpl.body == null or tmpl.body.type != NodeType.FunctionDef return 0 - 1 end
+    return ti
+end
+
+// The type arguments a generic call omitted, deduced from an ARGUMENT:
+// `assertOk(r)` where `r: Result<i64>` deduces T = i64. Empty when no slot
+// deduces.
+fn CodeGen_deduce_tys_from_args(cg: *CodeGen, node: *ASTNode, ti: i64) -> Vec<*Ty>
+    const typed: Vec<*Ty> = CodeGen_deduce_tys_of_kind(cg, node, ti, false, 0 - 1)
+    if typed.length > 0 return typed end
+    return CodeGen_deduce_tys_of_kind(cg, node, ti, true, 0 - 1)
+end
+
+// CodeGen_deduce_tys_from_args as an instantiation's argument list in C type
+// text (`i64`, `string,Vec_i64`); "" when no slot deduces.
+fn CodeGen_deduce_targs_from_args(cg: *CodeGen, node: *ASTNode, ti: i64) -> string
+    mut tys: Vec<*Ty> = CodeGen_deduce_tys_from_args(cg, node, ti)
+    return Ty_list_c(cg.ty_print, cg.arena, &tys)
+end
+
+// Argument deduction restricted to one KIND of slot — a bare-`T` parameter a
+// literal fills (@field(literal) true) or a `Base<T>` one a typed argument fills
+// (false) — the first of that kind that yields, written argument `i` filling
+// parameter Call_written_param(i, @field(recv)). Mirrors TC_deduced_targs_of_kind.
+fn CodeGen_deduce_tys_of_kind(cg: *CodeGen, node: *ASTNode, ti: i64, literal: bool, recv: i64) -> Vec<*Ty>
+    mut none: Vec<*Ty> = Vec_new<*Ty>(cg.arena, 1)
+    if ti < 0 or ti >= cg.generic_store.names.length return none end
+    mut tmpl: *ASTNode = cg.generic_store.templates[ti]
+    if tmpl == null or tmpl.body == null or tmpl.body.type != NodeType.FunctionDef return none end
+    for i in 0 .. node.children.length
+        const pi: i64 = Call_written_param(i, recv)
+        if pi >= tmpl.body.children.length break end
+        mut p: *ASTNode = tmpl.body.children[pi]
+        if p == null or p.condition == null continue end
+        // A `*T` is filled by a typed place, never by a literal.
+        mut bare: bool = p.condition.left == null
+        const arg: *ASTNode = node.children[i]
+        const address: bool = arg != null and arg.type == NodeType.UnaryOp and arg.lexeme.eq("&")
+        if bare and address and Ty_is_param_pointer(TC_denotes(cg.tc, p.condition), tmpl.lexeme) bare = false end
+        if bare != literal continue end
+        const got: Vec<*Ty> = CodeGen_deduce_slot(cg, node, ti, i, recv)
+        if got.length > 0 return got end
+    end
+    return none
+end
+
+@doc(
+    purpose: "The type arguments the slot generic call @field(node) flows into supplies to template @field(ti) — read off the typechecker's record of that slot (slot_ty) under the current substitution, in the form an instantiation is registered under — or \"\" when the slot supplies none."
+    why: "The checker's question (TC_slot_targs_of), asked of the same record: whether a slot supplies the arguments is decided on the slot as written, so the checker and both codegen passes accept exactly the same slots; only the substitution in force here turns a template's `Vec<T>` into the instance's `Vec<i64>`. It replaces the per-position state codegen used to carry (the annotation being emitted, the struct field being emitted), which reached only two positions and leaked into every call nested under them."
+)
+fn CodeGen_slot_tys(cg: *CodeGen, node: *ASTNode, ti: i64) -> Vec<*Ty>
+    mut none: Vec<*Ty> = Vec_new<*Ty>(cg.arena, 1)
+    if node == null or node.slot_ty == null or node.slot_fixed return none end
+    if ti < 0 or ti >= cg.generic_store.names.length return none end
+    mut tmpl: *ASTNode = cg.generic_store.templates[ti]
+    if tmpl == null or tmpl.body == null or tmpl.body.type != NodeType.FunctionDef return none end
+    if TC_slot_targs_of(cg.tc, tmpl, node.slot_ty).length == 0 return none end
+    mut ty: *Ty = CodeGen_slot_ty(cg, node)
+    // A bare `T` return: the slot's whole type is the argument.
+    if tmpl.body.condition.left == null
+        if ty != null none.push(ty) end
+        return none
+    end
+    return Ty_args_list(cg.arena, ty)
+end
+
+// The type arguments a generic call written WITHOUT them performs, UNMANGLED: a
+// typed argument's, else its slot's (CodeGen_slot_tys), else a literal's — the
+// order the checker's TC_call_targs reads them in, so the instance the collect
+// pass registers and the emit pass names is the one the checker typed. "" when
+// none supplies them.
+fn CodeGen_call_targs(cg: *CodeGen, node: *ASTNode, ti: i64) -> string
+    mut tys: Vec<*Ty> = CodeGen_call_tys(cg, node, ti, 0 - 1)
+    return Ty_list_c(cg.ty_print, cg.arena, &tys)
+end
+
+// The type arguments CodeGen_call_targs reads, as types, for a call whose
+// receiver fills parameter @field(recv) — -1 for none (CodeGen_dot_call_tys).
+// Mirrors TC_call_targs_from.
+fn CodeGen_call_tys(cg: *CodeGen, node: *ASTNode, ti: i64, recv: i64) -> Vec<*Ty>
+    const typed: Vec<*Ty> = CodeGen_deduce_tys_of_kind(cg, node, ti, false, recv)
+    if typed.length > 0 return typed end
+    const s: Vec<*Ty> = CodeGen_slot_tys(cg, node, ti)
+    if s.length > 0 return s end
+    return CodeGen_deduce_tys_of_kind(cg, node, ti, true, recv)
+end
+
+@doc(
+    purpose: "The generic FUNCTION template receiver call @field(node) names, or -1: the declaration the checker recorded on it (ASTNode.callee); with none recorded, for a number the template of the bare method (`n.abs()` is `abs`) unless a concrete `<method>_<type>` is declared, for any other receiver `<Base>_<method>` of the receiver's base type (`string` names `String_`), read off the typechecker's record of the receiver (CodeGen_recorded_ty)."
+    why: "The question TC_ufcs_generic_index answers for the checker, asked of the same record, so the template whose instance codegen names is the one the checker bound."
+)
+fn CodeGen_dot_template_index(cg: *CodeGen, node: *ASTNode, file: string) -> i64
+    if node == null or node.type != NodeType.MethodCall or node.left == null return 0 - 1 end
+    if CodeGen_ident_is_namespace(cg, node.left) return 0 - 1 end
+    mut ti: i64 = 0 - 1
+    // The declaration the checker recorded the call naming (ASTNode.callee):
+    // a template, or a function that is not one. Only a receiver typed by a
+    // template's own parameter records none, and is resolved here per
+    // instantiation from its substituted type.
+    if ASTNode_recorded_callee(node).length > 0
+        ti = CodeGen_template_index_by_name(cg, ASTNode_recorded_callee(node))
+        if ti < 0 return 0 - 1 end
+        mut ct: *ASTNode = cg.generic_store.templates[ti]
+        if ct == null or ct.body == null or ct.body.type != NodeType.FunctionDef return 0 - 1 end
+        return ti
+    end
+    const rty: *Ty = CodeGen_recorded_ty(cg, node.left)
+    if rty == null return 0 - 1 end
+    const rt: string = Ty_plain_name(rty)
+    // Named as the checker names it, the calling module's own private member
+    // first (CodeGen_module_member): @field(file) is where the call is written.
+    if TC_is_numeric_scalar(rt)
+        const wrapper: string = CodeGen_module_member(cg, file, String.concat(cg.arena, node.lexeme.concat(cg.arena, "_"), rt))
+        if cg.program != null and CodeGen_decls(cg).fns.has(wrapper) return 0 - 1 end
+        ti = CodeGen_template_index_by_name(cg, CodeGen_module_member(cg, file, node.lexeme))
+    else
+        mut base: string = rty.base
+        if base.eq("string") base = "String" end
+        ti = CodeGen_template_index_by_name(cg, CodeGen_module_member(cg, file, base.concat(cg.arena, "_").concat(cg.arena, node.lexeme)))
+    end
+    if ti < 0 return 0 - 1 end
+    mut tmpl: *ASTNode = cg.generic_store.templates[ti]
+    if tmpl == null or tmpl.body == null or tmpl.body.type != NodeType.FunctionDef return 0 - 1 end
+    return ti
+end
+
+@doc(
+    purpose: "The type arguments receiver call @field(node) binds for generic template @field(ti), in the form an instantiation is registered under (`i64`, `string,Vec_i64`), or \"\" when it binds none."
+    why: "The checker's TC_dot_call_binding asked of codegen's records: the receiver's recorded type matched against the parameter it fills (TC_dot_receiver_match — the one matcher both stages call), and, when that leaves a parameter unbound, the call's other arguments and its slot (CodeGen_call_tys, the twin of TC_call_targs_from) when they agree with the receiver. One rule for every receiver kind — a container, a number, a string, a struct that is not generic at all — so the instance the collect pass registers and the emit pass names is the one the checker typed, and no receiver kind names its own."
+)
+fn CodeGen_dot_call_targs(cg: *CodeGen, node: *ASTNode, ti: i64) -> string
+    mut tys: Vec<*Ty> = CodeGen_dot_call_tys(cg, node, ti)
+    return Ty_list_c(cg.ty_print, cg.arena, &tys)
+end
+
+// CodeGen_dot_call_targs as types; empty when the call binds none.
+fn CodeGen_dot_call_tys(cg: *CodeGen, node: *ASTNode, ti: i64) -> Vec<*Ty>
+    mut none: Vec<*Ty> = Vec_new<*Ty>(cg.arena, 1)
+    if ti < 0 return none end
+    const tgi: i64 = TC_generic_index_by_name(cg.tc, cg.generic_store.names[ti])
+    if tgi < 0 return none end
+    const rt: *Ty = CodeGen_recorded_ty(cg, node.left)
+    if rt == null return none end
+    mut m: TyMatch = TC_dot_receiver_match_ty(cg.tc, tgi, rt)
+    if m.ok == false return none end
+    if TyMatch_complete(&m) return TyMatch_bound_list(cg.arena, &m) end
+    mut d: Vec<*Ty> = CodeGen_call_tys(cg, node, ti, TC_generic_recv_slot(cg.tc, tgi, rt))
+    if TyMatch_agrees_list(cg.arena, &m, &d) return d end
+    return none
+end
+
+// The C symbol of the instance receiver call @field(node) performs on generic
+// template @field(ti) (CodeGen_dot_template_index) — `Box_i64_pair`,
+// `cnt2_f64`, `P_with_i64` — or "" when it names no template or binds none
+// (CodeGen_dot_call_targs).
+fn CodeGen_dot_instance_name(cg: *CodeGen, node: *ASTNode, ti: i64) -> string
+    if ti < 0 return "" end
+    // A receiver that binds the whole list names the instance from the types
+    // it bound, with no reparse of their spelling.
+    const tgi: i64 = TC_generic_index_by_name(cg.tc, cg.generic_store.names[ti])
+    const rt: *Ty = CodeGen_recorded_ty(cg, node.left)
+    if tgi >= 0 and rt != null
+        mut m: TyMatch = TC_dot_receiver_match_ty(cg.tc, tgi, rt)
+        if m.ok and TyMatch_complete(&m) return CodeGen_mangled_instance_name(cg, ti, TyMatch_mangled(cg.arena, &m)) end
+    end
+    mut targs: Vec<*Ty> = CodeGen_dot_call_tys(cg, node, ti)
+    if targs.length == 0 return "" end
+    return CodeGen_mangled_instance_name(cg, ti, Ty_tys_ident(cg.arena, &targs))
+end
+
+
+// Emit a generic call written WITHOUT type arguments, performing the instance
+// the checker typed it as: the one its slot names — `mut v: Vec<i64> =
+// Vec.new(arena)`, `return abs(n)` from a `-> i64` function — else the one its
+// arguments deduce (`assertOk(r)?` where `r: Result<i64>`). CodeGen_call_targs
+// reads them in that order. Returns false when the call is not one of those,
+// and the normal call path emits it.
+fn CodeGen_emit_inferred_generic_call(cg: *CodeGen, node: *ASTNode) -> bool
+    if node.left != null and node.left.left != null return false end
+    // A closure site calls the instance made for it, not the template's.
+    if CodeGen_is_closure_site_call(node) return false end
+    const ti: i64 = CodeGen_template_index_by_name(cg, node.lexeme)
+    if ti < 0 return false end
+    mut targs: Vec<*Ty> = CodeGen_call_tys(cg, node, ti, 0 - 1)
+    if targs.length == 0 return false end
+    const margs: string = Ty_tys_ident(cg.arena, &targs)
+    const mangled: string = CodeGen_mangled_instance_name(cg, ti, margs)
+    if mangled.length == 0 return false end
+    CodeGen_emit(cg, mangled)
+    CodeGen_emit(cg, "(")
+    mut tmpl: *ASTNode = cg.generic_store.templates[ti]
+    const amb: bool = tmpl.body != null and tmpl.body.is_allocs
+    if amb CodeGen_emit_ambient_arg(cg, node, mangled, node.children.length > 0) end
+    for i in 0 .. node.children.length
+        if i > 0 CodeGen_emit(cg, ", ") end
+        // No type arguments were written, so no mangled name exists for the
+        // signature lookups the explicit spelling auto-refs through; the
+        // template answers by index instead.
+        if CodeGen_template_arg_wants_arena_ref(cg, ti, node.children[i], i)
+            CodeGen_emit(cg, "&")
+        end
+        CodeGen_visit_expr(cg, node.children[i])
+    end
+    CodeGen_emit_site_arg(cg, CodeGen_callee_site_kind(cg, mangled), node, node.children.length == 0 and amb == false)
+    CodeGen_emit(cg, ")")
+    return true
+end
+
+// Which generic function does this call name? Returns its index in
+// generic_store, or -1. The call carries a mangled lexeme ("Vec_i64_new"), and
+// which template wrote it is the typechecker's to read
+// (TC_generic_call_template): it is the same in every instance of the body the
+// call stands in, whatever its type arguments are bound to there. A generic
+// struct's literal is a call node as well and has none here: its type is
+// written on the node, and registers its instance (CodeGen_collect_written_type).
+fn CodeGen_template_index_for_call(cg: *CodeGen, node: *ASTNode) -> i64
+    if node == null or node.left == null or node.left.left == null return -1 end
+    if node.type != NodeType.FunctionCall return -1 end
+    // The instances of the written type arguments, registered before the call's
+    // own: the order they are registered in is the one they are emitted in.
+    CodeGen_register_targs(cg, node.left.left)
+    const gi: i64 = TC_generic_call_template(cg.tc, node)
+    if gi < 0 return -1 end
+    const ti: i64 = CodeGen_template_index_by_name(cg, cg.tc.generics.names[gi])
+    if ti < 0 or cg.generic_store.templates[ti] == null or cg.generic_store.templates[ti].body == null return -1 end
+    return ti
+end
+
+// Transitive instantiation: for each already-registered instantiation, scan the
+// template body WITH substitution active to discover nested instantiations
+// (e.g., safe_divide<i64> returns Result<T> → registers Result<i64>).
+// Iterates to the fixpoint, since new instantiations can themselves trigger more.
+// No round count bounds it: a round that adds nothing ends it, and the set it
+// grows is finite — the typechecker rejects a type argument nested past
+// E_TYPE_NEST before codegen runs, so finitely many templates over finitely many
+// argument shapes is all there is (polymorphic recursion, `grow<Box<T>>`, is the
+// unbounded case, and it never gets here). A cap of 16 rounds used to drop the
+// 17th link of a call chain — `g1<T>` calling `g2<T>` … `g18<T>` reached GCC as
+// "implicit declaration of function 'g18_i64'".
+fn CodeGen_collect_transitive(cg: *CodeGen)
+    loop
+        mut start_count: i64 = cg.instantiations.names.length
+        mut gi: i64 = 0
+        loop
+            if gi >= start_count break end
+            // Find template matching this instantiation
+            mut tmpl: *ASTNode = null
+            mut tmpl_params: string = ""
+            const ti: i64 = CodeGen_template_index_by_name(cg, cg.instantiations.names[gi])
+            if ti >= 0
+                tmpl = cg.generic_store.templates[ti]
+                tmpl_params = tmpl.lexeme
+            end
+            if tmpl != null and tmpl.body != null
+                CodeGen_set_substitution(cg, tmpl_params, cg.instantiations.targs_c[gi])
+                // The body is the template's, written in its own file: an
+                // instance it performs is charged there, and a member call in
+                // it resolves in that file's module.
+                const saved_file: string = cg.instantiations.at_file
+                cg.instantiations.at_file = cg.generic_store.files[ti]
+                CodeGen_collect_instantiations_from(cg, tmpl.body)
+                cg.instantiations.at_file = saved_file
+                SubstitutionContext_clear(cg.substitution)
+            end
+            gi = gi + 1
+        end
+        // Stop when no new instantiations were added
+        if cg.instantiations.names.length == start_count break end
+    end
+end
+
+@doc(
+    purpose: "Put in force the substitution of the instance whose argument list has the C text @field(arg_str) — the template's parameter names @field(param_names_str) bound to that instance's argument TYPES (CodeGen_set_substitution_tys) — and the dependent types the checker bound for it (CodeGen_bind_dependents)."
+    why: "Every holder of an instance's arguments — the instance list, a closure site, an invariant, a copy's shape — holds the instance's key, its C text; the types are kept once, on the instance list, and read there. Splitting the text at its commas bound each parameter to a C spelling (`Vec_i64`) no type question could read back as `Vec<i64>`. A key the list does not hold is a compiler defect, reported as one rather than emitted under a guessed binding."
+)
+fn CodeGen_set_substitution(cg: *CodeGen, param_names_str: string, arg_str: string)
+    const tys: Vec<*Ty> = CodeGen_key_tys(cg, arg_str)
+    CodeGen_set_substitution_tys(cg, param_names_str, tys)
+    CodeGen_bind_dependents(cg, param_names_str, &tys)
+    cg.substitution.inst = cg.instantiations.by_args.get(arg_str) ?? -1
+end
+
+// The types of the instance argument list whose key — its C text — is
+// @field(key) (InstantiationSet.by_args). Every holder of an argument list
+// keeps a key the list was registered under, so a key the list does not hold
+// is a compiler defect: an `internal:` diagnostic and no types, never a list
+// guessed from the text.
+fn CodeGen_key_tys(cg: *CodeGen, key: string) -> Vec<*Ty>
+    const at: i64 = cg.instantiations.by_args.get(key) ?? -1
+    if at >= 0 return cg.instantiations.arg_tys[at] end
+    CodeGen_error(cg, 0, "internal: no instance has the type arguments `".concat(cg.arena, key).concat(cg.arena, "`."), "It is a compiler defect: every argument list a holder keeps is registered first (CodeGen_register_instantiation).")
+    return Vec_new<*Ty>(cg.arena, 1)
+end
+
+// Bind the comma-joined parameter names @field(param_names_str) to the types
+// @field(args), in order; a parameter past the list stays unbound.
+fn CodeGen_set_substitution_tys(cg: *CodeGen, param_names_str: string, args: Vec<*Ty>)
+    SubstitutionContext_clear(cg.substitution)
+    cg.substitution.inst_key = TC_instance_key(cg.arena, param_names_str, &args)
+    mut start: i64 = 0
+    mut k: i64 = 0
+    for i in 0 .. param_names_str.length + 1
+        if i == param_names_str.length or param_names_str[i] == CH_COMMA
+            if k < args.length SubstitutionContext_add_ty(cg.ty_print, cg.arena, cg.substitution, param_names_str.slice(cg.arena, start, i), args[k]) end
+            k = k + 1
+            start = i + 1
+        end
+    end
+end
+
+@doc(
+    purpose: "Add to the substitution the dependent types (TC_dependent_type) the checker's instance walk bound for the instance of the template declaring @field(param_names_str) with arguments @field(args) (TemplateInstances_bind_dependent)."
+    why: "A part of a value typed by a type parameter (a call on it, `*x`, `x.f`) has a type in each instance and none in the template's own terms, so the template walk records it under a dependent name that only an instance gives a type. Bound here, every record that names it — an unannotated binding of the part, the part itself as an operand or an f-string argument — is read in the instance's type, as a declared parameter's record is. A dependent name is unique to the template that made it, so binding every one the instance's key lists binds no other template's."
+)
+fn CodeGen_bind_dependents(cg: *CodeGen, param_names_str: string, args: *Vec<*Ty>)
+    if cg.tc == null or cg.tc.instances == null or cg.tc.instances.dep_count == 0 return end
+    cg.substitution.bound.deps = cg.tc.instances.deps.get(TC_instance_key(cg.arena, param_names_str, args)) ?? null
+end
+
+// Look up a generic template by name, returning it only when it is a struct
+// template (null for function templates, built-ins like Result, and misses).
+fn CodeGen_find_struct_template(cg: *CodeGen, name: string) -> *ASTNode
+    const ti: i64 = CodeGen_template_index_by_name(cg, name)
+    if ti < 0 return null end
+    const tmpl: *ASTNode = cg.generic_store.templates[ti]
+    if tmpl == null or tmpl.body == null return null end
+    if tmpl.body.type != NodeType.StructDef return null end
+    return tmpl
+end
+
+// Look up a generic template by name, returning it only when it declares a
+// TYPE — a struct or a union, each emitted under `<Name>_<args>` (null for
+// function templates, built-ins like Result, and misses).
+fn CodeGen_find_type_template(cg: *CodeGen, name: string) -> *ASTNode
+    const ti: i64 = CodeGen_template_index_by_name(cg, name)
+    if ti < 0 return null end
+    const tmpl: *ASTNode = cg.generic_store.templates[ti]
+    if tmpl == null or tmpl.body == null return null end
+    if tmpl.body.type != NodeType.StructDef and tmpl.body.type != NodeType.UnionDef return null end
+    return tmpl
+end
+
+// The C name instantiation gi's struct is emitted under (`Vec_i64`).
+fn CodeGen_generic_struct_name(cg: *CodeGen, gi: i64) -> string
+    const args: string = Ty_tys_ident(cg.arena, &cg.instantiations.arg_tys[gi])
+    return CodeGen_instance_c_name(cg, cg.instantiations.names[gi], true, args)
+end
+
+// The C types instantiation gi holds BY VALUE, resolved under its own
+// substitution — the bodies that must be complete before its own. A pointer
+// field needs only the typedef forward-decls, so it is never one of them; the
+// caller drops it by its trailing `*`.
+fn CodeGen_generic_struct_value_deps(cg: *CodeGen, gi: i64) -> Vec<string>
+    mut deps: Vec<string> = Vec.new(cg.arena, 8)
+    mut tmpl: *ASTNode = CodeGen_find_struct_template(cg, cg.instantiations.names[gi])
+    if tmpl == null return deps end
+    CodeGen_set_substitution(cg, tmpl.lexeme, cg.instantiations.targs_c[gi])
+    for fi in 0 .. tmpl.body.children.length
+        const fld: *ASTNode = tmpl.body.children[fi]
+        if fld.condition == null or CodeGen_node_ty(cg, fld.condition).ptrs > 0 continue end
+        deps.push(CodeGen_type_node_text(cg, fld.condition))
+    end
+    SubstitutionContext_clear(cg.substitution)
+    return deps
+end
+
+// Emit the monomorphized struct body for instantiation gi, and the zero-init
+// `<Mangled>_alloc(Arena*)` primitive concrete structs get. The ORDER is the
+// caller's (CodeGen_emit_type_bodies): every type held by value first.
+fn CodeGen_emit_generic_struct_inst(cg: *CodeGen, gi: i64)
+    mut tmpl: *ASTNode = CodeGen_find_struct_template(cg, cg.instantiations.names[gi])
+    if tmpl == null return end
+    const mangled_name: string = CodeGen_generic_struct_name(cg, gi)
+    if NameSet_has(&cg.emitted, mangled_name) return end
+    NameSet_add(&cg.emitted, mangled_name)
+    CodeGen_set_substitution(cg, tmpl.lexeme, cg.instantiations.targs_c[gi])
+    CodeGen_emit_generic_struct(cg, tmpl.body, mangled_name)
+    // An instance carries the template's invariants like any struct: its own
+    // checker, registered under the instance's C name.
+    CodeGen_register_invariants(cg, tmpl.body, mangled_name, tmpl.lexeme, cg.instantiations.targs_c[gi])
+    CodeGen_register_zero_checks(cg, tmpl.body, mangled_name)
+    CodeGen_emit_named_allocator(cg, mangled_name)
+    SubstitutionContext_clear(cg.substitution)
+end
+
+// Emit a monomorphized struct from a generic template. The typedef forward-decl
+// is emitted separately (pre-pass in the orchestrator), so only the body lands here.
+fn CodeGen_emit_generic_struct(cg: *CodeGen, template_body: *ASTNode, mangled_name: string)
+    // Struct body
+    CodeGen_emit2(cg, "struct ", mangled_name)
+    CodeGen_emit_line(cg, " {")
+    for i in 0 .. template_body.children.length
+        CodeGen_emit(cg, "    ")
+        if template_body.children[i].condition != null
+            CodeGen_emit_type_node(cg, template_body.children[i].condition)
+        else
+            CodeGen_emit(cg, "i64")
+        end
+        CodeGen_emit2(cg, " ", template_body.children[i].lexeme)
+        CodeGen_emit_line(cg, ";")
+    end
+    CodeGen_emit_line(cg, "};")
+end
+
+// Emit a monomorphized function from a generic template
+fn CodeGen_emit_generic_function(cg: *CodeGen, template_body: *ASTNode, mangled_name: string, param_names: string, args: Vec<*Ty>)
+    mut arg_list: Vec<*Ty> = args
+    const arg_str: string = Ty_list_c(cg.ty_print, cg.arena, &arg_list)
+    // The function's own name needs mangling: Vec_push with T=i64 → Vec_i64_push
+    // But the template_body->lexeme is just "Vec_push" — we need the mangled_name
+    // which was already computed by the caller
+
+    // The closure call sites this template contains, made for THIS
+    // instantiation, precede the body that calls them.
+    CodeGen_emit_template_closure_sites(cg, template_body, arg_str, "", null)
+
+    // Save and set substitution context
+    CodeGen_set_substitution(cg, param_names, arg_str)
+
+    // So are the spawns it performs: their trampolines, made for THIS
+    // instance, and the instance its spawns name.
+    const saved_inst: string = CodeGen_emit_instance_spawns(cg, template_body, mangled_name)
+
+    // Emit the function with type substitution active
+    // We reuse CodeGen_emit_function but need to override the name
+    // Easier: emit manually with substitution
+
+    // Reset the function-level defer stack at the start of each generic-function
+    // emission. Without this, defers pushed by a previously-emitted function
+    // (e.g. main's `defer arena.destroy()`) would leak into the next
+    // generic emission, producing references to undeclared locals and `&Arena*`
+    // (pointer-to-pointer) mistakes.
+    cg.defers.clear()
+    cg.frame_node = template_body
+    cg.defer_loop_base = 0
+    const names_saved: CgNames = CodeGen_names_open(cg)
+
+    CodeGen_clear_vars(cg)
+    // A generic `allocs` function receives the same synthetic ambient arena as
+    // the non-generic path. Register it BEFORE the param loop so
+    // `ambient`/UFCS resolve in the body.
+    if template_body.is_allocs
+        CodeGen_register_var(cg, "__blitz_arena", "Arena*")
+    end
+    // Register parameters for UFCS (using mangled/substituted type)
+    for i in 0 .. template_body.children.length
+        if template_body.children[i].condition != null
+            mut pty: string = CodeGen_type_node_text(cg, template_body.children[i].condition)
+            CodeGen_register_binding(cg, template_body.children[i], pty)
+        end
+    end
+
+    // The instance is the template's lines, from its signature on, as a plain
+    // function is (CodeGen_emit_function).
+    CodeGen_map_line(cg, template_body)
+    CodeGen_name_frame(cg, mangled_name, CodeGen_instance_spelling(cg, template_body.lexeme, args, false))
+    // Return type
+    CodeGen_emit_return_type(cg, template_body.condition)
+    CodeGen_emit3(cg, " ", CodeGen_head_name(cg, template_body, mangled_name), "(")
+    // Inject the ambient arena as the FIRST C param, mirroring the non-generic
+    // path. Must match the forward-decl pass in codegen.blz and the call-site
+    // threading in CodeGen_emit_call.
+    CodeGen_emit_param_list(cg, template_body)
+    CodeGen_emit_line(cg, ") {")
+    
+    cg.indent_level = cg.indent_level + 1
+    CodeGen_emit_param_aliases(cg, template_body)
+    // The template's file's grants hold for everything done on its behalf.
+    CodeGen_emit_grants_enter(cg)
+    
+    // Preconditions stop naming the caller's site (codegen_contract.blz); a
+    // postcondition names the template as its author wrote it.
+    cg.current_func_name = mangled_name
+    CodeGen_note_fn_decl(cg, template_body)
+    cg.site.contract_fn = template_body.lexeme
+    cg.site.contract_decl = template_body.lexeme
+    CodeGen_emit_require_checks(cg, template_body)
+    const site_saved: bool = CodeGen_body_site_open(cg, template_body)
+    
+    CodeGen_emit_old_captures(cg, template_body)
+    
+    cg.current_ensures = template_body.alt_body
+
+    const saved_post: bool = cg.post_exit
+    CodeGen_post_exit_begin(cg, template_body.alt_body, template_body.body)
+    CodeGen_emit_decl_body(cg, template_body.body)
+
+    // Fall-through exit: ensures first, then defers — the order a plain
+    // function's fall-through uses, and the one emitter it uses.
+    CodeGen_emit_fallthrough_ensures(cg, template_body.alt_body, template_body.body)
+
+    // Emit pending defers in LIFO order before the implicit end-of-body return
+    // for generic monomorphizations too.
+    if cg.defers.length > 0 and CodeGen_falls_through(template_body.body)
+        CodeGen_emit_defers_lifo(cg)
+    end
+    
+    CodeGen_emit_implicit_success(cg, template_body.body)
+    CodeGen_post_exit_end(cg, template_body.alt_body)
+    cg.post_exit = saved_post
+
+    cg.indent_level = cg.indent_level - 1
+    CodeGen_body_site_close(cg, site_saved)
+    CodeGen_emit_line(cg, "}")
+    CodeGen_names_close(cg, names_saved)
+    cg.site.body_inst = saved_inst
+
+    // Clear substitution context
+    SubstitutionContext_clear(cg.substitution)
+end
+
+// Mangle a generic function name: prefix_suffix with type args → prefix_typearg_suffix
+// Only applies method-style mangling when prefix matches a known generic STRUCT template.
+// Otherwise treats the name as standalone: func_name → func_name_typearg.
+fn CodeGen_mangle_generic_func(cg: *CodeGen, func_name: string, args: Vec<*Ty>) -> string
+    mut list: Vec<*Ty> = args
+    return CodeGen_instance_c_name(cg, func_name, false, Ty_tys_ident(cg.arena, &list))
+end
+
+// The declared type of parameter `idx` of the GENERIC template a call resolves
+// to, or "" when the callee is not a generic instantiation.
+//
+// CodeGen_lookup_param_ty only walks top-level FunctionDefs, so it cannot
+// answer for a generic call: the parser pre-mangles the call name (`Vec_new<i64>`
+// → `Vec_i64_new`) while the declaration lives as a `generic fn Vec_new<T>` under
+// a GenericDef. We recover the template by reconstructing each candidate's mangled
+// name with the SAME mangler and comparing — the mechanism
+// CodeGen_find_generic_hof_for_call already uses to resolve closure HOFs.
+//
+// `callee` is the call's Identifier node: ->lexeme is the mangled name, ->left the
+// type-arg chain. The answer is the parameter's type as the template writes it,
+// type parameters unsubstituted (`*Vec<T>`); null when no template matches.
+fn CodeGen_lookup_generic_param_ty(cg: *CodeGen, callee: *ASTNode, idx: i64) -> *Ty
+    if callee == null or callee.left == null return null end
+    if cg.program == null return null end
+    const arg_tys: Vec<*Ty> = CodeGen_targ_tys(cg, callee.left)
+    for i in 0 .. cg.program.children.length
+        mut g: *ASTNode = cg.program.children[i]
+        if g.type == NodeType.GenericDef and g.body != null and g.body.type == NodeType.FunctionDef
+            mut expected: string = CodeGen_mangle_generic_func(cg, g.body.lexeme, arg_tys)
+            if expected.eq(callee.lexeme)
+                if idx < g.body.children.length
+                    return Ty_of_written(cg.arena, g.body.children[idx].condition)
+                end
+                return null
+            end
+        end
+    end
+    return null
+end

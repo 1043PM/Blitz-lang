@@ -1,0 +1,344 @@
+// --- `test "name" rejects "<text>"` — judging a compilation unit. ---
+//
+// A rejection test's body is source text the file's own parse never read
+// (Parser_parseRejects). Rejects_evaluate judges each such block before codegen
+// and records the verdict on its node; codegen lowers the block to a test
+// function that returns Ok or an Error carrying the verdict
+// (CodeGen_emit_rejects_test).
+//
+// The unit judged for a block is the block's file with
+//   - every `test` block removed, whether it runs or rejects: the unit is an
+//     ordinary program, so a `fn main` in the body is legal and none is needed;
+//   - this block's body put back.
+// Removed lines are blanked, not deleted, so every line of the unit is the line
+// it has in the file and a diagnostic points at the real source. The unit goes
+// through Graph_gate_check — the pipeline `blz run` runs (parse, typecheck, the
+// state-machine, lifetime and contract verifiers, codegen, and GCC's syntax
+// check of the C) — in-process, in an arena of its own that is destroyed when
+// the verdict is out, so fifty units in one file hold the memory of one.
+
+import "src/graph.blz"
+import "src/parser.blz"
+import "src/lifetime_checker.blz"
+import "src/error_path.blz"
+
+// The most bytes of a unit's diagnostics a failing verdict quotes.
+const REJECTS_SHOW_MAX: i64 = 1500
+
+// One `test` block of a file: the lines it occupies, and whether it is a
+// `rejects` block (whose body the unit of that block alone keeps).
+struct RejectsSpan
+    file: string
+    first: i64
+    last: i64
+    body_first: i64
+    node: *ASTNode
+end
+
+// The text of one file that holds `test` blocks, read once for all its blocks.
+// `bare` is the file with the lines of every `test` block emptied: what the
+// units of its blocks have in common. A line's text begins at `starts[line - 1]`
+// in `source` and at `bare_starts[line - 1]` in `bare`.
+struct RejectsText
+    file: string
+    source: string
+    starts: Vec<i64>
+    bare: string
+    bare_starts: Vec<i64>
+    unread: bool        // the file could not be read, for the reason in `error`
+    error: string
+end
+
+@doc(
+    purpose: "Where line @field(line) begins in a text of @field(length) bytes whose lines begin at @field(starts); the text's end for a line past its last."
+)
+fn Rejects_line_start(starts: *Vec<i64>, line: i64, length: i64) -> i64
+    if line > starts.length return length end
+    return starts[line - 1]
+end
+
+@doc(
+    purpose: "The text of @field(file), whose contents are @field(source), with where its lines begin, and the same text with the lines of its `test` blocks emptied."
+    why: "Every `rejects` block of a file is judged in a unit made of the rest of that file, so the rest is worked out here once: asked per block it is the whole file times its blocks for each of them, and a file of 543 blocks took minutes. The emptied lines are marked block by block, so nothing rests on the order of @field(spans), which holds the test blocks of ALL files of the program."
+)
+fn Rejects_text(arena: *Arena, source: string, file: string, spans: *Vec<RejectsSpan>) -> RejectsText
+    mut starts: Vec<i64> = Vec.new(arena, 64)
+    mut i: i64 = 0
+    loop
+        if i >= source.length break end
+        starts.push(i)
+        loop
+            if i >= source.length or source[i] == 10 break end
+            i = i + 1
+        end
+        i = i + 1
+    end
+    mut in_test: Vec<bool> = Vec.filled(arena, starts.length, false)
+    for k in 0 .. spans.length
+        if spans[k].file.eq(file) == false continue end
+        for line in spans[k].first .. spans[k].last + 1
+            if line >= 1 and line <= starts.length in_test[line - 1] = true end
+        end
+    end
+    mut out: StringBuilder = StringBuilder.new(arena, 256)
+    mut bare_starts: Vec<i64> = Vec.new(arena, starts.length + 1)
+    mut size: i64 = 0
+    for k in 0 .. starts.length
+        bare_starts.push(size)
+        const next: i64 = Rejects_line_start(&starts, k + 2, source.length)
+        if in_test[k] == false
+            out.append(source.slice(arena, starts[k], next))
+            size = size + next - starts[k]
+        elif source[next - 1] == 10
+            out.appendChar(10)
+            size = size + 1
+        end
+    end
+    return RejectsText { file: file, source: source, starts: starts, bare: out.build(), bare_starts: bare_starts, unread: false, error: "" }
+end
+
+@doc(
+    purpose: "The indentation a `rejects` body sits at: the fewest leading space or tab bytes of any non-blank line among lines @field(first) .. @field(last) of @field(text)."
+    why: "Every body line is indented by the same amount to set it inside its block, so removing that amount gives the unit as a file of its own would hold it; a line indented less than the rest loses only what it has."
+)
+fn Rejects_body_indent(text: *RejectsText, first: i64, last: i64) -> i64
+    mut least: i64 = 0 - 1
+    for line in first .. last + 1
+        const start: i64 = Rejects_line_start(&text.starts, line, text.source.length)
+        const next: i64 = Rejects_line_start(&text.starts, line + 1, text.source.length)
+        mut k: i64 = start
+        loop
+            if k < next and (text.source[k] == 32 or text.source[k] == 9) k = k + 1 else break end
+        end
+        if k < next and text.source[k] != 10 and (least < 0 or k - start < least) least = k - start end
+    end
+    if least < 0 return 0 end
+    return least
+end
+
+@doc(
+    purpose: "The unit judged for a `rejects` block of @field(text) whose body is lines @field(first) .. @field(last): the file's text with every `test` block's lines blanked, except that body, which stays."
+    why: "Blanking keeps a line's number, so the unit's diagnostics name lines of the file that holds the block; the body is dedented to column 1 (columns are the one thing that moves)."
+)
+fn Rejects_unit(arena: *Arena, text: *RejectsText, first: i64, last: i64) -> string
+    // A block whose `end` is on its header's line has no body: its `last` is
+    // before its header, and the text goes on from where it was left.
+    mut rest: i64 = last + 1
+    if rest < first rest = first end
+    const indent: i64 = Rejects_body_indent(text, first, last)
+    mut out: StringBuilder = StringBuilder.new(arena, text.bare.length + 256)
+    out.append(text.bare.slice(arena, 0, Rejects_line_start(&text.bare_starts, first, text.bare.length)))
+    for line in first .. rest
+        // The body is the unit as it would be written in a file of its own: the
+        // indentation that sets it inside the block comes off, so a declaration
+        // begins at column 1 here as it does there (the parser's recovery and
+        // its `end`-placement rules read columns).
+        const next: i64 = Rejects_line_start(&text.starts, line + 1, text.source.length)
+        mut start: i64 = Rejects_line_start(&text.starts, line, text.source.length)
+        for _ in 0 .. indent
+            if start < next and (text.source[start] == 32 or text.source[start] == 9) start = start + 1 end
+        end
+        out.append(text.source.slice(arena, start, next))
+    end
+    out.append(text.bare.slice(arena, Rejects_line_start(&text.bare_starts, rest, text.bare.length), text.bare.length))
+    return out.build()
+end
+
+// A `// EXPECT-AT: <text>` comment of a body: the line it is on, and the text a
+// diagnostic located on that line must contain.
+struct RejectsMark
+    line: i64
+    text: string
+end
+
+// The markers of a body: its EXPECT-AT lines, and whether it says EXPECT-ONLY.
+struct RejectsMarks
+    items: Vec<RejectsMark>
+    only: bool
+end
+
+@doc(
+    purpose: "The text of the diagnostic @field(e) as `blz run` prints it: its message, then what its stage appends — a syntax error the token it stood on, a lifetime error the line it was recorded at."
+    why: "A `rejects` header names text of the compiler's output, so the verdict is matched against that output and not against the gate's own record of it. Each stage whose printer adds to its message says so in one function that printer and this one both call (LifetimeChecker_line_text), so a stage cannot print one thing and be matched as another."
+)
+fn Rejects_printed(arena: *Arena, e: GateError) -> string
+    if e.prefix.eq("g_l_") return LifetimeChecker_line_text(arena, e.message, e.line) end
+    return e.message.concat(arena, e.tail)
+end
+
+@doc(
+    purpose: "The `// EXPECT-AT: <text>` comments among lines @field(first) .. @field(last) of @field(unit), each with its line, and whether a `// EXPECT-ONLY` line is among them."
+    why: "The marker may follow code on its line or stand alone; the text is the rest of the comment, trimmed. Lines are numbered as in the file, which the unit keeps."
+)
+fn Rejects_marks(arena: *Arena, unit: string, first: i64, last: i64) -> RejectsMarks
+    mut found: RejectsMarks = RejectsMarks { items: Vec.new(arena, 4), only: false }
+    const lines: Vec<string> = unit.split(arena, "\n")
+    mut k: i64 = first - 1
+    loop
+        if k >= last or k >= lines.length break end
+        const at: i64 = lines[k].indexOf("// EXPECT-AT:")
+        if at >= 0
+            const rest: string = lines[k].slice(arena, at + REJECTS_AT_MARK.length, lines[k].length)
+            found.items.push(RejectsMark { line: k + 1, text: rest.trim(arena) })
+        end
+        if lines[k].trim(arena).startsWith("// EXPECT-ONLY")
+            found.only = true
+        end
+        k = k + 1
+    end
+    return found
+end
+
+// The comment that marks a line of a body as one a diagnostic must be on.
+const REJECTS_AT_MARK: string = "// EXPECT-AT:"
+
+@doc(
+    purpose: "The verdict on one unit: \"\" when the unit was rejected as its block says, else the sentence the test fails with, allocated in @field(out)."
+    why: "A block says three things, each held here. The header text: some diagnostic contains it. Each `// EXPECT-AT: <text>` comment of the body: a diagnostic located on that line contains <text> — a unit that is rejected on the wrong line is not the rejection the line states. A `// EXPECT-ONLY` line: no diagnostic is located on any line that no EXPECT-AT marks, in this file or another — the marker for a unit whose point is that one mistake gets one diagnostic, with no follow-on. A diagnostic that carries no file (a verifier's, a codegen's) is the unit's own. A body with EXPECT-ONLY and no EXPECT-AT is a verdict of its own: there is nothing to hold the diagnostics to."
+    why: "@field(body_first) .. @field(body_last) are the lines of the block's body: of the file's own imports only those written there are judged unused (TypeChecker.unit_file), the rest being used by the test blocks the unit leaves out."
+    why: "The unit runs in a scratch arena destroyed on return, so the sentence is copied into @field(out) first. Every diagnostic the pipeline gave is in the match: the code and the message of each as `blz run` prints them (Rejects_printed), and its hint, so a code (`L015`), a phrase of the message and a phrase of the hint are all texts a test may name."
+)
+@path(file)
+fn Rejects_judge(out: *Arena, unit: string, file: string, body_first: i64, body_last: i64, text: string, verify_limit: i64) -> string
+    mut scratch = Arena.new(8 * 1024 * 1024)
+    defer scratch.destroy()
+    const found_marks: RejectsMarks = Rejects_marks(&scratch, unit, body_first, body_last)
+    const marks: Vec<RejectsMark> = found_marks.items
+    const only: bool = found_marks.only
+    if only and marks.length == 0
+        return String.clone(out, "the body has `// EXPECT-ONLY` and no `// EXPECT-AT: <text>` line: there is no line to hold the diagnostics to")
+    end
+    const gr: GateResult = Graph_gate_run(&scratch, unit, file, verify_limit, null, 0, body_first, body_last)
+    if gr.ok
+        return String.clone(out, f"expected a rejection containing \"{text}\", but the unit compiled")
+    end
+    // Each diagnostic as `blz run` prints it: `<file>:<line>: <message>`, then
+    // its explanation as a `hint:` line. The text a test names is matched
+    // against this, so what a person reads in the compiler's output is what the
+    // block can name — a hint's wording included.
+    mut all: StringBuilder = StringBuilder.new(&scratch, 512)
+    mut seen: StringBuilder = StringBuilder.new(&scratch, 512)
+    for i in 0 .. gr.errors.length
+        const e: GateError = gr.errors[i]
+        mut shown: string = f"line {e.line}"
+        if e.file.length > 0 shown = f"{e.file}:{e.line}" end
+        const printed: string = Rejects_printed(&scratch, e)
+        mut one: string = f"\n  {shown}: {printed}"
+        if e.hint.length > 0 one = f"{one}\n    hint: {e.hint}" end
+        all.append(one)
+        seen.append(f"{e.code}\n{shown}: {printed}\n{e.hint}\n")
+    end
+    mut problems: StringBuilder = StringBuilder.new(&scratch, 256)
+    if seen.build().contains(text) == false
+        problems.append(f"no diagnostic contains \"{text}\"")
+    end
+    // EXPECT-AT: each marked line carries a diagnostic containing its text.
+    for m in 0 .. marks.length
+        mut found: bool = false
+        for i in 0 .. gr.errors.length
+            const e: GateError = gr.errors[i]
+            if e.line != marks[m].line or (e.file.length > 0 and e.file.eq(file) == false) continue end
+            if e.code.contains(marks[m].text) or e.message.contains(marks[m].text) or e.hint.contains(marks[m].text) or Rejects_printed(&scratch, e).contains(marks[m].text)
+                found = true
+            end
+        end
+        if found == false
+            if problems.build().length > 0 problems.append("; ") end
+            problems.append(f"line {marks[m].line} is marked `EXPECT-AT: {marks[m].text}` and has no such diagnostic")
+        end
+    end
+    // EXPECT-ONLY: every diagnostic is on a marked line of this file.
+    if only
+        for i in 0 .. gr.errors.length
+            const e: GateError = gr.errors[i]
+            mut marked: bool = false
+            if e.file.length == 0 or e.file.eq(file)
+                for m in 0 .. marks.length
+                    if marks[m].line == e.line marked = true end
+                end
+            end
+            if marked == false
+                if problems.build().length > 0 problems.append("; ") end
+                if e.file.length > 0
+                    problems.append(f"{e.file}:{e.line} is reported and is not an EXPECT-AT line ({e.code})")
+                else
+                    problems.append(f"line {e.line} is reported and is not an EXPECT-AT line ({e.code})")
+                end
+            end
+        end
+    end
+    if problems.build().length == 0 return "" end
+    mut shown: string = all.build()
+    if shown.length > REJECTS_SHOW_MAX
+        shown = shown.slice(&scratch, 0, REJECTS_SHOW_MAX).concat(&scratch, f" ... [{all.build().length - REJECTS_SHOW_MAX} more bytes]")
+    end
+    return String.clone(out, f"the unit was rejected, but {problems.build()}; it produced:{shown}")
+end
+
+@doc(
+    purpose: "Judge every `rejects` block of the program @field(ast) and record each verdict on its node."
+    why: "Run once, before codegen, by every entry point that emits a test harness. @field(root_file) and @field(root_source) are the file the compiler was invoked on: a block of that file is judged against the text already in hand, a block of an imported file against that file as read from disk. A file that cannot be read gives the failing verdict that says so — a block is never left to pass for want of a judgement."
+    why: "Nothing is judged for a program with no `rejects` block, so every other program pays one walk over its top-level declarations."
+)
+@path(root_file)
+fn Rejects_evaluate(arena: *Arena, ast: *ASTNode, root_file: string, root_source: string, verify_limit: i64)
+    mut spans: Vec<RejectsSpan> = Vec.new(arena, 16)
+    mut cur: string = root_file
+    mut any: bool = false
+    for i in 0 .. ast.children.length
+        const n: *ASTNode = ast.children[i]
+        if n.type == NodeType.FileBoundary
+            cur = n.lexeme
+        elif n.type == NodeType.TestDef
+            mut sp: RejectsSpan = RejectsSpan { file: cur, first: ASTNode_span_start(n), last: ASTNode_end_line(n), body_first: 0, node: n }
+            if TestDef_is_rejects(n)
+                sp.body_first = n.annex.rejects_line + 1
+                any = true
+            end
+            spans.push(sp)
+        end
+    end
+    if any == false return end
+    mut texts: Vec<RejectsText> = Vec.new(arena, 4)
+    for i in 0 .. spans.length
+        const sp: RejectsSpan = spans[i]
+        const node: *ASTNode = sp.node
+        if TestDef_is_rejects(node) == false continue end
+        mut t: i64 = 0
+        loop
+            if t >= texts.length or texts[t].file.eq(sp.file) break end
+            t = t + 1
+        end
+        if t == texts.length
+            mut source: string = root_source
+            mut unread: bool = false
+            mut error: string = ""
+            if sp.file.eq(root_file) == false
+                const r: Result<string> = File.read(arena, sp.file)
+                if r.ok
+                    source = r.value
+                else
+                    source = ""
+                    unread = true
+                    error = r.error
+                end
+            end
+            mut made: RejectsText = Rejects_text(arena, source, sp.file, &spans)
+            made.unread = unread
+            made.error = error
+            texts.push(made)
+        end
+        ErrorPath_reports(arena, "rejects unit")
+        mut verdict: string = ""
+        if texts[t].unread
+            verdict = f"cannot read {sp.file}, which declares this block: {texts[t].error}"
+        else
+            mut scratch = Arena.new(64 * 1024)
+            defer scratch.destroy()
+            const unit: string = Rejects_unit(&scratch, &texts[t], sp.body_first, sp.last - 1)
+            verdict = Rejects_judge(arena, unit, sp.file, sp.body_first, sp.last - 1, node.annex.rejects_text, verify_limit)
+        end
+        node.annex.rejects_verdict = verdict
+        node.annex.rejects_judged = true
+    end
+end

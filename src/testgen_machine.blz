@@ -1,0 +1,234 @@
+// =========================================================================
+// testgen_machine.blz — the tests `blz testgen` writes for one machine
+// =========================================================================
+// A test walks the machine from its first state by its events, and asserts where
+// it stands. The walk takes only events that a test can fire (testgen_args.blz),
+// has the length that the machine gives it, and is never cut: a state no such
+// walk reaches gets no test, and the file says why in the test's place.
+//
+// The machine itself is carried from its source, whole (TestGen_carry).
+//
+// Defines: TestGen_generate_machine, TGWalk, TGWalk_to
+// Inbound: TestGen_generate_module (testgen.blz)
+// =========================================================================
+
+import "src/decl_index.blz"
+import "src/machine_graph.blz"
+import "src/parser.blz"
+import "src/testgen.blz"
+import "src/testgen_args.blz"
+
+// One event fired, in the canonical receiver spelling: `    m.ship()?`. Every
+// test that fires one goes through here, so there is one place that spells it.
+//
+// The step is consumed with `?`: an event returns Result<void>, whose Error
+// reports a firing from a state the arm does not list, so a bare call is
+// E_UNUSED_RESULT — and a generated path whose step failed must fail the test
+// at that step, not later at the state assertion.
+fn TestGen_emit_transition(tg: *TestGen, event: string, args: string)
+    TestGen_emit(tg, "    m.")
+    TestGen_emit(tg, event)
+    TestGen_emit(tg, "(")
+    TestGen_emit(tg, args)
+    TestGen_emit_line(tg, ")?")
+end
+
+// A transition fired from a state its arm does not list: the test asks for the
+// Error the event returns there — `assertErr(m.ship())?` — rather than
+// dropping it, so a guard that stopped refusing would fail the test.
+fn TestGen_emit_invalid_transition(tg: *TestGen, event: string, args: string)
+    TestGen_emit(tg, "    assertErr(m.")
+    TestGen_emit(tg, event)
+    TestGen_emit(tg, "(")
+    TestGen_emit(tg, args)
+    TestGen_emit_line(tg, "))?")
+end
+
+// `    assert(m.state == M.S)?` — the machine is in state @field(state).
+fn TestGen_expect_state(tg: *TestGen, mname: string, state: string)
+    TestGen_emit(tg, "    assert(m.state == ")
+    TestGen_emit(tg, mname)
+    TestGen_emit(tg, ".")
+    TestGen_emit(tg, state)
+    TestGen_emit_line(tg, ")?")
+end
+
+// `    mut m: M = M { state: M.<initial> }`.
+fn TestGen_emit_machine_init(tg: *TestGen, mname: string, initial: string)
+    TestGen_emit(tg, "    mut m: ")
+    TestGen_emit(tg, mname)
+    TestGen_emit(tg, " = ")
+    TestGen_emit(tg, mname)
+    TestGen_emit(tg, " { state: ")
+    TestGen_emit(tg, mname)
+    TestGen_emit(tg, ".")
+    TestGen_emit(tg, initial)
+    TestGen_emit_line(tg, " }")
+end
+
+// A breadth-first walk of a machine from its first state: whether a state is
+// reached, and the edge that it was first reached by (-1 for the first state).
+struct TGWalk
+    by_edge: Vec<i64>
+    reached: Vec<bool>
+end
+
+// EVIDENCE(machines-testgen-path): breadth-first, so shortest, over the events a test can fire
+@doc(
+    purpose: "The walk of @field(g) by the edges that a test can fire, or, with @field(whole), by every edge, which says of a state that the first misses what stands in the way."
+    why: "Breadth-first, so a state is reached by a SHORTEST path and a test fires the fewest events."
+)
+fn TGWalk_of(arena: *Arena, g: *MachineGraph, fires: *Vec<TGFiring>, whole: bool) -> TGWalk
+    mut w: TGWalk = TGWalk { by_edge: Vec.filled(arena, g.state_count, -1), reached: Vec.filled(arena, g.state_count, false) }
+    mut queue: Vec<i64> = Vec.new(arena, g.state_count)
+    w.reached[0] = true
+    queue.push(0)
+    mut head: i64 = 0
+    loop
+        if head >= queue.length break end
+        const at: i64 = queue[head]
+        head = head + 1
+        for t in 0 .. g.trans_count
+            if g.trans_src[t] != at or (whole == false and fires[t].reason.length > 0) continue end
+            const to: i64 = g.trans_dst[t]
+            if to < 0 or w.reached[to] continue end
+            w.reached[to] = true
+            w.by_edge[to] = t
+            queue.push(to)
+        end
+    end
+    return w
+end
+
+// The edges that lead from the first state to @field(target), a state the walk @field(w) reached, in order.
+fn TGWalk_to(arena: *Arena, g: *MachineGraph, w: *TGWalk, target: i64) -> Vec<i64>
+    mut back: Vec<i64> = Vec.new(arena, 8)
+    mut cur: i64 = target
+    loop
+        if w.by_edge[cur] < 0 break end
+        back.push(w.by_edge[cur])
+        cur = g.trans_src[w.by_edge[cur]]
+    end
+    mut path: Vec<i64> = Vec.new(arena, back.length + 1)
+    for i in 0 .. back.length path.push(back[back.length - 1 - i]) end
+    return path
+end
+
+// The arm of @field(node) that declares the event @field(event).
+fn TestGen_arm_of(node: *ASTNode, event: string) -> *ASTNode
+    for i in 0 .. node.children.length
+        const c: *ASTNode = node.children[i]
+        if c.type != NodeType.Identifier and c.lexeme.eq(event) return c end
+    end
+    return null
+end
+
+// EVIDENCE(machines-testgen-selfloop): a self-loop is fired three times
+@doc(
+    purpose: "Emit the tests of one machine: a path to each terminal state, each event refused in each state that it does not leave, and each self-loop fired three times."
+    why: "A multi-origin arm (`on ev: A | B -> C`) is one edge per source for reaching states, and one event for what a test is about: the test calls the event, so whether it is valid in a state, and its name, are asked of the event. What is left out is written down with its reason, once: an event that nothing can fire, a state that only such events lead to. @field(node) is the MachineDef AST subtree."
+)
+fn TestGen_generate_machine(tg: *TestGen, decls: *DeclIndex, node: *ASTNode)
+    const mname: string = node.lexeme
+    mut g: MachineGraph = MachineGraph_of(tg.arena, node)
+    if g.state_count == 0 return end
+
+    // How each edge is fired, asked once for each arm.
+    mut fires: Vec<TGFiring> = Vec.new(tg.arena, g.trans_count + 1)
+    for t in 0 .. g.trans_count
+        const first: i64 = TestGen_first_edge(&g, t)
+        if first < t
+            fires.push(fires[first])
+            continue
+        end
+        const arm: *ASTNode = TestGen_arm_of(node, g.trans_names[t])
+        fires.push(TGFiring_of(tg, decls, node, arm))
+        if fires[t].reason.length > 0
+            TestGen_leave_out(tg, "a test that fires `".concat(tg.arena, mname).concat(tg.arena, ".").concat(tg.arena, TGFiring_written(tg.arena, arm)).concat(tg.arena, "`"), fires[t].reason)
+        end
+    end
+
+    mut walk: TGWalk = TGWalk_of(tg.arena, &g, &fires, false)
+    mut every: TGWalk = TGWalk_of(tg.arena, &g, &fires, true)
+
+    for s in 0 .. g.state_count
+        const state: string = g.state_names[s]
+        if walk.reached[s] == false
+            TestGen_leave_out(tg, "a test in the state `".concat(tg.arena, mname).concat(tg.arena, ".").concat(tg.arena, state).concat(tg.arena, "`"), TestGen_unreached(tg, node, &g, &fires, &every, s))
+            continue
+        end
+        const path: Vec<i64> = TGWalk_to(tg.arena, &g, &walk, s)
+        if g.is_terminal[s] == 1
+            TestGen_open_test(tg, "test_".concat(tg.arena, mname).concat(tg.arena, "_path_").concat(tg.arena, state), "")
+            TestGen_emit_walk(tg, mname, &g, &fires, &path)
+            TestGen_expect_state(tg, mname, state)
+            TestGen_close_test(tg)
+        end
+    end
+
+    // Each event in each state that it does not leave: an Error, and the machine stays.
+    for t in 0 .. g.trans_count
+        if TestGen_first_edge(&g, t) < t continue end
+        const event: string = g.trans_names[t]
+        const arm: *ASTNode = TestGen_arm_of(node, event)
+        const blind: TGFiring = TGFiring_blind(tg, decls, arm)
+        // (Said above: what has no value for the one has none for the other.)
+        if blind.reason.length > 0 continue end
+        for s in 0 .. g.state_count
+            if g.is_terminal[s] == 1 or walk.reached[s] == false or TestGen_leaves(&g, event, s) continue end
+            const path: Vec<i64> = TGWalk_to(tg.arena, &g, &walk, s)
+            TestGen_open_test(tg, "test_".concat(tg.arena, mname).concat(tg.arena, "_invalid_").concat(tg.arena, event).concat(tg.arena, "_from_").concat(tg.arena, g.state_names[s]), "")
+            TestGen_emit_walk(tg, mname, &g, &fires, &path)
+            TestGen_emit_invalid_transition(tg, event, blind.written)
+            TestGen_expect_state(tg, mname, g.state_names[s])
+            TestGen_close_test(tg)
+        end
+    end
+
+    // Each self-loop, three times: the machine is where it was.
+    for t in 0 .. g.trans_count
+        const s: i64 = g.trans_src[t]
+        if s < 0 or g.trans_dst[t] != s or g.is_terminal[s] == 1 or walk.reached[s] == false or fires[t].reason.length > 0 continue end
+        const path: Vec<i64> = TGWalk_to(tg.arena, &g, &walk, s)
+        TestGen_open_test(tg, "test_".concat(tg.arena, mname).concat(tg.arena, "_cycle_").concat(tg.arena, g.trans_names[t]).concat(tg.arena, "_at_").concat(tg.arena, g.state_names[s]), "")
+        TestGen_emit_walk(tg, mname, &g, &fires, &path)
+        TestGen_emit_line(tg, "    // Exercise self-loop 3 times")
+        for rep in 0 .. 3 TestGen_emit_transition(tg, g.trans_names[t], fires[t].written) end
+        TestGen_expect_state(tg, mname, g.state_names[s])
+        TestGen_close_test(tg)
+    end
+end
+
+// The first edge of the event that edge @field(t) belongs to.
+fn TestGen_first_edge(g: *MachineGraph, t: i64) -> i64
+    for u in 0 .. t
+        if g.trans_names[u].eq(g.trans_names[t]) return u end
+    end
+    return t
+end
+
+// Does the event @field(event) leave the state @field(s)?
+fn TestGen_leaves(g: *MachineGraph, event: string, s: i64) -> bool
+    for t in 0 .. g.trans_count
+        if g.trans_src[t] == s and g.trans_names[t].eq(event) return true end
+    end
+    return false
+end
+
+// Why no walk of @field(node) that a test can make reaches the state @field(s): the first event on the way to it, by
+// every edge, that no test fires.
+fn TestGen_unreached(tg: *TestGen, node: *ASTNode, g: *MachineGraph, fires: *Vec<TGFiring>, every: *TGWalk, s: i64) -> string
+    if every.reached[s] == false return "no event leads to it from `".concat(tg.arena, g.state_names[0]).concat(tg.arena, "`") end
+    const path: Vec<i64> = TGWalk_to(tg.arena, g, every, s)
+    for i in 0 .. path.length
+        if fires[path[i]].reason.length == 0 continue end
+        return "the way to it fires `".concat(tg.arena, TGFiring_written(tg.arena, TestGen_arm_of(node, g.trans_names[path[i]]))).concat(tg.arena, "`, which no test does")
+    end
+    return ""
+end
+
+// A machine in its first state, and the events of @field(path) fired on it.
+fn TestGen_emit_walk(tg: *TestGen, mname: string, g: *MachineGraph, fires: *Vec<TGFiring>, path: *Vec<i64>)
+    TestGen_emit_machine_init(tg, mname, g.state_names[0])
+    for i in 0 .. path.length TestGen_emit_transition(tg, g.trans_names[path[i]], fires[path[i]].written) end
+end

@@ -1,0 +1,202 @@
+// =========================================================================
+// tc_compose.blz — a composition's members, in the typechecker
+// =========================================================================
+// A composition value (`mut dl = DoorLock { ... }`) holds its machines as
+// fields, and an event fired on one of them, `dl.door.open()`, goes through
+// the composition's `when` guards (codegen_compose.blz). That is what makes
+// the invariant V004 proved hold of the program — and it holds only while
+// nothing else can move a member. So a member is read-only: no assignment to
+// it or to anything under it, no `&` of it, no method that takes it by
+// address unless the method is one of its machine's events, which fire
+// through the composition. Reading it — `dl.door.state`, a copy — is free.
+//
+// A guarded event can refuse where the member's own event would not (an arm
+// whose sources are every state never refuses), so its call answers to
+// E_UNUSED_RESULT with the guard as the witness (TC_event_witness).
+//
+// Defines: TC_compose_of_ty, TC_compose_of_expr, TC_compose_call_is_event,
+//          TC_compose_field_recv, TC_compose_member_under, TC_compose_fires_event,
+//          TC_check_compose_readonly, TC_check_compose_receiver,
+//          TC_note_event_fired, TC_event_refused, TC_event_witness
+// Inbound: TC_check_readonly_field (tc_bounds.blz), the MethodCall arm of
+//          TypeChecker_check_expr, TC_dropped_why (tc_error_judge.blz),
+//          ErrSets_source and ErrSets_instances (tc_error_sets.blz)
+// =========================================================================
+
+import "src/compose.blz"
+import "src/contract_verifier.blz"
+import "src/decl_index.blz"
+import "src/parser.blz"
+import "src/tc_call.blz"
+import "src/tc_failure.blz"
+import "src/tc_generated.blz"
+import "src/tc_registries.blz"
+import "src/tc_typeresolve.blz"
+import "src/ty.blz"
+import "src/typechecker.blz"
+
+// The composition whose struct a value of type @field(t) is, or a pointer
+// to; null for any other type.
+fn TC_compose_of_ty(tc: *TypeChecker, t: *Ty) -> *ASTNode
+    if t == null or t.ptrs > 1 or t.args.length > 0 return null end
+    return DeclIndex_for(tc).composes.get(t.base) ?? null
+end
+
+// TC_compose_of_ty for the expression @field(e), resolved in the current
+// scope: the walk reaches a call before its receiver's type is recorded.
+fn TC_compose_of_expr(tc: *TypeChecker, e: *ASTNode) -> *ASTNode
+    if e == null return null end
+    return TC_compose_of_ty(tc, TC_resolve_expr_type(tc, e))
+end
+
+// Does the method call @field(call), whose receiver `X.m` reads member m of
+// composition @field(cdef), fire an event of m's machine?
+fn TC_compose_call_is_event(tc: *TypeChecker, call: *ASTNode, cdef: *ASTNode) -> bool
+    if cdef == null return false end
+    const mdef: *ASTNode = Compose_member_machine(tc.arena, DeclIndex_for(tc), cdef, call.left.right.lexeme)
+    return Compose_event_arm(mdef, call.lexeme) != null
+end
+
+// The receiver `X.m` of method call @field(call) when it has that shape —
+// a field read of a named field — else null.
+fn TC_compose_field_recv(call: *ASTNode) -> *ASTNode
+    if call == null or call.type != NodeType.MethodCall return null end
+    const r: *ASTNode = call.left
+    if r == null or r.type != NodeType.BinaryOp or r.lexeme.eq(".") == false return null end
+    if r.left == null or r.right == null or r.right.type != NodeType.Identifier return null end
+    return r
+end
+
+@doc(
+    purpose: "The first link of the place @field(e) — itself, then what it reads a field or an element of — that is a member of a composition (`dl.door` in `dl.door.state`), or null."
+    why: "Everything under a member is the member: `dl.door.state = Door.Open` moves it exactly as an event would, without the guards. A pointer ends nothing here, because a composition reached through a pointer (`p.door` on a `*DoorLock`) is the same composition."
+)
+fn TC_compose_member_under(tc: *TypeChecker, e: *ASTNode) -> *ASTNode
+    // A program with no composition has no member: no link is resolved.
+    if DeclIndex_for(tc).composes.length == 0 return null end
+    mut cur: *ASTNode = e
+    loop
+        if cur == null or cur.type != NodeType.BinaryOp return null end
+        const is_field: bool = cur.lexeme.eq(".") or cur.lexeme.eq("?.")
+        if is_field == false and cur.lexeme.eq("[]") == false return null end
+        if is_field and cur.right != null and cur.right.type == NodeType.Identifier
+            const cdef: *ASTNode = TC_compose_of_expr(tc, cur.left)
+            if Compose_member(cdef, cur.right.lexeme) != null return cur end
+        end
+        cur = cur.left
+    end
+end
+
+// Is the method call @field(call) an event of a composition member's machine
+// fired on that member — `dl.door.open()`, guarded or not?
+fn TC_compose_fires_event(tc: *TypeChecker, call: *ASTNode) -> bool
+    const r: *ASTNode = TC_compose_field_recv(call)
+    if r == null return false end
+    return TC_compose_call_is_event(tc, call, TC_compose_of_expr(tc, r.left))
+end
+
+// The E_READONLY_FIELD text, after its code, for the composition member
+// @field(link) reached by @field(target), written (@field(how) "assignment"),
+// addressed ("address") or passed by address as a receiver ("receiver").
+fn TC_compose_readonly_message(tc: *TypeChecker, target: *ASTNode, link: *ASTNode, how: string) -> string
+    const src: string = ContractVerifier_expr_str(tc.arena, target)
+    const cdef: *ASTNode = TC_compose_of_expr(tc, link.left)
+    const member: string = link.right.lexeme
+    const owner: string = ContractVerifier_expr_str(tc.arena, link)
+    mut m: string = ""
+    if how.eq("address")
+        m = m.concat(tc.arena, "`&").concat(tc.arena, src).concat(tc.arena, "` hands out a pointer a write could go through, and ")
+    elif how.eq("receiver")
+        m = m.concat(tc.arena, "`").concat(tc.arena, src).concat(tc.arena, "` is passed by address here, and ")
+    else
+        m = m.concat(tc.arena, "`").concat(tc.arena, src).concat(tc.arena, "` is written here, and ")
+    end
+    m = m.concat(tc.arena, "`").concat(tc.arena, member).concat(tc.arena, "` is a member of the composition `").concat(tc.arena, cdef.lexeme)
+    m = m.concat(tc.arena, "`, which is read-only: it moves only by one of its machine's events fired through the composition (`").concat(tc.arena, owner)
+    m = m.concat(tc.arena, ".<event>()`), where the composition's `when` guards apply. A write that skipped them could reach a joint state V004 proved unreachable. Read it freely; copy it (`const m = ").concat(tc.arena, owner)
+    m = m.concat(tc.arena, "`) for a machine of your own.")
+    return m
+end
+
+@doc(
+    purpose: "Report @field(target) — the storage an assignment or an `&` (@field(how)) reaches — when it is a composition member or lies under one (E_READONLY_FIELD). True when it reported."
+    why: "The same rule a checked container's fields follow (TC_check_readonly_field): a value whose invariant some code maintains is written only by that code. Here that code is the composition's guarded events, and the invariant is the one V004 proved."
+)
+fn TC_check_compose_readonly(tc: *TypeChecker, target: *ASTNode, how: string) -> bool
+    const link: *ASTNode = TC_compose_member_under(tc, target)
+    if link == null return false end
+    TypeChecker_error(tc, "E_READONLY_FIELD: ".concat(tc.arena, TC_compose_readonly_message(tc, target, link, how)), target.line)
+    return true
+end
+
+@doc(
+    purpose: "Report the method call @field(call), named @field(name), when its receiver is a composition member (or lies under one) passed by address to a method that is not one of that member's events (E_READONLY_FIELD)."
+    why: "The dot form takes the receiver's address for a pointer parameter, which is the same write capability as `&dl.door`: `dl.door.reset()` on a `fn Door_reset(self: *Door)` could set the state directly. An event of the member's machine is the one method that may, because it fires through the composition's guards."
+)
+fn TC_check_compose_receiver(tc: *TypeChecker, call: *ASTNode, name: string)
+    if call == null or call.left == null or name.length == 0 return end
+    const link: *ASTNode = TC_compose_member_under(tc, call.left)
+    if link == null return end
+    if TC_compose_fires_event(tc, call) return end
+    const slot: i64 = TC_ufcs_receiver_slot(tc, call, name)
+    if TC_receiver_takes_address(tc, call.left, FnSigRegistry_param_type(tc.fn_sigs, name, slot)) == false return end
+    TypeChecker_error(tc, "E_READONLY_FIELD: ".concat(tc.arena, TC_compose_readonly_message(tc, call.left, link, "receiver")), call.line)
+end
+
+// The file that declares @field(decl), as a witness names it.
+fn TC_compose_decl_file(tc: *TypeChecker, decl: *ASTNode) -> string
+    if tc.program == null return "" end
+    mut file: string = ""
+    for i in 0 .. tc.program.children.length
+        const c: *ASTNode = tc.program.children[i]
+        if c == null continue end
+        if c.type == NodeType.FileBoundary file = c.lexeme end
+        if c == decl return TC_fail_display_file(tc.arena, file) end
+    end
+    return ""
+end
+
+// Note on the call @field(call) of @field(name), in the walk that reads it, whose member
+// the machine is that it fires an event of (ASTNode_note_fired).
+fn TC_note_event_fired(tc: *TypeChecker, call: *ASTNode, name: string)
+    if DeclIndex_for(tc).composes.length == 0 or TC_machine_of_event(tc, name) == null return end
+    mut owner: *ASTNode = null
+    if TC_compose_fires_event(tc, call) owner = TC_compose_of_expr(tc, call.left.left) end
+    ASTNode_note_fired(tc.arena, call, tc.inst_walk, name, owner)
+end
+
+// Which walks of a generic body a question about an event is asked of: the one being
+// checked (TypeChecker.inst_walk), or all of them, for an answer that they share.
+enum FiredIn
+    ThisWalk
+    AnyWalk
+end
+
+// The composition whose guard can refuse the event that @field(call) fires, or null.
+fn TC_event_guarded_by(tc: *TypeChecker, call: *ASTNode, of: FiredIn) -> *ASTNode
+    mut f: *EventFired = ASTNode_fired(call)
+    loop
+        if f == null return null end
+        const asked: bool = of == FiredIn.AnyWalk or f.walk == tc.inst_walk
+        // (Only a member's event has an owner, and its receiver is a field.)
+        if asked and f.owner != null and Compose_guarded(f.owner, call.left.right.lexeme, call.lexeme) return f.owner end
+        f = f.next
+    end
+end
+
+// Can the call @field(call) of the event @field(name) be refused (TC_event_witness)?
+fn TC_event_refused(tc: *TypeChecker, call: *ASTNode, name: string, of: FiredIn) -> bool
+    return TC_event_guarded_by(tc, call, of) != null or TC_failure_witness(tc, name).length > 0
+end
+
+@doc(
+    purpose: "Why the call @field(call) of @field(name), an event or what codegen lowers itself, can give an Error: the `when` guard of the composition it is fired through, naming the first `on` line, or what the callee's own declaration says (TC_failure_witness); \"\" where nothing can refuse it. @field(of)"
+    why: "The callee that the call names is the member's event, which knows nothing of the guard, and one whose sources are every state never refuses: asked alone, its guarded firing could be dropped bare. So the two are one question. The composition is that of the owner's type where the walk resolved it (TC_note_event_fired): in a generic body, `x.door` on an `x: *T` is a composition's in one instance and nobody's in another."
+)
+fn TC_event_witness(tc: *TypeChecker, call: *ASTNode, name: string, of: FiredIn) -> string
+    const arena: *Arena = tc.arena
+    const cdef: *ASTNode = TC_event_guarded_by(tc, call, of)
+    if cdef == null return TC_failure_witness(tc, name) end
+    const g: *ASTNode = Compose_guards(arena, cdef, call.left.right.lexeme, call.lexeme)[0]
+    return f"it returns an Error when the `when {ContractVerifier_expr_str(arena, g.body)}` guard of composition `{cdef.lexeme}` at {TC_compose_decl_file(tc, cdef)}:{g.line} is false"
+end

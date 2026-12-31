@@ -1,0 +1,1047 @@
+// =========================================================================
+// tc_address.blz — where a function lets the address it is handed go
+// =========================================================================
+// Two rules lend an address and forbid that it stays: a closure's pointer
+// parameter is valid for the call alone (L001-C), and a Result's payload is
+// read through its address and never written (E_READONLY_FIELD). A third asks
+// what comes back: a write through `id(&n)` writes the `const n` that `id`
+// handed back (E_ASSIGN_CONST). Each is asked here of the VALUE, and not of a
+// spelling: a copy in a local, a field of a literal, an element, a pointer to
+// a part of it and a call that hands it on are followed alike.
+//
+// THE LEVEL. A value is followed by how many addresses have to be gone through
+// before the one that was lent is in hand: 0 is the address itself, of the
+// whole or of a part (`c`, `&c.f`), or a value that holds it by value
+// (`Ho { n: c }`); -1 is the address of such a value; and so on down to
+// ADDR_FLOOR, below which nothing is told apart. Past 0 the value is what the
+// lent storage HOLDS (`c.next`), which is another object's address and is not
+// followed: ADDR_NONE.
+//
+// ONE BODY (AddrWalk) is read with no order: a binding that takes the address
+// anywhere is taken to hold it everywhere. A value LEAVES where it is stored
+// past an address the body did not make itself, where it is returned, and where
+// a call keeps it.
+//
+// WHAT A CALL DOES with an operand is one row (AddrRow) per unit, slot and
+// level, made when it is asked for and solved to a fixpoint with the rows it
+// needs in turn. Nothing is computed for a program that asks nothing.
+//
+// A UNIT (AddrUnit) is a function as written, or one instance of a generic: a
+// method of a type parameter's value writes in one instance and only reads in
+// another, so each instance's body is read with the calls and the types that it
+// has there. A generic as written says what it does whatever its types are; it
+// answers for a call in a generic that hands a type parameter on, which each
+// instance of the caller is asked again.
+//
+// Defines: AddrUnit, TC_address_here, AddrUnit_calls, AddrUnit_callee,
+//          TC_address_row, TC_lends, TC_address_in_closure, TC_judge_copy_write,
+//          ADDR_NONE
+// Inbound: tc_closure.blz (L001-C), tc_result_fields.blz (E_READONLY_FIELD),
+//          tc_immutability.blz (E_ASSIGN_CONST) — each once the bodies are
+//          walked and every call names its callee (tc_inferred.blz).
+// =========================================================================
+
+import "src/arena_hint.blz"
+import "src/decl_index.blz"
+import "src/ffi_registry.blz"
+import "src/parser.blz"
+import "src/tc_bounds.blz"
+import "src/tc_call.blz"
+import "src/tc_hints.blz"
+import "src/tc_mutparams.blz"
+import "src/tc_named.blz"
+import "src/tc_templates.blz"
+import "src/tc_typeresolve.blz"
+import "src/ty.blz"
+import "src/typechecker.blz"
+
+const ADDR_NONE: i64 = 1000
+const ADDR_FLOOR: i64 = -3
+
+// What a row says of a declaration.
+//   Operand   what a call does with an operand of level `level` in slot `slot`
+//   Lends     back 0 when it hands the closure in slot `slot` such an address, as
+//             the closure's argument `level`
+enum AddrAsk
+    Operand
+    Lends
+end
+
+@doc(
+    purpose: "What a call of the unit @field(name) (AddrUnit) does with an operand of the level @field(level) in slot @field(slot): the level its result holds it at (@field(back)) and the level it is stored at past the call's own storage (@field(kept)), ADDR_NONE for neither; and whether what was lent may be written (@field(wrote)). For a slot that takes a closure, the operand is what the closure returns. The other questions (@field(ask)) are of the declaration alone."
+)
+struct AddrRow
+    name: string
+    ask: AddrAsk
+    slot: i64
+    level: i64
+    back: i64
+    kept: i64
+    wrote: bool
+end
+
+// The rows met so far, and how many of them, from the first, are solved.
+struct AddrTable
+    rows: Vec<AddrRow>
+    index: HashMap<string, i64>
+    solved: i64
+    // The units met, by name.
+    units: HashMap<string, *AddrUnit>
+end
+
+@doc(
+    purpose: "A body as one reads it: the function @field(d) as written, or the instance of it whose walk ran under @field(key) (TC_instance_key) as number @field(walk), with its type parameters bound by @field(bind) (null as written). @field(name) is the name the mutation summary has for it (MutParams_unit)."
+    why: "What a call in a generic body names, which instance it makes and what type its operands have are the instance's own (ASTNode_callee_in, TemplateInstances.inst_calls). @field(first) is where the walk's calls begin in the last."
+)
+struct AddrUnit
+    name: string
+    d: *ASTNode
+    key: string
+    walk: i64
+    first: i64
+    bind: *TyBindings
+end
+
+// One binding of the body being read.
+struct AddrBinding
+    // Declared in the body, a parameter among them.
+    own: bool
+    // Its level (ADDR_NONE for one that holds nothing lent), and the same of an
+    // address of storage the body did not make.
+    level: i64
+    outer: i64
+end
+
+struct AddrWalk
+    tc: *TypeChecker
+    unit: *AddrUnit
+    table: *AddrTable
+    // By ASTNode.binding_id, which is dense in a declaration.
+    at: Vec<AddrBinding>
+    // The levels read are those of the body's outer addresses (AddrBinding.outer).
+    outward: bool
+    // The parameter that brought it.
+    param: i64
+    // The addresses followed are those that the body takes itself. @field(lends) is a
+    // closure parameter that may be handed one as its argument @field(lends_at), null for
+    // none asked about, and @field(lent) whether it is.
+    making: bool
+    lends: *ASTNode
+    lends_at: i64
+    lent: bool
+    // The closure parameter whose calls yield the address, 0 for none.
+    yields: i64
+    yields_level: i64
+    changed: bool
+    back: i64
+    kept: i64
+    wrote: bool
+    // The statement or call that first kept it, and the place or operand it
+    // went into.
+    where: *ASTNode
+    into: *ASTNode
+    returned: *ASTNode
+    visiting: Vec<string>
+end
+
+fn Addr_min(a: i64, b: i64) -> i64
+    if a < b return a end
+    return b
+end
+
+// The level of what is read @field(k) addresses past a value of level @field(l).
+fn Addr_past(l: i64, k: i64) -> i64
+    if l == ADDR_NONE or k == 0 or l == ADDR_FLOOR return l end
+    if l + k > 0 return ADDR_NONE end
+    return l + k
+end
+
+// Addr_past for the level the walk reads: what an outer address leads to is
+// outer too.
+fn AddrWalk_past(w: *AddrWalk, l: i64, k: i64) -> i64
+    const at: i64 = Addr_past(l, k)
+    if w.outward and at == ADDR_NONE and l != ADDR_NONE return 0 end
+    return at
+end
+
+// The level of the address of storage that holds a value of level @field(l).
+fn Addr_of(l: i64) -> i64
+    if l == ADDR_NONE or l == ADDR_FLOOR return l end
+    return l - 1
+end
+
+fn AddrWalk_new(tc: *TypeChecker, unit: *AddrUnit) -> AddrWalk
+    return AddrWalk {
+        tc: tc,
+        unit: unit,
+        table: tc.addresses,
+        at: Vec.new(tc.arena, 16),
+        outward: false,
+        param: 0,
+        making: false,
+        lends: null,
+        lends_at: 0,
+        lent: false,
+        yields: 0,
+        yields_level: ADDR_NONE,
+        changed: false,
+        back: ADDR_NONE,
+        kept: ADDR_NONE,
+        wrote: false,
+        where: null,
+        into: null,
+        returned: null,
+        visiting: Vec.new(tc.arena, 4)
+    }
+end
+
+// Does a value of type @field(t), of a unit bound by @field(b), reach an address?
+fn AddrWalk_reaches(w: *AddrWalk, t: *Ty, b: *TyBindings) -> bool
+    return MutParams_reaches(w.tc.arena, w.tc.decls, t, b, &w.visiting)
+end
+
+// The type of the expression @field(e) in the unit being read; null for none.
+fn AddrWalk_ty(w: *AddrWalk, e: *ASTNode) -> *Ty
+    return AddrUnit_ty(w.tc, w.unit, e.value_ty)
+end
+
+// The binding @field(id), made when the walk has not met it.
+fn AddrWalk_binding(w: *AddrWalk, id: i64) -> *AddrBinding
+    loop
+        if w.at.length > id break end
+        w.at.push(AddrBinding { own: false, level: ADDR_NONE, outer: 0 })
+    end
+    return &w.at[id]
+end
+
+fn AddrWalk_declare(w: *AddrWalk, node: *ASTNode)
+    if node == null or node.binding_id == 0 return end
+    mut b: *AddrBinding = AddrWalk_binding(w, node.binding_id)
+    if b.own return end
+    b.own = true
+    b.outer = ADDR_NONE
+end
+
+// The binding the identifier @field(e) names takes a value of level @field(l),
+// whose outer addresses are at level @field(outer).
+fn AddrWalk_join(w: *AddrWalk, e: *ASTNode, l: i64, outer: i64)
+    if e == null or e.binding_id == 0 return end
+    mut b: *AddrBinding = AddrWalk_binding(w, e.binding_id)
+    if l < b.level
+        b.level = l
+        w.changed = true
+    end
+    if outer < b.outer
+        b.outer = outer
+        w.changed = true
+    end
+end
+
+// ── What a value holds ─────────────────────────────────────────────────────
+
+// Is @field(e) a value built of its operands alone: a struct literal, a union's
+// variant, `Ok` or `Error`?
+fn Addr_is_built(e: *ASTNode) -> bool
+    return e.type == NodeType.FunctionCall and (TC_call_is_struct_literal(e) or ASTNode_is_variant(e) or TC_is_bare_result_ctor(e))
+end
+
+// How many pointers the subscript @field(e) goes through before the one its
+// element is in: those its container is seen through.
+fn AddrWalk_index_seen(w: *AddrWalk, e: *ASTNode) -> i64
+    const t: *Ty = AddrWalk_ty(w, e.left)
+    if t == null return 0 end
+    if e.index_class == IndexClass.Raw or (e.index_class == IndexClass.None and t.base.eq("Vec") == false) return 0 end
+    return t.ptrs
+end
+
+@doc(
+    purpose: "The level of the value of the expression @field(e)."
+    why: "A value whose type reaches no address holds none: `c.id` is a number, whatever `c` points to."
+)
+fn AddrWalk_value(w: *AddrWalk, e: *ASTNode) -> i64
+    // An arena says nothing of what is outer: what is made in a caller's arena is
+    // known to the body alone until it is stored or returned.
+    if e == null or (w.outward and AddrWalk_is_arena(w, e)) return ADDR_NONE end
+    const l: i64 = AddrWalk_value_in(w, e)
+    if l == ADDR_NONE or e.value_ty == null or AddrWalk_reaches(w, e.value_ty, w.unit.bind) return l end
+    return ADDR_NONE
+end
+
+fn AddrWalk_value_in(w: *AddrWalk, e: *ASTNode) -> i64
+    if e == null return ADDR_NONE end
+    const t: NodeType = e.type
+    if t == NodeType.Identifier
+        if e.binding_id == 0 or e.binding_id >= w.at.length return ADDR_NONE end
+        if w.outward return w.at[e.binding_id].outer end
+        return w.at[e.binding_id].level
+    end
+    if t == NodeType.UnaryOp
+        if e.lexeme.eq("&")
+            // (`&*p` is `p`.)
+            if w.making and w.outward == false and (e.right == null or e.right.type != NodeType.UnaryOp) return 0 end
+            return AddrWalk_place(w, e.right)
+        end
+        if e.lexeme.eq("*") return AddrWalk_past(w, AddrWalk_value(w, e.right), 1) end
+        if e.lexeme.eq("?") or e.lexeme.eq("await") return AddrWalk_value(w, e.right) end
+        return ADDR_NONE
+    end
+    if t == NodeType.BinaryOp
+        const op: string = e.lexeme
+        if op.eq(".") or op.eq("?.")
+            const bt: *Ty = AddrWalk_ty(w, e.left)
+            mut through: i64 = 0
+            if bt != null through = bt.ptrs end
+            return AddrWalk_past(w, AddrWalk_value(w, e.left), through)
+        end
+        if op.eq("[]") return AddrWalk_past(w, AddrWalk_value(w, e.left), AddrWalk_index_seen(w, e) + 1) end
+        if op.eq("??") or op.eq("+") or op.eq("-") return Addr_min(AddrWalk_value(w, e.left), AddrWalk_value(w, e.right)) end
+        return ADDR_NONE
+    end
+    if t == NodeType.FieldInit or t == NodeType.SpreadField return AddrWalk_value(w, e.left) end
+    if t == NodeType.OverflowForm or Addr_is_built(e) return AddrWalk_parts(w, e) end
+    if t == NodeType.AllocExpr
+        // A pointer to storage that holds the parts.
+        return Addr_of(AddrWalk_value(w, e.left))
+    end
+    if t == NodeType.Pipeline return AddrWalk_call(w, e.right, false) end
+    if t == NodeType.FunctionCall or t == NodeType.MethodCall return AddrWalk_call(w, e, false) end
+    return ADDR_NONE
+end
+
+fn AddrWalk_parts(w: *AddrWalk, e: *ASTNode) -> i64
+    mut l: i64 = ADDR_NONE
+    for i in 0 .. e.children.length
+        l = Addr_min(l, AddrWalk_value(w, e.children[i]))
+    end
+    return l
+end
+
+@doc(
+    purpose: "The level of the address of the place @field(e)."
+    why: "A place behind a pointer is a part of what the pointer points to, so its address is as near as the pointer: `&c.f` is an address into what `c` was lent. A place in a binding's own storage is one further: `&h` is the address of what holds it."
+)
+fn AddrWalk_place(w: *AddrWalk, e: *ASTNode) -> i64
+    if e == null return ADDR_NONE end
+    if e.type == NodeType.UnaryOp and e.lexeme.eq("*") return AddrWalk_value(w, e.right) end
+    if e.type == NodeType.OverflowForm and e.children.length == 1 return AddrWalk_place(w, e.children[0]) end
+    if e.type == NodeType.BinaryOp and (e.lexeme.eq(".") or e.lexeme.eq("?."))
+        const bt: *Ty = AddrWalk_ty(w, e.left)
+        if bt == null or bt.ptrs == 0 return AddrWalk_place(w, e.left) end
+        return AddrWalk_past(w, AddrWalk_value(w, e.left), bt.ptrs - 1)
+    end
+    if e.type == NodeType.BinaryOp and e.lexeme.eq("[]") return AddrWalk_past(w, AddrWalk_value(w, e.left), AddrWalk_index_seen(w, e)) end
+    // A captured binding's storage is itself outer.
+    if w.outward and e.type == NodeType.Identifier and e.binding_id > 0 and AddrWalk_binding(w, e.binding_id).own == false return 0 end
+    return Addr_of(AddrWalk_value(w, e))
+end
+
+// The level at which the value of @field(e) holds an address of storage that the
+// body did not make: a captured binding's, or one a parameter brought.
+fn AddrWalk_outer(w: *AddrWalk, e: *ASTNode) -> i64
+    const was: bool = w.outward
+    w.outward = true
+    const l: i64 = AddrWalk_value(w, e)
+    w.outward = was
+    return l
+end
+
+@doc(
+    purpose: "Is the storage at the place @field(e) one that the body did not make, so that what is stored there outlives it?"
+    why: "Below the floor the depth is not known: a container of the body's own that a call put an outer address in. Its first address is its own buffer's; past a second one the place may be anybody's."
+)
+fn AddrWalk_is_outer(w: *AddrWalk, e: *ASTNode) -> bool
+    const was: bool = w.outward
+    w.outward = true
+    const l: i64 = AddrWalk_place(w, e)
+    w.outward = was
+    return l == 0 or (l == ADDR_FLOOR and MutParams_crossings(w.tc.arena, e, w.unit.bind) > 1)
+end
+
+fn AddrWalk_is_arena(w: *AddrWalk, e: *ASTNode) -> bool
+    const t: *Ty = AddrWalk_ty(w, e)
+    return t != null and t.args.length == 0 and t.base.eq("Arena")
+end
+
+// ── What a call does with it ───────────────────────────────────────────────
+
+// The declared type of slot @field(slot) of the unit @field(u); null for none.
+fn AddrUnit_slot_ty(tc: *TypeChecker, u: *AddrUnit, slot: i64) -> *Ty
+    if slot >= u.d.children.length or u.d.children[slot].condition == null return null end
+    return AddrUnit_ty(tc, u, Ty_of_written(tc.arena, u.d.children[slot].condition))
+end
+
+// The level of the operand @field(e) as slot type @field(st) receives it: a
+// value the call takes the address of (a receiver, an arena) is one further.
+fn AddrWalk_operand(w: *AddrWalk, e: *ASTNode, st: *Ty) -> i64
+    const t: *Ty = AddrWalk_ty(w, e)
+    if st != null and st.ptrs > 0 and t != null and t.ptrs < st.ptrs return AddrWalk_place(w, e) end
+    return AddrWalk_value(w, e)
+end
+
+@doc(
+    purpose: "The level of the result of the call @field(call). With @field(keeps), what the call keeps goes where it is put (AddrWalk_keep)."
+    why: "A call of a closure parameter names no declaration: the literal it runs is judged where it is written, and what it is handed may come back. Not as a type parameter's value: a closure whose return its caller decides may not return what it is lent (L001-C)."
+)
+fn AddrWalk_call(w: *AddrWalk, call: *ASTNode, keeps: bool) -> i64
+    if call == null or (call.type != NodeType.FunctionCall and call.type != NodeType.MethodCall) return ADDR_NONE end
+    if Addr_is_built(call) return AddrWalk_parts(w, call) end
+    mut back: i64 = ADDR_NONE
+    if w.yields > 0 and call.type == NodeType.FunctionCall and AddrWalk_calls(w, call)
+        if w.outward return 0 end
+        return w.yields_level
+    end
+    mut named: bool = false
+    const u: *AddrUnit = AddrUnit_callee(w.tc, w.unit, call)
+    if u != null
+        named = true
+        const r: i64 = ASTNode_callee_recv_in(call, w.unit.key)
+        for slot in 0 .. ASTNode_call_slots_at(call, r)
+            const e: *ASTNode = ASTNode_call_operand_at(call, slot, r)
+            if e == null continue end
+            if keeps AddrWalk_keep_outer(w, call, u, slot, r) end
+            mut l: i64 = ADDR_NONE
+            if e.type == NodeType.FunctionLiteral
+                l = AddrWalk_returns(w, e.body)
+            else
+                l = AddrWalk_operand(w, e, AddrUnit_slot_ty(w.tc, u, slot))
+            end
+            if l == ADDR_NONE continue end
+            const row: AddrRow = TC_address_ask(w.tc, u, AddrAsk.Operand, slot, l)
+            back = Addr_min(back, row.back)
+            // What a callee reads out of an outer place is outer.
+            if w.outward and row.back == ADDR_NONE back = Addr_min(back, 0) end
+            if row.wrote and w.outward == false w.wrote = true end
+            if keeps and row.kept != ADDR_NONE AddrWalk_keep(w, call, u, slot, r, row.kept) end
+        end
+    end
+    // (A function the compiler writes, `Node.alloc(a)` or `x.clone(a)`, makes
+    // what it answers.)
+    if named or call.type != NodeType.FunctionCall or call.left == null or call.left.binding_id == 0 return back end
+    // (Asked of the type as written: an instance's caller decided it.)
+    if Addr_is_open(w.tc.decls, call.value_ty) return back end
+    for i in 0 .. call.children.length
+        if AddrWalk_value(w, call.children[i]) != ADDR_NONE back = ADDR_FLOOR end
+    end
+    if w.outward and back != ADDR_NONE return 0 end
+    return back
+end
+
+// Is the type @field(t) one that the caller decides: a type parameter, or a
+// type built over one by value (`Result<R>`)?
+fn Addr_is_open(decls: *DeclIndex, t: *Ty) -> bool
+    if t == null or t.ptrs > 0 return false end
+    for i in 0 .. t.args.length
+        if Addr_is_open(decls, t.args[i]) return true end
+    end
+    return t.args.length == 0 and ArenaHint_is_plain(t.base) == false and DeclIndex_is_tag(decls, t.base) == false and DeclIndex_aggregate(decls, t) == null
+end
+
+// Does the call @field(call) run the closure parameter @field(w).yields?
+fn AddrWalk_calls(w: *AddrWalk, call: *ASTNode) -> bool
+    return call.left != null and call.left.binding_id == w.yields
+end
+
+// The level of what the statements under @field(n), a closure literal's body,
+// return.
+fn AddrWalk_returns(w: *AddrWalk, n: *ASTNode) -> i64
+    if n == null or n.type == NodeType.FunctionLiteral return ADDR_NONE end
+    if n.type == NodeType.ReturnStmt return AddrWalk_value(w, n.right) end
+    mut l: i64 = Addr_min(AddrWalk_returns(w, n.body), AddrWalk_returns(w, n.alt_body))
+    if n.type == NodeType.Block or n.type == NodeType.MatchStmt
+        for i in 0 .. n.children.length
+            l = Addr_min(l, AddrWalk_returns(w, n.children[i]))
+        end
+    end
+    return l
+end
+
+@doc(
+    purpose: "The operand in slot @field(slot) of the call @field(call) of @field(u), whose receiver fills slot @field(r), is stored by the callee, at level @field(l)."
+    why: "The callee has no storage of its own that outlives it, so the operand went into what another operand reaches. One that holds an outer address carries it out of the body; a local the body made holds it from there on. An arena is no such place (AddrWalk_value): what the callee made in it, it hands back."
+)
+fn AddrWalk_keep(w: *AddrWalk, call: *ASTNode, u: *AddrUnit, slot: i64, r: i64, l: i64)
+    mut lone: bool = true
+    for i in 0 .. ASTNode_call_slots_at(call, r)
+        const e: *ASTNode = ASTNode_call_operand_at(call, i, r)
+        if e == null or i == slot or e.type == NodeType.FunctionLiteral or e.value_ty == null or AddrWalk_is_arena(w, e) continue end
+        if e.type == NodeType.UnaryOp and e.lexeme.eq("&") and e.right != null and AddrWalk_is_arena(w, e.right) continue end
+        const st: *Ty = AddrUnit_slot_ty(w.tc, u, i)
+        const lent: bool = st != null and st.ptrs > 0 and AddrWalk_ty(w, e).ptrs < st.ptrs
+        if lent == false and AddrWalk_reaches(w, e.value_ty, w.unit.bind) == false continue end
+        lone = false
+        const root: *ASTNode = MutParams_arg_root(e)
+        mut out: bool = false
+        if lent
+            out = AddrWalk_is_outer(w, e)
+        else
+            const at: i64 = AddrWalk_outer(w, e)
+            out = at == 0 or (at == ADDR_FLOOR and (root == null or e.type != NodeType.UnaryOp or e.lexeme.eq("&") == false))
+        end
+        if out
+            AddrWalk_leaves(w, l, call, e)
+        elif root != null
+            AddrWalk_join(w, root, ADDR_FLOOR, ADDR_NONE)
+        end
+    end
+    // Kept where no operand is: in the callee's C.
+    if lone AddrWalk_leaves(w, l, call, null) end
+end
+
+// Where the operand in slot @field(slot) of the call @field(call) of @field(u)
+// holds an outer address and the callee stores it: a local of the body's own that
+// another operand reaches holds one from there on.
+fn AddrWalk_keep_outer(w: *AddrWalk, call: *ASTNode, u: *AddrUnit, slot: i64, r: i64)
+    for i in 0 .. ASTNode_call_slots_at(call, r)
+        const e: *ASTNode = ASTNode_call_operand_at(call, i, r)
+        const st: *Ty = AddrUnit_slot_ty(w.tc, u, i)
+        if e == null or i == slot or e.type == NodeType.FunctionLiteral or AddrWalk_is_arena(w, e) or st == null or AddrWalk_reaches(w, st, null) == false continue end
+        const root: *ASTNode = MutParams_arg_root(e)
+        if root == null or root.binding_id == 0 or root.value_ty == null or AddrWalk_is_arena(w, root) continue end
+        const b: *AddrBinding = AddrWalk_binding(w, root.binding_id)
+        if b.own == false or b.outer <= 0 continue end
+        w.outward = true
+        const l: i64 = AddrWalk_operand(w, ASTNode_call_operand_at(call, slot, r), AddrUnit_slot_ty(w.tc, u, slot))
+        w.outward = false
+        if l == ADDR_NONE or TC_address_ask(w.tc, u, AddrAsk.Operand, slot, l).kept == ADDR_NONE return end
+        AddrWalk_join(w, root, ADDR_NONE, ADDR_FLOOR)
+    end
+end
+
+fn AddrWalk_leaves(w: *AddrWalk, l: i64, where: *ASTNode, into: *ASTNode)
+    if w.where == null
+        w.where = where
+        w.into = into
+    end
+    w.kept = Addr_min(w.kept, l)
+end
+
+// ── One body ───────────────────────────────────────────────────────────────
+
+// The store of @field(value) in the place @field(target).
+fn AddrWalk_store(w: *AddrWalk, node: *ASTNode, target: *ASTNode, value: *ASTNode)
+    const l: i64 = AddrWalk_value(w, value)
+    // A write to what was lent, or, below the floor, to what may be it.
+    const to: i64 = AddrWalk_place(w, target)
+    if target.type != NodeType.Identifier and (to == 0 or to == ADDR_FLOOR) w.wrote = true end
+    const root: *ASTNode = MutParams_arg_root(target)
+    if root == null or root.binding_id == 0 or AddrWalk_is_outer(w, target)
+        // What holds the address holds it still, wherever in itself it puts it.
+        if l < 0 and root != null and root.binding_id == w.param return end
+        if l != ADDR_NONE AddrWalk_leaves(w, l, node, target) end
+        return
+    end
+    mut at: i64 = l
+    mut out: i64 = AddrWalk_outer(w, value)
+    for i in 0 .. MutParams_crossings(w.tc.arena, target, w.unit.bind)
+        at = Addr_of(at)
+        out = Addr_of(out)
+    end
+    AddrWalk_join(w, root, at, out)
+end
+
+// The bindings of the struct pattern @field(p) take parts of @field(scrut).
+fn AddrWalk_pattern(w: *AddrWalk, p: *ASTNode, scrut: *ASTNode)
+    if p == null or p.type != NodeType.FunctionCall return end
+    for i in 0 .. p.children.length
+        const f: *ASTNode = p.children[i]
+        if f == null or f.type != NodeType.FieldInit or f.left == null continue end
+        if f.left.type == NodeType.Identifier
+            AddrWalk_bind(w, f.left, scrut)
+        else
+            AddrWalk_pattern(w, f.left, scrut)
+        end
+    end
+end
+
+// The binding that @field(name) declares takes the value of @field(from), or a
+// part of it.
+fn AddrWalk_bind(w: *AddrWalk, name: *ASTNode, from: *ASTNode)
+    AddrWalk_declare(w, name)
+    if from == null or (name.value_ty != null and AddrWalk_reaches(w, name.value_ty, w.unit.bind) == false) return end
+    AddrWalk_join(w, name, AddrWalk_value(w, from), AddrWalk_outer(w, from))
+end
+
+@doc(
+    purpose: "Read the statement or expression @field(n) once: what each binding takes, and what leaves. @field(nested) inside a closure literal of the body, whose `return` is its call's (AddrWalk_returns)."
+)
+fn AddrWalk_visit(w: *AddrWalk, n: *ASTNode, nested: bool)
+    if n == null return end
+    const t: NodeType = n.type
+    // The calls that the emitted program makes here and no node spells (an f-string's
+    // `_toString`, an assertion's `_equal`) are handed addresses as written ones are.
+    if n.annex != null
+        for i in 0 .. n.annex.emit_calls.length
+            AddrWalk_call(w, n.annex.emit_calls[i], true)
+        end
+        for i in 0 .. n.annex.own_calls.length
+            AddrWalk_call(w, n.annex.own_calls[i], true)
+        end
+    end
+    if t == NodeType.VariableDecl
+        AddrWalk_bind(w, n, n.right)
+    elif t == NodeType.ForStmt
+        AddrWalk_declare(w, n)
+    elif t == NodeType.FunctionLiteral
+        for i in 0 .. n.children.length
+            AddrWalk_declare(w, n.children[i])
+        end
+        AddrWalk_visit(w, n.body, true)
+        return
+    elif t == NodeType.Assignment and n.left != null
+        AddrWalk_store(w, n, n.left, n.right)
+    elif t == NodeType.ReturnStmt and nested == false
+        const l: i64 = AddrWalk_value(w, n.right)
+        if l != ADDR_NONE and w.returned == null w.returned = n end
+        w.back = Addr_min(w.back, l)
+    elif t == NodeType.MatchStmt
+        for i in 0 .. n.children.length
+            const arm: *ASTNode = n.children[i]
+            if arm.left != null and arm.left.type == NodeType.Identifier AddrWalk_bind(w, arm.left, n.condition) end
+            AddrWalk_pattern(w, arm.condition, n.condition)
+        end
+    elif t == NodeType.SpawnExpr
+        // A task outlives the call that starts it.
+        const task: *ASTNode = n.right
+        if task != null and task.type == NodeType.FunctionCall
+            const l: i64 = AddrWalk_parts(w, task)
+            if l != ADDR_NONE AddrWalk_leaves(w, l, n, null) end
+        end
+    elif (t == NodeType.FunctionCall or t == NodeType.MethodCall) and Addr_is_built(n) == false
+        if w.making AddrWalk_lend(w, n) end
+        AddrWalk_call(w, n, true)
+    end
+    AddrWalk_visit(w, n.left, nested)
+    AddrWalk_visit(w, n.right, nested)
+    AddrWalk_visit(w, n.condition, nested)
+    AddrWalk_visit(w, n.body, nested)
+    AddrWalk_visit(w, n.alt_body, nested)
+    for i in 0 .. n.children.length
+        AddrWalk_visit(w, n.children[i], nested)
+    end
+end
+
+// Is a closure that the call @field(call) hands on lent an address as its argument
+// @field(at): by the function @field(u), in whose parameter @field(slot) it is, or
+// because one comes to that function as another operand?
+fn AddrWalk_passes(w: *AddrWalk, call: *ASTNode, u: *AddrUnit, slot: i64, at: i64) -> bool
+    if TC_address_ask(w.tc, u, AddrAsk.Lends, slot, at).back == 0 return true end
+    for i in 0 .. ASTNode_call_slots(call)
+        const e: *ASTNode = ASTNode_call_operand(call, i)
+        if e != null and e.type != NodeType.FunctionLiteral and AddrWalk_value(w, e) == 0 return true end
+    end
+    return false
+end
+
+// Does @field(e) name the closure parameter asked about? By its identity, or, where
+// the walks of a generic body recorded none, by its name (MutParams_param_of).
+fn AddrWalk_is_asked(w: *AddrWalk, e: *ASTNode) -> bool
+    if e == null or e.type != NodeType.Identifier or w.lends == null return false end
+    if e.binding_id != 0 and w.lends.binding_id != 0 return e.binding_id == w.lends.binding_id end
+    return e.lexeme.eq(w.lends.lexeme)
+end
+
+@doc(
+    purpose: "In a walk of the addresses that a body takes itself: note whether the call @field(call) lends one to the closure parameter asked about, by running it or by handing it on, and what it lends the closure literals written in it (@field(w))."
+)
+fn AddrWalk_lend(w: *AddrWalk, call: *ASTNode)
+    if call.type == NodeType.FunctionCall and AddrWalk_is_asked(w, call.left)
+        const e: *ASTNode = ASTNode_call_operand(call, w.lends_at)
+        // (Below 0 it is another's address, of what holds one that the body took.)
+        if e != null and AddrWalk_value(w, e) == 0 w.lent = true end
+        return
+    end
+    const u: *AddrUnit = AddrUnit_callee(w.tc, w.unit, call)
+    if u != null
+        const r: i64 = ASTNode_callee_recv_in(call, w.unit.key)
+        for slot in 0 .. ASTNode_call_slots_at(call, r)
+            const e: *ASTNode = ASTNode_call_operand_at(call, slot, r)
+            if e == null continue end
+            if e.type == NodeType.FunctionLiteral
+                for k in 0 .. e.children.length
+                    AddrWalk_declare(w, e.children[k])
+                    if AddrWalk_passes(w, call, u, slot, k) AddrWalk_join(w, e.children[k], 0, 0) end
+                end
+            elif AddrWalk_is_asked(w, e)
+                if AddrWalk_passes(w, call, u, slot, w.lends_at) w.lent = true end
+            end
+        end
+    end
+end
+
+// Read @field(body) until no binding takes more.
+fn AddrWalk_run(w: *AddrWalk, body: *ASTNode)
+    loop
+        w.changed = false
+        AddrWalk_visit(w, body, false)
+        if w.changed == false break end
+    end
+end
+
+// ── The units ──────────────────────────────────────────────────────────────
+
+fn AddrUnit_ty(tc: *TypeChecker, u: *AddrUnit, t: *Ty) -> *Ty
+    if t == null or u.bind == null return t end
+    return Ty_subst(tc.arena, t, u.bind)
+end
+
+// Where the calls of the walk numbered @field(walk) begin in
+// TemplateInstances.inst_calls, whose walks are in order.
+fn TC_inst_calls_from(tc: *TypeChecker, walk: i64) -> i64
+    mut lo: i64 = 0
+    mut hi: i64 = tc.instances.inst_calls.length
+    loop
+        if lo >= hi return lo end
+        const mid: i64 = lo + (hi - lo) / 2
+        if tc.instances.inst_calls[mid].walk < walk lo = mid + 1 else hi = mid end
+    end
+end
+
+@doc(
+    purpose: "The unit named @field(name) (MutParams_unit); null for a name nothing declares. An instance that no walk read is the generic as written."
+)
+fn TC_address_unit(tc: *TypeChecker, name: string) -> *AddrUnit
+    mut t: *AddrTable = tc.addresses
+    const known: Result<*AddrUnit> = t.units.get(name)
+    if known.ok return known.value end
+    const decl: string = MutParams_unit_decl(name)
+    mut k: i64 = 0 - 1
+    if decl.length < name.length
+        if tc.instances != null k = tc.instances.unit_at.get(name) ?? -1 end
+        if k < 0 return TC_address_unit(tc, decl) end
+    end
+    TC_read_named(tc, decl)
+    const d: *ASTNode = DeclIndex_for(tc).callables.get(decl) ?? null
+    if d == null return null end
+    mut u: *AddrUnit = AddrUnit.alloc(tc.arena)
+    u.name = name
+    u.d = d
+    if k >= 0
+        const g: *ASTNode = tc.instances.tmpl_nodes[tc.instances.inst_tmpl[k]]
+        u.key = TC_instance_key(tc.arena, g.lexeme, &tc.instances.inst_arg_tys[k])
+        u.walk = tc.instances.inst_walk_ids[k]
+        u.first = TC_inst_calls_from(tc, u.walk)
+        u.bind = TC_instance_bindings(tc, g.lexeme, &tc.instances.inst_arg_tys[k])
+        u.bind.deps = tc.instances.deps.get(u.key) ?? null
+    end
+    t.units.insert(name, u)
+    return u
+end
+
+// The body that the check being judged was met in.
+fn TC_address_here(tc: *TypeChecker) -> *AddrUnit
+    mut u: *AddrUnit = AddrUnit.alloc(tc.arena)
+    u.name = tc.current_func
+    u.d = tc.current_fn_node
+    if tc.inst == null or tc.instances == null return u end
+    u.key = tc.inst_key
+    u.walk = tc.inst_walk
+    u.first = TC_inst_calls_from(tc, u.walk)
+    u.bind = tc.inst
+    return u
+end
+
+// The instance that the call @field(call) makes in the unit @field(u), by its
+// position in TemplateInstances plus one; 0 for none.
+fn AddrUnit_makes(tc: *TypeChecker, u: *AddrUnit, call: *ASTNode) -> i64
+    // (What the program as written makes is marked while the checks are judged:
+    // TC_run_held.)
+    if u.walk == 0
+        if call.annex == null return 0 end
+        return call.annex.makes_inst
+    end
+    mut i: i64 = u.first
+    loop
+        if i >= tc.instances.inst_calls.length or tc.instances.inst_calls[i].walk != u.walk return 0 end
+        if tc.instances.inst_calls[i].call == call return tc.instances.inst_calls[i].inst + 1 end
+        i = i + 1
+    end
+end
+
+// The name of the unit that the call @field(call) runs in @field(u): the instance
+// it makes there, else the declaration it names; "" for none, as for a call that the
+// emission makes in another instance alone.
+fn AddrUnit_calls(tc: *TypeChecker, u: *AddrUnit, call: *ASTNode) -> string
+    const inst: i64 = AddrUnit_makes(tc, u, call)
+    if inst > 0 and tc.instances.unit_names[inst - 1].length > 0 return tc.instances.unit_names[inst - 1] end
+    if call.annex != null and call.annex.is_emitted
+        const by: string = call.annex.emit_key
+        if by.length > 0 and by.eq(AS_WRITTEN_EMITS) == false and by.eq(u.key) == false return "" end
+    end
+    return ASTNode_callee_in(call, u.key)
+end
+
+// And the unit; null for one that nothing declares.
+fn AddrUnit_callee(tc: *TypeChecker, u: *AddrUnit, call: *ASTNode) -> *AddrUnit
+    return TC_address_unit(tc, AddrUnit_calls(tc, u, call))
+end
+
+// ── The rows ───────────────────────────────────────────────────────────────
+
+fn AddrTable_new(arena: *Arena) -> *AddrTable
+    mut t: *AddrTable = AddrTable.alloc(arena)
+    t.rows = Vec.new(arena, 8)
+    t.index = HashMap.new(arena, 8)
+    t.solved = 0
+    t.units = HashMap.new(arena, 8)
+    return t
+end
+
+// The row that answers @field(ask) of the unit @field(u) for slot @field(slot) and level
+// @field(l), as it is known so far: made, to be solved, when nobody has asked.
+fn TC_address_ask(tc: *TypeChecker, u: *AddrUnit, ask: AddrAsk, slot: i64, l: i64) -> AddrRow
+    const d: *ASTNode = u.d
+    mut t: *AddrTable = tc.addresses
+    mut mark: string = "#"
+    if ask == AddrAsk.Lends mark = "!" end
+    const key: string = u.name.concat(tc.arena, mark).concat(tc.arena, String.fromInt(tc.arena, slot)).concat(tc.arena, ":").concat(tc.arena, String.fromInt(tc.arena, l))
+    const known: Result<i64> = t.index.get(key)
+    if known.ok return t.rows[known.value] end
+    t.index.insert(key, t.rows.length)
+    mut row: AddrRow = AddrRow { name: u.name, ask: ask, slot: slot, level: l, back: ADDR_NONE, kept: ADDR_NONE, wrote: false }
+    if ask == AddrAsk.Operand and (CodeGen_is_ffi_decl(d) or d.body == null)
+        // C: what the declaration says it keeps, and, of a library's own, any
+        // pointer it answers.
+        if slot < d.children.length and ASTNode_keeps(d.children[slot]) row.kept = l end
+        if slot < d.children.length and ASTNode_writes(d.children[slot]) and (l == 0 or l == ADDR_FLOOR) row.wrote = true end
+        const ret: *Ty = Ty_of_written(tc.arena, d.condition)
+        if ASTNode_is_extern(d) and ASTNode_from_none(d) == false and ret != null and ret.ptrs > 0 row.back = l end
+    end
+    t.rows.push(row)
+    return row
+end
+
+// Read the body of row @field(i) with what is known of the others. True when
+// the row says more than it did.
+fn TC_address_solve(tc: *TypeChecker, i: i64) -> bool
+    const row: AddrRow = tc.addresses.rows[i]
+    const u: *AddrUnit = TC_address_unit(tc, row.name)
+    if u == null or u.d.body == null or CodeGen_is_ffi_decl(u.d) return false end
+    const d: *ASTNode = u.d
+    if row.slot >= d.children.length return false end
+    mut w: AddrWalk = AddrWalk_new(tc, u)
+    for k in 0 .. d.children.length
+        AddrWalk_declare(&w, d.children[k])
+        AddrWalk_join(&w, d.children[k], ADDR_NONE, 0)
+    end
+    const p: *ASTNode = d.children[row.slot]
+    if row.ask == AddrAsk.Lends
+        w.making = true
+        w.lends = p
+        w.lends_at = row.level
+    elif ASTNode_is_fn_type(p.condition)
+        w.yields = p.binding_id
+        w.yields_level = row.level
+    else
+        w.param = p.binding_id
+        AddrWalk_join(&w, p, row.level, 0)
+    end
+    AddrWalk_run(&w, d.body)
+    if row.ask == AddrAsk.Lends
+        w.back = ADDR_NONE
+        if w.lent w.back = 0 end
+    end
+    mut known: *AddrRow = &tc.addresses.rows[i]
+    if w.back >= known.back and w.kept >= known.kept and (known.wrote or w.wrote == false) return false end
+    if w.wrote known.wrote = true end
+    known.back = Addr_min(known.back, w.back)
+    known.kept = Addr_min(known.kept, w.kept)
+    return true
+end
+
+@doc(
+    purpose: "Solve every row asked for since the last time, and the rows those ask for."
+    why: "A row only ever falls, to a floor, so the passes end; and a solved row needs none that is not, so it is not read again."
+)
+fn TC_address_settle(tc: *TypeChecker)
+    mut t: *AddrTable = tc.addresses
+    loop
+        const n: i64 = t.rows.length
+        mut more: bool = false
+        mut i: i64 = t.solved
+        loop
+            if i >= t.rows.length break end
+            if TC_address_solve(tc, i) more = true end
+            i = i + 1
+        end
+        if more == false and t.rows.length == n break end
+    end
+    t.solved = t.rows.length
+end
+
+@doc(
+    purpose: "What a call of the unit @field(name) (AddrUnit) does with an address in slot @field(slot): whether it, or a part of it, comes back, is kept, or is written through."
+    why: "The write summary (tc_mutparams.blz) reads more of what the storage holds and less of where the address goes: `*id(p) = 2` writes through `p`, and the summary follows no call's answer (DEBT(write-mask-escapes)). A rule about the lent storage alone asks both."
+    why: "Asked once every call of every body names its callee (TC_infer_from_bodies). A name nothing declares does nothing with it."
+)
+fn TC_address_row(tc: *TypeChecker, name: string, slot: i64) -> AddrRow
+    const u: *AddrUnit = TC_address_unit(tc, name)
+    if u == null or slot >= u.d.children.length return AddrRow { name: name, ask: AddrAsk.Operand, slot: slot, level: 0, back: ADDR_NONE, kept: ADDR_NONE, wrote: false } end
+    TC_address_ask(tc, u, AddrAsk.Operand, slot, 0)
+    TC_address_settle(tc)
+    return TC_address_ask(tc, u, AddrAsk.Operand, slot, 0)
+end
+
+@doc(
+    purpose: "Does the unit @field(u) hand the closure in its parameter @field(slot) an address that it took itself, as the closure's argument @field(at)?"
+    why: "It is the same walk, of the addresses that the body takes with `&`. A pointer it was given, or read out of something, is none; nor is what a function answered it (`f(v.ref(i))`), which whoever calls that function holds as well."
+)
+fn TC_lends(tc: *TypeChecker, u: *AddrUnit, slot: i64, at: i64) -> bool
+    TC_address_ask(tc, u, AddrAsk.Lends, slot, at)
+    TC_address_settle(tc)
+    return TC_address_ask(tc, u, AddrAsk.Lends, slot, at).back == 0
+end
+
+// ── A value that is a copy ─────────────────────────────────────────────────
+
+@doc(
+    purpose: "Is the value @field(e), in the unit @field(u), shown to be a copy of one that stays where it was: a part read through `?.` (`q?.n`), or what a call answers that reads it from where an operand leads (TC_copied_slots) — also through a `?`, a `??`, a pipeline, or as a field of it? @field(seen) holds the units being asked."
+    why: "A value that is moved out of its place (`v.pop()?`), that the callee made or wrote, and that a binding's own Result holds has no other home that the program would read it from, so nothing is lost with it. What is not shown is no copy: a program that runs right is not refused for what could not be told."
+)
+fn TC_is_copy(tc: *TypeChecker, u: *AddrUnit, e: *ASTNode, seen: *Vec<*AddrUnit>) -> bool
+    const call: *ASTNode = TC_answering_call(e)
+    if call == null
+        if e == null or e.type != NodeType.BinaryOp return false end
+        if e.lexeme.eq("?.") return true end
+        const lt: *Ty = AddrUnit_ty(tc, u, e.left.value_ty)
+        return e.lexeme.eq(".") and (lt == null or lt.ptrs == 0) and TC_is_copy(tc, u, e.left, seen)
+    end
+    const d: *AddrUnit = AddrUnit_callee(tc, u, call)
+    mut slots: Vec<i64> = Vec.new(tc.arena, 1)
+    if TC_copied_slots(tc, d, &slots, seen) == false return false end
+    for i in 0 .. slots.length
+        if MutParams_arg_root(TC_lent_place(ASTNode_call_operand_at(call, slots[i], ASTNode_callee_recv_in(call, u.key)))) == null return false end
+    end
+    return true
+end
+
+// The call whose answer the value @field(e) is, through a `?`, a `??` or a pipeline;
+// null for a value that no call answers.
+fn TC_answering_call(e: *ASTNode) -> *ASTNode
+    if e == null return null end
+    if e.type == NodeType.Pipeline return TC_answering_call(e.right) end
+    if e.type == NodeType.UnaryOp and e.lexeme.eq("?") return TC_answering_call(e.right) end
+    if e.type == NodeType.BinaryOp and e.lexeme.eq("??") return TC_answering_call(e.left) end
+    if e.type == NodeType.MethodCall return e end
+    if e.type == NodeType.FunctionCall and Addr_is_built(e) == false return e end
+    return null
+end
+
+// The place an operand is, written with its `&` or without.
+fn TC_lent_place(e: *ASTNode) -> *ASTNode
+    if e != null and e.type == NodeType.UnaryOp and e.lexeme.eq("&") return e.right end
+    return e
+end
+
+// DEBT(copy-write-unshown): what is not shown is accepted.
+@doc(
+    purpose: "Is every value that the unit @field(d) returns a copy of a part of what an operand leads to, which stays there? @field(slots) takes the parameters they are read from. An `Error` is no such value and says nothing."
+    why: "A field or an element past an address of a parameter that the function does not write (`return b.list`, `Ok(v[i])`) is one, and so is what it hands on of a function that answers one. `return *b` is not: a function that answers the whole of what it is handed is how a program writes a copy. A function that writes there may have taken the value out."
+)
+fn TC_copied_slots(tc: *TypeChecker, d: *AddrUnit, slots: *Vec<i64>, seen: *Vec<*AddrUnit>) -> bool
+    if d == null or d.d.body == null or CodeGen_is_ffi_decl(d.d) return false end
+    for i in 0 .. seen.length
+        if seen[i] == d return false end
+    end
+    seen.push(d)
+    const all: bool = TC_returns_copies(tc, d, d.d.body, slots, seen) and slots.length > 0
+    seen.truncate(seen.length - 1)
+    if all == false return false end
+    for i in 0 .. slots.length
+        if MutParamRegistry_mutates(tc.mut_params, d.name, slots[i]) or TC_address_row(tc, d.name, slots[i]).wrote return false end
+    end
+    return true
+end
+
+// Does each `return` under @field(n), in the unit @field(u), say so (TC_copied_slots)?
+fn TC_returns_copies(tc: *TypeChecker, u: *AddrUnit, n: *ASTNode, slots: *Vec<i64>, seen: *Vec<*AddrUnit>) -> bool
+    if n == null or n.type == NodeType.FunctionLiteral return true end
+    if n.type == NodeType.ReturnStmt
+        mut e: *ASTNode = n.right
+        if e != null and TC_is_bare_result_ctor(e)
+            if e.lexeme.startsWith("Error") return true end
+            if e.children.length != 1 return false end
+            e = e.children[0]
+        end
+        if e == null return false end
+        if e.type == NodeType.BinaryOp and (e.lexeme.eq(".") or e.lexeme.eq("[]"))
+            return MutParams_crossings(tc.arena, e, u.bind) > 0 and TC_push_param(u, e, slots)
+        end
+        const raw_of: bool = e.type == NodeType.OverflowForm and e.children.length == 1
+        if raw_of return MutParams_crossings(tc.arena, e.children[0], u.bind) > 0 and TC_push_param(u, e.children[0], slots) end
+        if e.type != NodeType.FunctionCall and e.type != NodeType.MethodCall return false end
+        const d: *AddrUnit = AddrUnit_callee(tc, u, e)
+        mut inner: Vec<i64> = Vec.new(tc.arena, 1)
+        if TC_copied_slots(tc, d, &inner, seen) == false return false end
+        for i in 0 .. inner.length
+            if TC_push_param(u, TC_lent_place(ASTNode_call_operand_at(e, inner[i], ASTNode_callee_recv_in(e, u.key))), slots) == false return false end
+        end
+        return true
+    end
+    if TC_returns_copies(tc, u, n.left, slots, seen) == false or TC_returns_copies(tc, u, n.right, slots, seen) == false return false end
+    if TC_returns_copies(tc, u, n.body, slots, seen) == false or TC_returns_copies(tc, u, n.alt_body, slots, seen) == false return false end
+    for i in 0 .. n.children.length
+        if TC_returns_copies(tc, u, n.children[i], slots, seen) == false return false end
+    end
+    return true
+end
+
+// The place @field(e) is rooted in a parameter of the unit @field(u): its slot, onto @field(slots).
+fn TC_push_param(u: *AddrUnit, e: *ASTNode, slots: *Vec<i64>) -> bool
+    const root: *ASTNode = MutParams_arg_root(e)
+    if root == null return false end
+    for i in 0 .. u.d.children.length
+        const p: *ASTNode = u.d.children[i]
+        if p.binding_id != root.binding_id or p.lexeme.eq(root.lexeme) == false continue end
+        slots.push(i)
+        return true
+    end
+    return false
+end
+
+// Does the unit @field(u) answer its caller nothing but that it is done, or why it failed?
+fn AddrUnit_answers_nothing(tc: *TypeChecker, u: *AddrUnit) -> bool
+    if u.d.condition == null return true end
+    const t: *Ty = Ty_of_written(tc.arena, u.d.condition)
+    return t == null or (t.ptrs == 0 and t.args.length == 0 and t.base.eq("void")) or Ty_names_result_void(t)
+end
+
+@doc(
+    purpose: "E_ADDR_OF_VALUE for the operand in slot @field(slot) of the call @field(call) of @field(callee), a value with no place that the call takes the address of itself, when the callee writes the storage it is lent and answers nothing, and the value is shown to be a copy (TC_is_copy)."
+    why: "`&lst(&b)` is refused where the author writes it, and `lst(&b).push(1)` took the same address with no word: `push` wrote the length of a copy, and `b` kept its own (#2018). A write past an address that the value holds (`lst(&b).sort(f)`) lands where the original's pointers do, and is not lost; neither is one that the callee hands back. A callee that answers something (`s.cursor().next()`) was called for its answer, which is right on a copy."
+)
+fn TC_judge_copy_write(tc: *TypeChecker, call: *ASTNode, callee: string, slot: i64)
+    // (The slot is of the callee that this instance has: `x.m(a)` on a type parameter's
+    // value fills slot 0 of one instance's `m`, and slot 1 of another's that takes an arena.)
+    const e: *ASTNode = ASTNode_call_operand_at(call, slot, ASTNode_callee_recv_in(call, tc.inst_key))
+    if e == null return end
+    const here: *AddrUnit = TC_address_here(tc)
+    const u: *AddrUnit = AddrUnit_callee(tc, here, call)
+    if u == null or AddrUnit_answers_nothing(tc, u) == false return end
+    mut seen: Vec<*AddrUnit> = Vec.new(tc.arena, 2)
+    if TC_is_copy(tc, here, e, &seen) == false return end
+    const row: AddrRow = TC_address_row(tc, u.name, slot)
+    if row.wrote == false or row.back != ADDR_NONE return end
+    TCHint_copy_write(tc, e, TC_fn_shown(tc, callee), call.line)
+end
+
+// ── A closure's borrowed parameter ─────────────────────────────────────────
+
+@doc(
+    purpose: "Read the closure literal @field(lit) with the address its parameter @field(at) was handed: the walk says whether it is stored past the call (its `kept`, `where` and `into`) or returned (`back`, `returned`)."
+)
+fn TC_address_in_closure(tc: *TypeChecker, lit: *ASTNode, at: i64) -> AddrWalk
+    const here: *AddrUnit = TC_address_here(tc)
+    mut w: AddrWalk = AddrWalk_new(tc, here)
+    loop
+        for k in 0 .. lit.children.length
+            AddrWalk_declare(&w, lit.children[k])
+            AddrWalk_join(&w, lit.children[k], ADDR_NONE, 0)
+        end
+        AddrWalk_join(&w, lit.children[at], 0, 0)
+        AddrWalk_run(&w, lit.body)
+        if tc.addresses.rows.length == tc.addresses.solved return w end
+        // The rows it asked for say more once they are solved.
+        TC_address_settle(tc)
+        w = AddrWalk_new(tc, here)
+    end
+end

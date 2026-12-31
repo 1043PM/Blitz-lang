@@ -1,0 +1,1596 @@
+// A type, parsed once from its canonical spelling and printed in each of the
+// spellings the compiler needs.
+//
+// The typechecker and codegen carry a type as TEXT in three spellings:
+//
+//   canonical   `HashMap<string,Vec<i64>>*`   — the checker's, recorded on nodes
+//   identifier  `HashMap_string_Vec_i64`      — a C symbol component; a pointer
+//                                               argument is `ptr_Foo`
+//   C type      `HashMap_string_Vec_i64*`     — the identifier plus its stars
+//
+// and prints a fourth, for a reader, from the tree alone:
+//
+//   source      `*HashMap<string, Vec<i64>>`  — as an author writes it: every
+//                                               message, hint, certificate and
+//                                               graph line (Ty_source)
+//
+// and used to convert between them by string surgery at every site that needed
+// another spelling — find the first `<`, the last `>`, count trailing stars,
+// split at a top-level comma — each site a place to disagree with the others
+// (R72). A Ty is the structure those sites were recovering: the base,
+// the arguments (each itself a Ty), and the pointer depth. It is parsed from
+// the canonical spelling by one parser and printed by one printer per
+// spelling, so the conversions are one rule each.
+//
+// A spelling that is already an identifier (`Vec_i64`, a pre-mangled
+// instance) parses to a base with no arguments and prints back unchanged:
+// the identifier spelling is not invertible, so no function here guesses
+// where a `_` came from.
+
+import "src/error_kinds.blz"
+import "src/chars.blz"
+
+// The name a protocol writes the type that implements it by: the protocol's
+// one type parameter, bound per `implement` (src/tc_protocols.blz).
+const PROTOCOL_SELF: string = "Self"
+
+// EVIDENCE(ast-ty): a base, its argument types and its pointer depth
+struct Ty
+    base: string
+    args: Vec<*Ty>
+    ptrs: i64
+    // The number of the DEPENDENT type this is (TC_dependent_type), behind any
+    // pointers; 0 for every other type. What it is in an instance is that
+    // instance's to say (TyBindings.deps).
+    dep: i64
+    // Its number in the lifetime model's table of types, once it was asked for, with the table it is of (Lcm_tid): 0 in
+    // every node made here. A node is written while it is made and never after, so what was found of it stays so.
+    num: i64
+end
+
+struct TyCursor
+    at: i64
+end
+
+@doc(
+    purpose: "Parse a type from its canonical spelling (`Base<Arg,Arg>**`), or null for \"\"."
+    why: "The one parser of the spelling the typechecker records. Spaces are ignored and a LEADING star (the source spelling `*Foo`) counts as a pointer like a trailing one, so every spelling of one type parses to one tree. Anything that is not `<`, `>`, `,`, `*` or a space belongs to the base, so a name the checker spells with a dot (`Shape.payload`) or an identifier codegen already mangled (`Vec_i64`) round-trips unchanged."
+)
+fn Ty_parse(arena: *Arena, text: string) -> *Ty
+    if text.length == 0 return null end
+    mut c: TyCursor = TyCursor { at: 0 }
+    return Ty_parse_at(arena, text, &c)
+end
+
+@doc(
+    purpose: "Parse @field(text) as exactly one type, or an Error carrying the input it could not place."
+    why: "Ty_parse stops at the first character it cannot place and drops the rest, so `Vec*<i64>*` reads as `Vec*` and nothing reports it. A caller that needs the text to BE one type asks this instead, and the unconsumed rest is the evidence of the malformed spelling."
+)
+fn Ty_parse_exact(arena: *Arena, text: string) -> Result<*Ty>
+    if text.length == 0 return Error(SourceError.Malformed, "empty type") end
+    mut c: TyCursor = TyCursor { at: 0 }
+    const t: *Ty = Ty_parse_at(arena, text, &c)
+    Ty_skip_spaces(text, &c)
+    if c.at < text.length return Error(SourceError.Malformed, text.slice(arena, c.at, text.length)) end
+    return Ok(t)
+end
+
+// The canonical spelling of the one type @field(text) spells, or an Error
+// carrying the input it could not place (Ty_parse_exact) — what the
+// canonicity probe compares a written spelling with.
+fn Ty_canonical_of(pr: *TyPrinter, arena: *Arena, text: string) -> Result<string>
+    const t: *Ty = Ty_parse_exact(arena, text)?
+    return Ok(Ty_canonical(pr, arena, t))
+end
+
+@doc(
+    purpose: "The spellings a pass has parsed, each with its tree: `TySpellings_parse` answers a spelling it has seen with the tree it built the first time, and parses only a spelling it has not."
+    why: "A `Ty` is never changed after it is built (Ty_with_ptrs), so one tree can answer every reader of its spelling. The typechecker asks what a type IS — its declaration, its arguments, its pointer depth — at every call, field read and assignment, and each ask parsed the spelling again into the compile's one arena, which holds everything until the program is written: 1.3 million parses of a few thousand distinct spellings were 107 MB of the self-compile's 472 MB peak (#254), and every analysis added since reads types more, not less. A pass holds one for its lifetime, in the pass's arena, so the trees live exactly as long as the readers. This is the parser remembering its answers, not an intern table (R74 §1): nothing is keyed by a tree, no tree built by a constructor is looked up, and two trees of one type are compared as types, never by address."
+)
+struct TySpellings
+    arena: *Arena
+    trees: HashMap<string, *Ty>
+end
+
+fn TySpellings_new(arena: *Arena) -> TySpellings
+    return TySpellings { arena: arena, trees: HashMap.new(arena, 1024) }
+end
+
+// A table of its own for a reader that parses only a few spellings, sized for
+// them (@field(cap)).
+fn TySpellings_new_ptr(arena: *Arena, cap: i64) -> *TySpellings
+    mut tt: *TySpellings = TySpellings.alloc(arena)
+    tt.arena = arena
+    tt.trees = HashMap.new(arena, cap)
+    return tt
+end
+
+fn TySpellings_parse(tt: *TySpellings, text: string) -> *Ty
+    if text.length == 0 return null end
+    const seen: Result<*Ty> = tt.trees.get(text)
+    if seen.ok return seen.value end
+    const t: *Ty = Ty_parse(tt.arena, text)
+    // The spelling is a key the table keeps for its lifetime, so it lives in
+    // the table's arena: a reader may spell it in a scratch arena it resets
+    // (the lifetime checker's walk), which would leave the key dangling.
+    tt.trees.insert(text.clone(tt.arena), t)
+    return t
+end
+
+fn Ty_parse_at(arena: *Arena, s: string, c: *TyCursor) -> *Ty
+    mut t: *Ty = Ty.alloc(arena)
+    t.args = Vec_new<*Ty>(arena, 2)
+    Ty_skip_spaces(s, c)
+    loop
+        if c.at >= s.length break end
+        if s[c.at] != CH_STAR break end
+        t.ptrs = t.ptrs + 1
+        c.at = c.at + 1
+    end
+    const start: i64 = c.at
+    loop
+        if c.at >= s.length break end
+        if Ty_is_delim(s[c.at]) break end
+        c.at = c.at + 1
+    end
+    t.base = s.slice(arena, start, c.at)
+    t.dep = Ty_dep_spelled(t.base)
+    Ty_skip_spaces(s, c)
+    if c.at < s.length and s[c.at] == CH_LT
+        c.at = c.at + 1
+        loop
+            Ty_skip_spaces(s, c)
+            if c.at >= s.length break end
+            if s[c.at] == CH_GT
+                c.at = c.at + 1
+                break
+            end
+            if s[c.at] == CH_COMMA
+                c.at = c.at + 1
+                continue
+            end
+            t.args.push(Ty_parse_at(arena, s, c))
+        end
+    end
+    loop
+        Ty_skip_spaces(s, c)
+        if c.at >= s.length break end
+        if s[c.at] != CH_STAR break end
+        t.ptrs = t.ptrs + 1
+        c.at = c.at + 1
+    end
+    return t
+end
+
+fn Ty_is_delim(ch: u8) -> bool
+    return ch == CH_LT or ch == CH_GT or ch == CH_COMMA or ch == CH_STAR or ch == 32
+end
+
+fn Ty_skip_spaces(s: string, c: *TyCursor)
+    loop
+        if c.at >= s.length break end
+        if s[c.at] != 32 break end
+        c.at = c.at + 1
+    end
+end
+
+@doc(
+    purpose: "The canonical spelling of @field(t): `Base<Arg,Arg>` and one trailing `*` per pointer level; \"\" for null."
+    why: "The spelling the typechecker records and compares, printed without spaces so two spellings of one type compare equal as strings."
+)
+fn Ty_canonical(pr: *TyPrinter, arena: *Arena, t: *Ty) -> string
+    if t == null return "" end
+    pr.sb.clear()
+    Ty_write_canonical(&pr.sb, t)
+    return TyPrinter_take(pr, arena)
+end
+
+@doc(
+    purpose: "The type whose canonical spelling (@Ty_canonical) is @field(text); null for \"\"."
+    why: "What the compiler writes down for itself and reads back, a note of what the lifetime model asked, holds a type by its spelling, since the tree is of the run that wrote it. This is the one way back, and it takes nothing an author wrote."
+)
+fn Ty_readBack(arena: *Arena, text: string) -> *Ty
+    if text.length == 0 return null end
+    return Ty_parse(arena, text)
+end
+
+@doc(
+    purpose: "The builder a pass prints types through: Ty_canonical, Ty_c and the list printers write into @field(sb), cleared for each print, and hand back a copy of exactly its text."
+    why: "A type's text is mostly a dozen or two bytes, and a builder of its own per print reserves at least 64 (StringBuilder.new): 280k prints of the compiler's own self-compile left 18 MB of builders in the compile arena, three quarters of it never written. One builder per pass grows once to the longest type that pass prints; each result costs its own length."
+)
+struct TyPrinter
+    sb: StringBuilder
+end
+
+fn TyPrinter_new(arena: *Arena) -> *TyPrinter
+    mut pr: *TyPrinter = TyPrinter.alloc(arena)
+    pr.sb = StringBuilder.new(arena, 64)
+    return pr
+end
+
+// What @field(pr) holds, copied into @field(arena) at its length: the one
+// copy a print makes, read through a view of the builder's bytes.
+fn TyPrinter_take(pr: *TyPrinter, arena: *Arena) -> string
+    if pr.sb.length == 0 return "" end
+    return String.placed(pr.sb.data, pr.sb.length).slice(arena, 0, pr.sb.length)
+end
+
+fn Ty_write_canonical(sb: *StringBuilder, t: *Ty)
+    sb.append(t.base)
+    if t.args.length > 0
+        sb.append("<")
+        for i in 0 .. t.args.length
+            if i > 0 sb.append(",") end
+            Ty_write_canonical(sb, t.args[i])
+        end
+        sb.append(">")
+    end
+    for p in 0 .. t.ptrs
+        sb.append("*")
+    end
+end
+
+@doc(
+    purpose: "@field(t) as an author writes it: one leading `*` per pointer level, then `Base<Arg, Arg>` with each argument written the same way (`*Vec<*Point>`), and the void Result as `Result<void>`; \"\" for null."
+    why: "THE spelling a type takes wherever it leaves the compiler for a reader — a diagnostic, a hint's declaration to copy, a frame of a generic instance (`Vec<i64>.push`), a certificate, `blz graph` output. The canonical spelling keeps its stars trailing and its commas unspaced for comparison and keys, and the C spelling is C's; a message that printed either taught `Vec<N*>` for the `Vec<*N>` the author wrote (#773). tools/lint_type_text.sh (C13) fails on message text built from any other printer."
+)
+fn Ty_source(arena: *Arena, t: *Ty) -> string
+    if t == null return "" end
+    mut sb: StringBuilder = StringBuilder.new(arena, 32)
+    Ty_write_source(&sb, t)
+    return sb.build()
+end
+
+fn Ty_write_source(sb: *StringBuilder, t: *Ty)
+    for p in 0 .. t.ptrs
+        sb.append("*")
+    end
+    // A dependent type has no name an author could write.
+    if t.dep > 0
+        sb.append("<its type in each instance>")
+        return
+    end
+    // The registries spell a declared `Result<void>` return by its C name, to
+    // keep it apart from a Result that carries a value; the author wrote
+    // `Result<void>`.
+    if t.base.eq(TY_RESULT_VOID_C) and t.args.length == 0
+        sb.append("Result<void>")
+        return
+    end
+    // A closure type is written `fn(P1, P2) -> R` (Ty_fn_signature).
+    if Ty_is_fn_phantom(t.base) and t.args.length > 0
+        sb.append("fn(")
+        for i in 0 .. t.args.length - 1
+            if i > 0 sb.append(", ") end
+            Ty_write_source(sb, t.args[i])
+        end
+        sb.append(")")
+        const r: *Ty = t.args[t.args.length - 1]
+        if Ty_is_named(r, "void") == false
+            sb.append(" -> ")
+            Ty_write_source(sb, r)
+        end
+        return
+    end
+    sb.append(t.base)
+    if t.args.length > 0
+        sb.append("<")
+        for i in 0 .. t.args.length
+            if i > 0 sb.append(", ") end
+            Ty_write_source(sb, t.args[i])
+        end
+        sb.append(">")
+    end
+end
+
+@doc(
+    purpose: "The C identifier @field(t)'s value type is named by, without its pointer stars: its base alone when it has no arguments (`Point`, `i64`), else its base as a segment (Ty_write_segment) followed by `_<arg identifier>` per argument (`HashMap_string_Vec_i64`); \"\" for null."
+    why: "The mangling rule every monomorphized struct and function is named by. An argument that is a pointer contributes `ptr_` per level (Ty_ident), because a star cannot appear in an identifier; the outer type's own stars are not part of its name."
+    why: "A type with no arguments is the author's own declaration, and its C name is the name it was declared with. An instance is a name the compiler makes, and the made name is one-to-one (Ty_write_segment)."
+)
+fn Ty_mangled(arena: *Arena, t: *Ty) -> string
+    if t == null return "" end
+    mut sb: StringBuilder = StringBuilder.new(arena, 32)
+    Ty_write_mangled(&sb, t)
+    return sb.build()
+end
+
+@doc(
+    purpose: "Write the joint between two parts of an instance's C name: `_`, which a part never begins with `0` after (Ty_write_segment escapes a part's own `_` as `_0`)."
+    why: "The one place a joint is written. Every part of an instance name is written by Ty_write_segment or Ty_write_ident and every joint between parts by this, so the reading its decoders do (Ty_joint_at) is the inverse of one writer, not of each site that once joined by hand."
+)
+fn Ty_write_joint(sb: *StringBuilder)
+    sb.append("_")
+end
+
+@doc(
+    purpose: "The arguments' block of an instance's C name: a joint (Ty_write_joint) and then @field(args), the arguments already joined (Ty_tys_ident, Mangle_targ_block's parts); \"\" for none. What Ty_instance_name splices between the generic's segment and a member's."
+)
+fn Ty_arg_block(arena: *Arena, args: string) -> string
+    if args.length == 0 return "" end
+    mut sb: StringBuilder = StringBuilder.new(arena, args.length + 1)
+    Ty_write_joint(&sb)
+    sb.append(args)
+    return sb.build()
+end
+
+fn Ty_write_mangled(sb: *StringBuilder, t: *Ty)
+    if t.args.length == 0
+        sb.append(t.base)
+        return
+    end
+    Ty_write_segment(sb, t.base)
+    for i in 0 .. t.args.length
+        Ty_write_joint(sb)
+        Ty_write_ident(sb, t.args[i])
+    end
+end
+
+fn Ty_write_ident(sb: *StringBuilder, t: *Ty)
+    for p in 0 .. t.ptrs
+        sb.append("ptr")
+        Ty_write_joint(sb)
+    end
+    if t.args.length == 0
+        Ty_write_segment(sb, t.base)
+        return
+    end
+    Ty_write_mangled(sb, t)
+end
+
+@doc(
+    purpose: "Write @field(name) as one segment of an instance's C name: each `_` it holds as `_0`, every other byte as it is (`A_B` is `A_0B`, `rd_ptr` is `rd_0ptr`)."
+    why: "An instance's C name is its segments joined by `_`: the generic's name, then each argument's. A segment never begins with a digit (a Blitz name cannot), so `_0` is never a joint, and `_` followed by anything else always is. The joints are therefore read off the text alone. With each base's argument count, the name reads back to exactly one generic and one argument list: no two different instances, of one generic or two, are given one name."
+    why: "Without it, `_` was both a joint and a character of a name: `rd<*i64>` and `rd_ptr<i64>` were both `rd_ptr_i64`, `Pair<A_B, C>` and `Pair<A, B_C>` both `Pair_A_B_C`."
+)
+fn Ty_write_segment(sb: *StringBuilder, name: string)
+    // A run with no `_` goes in whole: one append per run, not per byte.
+    mut start: i64 = 0
+    for i in 0 .. name.length
+        if name[i] == 95
+            if i > start sb.append(name.view(start, i - start)) end
+            sb.append("_0")
+            start = i + 1
+        end
+    end
+    if start == 0
+        sb.append(name)
+    elif start < name.length
+        sb.append(name.view(start, name.length - start))
+    end
+end
+
+@doc(
+    purpose: "@field(name) as one segment of an instance's C name (Ty_write_segment): `rd_ptr` is `rd_0ptr`."
+)
+fn Ty_segment(arena: *Arena, name: string) -> string
+    if name.indexOf("_") < 0 return name end
+    mut sb: StringBuilder = StringBuilder.new(arena, name.length + 4)
+    Ty_write_segment(&sb, name)
+    return sb.build()
+end
+
+@doc(
+    purpose: "The C name of an instance: the generic's name @field(head) as a segment, the arguments' block @field(block) (`_` before each argument's Ty_write_ident), then, for a member of a generic struct, `_` and the member's name @field(tail) as a segment; \"\" for none. `rd_ptr` with `_i64` is `rd_0ptr_i64`; `Vec`, `_i64`, `put_at` is `Box_i64_put_0at`."
+    why: "The one place an instance's name parts are joined, by every stage that names one — the parser's lexeme, codegen's declarations, the package pass's rename — so no two of them can join it differently. Its readers go through Ty_unsegment, Ty_segment_at and Ty_joint_at."
+    why: "One-to-one per program. A segment never begins with a digit, because no type argument does: a name, `ptr_`, or a generic; `fn(..)` there is E_FN_TYPE_POS, an array E_ARRAY, a tuple E_TUPLE, `4` a syntax error, `ptr` a type name T046, and `__depN` begins with `_`. So a joint is a `_` not followed by `0`, and given the program's arity for each generic the name splits one way. Within one program a generic's name has one arity: a top-level name is one declaration (a generic fn beside any other fn or type is E_DUP_FN, TypeChecker_check_duplicate_generic_fn; two types are E_DUP_TYPE), and a module-private one is qualified (`mod_m1__pick`). The names the compiler makes from an author's type (`U_V` for a variant, `M_e` for an event) are a second space, checked against this one by TC_check_member_collisions. Across programs nothing is claimed, and nothing needs it: a C name is unique only inside the program it is emitted into."
+)
+fn Ty_instance_name(arena: *Arena, head: string, block: string, tail: string) -> string
+    mut sb: StringBuilder = StringBuilder.new(arena, head.length + block.length + tail.length + 8)
+    Ty_write_segment(&sb, head)
+    sb.append(block)
+    if tail.length > 0
+        Ty_write_joint(&sb)
+        Ty_write_segment(&sb, tail)
+    end
+    return sb.build()
+end
+
+@doc(
+    purpose: "What @field(seg) spells when it is written as segments of an instance's C name: each `_0` read back as `_` (Ty_write_segment's inverse). `rd_0ptr` is `rd_ptr`; a text with no `_0` is itself."
+)
+fn Ty_unsegment(arena: *Arena, seg: string) -> string
+    if seg.indexOf("_0") < 0 return seg end
+    mut sb: StringBuilder = StringBuilder.new(arena, seg.length)
+    mut i: i64 = 0
+    loop
+        if i >= seg.length break end
+        if seg[i] == 95 and i + 1 < seg.length and seg[i + 1] == 48
+            sb.append("_")
+            i = i + 2
+        else
+            sb.appendChar(seg[i])
+            i = i + 1
+        end
+    end
+    return sb.build()
+end
+
+@doc(
+    purpose: "Append to @field(sb) what @field(s) `[from .. to]` spells as one segment of an instance's C name (each `_0` read back as `_`), or answer false, with @field(sb) as far as it was read, when it is not one segment: a `_` of it is a joint or the name's end."
+    why: "Ty_unsegment over a part of a name, into a buffer the caller keeps: a lookup of a call's template reads the name of every call, and one string per call is what #254 took out."
+)
+fn Ty_read_segment(sb: *StringBuilder, s: string, from: i64, to: i64) -> bool
+    mut start: i64 = from
+    mut i: i64 = from
+    loop
+        if i >= to break end
+        if s[i] != 95
+            i = i + 1
+            continue
+        end
+        if i + 1 >= to or s[i + 1] != 48 return false end
+        // The `_` goes with the run before it; its `0` is the escape's.
+        sb.append(s.view(start, i + 1 - start))
+        i = i + 2
+        start = i
+    end
+    if to > start sb.append(s.view(start, to - start)) end
+    return true
+end
+
+@doc(
+    purpose: "Where @field(s), read from @field(pos), ends after spelling @field(g) `[from .. to]` as a segment of an instance's C name (each `_` as `_0`, Ty_write_segment), or -1 when it does not spell it there."
+    why: "Compared in place: a reader matches every template at every call, and a scan that built a string per pair put 2 M throwaway strings in the compile arena (#254, 16 MB)."
+)
+fn Ty_segment_at(s: string, pos: i64, g: string, from: i64, to: i64) -> i64
+    mut j: i64 = pos
+    for i in from .. to
+        if j >= s.length return 0 - 1 end
+        if g[i] == 95
+            if j + 1 >= s.length or s[j] != 95 or s[j + 1] != 48 return 0 - 1 end
+            j = j + 2
+        else
+            if s[j] != g[i] return 0 - 1 end
+            j = j + 1
+        end
+    end
+    return j
+end
+
+// The length of @field(g) `[from .. to]` written as a segment (Ty_write_segment).
+fn Ty_segment_length(g: string, from: i64, to: i64) -> i64
+    mut n: i64 = to - from
+    for i in from .. to
+        if g[i] == 95 n = n + 1 end
+    end
+    return n
+end
+
+// Where the arguments start in @field(name) when it is the C name of an
+// instance of the generic @field(g) with its arguments after the whole name
+// (`max_i64` of `max`, `Vec_i64` of `Vec`), or -1: @field(g) as a segment,
+// then a joint.
+fn Ty_standalone_instance_of(name: string, g: string) -> i64
+    // The segment of `g` is at least `g` long and is followed by a joint and
+    // an argument, so a shorter name or another first byte is no instance.
+    if g.length == 0 or name.length < g.length + 2 or name[0] != g[0] return 0 - 1 end
+    const at: i64 = Ty_segment_at(name, 0, g, 0, g.length)
+    if Ty_joint_at(name, at) return at + 1 end
+    return 0 - 1
+end
+
+// Is @field(name) the C name of an instance of @field(g), a member of a
+// generic struct, with the arguments after the struct's name and the member's
+// name after them (`Box_i64_put_0at` of `Box_put_at`)? Every `_` of
+// @field(g) is tried as the split: a wrong one does not read back.
+fn Ty_member_instance_of(name: string, g: string) -> bool
+    const glen: i64 = g.length
+    // `g` with its argument block spliced in is longer than `g` by a joint
+    // and an argument at least, and begins as `g` does.
+    if glen < 3 or name.length < glen + 2 or name[0] != g[0] return false end
+    for k in 1 .. glen
+        if g[k] != 95 or k + 1 == glen continue end
+        const he: i64 = Ty_segment_at(name, 0, g, 0, k)
+        if Ty_joint_at(name, he) == false continue end
+        const ts: i64 = name.length - Ty_segment_length(g, k + 1, glen)
+        if ts - 1 <= he + 1 or Ty_joint_at(name, ts - 1) == false continue end
+        if Ty_segment_at(name, ts, g, k + 1, glen) == name.length return true end
+    end
+    return false
+end
+
+// Where the segment of an instance's C name @field(s) that starts at
+// @field(from) ends: its first joint after @field(from) (Ty_joint_at), else
+// the name's end.
+fn Ty_first_joint(s: string, from: i64) -> i64
+    mut c: i64 = from + 1
+    loop
+        if c + 1 >= s.length return s.length end
+        if s[c] == 95 and s[c + 1] != 48 return c end
+        c = c + 1
+    end
+end
+
+// The last joint of an instance's C name @field(s) (Ty_joint_at), or -1.
+fn Ty_last_joint(s: string) -> i64
+    mut c: i64 = s.length - 2
+    loop
+        if c < 0 return 0 - 1 end
+        if s[c] == 95 and s[c + 1] != 48 return c end
+        c = c - 1
+    end
+end
+
+@doc(
+    purpose: "The declared name that an instance's C name @field(name) begins with, read into @field(sb): `Vec` of `Vec_i64`, `My_Box` of `My_0Box_i64_get`; \"\" when @field(name) is no instance's. The answer is the buffer's, good until it is read into again."
+    why: "A `_` of a part is written `_0` (Ty_write_segment), so the first joint ends the part and one name alone can have written it: a reader looks that name up, and never asks every declaration whether it is the one."
+)
+fn Ty_head_of(sb: *StringBuilder, name: string) -> string
+    const he: i64 = Ty_first_joint(name, 0)
+    if he >= name.length return "" end
+    sb.clear()
+    if Ty_read_segment(sb, name, 0, he) == false return "" end
+    return sb.build()
+end
+
+// The declared name of the generic struct's member that @field(name) can be an
+// instance of, `Box_put_at` of `Box_i64_put_0at`: its head, and what
+// follows its last joint; "" when a byte of arguments does not stand between
+// the two. Read into @field(sb), as Ty_head_of.
+fn Ty_member_of(sb: *StringBuilder, name: string) -> string
+    const he: i64 = Ty_first_joint(name, 0)
+    if he >= name.length return "" end
+    const tj: i64 = Ty_last_joint(name)
+    if tj <= he + 1 return "" end
+    sb.clear()
+    if Ty_read_segment(sb, name, 0, he) == false return "" end
+    sb.append("_")
+    if Ty_read_segment(sb, name, tj + 1, name.length) == false return "" end
+    return sb.build()
+end
+
+// Is @field(name) the Result constructor @field(ctor) ("Ok" or "Error"), or its instance
+// for a payload (`Ok_i64`)? `Ok_0load_i64` is one of a generic of the program's, `Ok_load`.
+// (A plain function's name is written as it is declared: that `Ok_x` is one, its caller says.)
+fn Ty_names_ctor(name: string, ctor: string) -> bool
+    return name.startsWith(ctor) and (name.length == ctor.length or Ty_joint_at(name, ctor.length))
+end
+
+// Is position @field(at) of @field(s) a joint of an instance's C name — a `_`
+// with more after it that is not a segment's escaped `_0`?
+fn Ty_joint_at(s: string, at: i64) -> bool
+    if at < 0 or at + 1 >= s.length return false end
+    return s[at] == 95 and s[at + 1] != 48
+end
+
+@doc(
+    purpose: "@field(t) as a component of a C identifier: one `ptr_` per pointer level, then its mangled name (`Foo*` → `ptr_Foo`)."
+    why: "The form a type argument takes inside another type's or a function's name."
+)
+fn Ty_ident(arena: *Arena, t: *Ty) -> string
+    if t == null return "" end
+    mut sb: StringBuilder = StringBuilder.new(arena, 32)
+    Ty_write_ident(&sb, t)
+    return sb.build()
+end
+
+// EVIDENCE(ast-ty-c): a type is printed for C here
+@doc(
+    purpose: "The C type text of @field(t): its mangled name and one `*` per pointer level (`Vec_i64*`); \"\" for null."
+    why: "What a declaration, a cast or a temporary is written with."
+)
+fn Ty_c(pr: *TyPrinter, arena: *Arena, t: *Ty) -> string
+    if t == null return "" end
+    pr.sb.clear()
+    Ty_write_c(&pr.sb, t)
+    return TyPrinter_take(pr, arena)
+end
+
+// Ty_c's text, written into @field(sb).
+fn Ty_write_c(sb: *StringBuilder, t: *Ty)
+    Ty_write_mangled(sb, t)
+    for p in 0 .. t.ptrs
+        sb.append("*")
+    end
+end
+
+@doc(
+    purpose: "@field(t)'s type arguments, each printed canonically, joined by `,` (`string,Vec<i64>`); \"\" when it has none."
+    why: "The argument list a reader splits by nesting depth (TC_ty_list); printing it from the tree means it is split where the tree has its commas."
+)
+fn Ty_args_canonical(pr: *TyPrinter, arena: *Arena, t: *Ty) -> string
+    if t == null return "" end
+    pr.sb.clear()
+    for i in 0 .. t.args.length
+        if i > 0 pr.sb.append(",") end
+        Ty_write_canonical(&pr.sb, t.args[i])
+    end
+    return TyPrinter_take(pr, arena)
+end
+
+@doc(
+    purpose: "@field(t)'s type arguments as an instantiation list holds them: each in C type text (nested generics mangled, pointers as a `*` suffix), joined by `,` (`string,Vec_i64`); \"\" when it has none."
+    why: "An instantiation's argument list is written in C type text because the payload field of `Result<Foo*>` is declared from it (`Foo* value`), while the instance's NAME mangles each argument separately (Ty_ident)."
+)
+fn Ty_args_c(pr: *TyPrinter, arena: *Arena, t: *Ty) -> string
+    if t == null return "" end
+    pr.sb.clear()
+    for i in 0 .. t.args.length
+        if i > 0 pr.sb.append(",") end
+        if t.args[i] != null Ty_write_c(&pr.sb, t.args[i]) end
+    end
+    return TyPrinter_take(pr, arena)
+end
+
+@doc(
+    purpose: "A set of type-parameter bindings: each name in @field(names) is bound to the type at the same position in @field(types)."
+    why: "Every substitution site used to carry its bindings as two parallel lists of text and re-parse a binding each time a parameter was met. A binding holds the type itself, shared with whoever produced it, so a substitution parses nothing. A binding with no type leaves the parameter as written."
+)
+struct TyBindings
+    names: Vec<string>
+    types: Vec<*Ty>
+    deps: *TyDeps
+end
+
+// What each dependent type (Ty.dep) is in one instance: read by number, since a
+// body has one per part of a parameter's value it reads, and asks for each at
+// every reading of it.
+struct TyDeps
+    types: HashMap<i64, *Ty>
+end
+
+// The type the bindings give the dependent type @field(t), or null.
+fn TyBindings_dependent(b: *TyBindings, t: *Ty) -> *Ty
+    if b.deps == null return null end
+    return b.deps.types.get(t.dep) ?? null
+end
+
+fn TyBindings_new(arena: *Arena, cap: i64) -> TyBindings
+    return TyBindings { names: Vec.new(arena, cap), types: Vec.new(arena, cap), deps: null }
+end
+
+// A TyBindings on the heap, for a holder that outlives the frame that builds
+// it (the typechecker's instance-walk bindings).
+fn TyBindings_new_ptr(arena: *Arena, cap: i64) -> *TyBindings
+    mut b: *TyBindings = TyBindings.alloc(arena)
+    b.names = Vec_new<string>(arena, cap)
+    b.types = Vec_new<*Ty>(arena, cap)
+    return b
+end
+
+// Bind @field(name) to @field(t); a null type leaves the name unbound.
+fn TyBindings_add(b: *TyBindings, name: string, t: *Ty)
+    b.names.push(name)
+    b.types.push(t)
+end
+
+// The type bound at position @field(i); null for a binding with no type.
+fn TyBindings_type(b: *TyBindings, i: i64) -> *Ty
+    return b.types[i]
+end
+
+fn TyBindings_clear(b: *TyBindings)
+    b.names.clear()
+    b.types.clear()
+    b.deps = null
+end
+
+// Is @field(declared) `*T` for the template whose whole type-parameter list is
+// @field(params)? The slot an address-of fills with its operand's type.
+fn Ty_is_param_pointer(declared: *Ty, params: string) -> bool
+    return declared != null and declared.ptrs == 1 and declared.args.length == 0 and declared.base.eq(params)
+end
+
+@doc(
+    purpose: "A new type equal to @field(t) with exactly @field(ptrs) pointer levels; @field(t) is left as it was."
+    why: "A `Ty` is never changed after it is built: a binding is shared by every use of its parameter, so adding the use's stars to it in place (`T*` bound to `Foo*`) would turn `Foo*` into `Foo**` for every later reader. The arguments are shared, which is safe for the same reason."
+)
+fn Ty_with_ptrs(arena: *Arena, t: *Ty, ptrs: i64) -> *Ty
+    if t == null return null end
+    mut out: *Ty = Ty.alloc(arena)
+    out.base = t.base
+    out.args = t.args
+    out.ptrs = ptrs
+    out.dep = t.dep
+    return out
+end
+
+// The type a written type node spells: its LEXEME — a name with its pointer
+// stars after it (`Vec*`) — applied to @field(args), the types its argument
+// nodes spell. The node's own shape is read by Ty_of_node (src/parser.blz).
+fn Ty_written(arena: *Arena, lexeme: string, args: Vec<*Ty>) -> *Ty
+    mut n: i64 = 0
+    loop
+        if n >= lexeme.length break end
+        if lexeme[lexeme.length - 1 - n] != CH_STAR break end
+        n = n + 1
+    end
+    return Ty_generic(arena, lexeme.slice(arena, 0, lexeme.length - n), args, n)
+end
+
+// A new type: @field(base) applied to the arguments @field(args), with
+// @field(ptrs) pointer levels. The argument list is shared, not copied: a Ty is
+// never changed after it is built.
+fn Ty_generic(arena: *Arena, base: string, args: Vec<*Ty>, ptrs: i64) -> *Ty
+    mut out: *Ty = Ty.alloc(arena)
+    out.base = base
+    out.args = args
+    out.ptrs = ptrs
+    out.dep = Ty_dep_spelled(base)
+    return out
+end
+
+// The types @field(list) holds as C type text, joined by `,` — an
+// instantiation's argument list (`string,Vec_i64`); "" when it is empty.
+fn Ty_list_c(pr: *TyPrinter, arena: *Arena, list: *Vec<*Ty>) -> string
+    pr.sb.clear()
+    for i in 0 .. list.length
+        if i > 0 pr.sb.append(",") end
+        if list[i] != null Ty_write_c(&pr.sb, list[i]) end
+    end
+    return TyPrinter_take(pr, arena)
+end
+
+// The types @field(list) holds as components of a C identifier, joined by `_`
+// — the arguments' part of an instance's name (`i64_ptr_Point`).
+fn Ty_tys_ident(arena: *Arena, list: *Vec<*Ty>) -> string
+    mut sb: StringBuilder = StringBuilder.new(arena, 32)
+    for i in 0 .. list.length
+        if i > 0 Ty_write_joint(&sb) end
+        Ty_write_ident(&sb, list[i])
+    end
+    return sb.build()
+end
+
+// A new list holding @field(t)'s type arguments — the list itself is never
+// handed out, since every holder of @field(t) shares it.
+fn Ty_args_list(arena: *Arena, t: *Ty) -> Vec<*Ty>
+    mut out: Vec<*Ty> = Vec_new<*Ty>(arena, 2)
+    if t == null return out end
+    for i in 0 .. t.args.length
+        out.push(t.args[i])
+    end
+    return out
+end
+
+// The types @field(list) holds as an author writes them, joined by `, ` (an
+// instantiation's arguments in a message: `twice<*N>`); "" when it is empty.
+fn Ty_list_source(arena: *Arena, list: *Vec<*Ty>) -> string
+    mut sb: StringBuilder = StringBuilder.new(arena, 32)
+    for i in 0 .. list.length
+        if i > 0 sb.append(", ") end
+        Ty_write_source(&sb, list[i])
+    end
+    return sb.build()
+end
+
+// @field(t)'s type arguments as an author writes them, joined by `, `
+// (`string, *N` for `HashMap<string, *N>`); "" when it has none.
+fn Ty_args_source(arena: *Arena, t: *Ty) -> string
+    if t == null return "" end
+    mut sb: StringBuilder = StringBuilder.new(arena, 32)
+    for i in 0 .. t.args.length
+        if i > 0 sb.append(", ") end
+        Ty_write_source(&sb, t.args[i])
+    end
+    return sb.build()
+end
+
+@doc(
+    purpose: "A C signature as src/c_env.blz records a runtime macro's — `RET(T1,T2)` in canonical types — written as an author reads one: `(T1, T2) -> RET` (`(*Arena) -> *Scope`); a record with no return is `(T1, T2)`. Text not of that shape comes back unchanged."
+    why: "The record is the key a declaration's signature is compared with (TC_ffi_signature), so it stays canonical; a diagnostic that shows it shows its types as the author writes them, and the record is split into types here, where text becomes a type, by the nesting of its `<>`."
+)
+fn Ty_call_sig_source(arena: *Arena, text: string) -> string
+    mut open: i64 = -1
+    mut k: i64 = 0
+    loop
+        if k >= text.length or open >= 0 break end
+        const c: i64 = text[k]
+        if c == CH_LPAREN open = k end
+        k = k + 1
+    end
+    if open < 0 return text end
+    const last: i64 = text[text.length - 1]
+    if last != CH_RPAREN return text end
+    mut sb: StringBuilder = StringBuilder.new(arena, 32)
+    sb.append("(")
+    mut start: i64 = open + 1
+    mut depth: i64 = 0
+    mut first: bool = true
+    for i in open + 1 .. text.length
+        const ch: i64 = text[i]
+        if ch == CH_LT depth = depth + 1 end
+        if ch == CH_GT depth = depth - 1 end
+        if (ch == CH_COMMA and depth == 0) or i == text.length - 1
+            if i > start
+                if first == false sb.append(", ") end
+                Ty_write_source(&sb, Ty_parse(arena, text.slice(arena, start, i)))
+                first = false
+            end
+            start = i + 1
+        end
+    end
+    sb.append(")")
+    if open > 0
+        sb.append(" -> ")
+        Ty_write_source(&sb, Ty_parse(arena, text.slice(arena, 0, open)))
+    end
+    return sb.build()
+end
+
+// A plain named type: @field(name) with no arguments and no pointer.
+fn Ty_named(arena: *Arena, name: string) -> *Ty
+    return Ty_generic(arena, name, Vec_new<*Ty>(arena, 1), 0)
+end
+
+// The types @field(list) holds, in canonical spelling, joined by `,` (the
+// argument list Ty_args_canonical prints for a type); "" when it is empty.
+fn Ty_list_canonical(arena: *Arena, list: *Vec<*Ty>) -> string
+    mut sb: StringBuilder = StringBuilder.new(arena, 32)
+    for i in 0 .. list.length
+        if i > 0 sb.append(",") end
+        Ty_write_canonical(&sb, list[i])
+    end
+    return sb.build()
+end
+
+// A new type: the generic @field(base) applied to the one argument @field(arg),
+// no pointer — `Result` and `u8` give `Result<u8>`. The argument is shared.
+fn Ty_applied(arena: *Arena, base: string, arg: *Ty) -> *Ty
+    mut out: *Ty = Ty.alloc(arena)
+    out.base = base
+    out.args = Vec_new<*Ty>(arena, 1)
+    out.args.push(arg)
+    out.ptrs = 0
+    return out
+end
+
+@doc(
+    purpose: "The canonical spelling of the type named by @field(based) — a base that may carry its pointer stars (`Vec**`) — with the comma-joined @field(args) written in: `Vec**` and `i64` give `Vec<i64>**`."
+    why: "Two producers rebuilt such a type by text, cutting ONE star off the base and putting one back after the arguments, so `**Vec<i64>` became `Vec*<i64>*` — which Ty_parse reads as `Vec*`, and which no other spelling of the type equals, so a correct `const q: **Vec<i64> = pp` was T047. The base and its stars are parsed, the arguments joined to the base, and every star goes after them."
+    why: "@field(args) is joined as given: it is already canonical (the readers that produce it join canonical types, and the canonicity probe holds every type write to that). Building `Ty`s to print the answer back — the base, and the base with its arguments — cost +0.7% calls and +2.2% peak RSS compiling src/main.blz, for an answer that cannot differ, so the stars are read off the base in place."
+)
+fn Ty_canonical_with_args(arena: *Arena, based: string, args: string) -> string
+    // @field(based) has no arguments of its own (both callers return before
+    // here when it does), so it is a base with stars and spaces around it:
+    // read them off in place rather than building a Ty to throw away.
+    mut start: i64 = 0
+    mut stop: i64 = based.length
+    mut ptrs: i64 = 0
+    loop
+        if start >= stop break end
+        if based[start] == CH_STAR
+            ptrs = ptrs + 1
+        elif based[start] != 32
+            break
+        end
+        start = start + 1
+    end
+    loop
+        if stop <= start break end
+        if based[stop - 1] == CH_STAR
+            ptrs = ptrs + 1
+        elif based[stop - 1] != 32
+            break
+        end
+        stop = stop - 1
+    end
+    if start >= stop return "" end
+    mut sb: StringBuilder = StringBuilder.new(arena, stop - start + args.length + 2 + ptrs)
+    sb.append(based.slice(arena, start, stop))
+    sb.append("<")
+    sb.append(args)
+    sb.append(">")
+    for i in 0 .. ptrs
+        sb.append("*")
+    end
+    return sb.build()
+end
+
+// The type spelled @field(text) — canonical or C type text — printed as C type
+// text (Ty_c): `Vec<i64>` is `Vec_i64`, `*Foo` is `Foo*`.
+fn Ty_text_c(pr: *TyPrinter, arena: *Arena, text: string) -> string
+    return Ty_c(pr, arena, Ty_parse(arena, text))
+end
+
+@doc(
+    purpose: "What a callee's DECLARATION says about the parameter a receiver call's receiver fills: its declared parameters 0 and 1 as written (@field(p0), @field(p1)), whether parameter 0 is an arena pointer (@field(arena_first)) — and so whether parameter 1 is the type a receiver is compared against (Recv_slot_rule); null for a parameter the declaration does not have."
+    why: "All of it is a fact of the signature, so it is computed once, when the signature is registered (FnSigRegistry_add, GenericTemplateRegistry_add), and read at every receiver call. Asked per call, it re-split the joined parameter list and re-parsed both types for each of the ~38k receiver calls in the compiler's own source."
+)
+struct RecvSig
+    p0: *Ty
+    p1: *Ty
+    arena_first: bool
+end
+
+fn RecvSig_of(arena: *Arena, p0: *Ty, p1: *Ty) -> *RecvSig
+    mut s: *RecvSig = RecvSig.alloc(arena)
+    s.p0 = p0
+    s.p1 = p1
+    s.arena_first = Ty_is_arena_ptr(p0)
+    return s
+end
+
+@doc(
+    purpose: "Does parameter 1 of arena-first declaration @field(sig) take receiver type @field(recv) — one type once the pointer stars around each are set aside (`string` and `string`, `Bag` and `*Bag`, `Vec<i64>*` and `Vec<i64>`)? False when either is absent."
+    why: "Whether a parameter takes a receiver passed by address or by value is the question a receiver's slot turns on (Recv_slot_rule); the two are compared as parsed types, so canonical text and C type text each compare with their own kind and a pointer is seen through however its stars are written. The declared side is the signature's own tree; only the receiver is parsed here."
+)
+fn RecvSig_p1_same(sig: *RecvSig, recv: *Ty) -> bool
+    if sig.arena_first == false or sig.p1 == null or recv == null return false end
+    return Ty_same_at(sig.p1, recv, false)
+end
+
+
+// Structural equality of @field(a) and @field(b); their own pointer depth is
+// compared only when @field(ptrs) (their arguments' always is) — so with it
+// false, `string` and `string`, `Bag` and `*Bag`, `Vec<i64>*` and `Vec<i64>`
+// name one type once the stars around each are set aside.
+fn Ty_same_at(a: *Ty, b: *Ty, ptrs: bool) -> bool
+    if a.base.eq(b.base) == false return false end
+    if ptrs and a.ptrs != b.ptrs return false end
+    if a.args.length != b.args.length return false end
+    for i in 0 .. a.args.length
+        if Ty_same_at(a.args[i], b.args[i], true) == false return false end
+    end
+    return true
+end
+
+@doc(
+    purpose: "Are @field(a) and @field(b) the same type — same base, same pointer depth, the same arguments in the same order? Two nulls are the same (no type); a null and a type are not."
+    why: "The one type equality. The canonical printer is injective (a base holds no `<`, `>`, `,`, `*` or space), so this answers exactly what comparing two canonical spellings answered, without printing either."
+)
+fn Ty_eq(a: *Ty, b: *Ty) -> bool
+    if a == null or b == null return a == b end
+    return Ty_same_at(a, b, true)
+end
+
+@doc(
+    purpose: "Do @field(a) and @field(b) have the same shape — the same base and pointer depth, their arguments ignored? False when either is null."
+    why: "The question `Vec<i64>*` against a declared `Vec*` asks: a parameter's lexeme carries its base and stars and no arguments, so whether a type fills it is decided on those two alone. Asked of the trees, it needs neither a print nor an argument-less copy (Ty_without_args)."
+)
+fn Ty_same_shape(a: *Ty, b: *Ty) -> bool
+    if a == null or b == null return false end
+    return a.ptrs == b.ptrs and a.base.eq(b.base)
+end
+
+// The bit width of @field(t) when it is an integer scalar VALUE (Ty_int_width
+// of its base, with no pointer and no arguments); 0 for anything else.
+fn Ty_int_bits(t: *Ty) -> i64
+    if t == null or t.ptrs > 0 or t.args.length > 0 return 0 end
+    return Ty_int_width(t.base)
+end
+
+// The integer scalar @field(t) names — its base when Ty_int_bits answers — or
+// "" for any other type.
+fn Ty_int_name(t: *Ty) -> string
+    if Ty_int_bits(t) == 0 return "" end
+    return t.base
+end
+
+// The name @field(t) is when it is a plain name — no pointer, no arguments —
+// or "" for any other type and for no type.
+fn Ty_plain_name(t: *Ty) -> string
+    if t == null or t.ptrs > 0 or t.args.length > 0 return "" end
+    return t.base
+end
+
+// The base of @field(t) when it is not a pointer — `Vec` for `Vec<i64>` — or ""
+// for a pointer (`*Vec<i64>`) and for no type.
+fn Ty_value_base(t: *Ty) -> string
+    if t == null or t.ptrs > 0 return "" end
+    return t.base
+end
+
+// The base name of @field(t) — `Vec` for `Vec<i64>*` — or "" for no type.
+fn Ty_base_name(t: *Ty) -> string
+    if t == null return "" end
+    return t.base
+end
+
+@doc(
+    purpose: "Is @field(t) a container whose copy into another arena copies its elements one by one — `Vec`, `Pool`, `HashMap` — rather than its fields?"
+    why: "A container's fields are a buffer pointer and counts, so read field by field its copy would share the buffer. Codegen's copy (CodeGen_dc_shape) and the lifetime model's question of what that copy leaves shared (Lcm_copy_shares) both ask here, so the two cannot disagree about which types copy by element."
+)
+fn Ty_copies_elements(t: *Ty) -> bool
+    // DEBT(dc-shape-container-list): these are std/'s generic `@owner` structs, by
+    // name. The mark is on the declaration, which a type alone does not lead to.
+    if t == null or t.ptrs > 0 or t.args.length == 0 return false end
+    return t.base.eq("Vec") or t.base.eq("Deque") or t.base.eq("Pool") or t.base.eq("HashMap")
+end
+
+// Is @field(t) the plain type named @field(name) — no arguments, no pointer?
+// `Ty_is_named(t, "null")` is the null literal's type, not a pointer to one.
+fn Ty_is_named(t: *Ty, name: string) -> bool
+    if t == null or t.ptrs > 0 or t.args.length > 0 return false end
+    return t.base.eq(name)
+end
+
+// Is @field(t) a pointer — any `*T` at any depth (`*Arena` and a generic
+// parameter bound to a pointer included, once resolved), or `ptr`, the
+// preamble's untyped pointer, which is one without a star?
+fn Ty_is_pointer(t: *Ty) -> bool
+    if t == null return false end
+    return t.ptrs > 0 or Ty_is_named(t, "ptr")
+end
+
+// Is @field(t) a dependent type (TC_dependent_type), alone or behind pointers — a
+// type parameter's part, whose type each instance gives?
+fn Ty_is_dependent(t: *Ty) -> bool
+    return t != null and t.dep > 0
+end
+
+// The dependent type numbered @field(n), from 1.
+fn Ty_dependent(arena: *Arena, n: i64) -> *Ty
+    return Ty_generic(arena, "__dep".concat(arena, String.fromInt(arena, n)), Vec_new<*Ty>(arena, 0), 0)
+end
+
+@doc(
+    purpose: "The number of the dependent type the base @field(base) spells (Ty_dependent), 0 for any other: what makes a type printed and parsed back the type it was."
+    why: "Asked where a Ty is built from a spelling, and nowhere else: every question about a type reads `Ty.dep`. No author name begins `__` (E_RESERVED_NAME), so the spelling names nothing else."
+)
+fn Ty_dep_spelled(base: string) -> i64
+    if base.length < 6 or base[0] != CH_UNDERSCORE or base.startsWith("__dep") == false return 0 end
+    mut n: i64 = 0
+    for i in 5 .. base.length
+        if base.isDigit(i) == false return 0 end
+        n = n * 10 + (base[i] - 48)
+    end
+    return n
+end
+
+// Is @field(t) a pointer to a type that has values — what `*` follows? `ptr`
+// names no type to find there, and a `*void` one with no value.
+fn Ty_points_at_value(t: *Ty) -> bool
+    if t == null or t.ptrs == 0 return false end
+    return t.ptrs > 1 or t.base.eq("void") == false
+end
+
+// @field(t) rebuilt in @field(arena) at every depth, its spellings copied: a
+// type kept past the arena it was built in, which a type built from it shares
+// nothing of (Ty_with_ptrs shares its arguments).
+fn Ty_copy(arena: *Arena, t: *Ty) -> *Ty
+    if t == null return null end
+    mut out: *Ty = Ty.alloc(arena)
+    out.base = t.base.clone(arena)
+    out.ptrs = t.ptrs
+    out.dep = t.dep
+    out.args = Vec_new<*Ty>(arena, t.args.length)
+    for i in 0 .. t.args.length
+        out.args.push(Ty_copy(arena, t.args[i]))
+    end
+    return out
+end
+
+// The type @field(t) points at: one pointer level fewer. A type that is not a
+// pointer is its own answer.
+fn Ty_pointee(arena: *Arena, t: *Ty) -> *Ty
+    if t == null or t.ptrs == 0 return t end
+    return Ty_with_ptrs(arena, t, t.ptrs - 1)
+end
+
+@doc(
+    purpose: "Is @field(t) a `Result` value — its base the preamble's `Result`, or `Result_void`, the one pre-mangled spelling the typechecker records (a `Result<void>` return, a machine event's result) — and not a pointer to one?"
+    why: "A prefix of the spelling is not the question: `startsWith(\"Result\")` answered yes for a program's own `ResultSet` and `startsWith(\"Result_\")` for its `Result_set`, so a struct the author named was read as a Result — its fields replaced by `ok`, `value` and `error`, its `error` field tracked as an error channel. The base is where the name sits whole. `Result_void` is a base too, and is not dropped: a machine event returns one, and its Error is tracked like any Result's."
+    why: "A pointer to a Result is a pointer: it has no `ok` of its own, and what it points at is the reader's next question."
+)
+fn Ty_is_result(t: *Ty) -> bool
+    if t == null or t.ptrs > 0 return false end
+    return Ty_base_is_result(t.base)
+end
+
+@doc(
+    purpose: "Is @field(base), a type's base with no arguments or stars around it, the preamble's `Result` — `Result`, or the pre-mangled `Result_void`?"
+    why: "The rule Ty_is_result asks of a parsed type, for a reader that already holds the base (Ty_base_name's answer): a second parse of a base would give back the same base."
+)
+fn Ty_base_is_result(base: string) -> bool
+    return base.eq(TY_RESULT) or base.eq("Result_void")
+end
+
+@doc(
+    purpose: "Does @field(t), its pointer stars aside, name a `Result<void>` — spelled so, or the pre-mangled `Result_void` base the registries record for a declared `Result<void>` return?"
+    why: "A Result with no payload has no value for `??` to substitute or `case Ok(v)` to bind, so a hint that names the ways to consume a Result asks this first. Both spellings reach a reader, and only the tree tells them apart from a program's own `Result_set`. The caller decides how many stars it looks through."
+)
+fn Ty_names_result_void(t: *Ty) -> bool
+    if t == null return false end
+    if t.args.length == 0 return t.base.eq("Result_void") end
+    return t.args.length == 1 and t.base.eq(TY_RESULT) and Ty_is_named(t.args[0], "void")
+end
+
+// The preamble Result's base. Both bases Ty_base_is_result names begin with it.
+const TY_RESULT: string = "Result"
+// The C type of a function declared with no return type — Blitz's
+// Result<void>, which the runtime spells pre-mangled.
+const TY_RESULT_VOID_C: string = "Result_void"
+
+@doc(
+    purpose: "The bit width of the integer scalar @field(base) names — 8, 16, 32 or 64 — or 0 when it names none. `char` lowers to C `char`, signed 8-bit on every target the preamble supports."
+    why: "The language's scalar types are one closed table, and every pass that asks \"is this a scalar\" reads it here: the lifetime checker kept a copy of its own that also answered for `usize` and `isize`, two names Blitz does not have (they are E_UNKNOWN_TYPE, worded by the foreign-prior table), so the two tables disagreed about which types exist."
+)
+fn Ty_int_width(base: string) -> i64
+    match base
+        case "i64" | "u64" => return 64
+        case "i32" | "u32" => return 32
+        case "i16" | "u16" => return 16
+        case "i8" | "u8" | "char" => return 8
+        case _ => return 0
+    end
+end
+
+// Is @field(base) an unsigned integer scalar?
+fn Ty_is_unsigned(base: string) -> bool
+    match base
+        case "u64" | "u32" | "u16" | "u8" => return true
+        case _ => return false
+    end
+end
+
+// Is @field(base) a floating-point scalar? `char` is not: it is an integral slot.
+fn Ty_is_float(base: string) -> bool
+    return base.length == 3 and (base.eq("f64") or base.eq("f32"))
+end
+
+// Is @field(base) a scalar — an integer of any width, a float, or `bool`?
+fn Ty_is_scalar(base: string) -> bool
+    return Ty_int_width(base) > 0 or Ty_is_float(base) or base.eq("bool")
+end
+
+@doc(
+    purpose: "Is @field(lexeme) the parser's spelling of a closure phantom `fn(T) -> R` — a parameter's type with no value of its own?"
+)
+fn Ty_is_fn_phantom(lexeme: string) -> bool
+    return lexeme.eq(TY_FN_PHANTOM)
+end
+
+// The base the parser spells a closure signature's phantom type with.
+const TY_FN_PHANTOM: string = "__fn_type__"
+
+// Is @field(t) the pseudo-type `__type__` — a builtin's slot that takes a TYPE,
+// not a value (`sizeof(T)`)?
+fn Ty_is_type_slot(t: *Ty) -> bool
+    return Ty_is_named(t, TY_TYPE_SLOT)
+end
+
+// The pseudo-type a builtin's type-taking slot is declared with.
+const TY_TYPE_SLOT: string = "__type__"
+
+// Is @field(base) the pseudo-type `__type__`'s base — a type slot, or a pointer
+// to the type a builtin is handed (`arenaAllocTyped` returns `__type__*`)?
+fn Ty_base_is_type_slot(base: string) -> bool
+    return base.eq(TY_TYPE_SLOT)
+end
+
+@doc(
+    purpose: "A runtime macro that takes a TYPE among its arguments: its name, and its parameters and return in TC_register_sig's spelling, with `__type__` (TY_TYPE_SLOT) marking the parameter that takes the type."
+)
+struct TyIntrinsic
+    name: string
+    params: string
+    ret: string
+end
+
+@doc(
+    purpose: "The @field(k)-th runtime macro that takes a TYPE as an argument — `sizeof(T)` and lib/preamble.h's typed arena allocators — or an entry with an empty name past the last one."
+    why: "The table ends itself: every reader walks it until the empty name, so its length is the table's own and no count kept beside it can leave an entry unread."
+    why: "One table, read by both stages a type slot concerns: the typechecker registers each signature from it, and the parser reads it to parse the argument in a `__type__` slot as a TYPE (Ty_type_slot_of). Only parsed as a type can that argument be every type a declaration can write: as an expression `*Node` is a dereference, `HashMap<string, i64>` is two comparisons split by the call's comma, and `Vec<i64>` is no expression at all. A list kept in each stage would let the two disagree about which argument is a type."
+)
+fn Ty_type_intrinsic(k: i64) -> TyIntrinsic
+    if k == 0 return TyIntrinsic { name: "sizeof", params: "__type__", ret: "i64" } end
+    if k == 1 return TyIntrinsic { name: "arenaAllocTyped", params: "Arena*,i64,__type__", ret: "__type__*" } end
+    if k == 2 return TyIntrinsic { name: "arenaTryAllocTyped", params: "Arena*,i64,__type__", ret: "__type__*" } end
+    if k == 3 return TyIntrinsic { name: "arenaTryExtendTyped", params: "Arena*,ptr,i64,i64,__type__", ret: "bool" } end
+    // std/'s own, for a container's buffer: the memory as it was left. Outside
+    // std/ the names are E_RESERVED_NAME, like every `__` name.
+    if k == 4 return TyIntrinsic { name: "__arena_alloc_uncleared", params: "Arena*,i64,__type__", ret: "__type__*" } end
+    if k == 5 return TyIntrinsic { name: "__arena_try_alloc_uncleared", params: "Arena*,i64,__type__", ret: "__type__*" } end
+    if k == 6 return TyIntrinsic { name: "__arena_try_extend_uncleared", params: "Arena*,ptr,i64,i64,__type__", ret: "bool" } end
+    return TyIntrinsic { name: "", params: "", ret: "" }
+end
+
+@doc(
+    purpose: "The position of the parameter of @field(callee) that takes a TYPE — its `__type__` parameter, when @field(callee) is a type-taking runtime macro (Ty_type_intrinsic) — or -1 for every other name."
+    why: "Asked by the parser at every call it reads, so a name that is not one of the table's costs its few comparisons and nothing more; the parameter list is parsed only for the callee that matches. The position is read off the declared list, never kept beside it, so the table states each slot once."
+)
+fn Ty_type_slot_of(arena: *Arena, callee: string) -> i64
+    const ti: TyIntrinsic = Ty_type_intrinsic_named(callee)
+    mut c: TyCursor = TyCursor { at: 0 }
+    mut idx: i64 = 0
+    loop
+        if c.at >= ti.params.length break end
+        if Ty_is_type_slot(Ty_parse_at(arena, ti.params, &c)) return idx end
+        Ty_skip_spaces(ti.params, &c)
+        if c.at < ti.params.length and ti.params[c.at] == CH_COMMA c.at = c.at + 1 end
+        idx = idx + 1
+    end
+    return -1
+end
+
+// Ty_type_arg_written's answer when the written position of the TYPE argument
+// depends on which value parameter the piped value fills.
+const TY_TYPE_ARG_UNDECIDED: i64 = -2
+
+@doc(
+    purpose: "Which WRITTEN argument of a call to @field(callee) is its TYPE: the position, among the arguments the call writes, of the parameter Ty_type_slot_of names — or -1 when @field(callee) takes no type, or when it is a pipeline's right-hand call (@field(piped)) and has no VALUE parameter for the piped value to fill; TY_TYPE_ARG_UNDECIDED when that position depends on which value parameter the piped value fills."
+    why: "A written call writes every parameter, so its type argument stands at its parameter. A pipeline's right-hand call writes every parameter but the piped value's, and a VALUE never fills a type parameter (TC_pipe_fit), so the type argument stands one place before its parameter when the piped value's precedes it and at it when that one follows. Which value parameter the piped value fills is decided by its type, after the parse — so the parse reads the position off the declaration where every value parameter lies on ONE side of the type parameter, and only there. With value parameters on both sides the answer would be a guess, and the call is E_PIPE_TYPE_SLOT instead."
+)
+fn Ty_type_arg_written(arena: *Arena, callee: string, piped: bool) -> i64
+    const k: i64 = Ty_type_slot_of(arena, callee)
+    if k < 0 or piped == false return k end
+    const arity: i64 = Ty_type_intrinsic_arity(arena, callee)
+    const before: i64 = k
+    const after: i64 = arity - 1 - k
+    if before == 0 and after == 0 return -1 end
+    if after == 0 return k - 1 end
+    if before == 0 return k end
+    return TY_TYPE_ARG_UNDECIDED
+end
+
+// The number of parameters type-taking runtime macro @field(callee) declares
+// (Ty_type_intrinsic), 0 for every other name.
+fn Ty_type_intrinsic_arity(arena: *Arena, callee: string) -> i64
+    const ti: TyIntrinsic = Ty_type_intrinsic_named(callee)
+    mut c: TyCursor = TyCursor { at: 0 }
+    mut n: i64 = 0
+    loop
+        if c.at >= ti.params.length break end
+        Ty_parse_at(arena, ti.params, &c)
+        Ty_skip_spaces(ti.params, &c)
+        if c.at < ti.params.length and ti.params[c.at] == CH_COMMA c.at = c.at + 1 end
+        n = n + 1
+    end
+    return n
+end
+
+// The type-taking runtime macro @field(callee) names, or the one with no name
+// and no parameters.
+fn Ty_type_intrinsic_named(callee: string) -> TyIntrinsic
+    mut k: i64 = 0
+    loop
+        const ti: TyIntrinsic = Ty_type_intrinsic(k)
+        if ti.name.length == 0 or ti.name.eq(callee) return ti end
+        k = k + 1
+    end
+end
+
+// The type a union's payload member has (`Shape.payload`), named after the
+// union @field(union_name): no declaration's and no C variable's, but the one
+// a read of `u.payload` records.
+fn Ty_payload_member_name(arena: *Arena, union_name: string) -> string
+    return union_name.concat(arena, TY_PAYLOAD_SUFFIX)
+end
+
+// The union whose payload member the plain type @field(t) is, or "" when it is
+// not one: a payload member is a plain base, never a pointer to one or an
+// application.
+fn Ty_payload_member_union(arena: *Arena, t: *Ty) -> string
+    if t == null or t.ptrs > 0 or t.args.length > 0 return "" end
+    if t.base.endsWith(TY_PAYLOAD_SUFFIX) == false return "" end
+    return t.base.slice(arena, 0, t.base.length - TY_PAYLOAD_SUFFIX.length)
+end
+
+const TY_PAYLOAD_SUFFIX: string = ".payload"
+
+// Is @field(t) a pointer to an `Arena` — the parameter an arena-first callee
+// declares first?
+fn Ty_is_arena_ptr(t: *Ty) -> bool
+    return t != null and t.base.eq("Arena") and t.ptrs == 1 and t.args.length == 0
+end
+
+// Ty_is_fn_phantom of a parsed type: the phantom itself, no pointer to it,
+// whatever signature it carries (Ty_fn_signature).
+fn Ty_names_fn_phantom(t: *Ty) -> bool
+    return t != null and t.ptrs == 0 and Ty_is_fn_phantom(t.base)
+end
+
+@doc(
+    purpose: "The closure type with parameter types @field(params) and return @field(ret) — the phantom whose type arguments are the parameters followed by the return (`void` for a closure that declares none)."
+    why: "A closure is lowered per call site and never becomes a value, so its type exists only to be compared: as type arguments, its signature is compared position by position by the same rule a type argument is (TC_same_type), and printed where it leaves the compiler. The return is always the last argument, so two signatures of different lengths are two parameter counts. A parameter whose type is not known leaves the whole signature unknown (null)."
+)
+fn Ty_fn_signature(arena: *Arena, params: Vec<*Ty>, ret: *Ty) -> *Ty
+    mut args: Vec<*Ty> = Vec_new<*Ty>(arena, params.length + 1)
+    for i in 0 .. params.length
+        if params[i] == null return null end
+        args.push(params[i])
+    end
+    if ret == null
+        args.push(Ty_named(arena, "void"))
+    else
+        args.push(ret)
+    end
+    return Ty_generic(arena, TY_FN_PHANTOM, args, 0)
+end
+
+@doc(
+    purpose: "Does @field(text) spell a generic application — a type with type arguments (`Vec<i64>`, `*Pair<T>`), at any pointer depth?"
+    why: "Read off the parsed type, never a `<` in the text: the arguments are what make it an application."
+)
+fn Ty_text_is_application(arena: *Arena, text: string) -> bool
+    return Ty_parse(arena, text).args.length > 0
+end
+
+@doc(
+    purpose: "A new type equal to @field(t) with its type arguments removed and its pointer levels kept (`Vec<i64>*` gives `Vec*`); @field(t) is left as it was."
+)
+fn Ty_without_args(arena: *Arena, t: *Ty) -> *Ty
+    if t == null return null end
+    mut out: *Ty = Ty.alloc(arena)
+    out.base = t.base
+    out.args = Vec_new<*Ty>(arena, 0)
+    out.ptrs = t.ptrs
+    out.dep = t.dep
+    return out
+end
+
+// EVIDENCE(ast-shared): a substituted node is a new one, so a shared binding keeps its own
+@doc(
+    purpose: "@field(t) with every base that names a parameter of @field(b) replaced by its bound type, at every depth, pointer levels added together (`T*` with T = `Foo*` is `Foo**`)."
+    why: "A generic template's types spell its own parameters, and an instantiation binds each to a type. Substituting on the tree replaces exactly a base that IS a parameter: a name that merely contains one (`Tree` under `T`) is a different base, and the arguments of a substituted type are the argument's own, not the parameter's."
+    why: "Neither @field(t) nor a bound type is changed: a substituted node is a new one (Ty_with_ptrs), so a binding can be shared by every use without one use's stars reaching the next."
+)
+fn Ty_subst(arena: *Arena, t: *Ty, b: *TyBindings) -> *Ty
+    if t == null return null end
+    if t.dep > 0
+        const part: *Ty = TyBindings_dependent(b, t)
+        if part == null return t end
+        if t.ptrs == 0 return part end
+        return Ty_with_ptrs(arena, part, part.ptrs + t.ptrs)
+    end
+    if t.args.length == 0
+        for i in 0 .. b.names.length
+            if t.base.eq(b.names[i])
+                const bound: *Ty = TyBindings_type(b, i)
+                if bound == null return t end
+                return Ty_with_ptrs(arena, bound, bound.ptrs + t.ptrs)
+            end
+        end
+        return t
+    end
+    mut out: *Ty = Ty.alloc(arena)
+    out.base = t.base
+    out.ptrs = t.ptrs
+    out.args = Vec_new<*Ty>(arena, t.args.length)
+    for i in 0 .. t.args.length
+        out.args.push(Ty_subst(arena, t.args[i], b))
+    end
+    return out
+end
+
+@doc(
+    purpose: "Every generic APPLICATION in the type @field(t) — each node of its tree that has type arguments, outermost first: `Vec<Range<string>>*` gives `Vec<Range<string>>` and `Range<string>`."
+    why: "A type that instantiates a generic does so at any depth of its spelling, so a reader asking which instantiations a type performs walks the tree rather than searching the text for `<`."
+)
+fn Ty_applications(arena: *Arena, t: *Ty) -> Vec<*Ty>
+    mut out: Vec<*Ty> = Vec.new(arena, 4)
+    if t != null Ty_collect_applications(t, &out) end
+    return out
+end
+
+@doc(
+    purpose: "Ty_applications of the type spelled @field(text) after its type parameters are replaced by the bindings @field(b) (Ty_subst)."
+    why: "A generic struct's field is written in the template's parameters; the instantiations an instance's field performs are those of the field's type with the instance's arguments bound."
+)
+fn Ty_applications_bound(arena: *Arena, text: string, b: *TyBindings) -> Vec<*Ty>
+    mut out: Vec<*Ty> = Vec.new(arena, 4)
+    Ty_collect_applications(Ty_subst(arena, Ty_parse(arena, text), b), &out)
+    return out
+end
+
+fn Ty_collect_applications(t: *Ty, out: *Vec<*Ty>)
+    if t == null or t.args.length == 0 return end
+    out.push(t)
+    for i in 0 .. t.args.length
+        Ty_collect_applications(t.args[i], out)
+    end
+end
+
+@doc(
+    purpose: "What matching a type against a pattern binds: `names` are the pattern's type parameters, `bound[i]` the canonical type `names[i]` is bound to (\"\" when the pattern does not determine it) and `bound_ty[i]` that type itself, and `ok` whether any binding makes the pattern the type."
+)
+struct TyMatch
+    ok: bool
+    // What the bindings' text is printed through.
+    pr: *TyPrinter
+    names: Vec<string>
+    bound: Vec<string>
+    bound_ty: Vec<*Ty>
+end
+
+@doc(
+    purpose: "One declared type a caller matches many actual types against: its type-parameter names, the type parsed once, and whether it names any of its parameters at all (`free` when it names none)."
+    why: "A template's receiver parameter is matched once per receiver call, and parsing its declared type and splitting its parameter list on every match was most of what matching cost the self-compile. Built once per template, keyed by the caller's template index (TyPatterns), never by type text."
+)
+struct TyPattern
+    names: Vec<string>
+    pattern: *Ty
+    free: bool
+end
+
+// The patterns a caller has matched against, by the caller's own key (a
+// template's index); null where none is built yet.
+struct TyPatterns
+    at: Vec<*TyPattern>
+end
+
+fn TyPatterns_new(arena: *Arena) -> TyPatterns
+    return TyPatterns { at: Vec.new(arena, 16) }
+end
+
+@doc(
+    purpose: "The pattern kept under @field(key) in @field(ps), built on first use from @field(params) (comma-joined parameter names) and the declared type @field(pattern)."
+)
+fn TyPatterns_get(arena: *Arena, ps: *TyPatterns, key: i64, params: string, pattern: *Ty) -> *TyPattern
+    loop
+        if ps.at.length > key break end
+        ps.at.push(null)
+    end
+    if ps.at[key] != null return ps.at[key] end
+    mut tp: *TyPattern = TyPattern.alloc(arena)
+    tp.names = Vec.new(arena, 4)
+    mut start: i64 = 0
+    for i in 0 .. params.length + 1
+        if i == params.length or params[i] == 44
+            const name: string = params.slice(arena, start, i).trim(arena)
+            if name.length > 0 tp.names.push(name) end
+            start = i + 1
+        end
+    end
+    tp.pattern = pattern
+    tp.free = Ty_names_any(tp.pattern, &tp.names) == false
+    ps.at[key] = tp
+    return tp
+end
+
+// Does @field(t) name, at any depth, a base in @field(names)?
+fn Ty_names_any(t: *Ty, names: *Vec<string>) -> bool
+    if t == null return false end
+    if t.args.length == 0
+        for i in 0 .. names.length
+            if t.base.eq(names[i]) return true end
+        end
+        return false
+    end
+    for i in 0 .. t.args.length
+        if Ty_names_any(t.args[i], names) return true end
+    end
+    return false
+end
+
+@doc(
+    purpose: "Bind the type parameters of @field(tp) so that its declared type is the type @field(actual): a parameter standing alone takes the whole type in its position, minus the stars the pattern writes around it (`*T` against `f64*` binds `f64`); every other base, pointer depth and argument count must agree. A pattern that names no parameter binds nothing and matches whatever @field(actual) is — whether that type fits is the caller's question (assignability), not a binding's."
+    why: "A dot-form call's receiver fills one parameter of the template it names, and that parameter's declared type is the only thing that says which type parameters the receiver binds. Reading them positionally — the receiver's own arguments as the template's first parameters, a number as its first — bound `Pair_second<B, A>(p: *Pair<A, B>)` with A and B swapped, bound `vlen<T>(v: Vec<T>)` on an i64 to `vlen<i64>`, and handed GCC the mismatch. Matching against the declared type binds exactly what the receiver determines, and reports a receiver no binding fits."
+)
+fn TyPattern_match_ty(pr: *TyPrinter, arena: *Arena, tp: *TyPattern, actual: *Ty) -> TyMatch
+    mut m: TyMatch = TyMatch { ok: true, pr: pr, names: tp.names, bound: Vec.new(arena, tp.names.length + 1), bound_ty: Vec.new(arena, tp.names.length + 1) }
+    for i in 0 .. tp.names.length
+        m.bound.push("")
+        m.bound_ty.push(null)
+    end
+    if tp.free return m end
+    m.ok = Ty_match_at(arena, &m, tp.pattern, actual)
+    return m
+end
+
+// One step of TyPattern_match_ty: @field(p) a node of the pattern, @field(a) the
+// node of the actual type in the same position.
+fn Ty_match_at(arena: *Arena, m: *TyMatch, p: *Ty, a: *Ty) -> bool
+    if p == null or a == null return false end
+    if p.args.length == 0
+        for i in 0 .. m.names.length
+            if p.base.eq(m.names[i])
+                if a.ptrs < p.ptrs return false end
+                mut got_ty: *Ty = a
+                if p.ptrs > 0 got_ty = Ty_with_ptrs(arena, a, a.ptrs - p.ptrs) end
+                const got: string = Ty_canonical(m.pr, arena, got_ty)
+                if m.bound[i].length == 0
+                    m.bound[i] = got
+                    m.bound_ty[i] = got_ty
+                    return true
+                end
+                return m.bound[i].eq(got)
+            end
+        end
+    end
+    if p.base.eq(a.base) == false return false end
+    if p.ptrs != a.ptrs return false end
+    if p.args.length != a.args.length return false end
+    for i in 0 .. p.args.length
+        if Ty_match_at(arena, m, p.args[i], a.args[i]) == false return false end
+    end
+    return true
+end
+
+// Does @field(m) bind every one of its parameters?
+fn TyMatch_complete(m: *TyMatch) -> bool
+    for i in 0 .. m.bound.length
+        if m.bound[i].length == 0 return false end
+    end
+    return true
+end
+
+// The type @field(m) binds its @field(i)-th parameter to, in C type text
+// (Ty_c: `Vec_i64*`) — the form an instantiation's argument list holds.
+fn TyMatch_one_c(arena: *Arena, m: *TyMatch, i: i64) -> string
+    return Ty_c(m.pr, arena, m.bound_ty[i])
+end
+
+// Every binding of @field(m) in C type text, joined by `,` — an instantiation's
+// argument list (`string,Vec_i64`).
+fn TyMatch_bound_c(arena: *Arena, m: *TyMatch) -> string
+    mut out: string = ""
+    for i in 0 .. m.bound.length
+        if i > 0 out = out.concat(arena, ",") end
+        out = out.concat(arena, TyMatch_one_c(arena, m, i))
+    end
+    return out
+end
+
+// Does the type list @field(list) give every parameter @field(m) binds the
+// type @field(m) binds it to? False for an empty list.
+fn TyMatch_agrees_tys(m: *TyMatch, list: *Vec<*Ty>) -> bool
+    if list.length == 0 return false end
+    for i in 0 .. m.bound.length
+        if i >= list.length return false end
+        if m.bound_ty[i] != null and Ty_eq(m.bound_ty[i], list[i]) == false return false end
+    end
+    return true
+end
+
+// Do @field(a) and @field(b) hold the same types, in order?
+fn Ty_list_eq(a: *Vec<*Ty>, b: *Vec<*Ty>) -> bool
+    if a.length != b.length return false end
+    for i in 0 .. a.length
+        if Ty_eq(a[i], b[i]) == false return false end
+    end
+    return true
+end
+
+// How deeply @field(t) nests type arguments, each pointer level of one counted:
+// 0 for `i64`, 1 for `Vec<i64>`, 2 for `Vec<Vec<i64>>` and for `Vec<*i64>`.
+fn Ty_depth(t: *Ty) -> i64
+    if t == null return 0 end
+    mut most: i64 = 0
+    for i in 0 .. t.args.length
+        if t.args[i] == null continue end
+        const d: i64 = Ty_depth(t.args[i]) + 1 + t.args[i].ptrs
+        if d > most most = d end
+    end
+    return most
+end
+
+// The deepest nesting (Ty_depth) among the types of @field(list), their own
+// pointer levels counted.
+fn Ty_list_depth(list: *Vec<*Ty>) -> i64
+    mut most: i64 = 0
+    for i in 0 .. list.length
+        if list[i] == null continue end
+        const d: i64 = Ty_depth(list[i]) + list[i].ptrs
+        if d > most most = d end
+    end
+    return most
+end
+
+// Every binding of @field(m), as a new list.
+fn TyMatch_bound_list(arena: *Arena, m: *TyMatch) -> Vec<*Ty>
+    mut out: Vec<*Ty> = Vec_new<*Ty>(arena, 2)
+    for i in 0 .. m.bound_ty.length
+        out.push(m.bound_ty[i])
+    end
+    return out
+end
+
+// TyMatch_agrees_tys in C form: does @field(list) give
+// every parameter @field(m) binds the type @field(m) binds it to, in C type
+// text? False for an empty list.
+fn TyMatch_agrees_list(arena: *Arena, m: *TyMatch, list: *Vec<*Ty>) -> bool
+    if list.length == 0 return false end
+    for i in 0 .. m.bound.length
+        if i >= list.length return false end
+        if m.bound[i].length > 0
+            const want: string = TyMatch_one_c(arena, m, i)
+            const got: string = Ty_c(m.pr, arena, list[i])
+            if want.eq(got) == false return false end
+        end
+    end
+    return true
+end
+
+// Every binding of @field(m) as a component of a C identifier, joined by `_`
+// — the block an instance's mangled name carries (`string_Vec_i64`, Ty_ident).
+fn TyMatch_mangled(arena: *Arena, m: *TyMatch) -> string
+    mut sb: StringBuilder = StringBuilder.new(arena, 32)
+    for i in 0 .. m.bound_ty.length
+        if i > 0 Ty_write_joint(&sb) end
+        Ty_write_ident(&sb, m.bound_ty[i])
+    end
+    return sb.build()
+end

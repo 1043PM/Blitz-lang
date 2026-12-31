@@ -1,0 +1,243 @@
+name: Nightly benchmarks
+
+# Measures master every night: the compiler compiling itself, and every
+# benchmark/*/*.blz (.github/scripts/bench.py). Peak RSS and page faults lead,
+# each compared with the previous night AND with its anchor — the lowest it has
+# been since it was last reported, carried in the kept results — so a drift in
+# steps under the threshold still adds up to one; a change within the measured
+# noise floor is none. Wall time is gated only on a self-hosted runner, and
+# only when it stays slow two nights running (bench.py's module doc has the
+# rules and the measurements behind them). A regression opens (or updates) one
+# issue labelled `benchmark`; a quiet night writes nothing. So does a night
+# that measured nothing — a step that failed or timed out, no earlier results
+# kept to compare with, or an earlier night that never got a runner: a red run
+# nobody reads is a regression nobody sees.
+#
+# Cost control: a scheduled run on a commit already measured exits after the
+# checkout, so a week without commits costs seven one-minute jobs. It gives way
+# to the merge train too, three nights at the most (.github/scripts/gives_way.sh,
+# which reads the names of the steps below): the night after compares its
+# results with the last that were kept, however many nights ago.
+#
+# A measurement is compared only with one taken on the same machine. The job
+# runs where vars.BLITZ_RUNS_ON sends it (GitHub's hosted runners, or the
+# project's own: .github/runner/README.md), and nothing holds two machines'
+# counters within the thresholds of each other — another kernel, memory
+# policy and core count move page faults and wall time with no change to the
+# compiler. So the kept results are named
+# for the machine: `bench-results` for a hosted runner, as always, and
+# `bench-results-<runner name>` for a self-hosted one. The first night on a
+# machine finds no results of its own, and says so as any night without a
+# baseline does: red, an issue, and its results kept as the baseline.
+
+on:
+  schedule:
+    - cron: "17 9 * * *" # 03:17 at UTC-6
+  workflow_dispatch:
+
+concurrency:
+  # EVIDENCE(perf-results): a regression opens or updates one issue
+  group: nightly-bench
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read # the previous run's results are this run's baseline
+  issues: write
+  pull-requests: read # whether one is ready to merge
+
+jobs:
+  bench:
+    runs-on: ${{ fromJSON(vars.BLITZ_RUNS_ON || '["ubuntu-latest"]') }}
+    # ~6 min measuring; the compiler is one round from HEAD's verified C, or
+    # three from the checkpoint when none is kept.
+    timeout-minutes: 30
+    steps:
+      - id: checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      # The baseline is the newest results master's runs KEEP — the
+      # `bench-results` artifact — not the newest successful run: a night
+      # master did not move is a success that keeps nothing, and the night
+      # after it read no baseline, said "this run becomes the baseline", and
+      # compared nothing (2026-11-22: twelve merges, d425ae41 against no one,
+      # green).
+      - name: Fetch the previous measurement
+        id: base
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KEPT: ${{ runner.environment == 'github-hosted' && 'bench-results' || format('bench-results-{0}', runner.name) }}
+        run: |
+          set -euo pipefail
+          echo "kept=$KEPT" >> "$GITHUB_OUTPUT"
+          prev=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$KEPT&per_page=50" \
+                   --jq '[.artifacts[] | select((.expired | not) and .workflow_run.head_branch == "master"
+                          and .workflow_run.head_repository_id == .workflow_run.repository_id)][0].workflow_run.id // empty')
+          if [ -n "$prev" ]; then
+            gh run download "$prev" -R "$GITHUB_REPOSITORY" --name "$KEPT" --dir baseline
+            base_sha=$(jq -r .sha baseline/bench.json)
+            echo "baseline: run $prev, commit $base_sha"
+            if [ "$base_sha" = "$(git rev-parse HEAD)" ] && [ "${{ github.event_name }}" = "schedule" ]; then
+              echo "master has not moved since the last measurement — nothing to do."
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            echo "::warning::no $KEPT of master are kept — this run is compared against nothing."
+            echo "none=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Asked for by hand, it measures whatever waits.
+      - name: Is the merge train waiting?
+        id: way
+        if: steps.base.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" != schedule ]; then echo "answer=yes" >> "$GITHUB_OUTPUT"; exit 0; fi
+          .github/scripts/gives_way.sh nightly-bench.yml "Measure" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Gave way to the merge train
+        id: busy
+        if: steps.way.outputs.answer == 'busy'
+        run: echo "A pull request is ready to merge; the next night asks again." | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # HEAD's own compiler, not the checkpoint's: .github/scripts/head_compiler.sh
+      # seeds from the verified C of HEAD's tree (or the checkpoint) and
+      # compiles HEAD's source until two rounds emit the same C, so the
+      # measured compiler is what `blz rebuild` converges to.
+      - name: Build master's compiler
+        id: build
+        if: steps.way.outputs.answer == 'yes'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/head_compiler.sh
+
+      - name: Measure
+        id: measure
+        if: steps.way.outputs.answer == 'yes'
+        run: |
+          set -uo pipefail
+          . tools/cflags.sh
+          mkdir -p results
+          # GitHub runs a step under `bash -e`, so a non-zero exit here would end
+          # the step before the Report step could file the regression — which is
+          # exactly what happened every night from 2026-10-01 to 2026-10-05.
+          code=0
+          # Wall time is gated on one machine only (bench.py --wall-gate).
+          gate=""
+          [ "$RUNNER_ENVIRONMENT" = "github-hosted" ] || gate=--wall-gate
+          python3 .github/scripts/bench.py build/blitzc results/bench.json baseline/bench.json $gate || code=$?
+          echo "regressed=$([ $code -eq 3 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          [ $code -eq 0 ] || [ $code -eq 3 ]
+
+      # EVIDENCE(perf-results): the results are kept as the bench-results artifact
+      # EVIDENCE(perf-nightly): the run is every night
+      - name: Keep the results
+        id: keep
+        if: steps.way.outputs.answer == 'yes'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.base.outputs.kept }}
+          path: results/
+          retention-days: 90
+          if-no-files-found: error
+
+      # A run with no baseline measured no regression: it is kept, so the next
+      # one has a baseline, and fails, so this one is reported.
+      - name: Compared against a baseline
+        id: compared
+        if: steps.base.outputs.none == 'true' && steps.way.outputs.answer == 'yes'
+        run: |
+          echo "::error::no earlier results of master were kept, so nothing was compared — this run's results are now the baseline."
+          exit 1
+
+      - name: Report a regression
+        id: verdict
+        if: steps.measure.outputs.regressed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh label create benchmark --color 5319E7 --description "Performance or memory measurement" 2>/dev/null || true
+          body="$(cat results/report.md)
+
+          Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          num=$(gh issue list --label benchmark --state open --search "in:title Nightly benchmark regression" \
+                  --json number --jq '.[0].number // empty')
+          if [ -n "$num" ]; then
+            gh issue comment "$num" --body "$body"
+          else
+            gh issue create --title "Nightly benchmark regression" --label benchmark --body "$body"
+          fi
+
+      # A night that waited for a runner past GitHub's 24 hours is cancelled
+      # before its first step, so its own report below never runs: 2026-12-05
+      # and 2026-12-06 were lost so, and nothing said so. Each run names the
+      # runs of this workflow since the last one that got a runner, if they
+      # never did. It runs last, so the GitHub API failing here cannot stop a
+      # measurement; a failure here is reported below like any other.
+      - name: Find the nights that never started
+        id: lost
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          lost=""
+          for id in $(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/nightly-bench.yml/runs?branch=master&per_page=30" \
+                        --jq ".workflow_runs[] | select(.id < $GITHUB_RUN_ID and .status == \"completed\") | .id"); do
+            started=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id/jobs" \
+                        --jq '[.jobs[] | select((.runner_name // "") != "")] | length')
+            [ "$started" -eq 0 ] || break
+            lost="$lost $id"
+          done
+          echo "runs=${lost# }" >> "$GITHUB_OUTPUT"
+          [ -z "$lost" ] || echo "::warning::nights that never got a runner:$lost"
+
+      # Any step that failed — the build, the measurement, the upload, the
+      # baseline above, the regression report — or a cancellation (the job's
+      # timeout) reaches one issue, naming the step; so do the earlier nights
+      # that never got a runner (`lost`). The names come from the `steps`
+      # context, which lists only steps with an `id` — so every step above has
+      # one.
+      - name: Report a run that measured nothing
+        if: failure() || cancelled() || steps.lost.outputs.runs != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STEPS: ${{ toJSON(steps) }}
+          LOST: ${{ steps.lost.outputs.runs }}
+        run: |
+          set -euo pipefail
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          body=""
+          if [ "${{ job.status }}" != "success" ]; then
+            steps=$(jq -r 'to_entries[] | select(.value.outcome == "failure" or .value.outcome == "cancelled")
+                           | "- `\(.key)` (\(.value.outcome))"' <<< "$STEPS")
+            [ -n "$steps" ] || steps="- no step with an \`id\` failed — a step without one did; read the run log"
+            body="**The nightly benchmarks measured nothing** on \`${GITHUB_SHA::8}\` (${{ github.event_name }}, attempt $GITHUB_RUN_ATTEMPT): no regression was looked for.
+
+          Stopped at:
+          $steps
+
+          "
+          fi
+          if [ -n "$LOST" ]; then
+            runs=$(for id in $LOST; do echo "- $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$id"; done)
+            body="${body}**Earlier nights that never got a runner** — cancelled before their first step, so they measured nothing and could not say so:
+          $runs
+
+          "
+          fi
+          body="${body}Run: $run_url"
+          gh label create benchmark --color 5319E7 --description "Performance or memory measurement" 2>/dev/null || true
+          num=$(gh issue list --label benchmark --state open --search "in:title Nightly benchmarks measured nothing" \
+                  --json number --jq '.[0].number // empty')
+          if [ -n "$num" ]; then
+            gh issue comment "$num" --body "$body"
+          else
+            gh issue create --title "Nightly benchmarks: a run measured nothing" --label benchmark --label bug --body "$body"
+          fi

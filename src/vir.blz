@@ -1,0 +1,790 @@
+// =========================================================================
+// vir.blz — the verifier's lowered form of a function body
+// =========================================================================
+// A body is a control-flow graph of basic blocks over PLACES. A place is a
+// local — a parameter, a binding (keyed by ASTNode.binding_id), a temporary, a
+// capture, the return slot, the ambient arena — with projections: a field, a
+// dereference, an element, a union payload, a Result's error. Not SSA: a
+// place is assigned as often as the program assigns it.
+//
+// Statements (VIR_S_*): an assignment of an rvalue to a place, a call (every
+// call spelling, and the calls no node spells), an arena free, a cleanup
+// registration, an assertion or an assumption, a spawn, the run marks of a
+// `defer` / `with arena` (VIR_S_DREG / VIR_S_DRUN, read by the structural
+// checker), and UNSUPPORTED — a node the lowerer does not model, which marks
+// the body incomplete and is counted by its kind (never skipped).
+// Terminators (VIR_T_*): goto, a two-way switch on a bool operand, return,
+// abort (a stop of the program: no `defer` runs), unreachable.
+//
+// Every table is a column of the body (struct VirBody), so a body is a few
+// dozen vectors in one arena, freed with it. Its reader is the lifetime model
+// (lc_model.blz), on every compile; BLITZ_VIR prints it (vir_lower.blz).
+//
+// The addresses the form states are held to those the emitted C takes, line by
+// line (tools/vir_addr.py, over what vir_addr.blz prints), and what it does to
+// what a program does when it runs: its calls, their order, and the side each
+// branch takes that the form settles (tools/vir_runs.py).
+//
+// DEBT(vir-no-differential): what is on no path that a run took, and which value
+// a copy, a free or a registration that hands no address is of, nothing compares.
+//
+// Defines: VirBody, VirProg, Vir_local, Vir_proj, Vir_operand, Vir_stmt,
+//          Vir_term, Vir_tally, Vir_dump, Vir_kind_name
+// =========================================================================
+
+import "src/parser.blz"
+import "src/ty.blz"
+import "src/std_unread.blz"
+
+// Local kinds.
+const VIR_L_RET: i64 = 1
+const VIR_L_PARAM: i64 = 2
+const VIR_L_LOCAL: i64 = 3
+const VIR_L_TEMP: i64 = 4
+const VIR_L_CAPTURE: i64 = 5
+const VIR_L_AMBIENT: i64 = 6
+// A binding the program names with an id and declares with no node: `self`
+// of a unit, `result`, a test's `case` row (ASTNode.binding_id's table).
+const VIR_L_IMPLICIT: i64 = 7
+// A `with arena` binding: the local holds the arena object itself, and a read
+// of the binding is its address.
+const VIR_L_ARENA: i64 = 8
+
+// Projection kinds; 0 is a root place (a local).
+const VIR_P_FIELD: i64 = 1
+const VIR_P_DEREF: i64 = 2
+const VIR_P_INDEX: i64 = 3
+const VIR_P_PAYLOAD: i64 = 4
+const VIR_P_ERR: i64 = 5
+
+// Operand kinds.
+const VIR_O_COPY: i64 = 1
+const VIR_O_ADDR: i64 = 2
+const VIR_O_CONST: i64 = 3
+const VIR_O_GLOBAL: i64 = 4
+const VIR_O_CLOSURE: i64 = 5
+
+// In o_b of an address that a call hands and no `&` spells (Vir_call). (A copy that leaves its place has 1 there.)
+const VIR_B_IMPLIED: i64 = 2
+
+// Statement kinds.
+const VIR_S_ASSIGN: i64 = 1
+const VIR_S_CALL: i64 = 2
+const VIR_S_FREE: i64 = 3
+const VIR_S_CLEANUP: i64 = 4
+const VIR_S_ASSERT: i64 = 5
+const VIR_S_ASSUME: i64 = 6
+const VIR_S_SPAWN: i64 = 7
+const VIR_S_ARENA_NEW: i64 = 8
+const VIR_S_DREG: i64 = 9
+const VIR_S_DRUN: i64 = 10
+const VIR_S_UNSUPPORTED: i64 = 11
+// The end of a binding's scope (s_aux the local): its storage is dead from
+// here (StorageDead). Emitted where a block ends normally and on a `break` /
+// `continue` that leaves it; a `return` ends every scope of the body.
+const VIR_S_DEAD: i64 = 12
+
+// Rvalue kinds of an ASSIGN (s_sub).
+const VIR_R_USE: i64 = 1
+const VIR_R_UNARY: i64 = 2
+const VIR_R_BINARY: i64 = 3
+const VIR_R_AGG: i64 = 4
+const VIR_R_ALLOC: i64 = 5
+// A test of a value against a pattern or a Result's state: its text names it
+// (`ok`, `tag Shape_Circle`, `nonnull`, `==`), its operands are what it reads.
+const VIR_R_TEST: i64 = 6
+
+// Callee classes of a CALL (s_sub).
+const VIR_C_DIRECT: i64 = 1
+const VIR_C_SET: i64 = 2
+const VIR_C_CLOSURE: i64 = 3
+const VIR_C_INTRINSIC: i64 = 4
+const VIR_C_UNRESOLVED: i64 = 5
+
+// Assertion kinds (s_sub of ASSERT / ASSUME).
+const VIR_A_REQUIRE: i64 = 1
+const VIR_A_ENSURE: i64 = 2
+const VIR_A_BOUNDS: i64 = 3
+const VIR_A_OVF: i64 = 4
+const VIR_A_TEST: i64 = 5
+const VIR_A_INVARIANT: i64 = 6
+
+// Statement flags (s_flags).
+const VIR_F_EMITTED: i64 = 1
+const VIR_F_AMBIENT: i64 = 2
+const VIR_F_CLEANUP_OF_FREE: i64 = 4
+const VIR_F_UNKEPT: i64 = 8
+const VIR_F_RECV_ADDR: i64 = 16
+// Evaluated while an object is being built in an arena: an f-string's
+// interpolations (the C builds the text as it evaluates them) and an `alloc`
+// literal's fields (the C allocates first). The lowered form evaluates the parts
+// before the build, so it does not state that order.
+const VIR_F_IN_BUILD: i64 = 32
+// The build those run during: its first operand is the arena built in.
+const VIR_F_BUILD: i64 = 64
+// What the runtime does once a body it runs has left (LcmSplit_left): in no lowered
+// body, only in the lifetime model's copy.
+const VIR_F_LEFT: i64 = 128
+// A call of a body that may return and may not, taken as each (LcmSplit_paths), in the
+// model's copy alone too: the one that does not return, and the one that does.
+const VIR_F_ENDS: i64 = 256
+const VIR_F_BACK: i64 = 512
+// An operation whose exact result the range pass proved to fit its type (ASTNode.ovf_proven).
+const VIR_F_PROVEN: i64 = 1024
+// The end of a local that a statement of `main`'s outermost block declares.
+const VIR_F_MAINS: i64 = 2048
+
+// Who runs a body (VirBody.runs): the program that names it, or the runtime.
+const VIR_RUNS_NAMED: i64 = 0
+const VIR_RUNS_MAIN: i64 = 1
+const VIR_RUNS_TEST: i64 = 2
+
+// Terminators.
+const VIR_T_NONE: i64 = 0
+const VIR_T_GOTO: i64 = 1
+const VIR_T_SWITCH: i64 = 2
+const VIR_T_RETURN: i64 = 3
+const VIR_T_ABORT: i64 = 4
+const VIR_T_UNREACHABLE: i64 = 5
+
+// A column added here is made in VirBody_new, emptied in VirBody_renew and
+// copied in VirBody_kept.
+// EVIDENCE(src-vir-form): a body as blocks of statements over places
+@doc(
+    purpose: "One function body in lowered form: its locals, places, operands, statements and blocks, each a set of columns indexed by the entity's number."
+    why: "Columns, not one struct per entity: a body holds thousands of entities and a struct each would be an allocation each. @field(pool) holds every list an entity carries (a statement's operands, a closure's captures), as a start and a count into it. @field(complete) is false once any node was lowered as UNSUPPORTED."
+)
+struct VirBody
+    decl: *ASTNode
+    name: string
+    file: string
+    runs: i64
+    // The declaration it is of: a closure's, an instance's, a chain's is the function or the `test` that it is written in. And the
+    // name of that one's body, `Vec_push<i64>` or `"mail a@b"`: what a message calls it. A title holds any character, so
+    // neither is to be read out of a name.
+    unit: *ASTNode
+    of: string
+    // The name that the lowering gave it, or the body that it is an instance of: `main$fn1` of `main$fn1@[main$fn1]`.
+    given: string
+    // What stands before its name where that is a `test`'s, which another file may have too: `{8:mail.blz,6}`, the file and how many
+    // bytes each of the two has. "" of any other body: its name is the program's alone. (VirClo_run says it.)
+    in_file: string
+    // The walk of the generic's instance it is lowered as (TemplateInstances.inst_walk_ids), 0 for none.
+    walk: i64
+    parent: i64
+    // What a compile that read a part of std/ has read of it, which starts over where the check of a body fails (Vir_fail); or null.
+    part: *StdReach
+    complete: bool
+    synthesized: bool
+    // The statements that build a table-driven test's rows and pick one: the first
+    // of the body (0 in any other body).
+    row_stmts: i64
+    l_kind: Vec<i64>
+    l_bid: Vec<i64>
+    l_name: Vec<string>
+    l_ty: Vec<*Ty>
+    l_root: Vec<i64>
+    p_parent: Vec<i64>
+    p_local: Vec<i64>
+    p_kind: Vec<i64>
+    p_arg: Vec<i64>
+    p_text: Vec<string>
+    o_kind: Vec<i64>
+    o_a: Vec<i64>
+    o_b: Vec<i64>
+    o_n: Vec<i64>
+    o_text: Vec<string>
+    s_kind: Vec<i64>
+    s_sub: Vec<i64>
+    s_dst: Vec<i64>
+    s_a0: Vec<i64>
+    s_n: Vec<i64>
+    s_aux: Vec<i64>
+    s_flags: Vec<i64>
+    s_text: Vec<string>
+    s_node: Vec<*ASTNode>
+    s_block: Vec<i64>
+    b_first: Vec<i64>
+    b_n: Vec<i64>
+    b_term: Vec<i64>
+    b_op: Vec<i64>
+    b_t0: Vec<i64>
+    b_t1: Vec<i64>
+    // Per block and per statement of a body the lifetime model split
+    // (LcmSplit_body): the block, and the statement, of the lowered body it
+    // copies. In one split by its pointers as well (LcmSplit_values), a statement's is
+    // the first of the copies of one lowered statement entered with the same arenas in
+    // them. Empty in a body the lowering made.
+    b_orig: Vec<i64>
+    s_orig: Vec<i64>
+    pool: Vec<i64>
+    // Per `defer` / `with arena`: its id is its index; the node registered.
+    d_node: Vec<*ASTNode>
+    // The captures of this body (a closure): the parent's local each copies,
+    // and the local of this body that holds it.
+    cap_outer: Vec<i64>
+    cap_inner: Vec<i64>
+    // The operands a call hands by an address no `&` spells: the call's
+    // statement, and which of its operands it is.
+    ia_stmt: Vec<i64>
+    ia_arg: Vec<i64>
+end
+
+// Who runs the body that @field(decl) declares.
+fn Vir_runBy(decl: *ASTNode, parent: i64) -> i64
+    if decl == null return VIR_RUNS_NAMED end
+    if decl.type == NodeType.TestDef return VIR_RUNS_TEST end
+    if parent < 0 and decl.type == NodeType.FunctionDef and decl.lexeme.eq("main") return VIR_RUNS_MAIN end
+    return VIR_RUNS_NAMED
+end
+
+// The columns are sized from @field(nodes), the body's node count, by the
+// ratios the self-compile's lowering measured per node (locals 0.23, places
+// 0.42, operands 0.56, statements 0.28, blocks 0.16, pool 0.47): a column
+// grown by doubling in an arena leaves every buffer it outgrew behind.
+fn VirBody_new(arena: *Arena, decl: *ASTNode, name: string, file: string, parent: i64, nodes: i64) -> *VirBody
+    mut b: *VirBody = VirBody.alloc(arena)
+    b.decl = decl
+    b.name = name
+    b.unit = decl
+    b.of = name
+    b.given = name
+    b.file = file
+    b.parent = parent
+    b.runs = Vir_runBy(decl, parent)
+    b.complete = true
+    b.l_kind = Vec.new(arena, nodes / 4 + 4)
+    b.l_bid = Vec.new(arena, nodes / 4 + 4)
+    b.l_name = Vec.new(arena, nodes / 4 + 4)
+    b.l_ty = Vec.new(arena, nodes / 4 + 4)
+    b.l_root = Vec.new(arena, nodes / 4 + 4)
+    b.p_parent = Vec.new(arena, nodes / 2 + 4)
+    b.p_local = Vec.new(arena, nodes / 2 + 4)
+    b.p_kind = Vec.new(arena, nodes / 2 + 4)
+    b.p_arg = Vec.new(arena, nodes / 2 + 4)
+    b.p_text = Vec.new(arena, nodes / 2 + 4)
+    b.o_kind = Vec.new(arena, nodes * 3 / 5 + 4)
+    b.o_a = Vec.new(arena, nodes * 3 / 5 + 4)
+    b.o_b = Vec.new(arena, nodes * 3 / 5 + 4)
+    b.o_n = Vec.new(arena, nodes * 3 / 5 + 4)
+    b.o_text = Vec.new(arena, nodes * 3 / 5 + 4)
+    b.s_kind = Vec.new(arena, nodes / 3 + 4)
+    b.s_sub = Vec.new(arena, nodes / 3 + 4)
+    b.s_dst = Vec.new(arena, nodes / 3 + 4)
+    b.s_a0 = Vec.new(arena, nodes / 3 + 4)
+    b.s_n = Vec.new(arena, nodes / 3 + 4)
+    b.s_aux = Vec.new(arena, nodes / 3 + 4)
+    b.s_flags = Vec.new(arena, nodes / 3 + 4)
+    b.s_text = Vec.new(arena, nodes / 3 + 4)
+    b.s_node = Vec.new(arena, nodes / 3 + 4)
+    b.s_block = Vec.new(arena, nodes / 3 + 4)
+    b.b_first = Vec.new(arena, nodes / 5 + 4)
+    b.b_n = Vec.new(arena, nodes / 5 + 4)
+    b.b_term = Vec.new(arena, nodes / 5 + 4)
+    b.b_op = Vec.new(arena, nodes / 5 + 4)
+    b.b_t0 = Vec.new(arena, nodes / 5 + 4)
+    b.b_t1 = Vec.new(arena, nodes / 5 + 4)
+    b.b_orig = Vec.new(arena, 1)
+    b.s_orig = Vec.new(arena, 1)
+    b.pool = Vec.new(arena, nodes / 2 + 4)
+    b.d_node = Vec.new(arena, 4)
+    b.cap_outer = Vec.new(arena, 4)
+    b.cap_inner = Vec.new(arena, 4)
+    b.ia_stmt = Vec.new(arena, 4)
+    b.ia_arg = Vec.new(arena, 4)
+    return b
+end
+
+// The body @field(b) empty again, as VirBody_new makes one: its columns keep the
+// room they have, so lowering a program body after body takes the room of the
+// largest. What has to last is copied first (VirBody_kept).
+fn VirBody_renew(b: *VirBody, decl: *ASTNode, name: string, file: string, parent: i64)
+    b.decl = decl
+    b.name = name
+    b.unit = decl
+    b.of = name
+    b.given = name
+    b.file = file
+    b.walk = 0
+    b.parent = parent
+    b.runs = Vir_runBy(decl, parent)
+    b.complete = true
+    b.synthesized = false
+    b.row_stmts = 0
+    b.l_kind.truncate(0)
+    b.l_bid.truncate(0)
+    b.l_name.truncate(0)
+    b.l_ty.truncate(0)
+    b.l_root.truncate(0)
+    b.p_parent.truncate(0)
+    b.p_local.truncate(0)
+    b.p_kind.truncate(0)
+    b.p_arg.truncate(0)
+    b.p_text.truncate(0)
+    b.o_kind.truncate(0)
+    b.o_a.truncate(0)
+    b.o_b.truncate(0)
+    b.o_n.truncate(0)
+    b.o_text.truncate(0)
+    b.s_kind.truncate(0)
+    b.s_sub.truncate(0)
+    b.s_dst.truncate(0)
+    b.s_a0.truncate(0)
+    b.s_n.truncate(0)
+    b.s_aux.truncate(0)
+    b.s_flags.truncate(0)
+    b.s_text.truncate(0)
+    b.s_node.truncate(0)
+    b.s_block.truncate(0)
+    b.b_first.truncate(0)
+    b.b_n.truncate(0)
+    b.b_term.truncate(0)
+    b.b_op.truncate(0)
+    b.b_t0.truncate(0)
+    b.b_t1.truncate(0)
+    b.b_orig.truncate(0)
+    b.s_orig.truncate(0)
+    b.pool.truncate(0)
+    b.d_node.truncate(0)
+    b.cap_outer.truncate(0)
+    b.cap_inner.truncate(0)
+    b.ia_stmt.truncate(0)
+    b.ia_arg.truncate(0)
+end
+
+// A copy of @field(b) whose columns hold what @field(b)'s do and no more room.
+fn VirBody_kept(arena: *Arena, b: *VirBody) -> *VirBody
+    mut k: *VirBody = VirBody.alloc(arena)
+    k.decl = b.decl
+    k.name = b.name
+    k.unit = b.unit
+    k.of = b.of
+    k.given = b.given
+    k.in_file = b.in_file
+    k.file = b.file
+    k.walk = b.walk
+    k.row_stmts = b.row_stmts
+    k.parent = b.parent
+    k.runs = b.runs
+    k.complete = b.complete
+    k.synthesized = b.synthesized
+    k.l_kind = Vec.slice(arena, &b.l_kind, 0, b.l_kind.length)
+    k.l_bid = Vec.slice(arena, &b.l_bid, 0, b.l_bid.length)
+    k.l_name = Vec.slice(arena, &b.l_name, 0, b.l_name.length)
+    k.l_ty = Vec.slice(arena, &b.l_ty, 0, b.l_ty.length)
+    k.l_root = Vec.slice(arena, &b.l_root, 0, b.l_root.length)
+    k.p_parent = Vec.slice(arena, &b.p_parent, 0, b.p_parent.length)
+    k.p_local = Vec.slice(arena, &b.p_local, 0, b.p_local.length)
+    k.p_kind = Vec.slice(arena, &b.p_kind, 0, b.p_kind.length)
+    k.p_arg = Vec.slice(arena, &b.p_arg, 0, b.p_arg.length)
+    k.p_text = Vec.slice(arena, &b.p_text, 0, b.p_text.length)
+    k.o_kind = Vec.slice(arena, &b.o_kind, 0, b.o_kind.length)
+    k.o_a = Vec.slice(arena, &b.o_a, 0, b.o_a.length)
+    k.o_b = Vec.slice(arena, &b.o_b, 0, b.o_b.length)
+    k.o_n = Vec.slice(arena, &b.o_n, 0, b.o_n.length)
+    k.o_text = Vec.slice(arena, &b.o_text, 0, b.o_text.length)
+    k.s_kind = Vec.slice(arena, &b.s_kind, 0, b.s_kind.length)
+    k.s_sub = Vec.slice(arena, &b.s_sub, 0, b.s_sub.length)
+    k.s_dst = Vec.slice(arena, &b.s_dst, 0, b.s_dst.length)
+    k.s_a0 = Vec.slice(arena, &b.s_a0, 0, b.s_a0.length)
+    k.s_n = Vec.slice(arena, &b.s_n, 0, b.s_n.length)
+    k.s_aux = Vec.slice(arena, &b.s_aux, 0, b.s_aux.length)
+    k.s_flags = Vec.slice(arena, &b.s_flags, 0, b.s_flags.length)
+    k.s_text = Vec.slice(arena, &b.s_text, 0, b.s_text.length)
+    k.s_node = Vec.slice(arena, &b.s_node, 0, b.s_node.length)
+    k.s_block = Vec.slice(arena, &b.s_block, 0, b.s_block.length)
+    k.b_first = Vec.slice(arena, &b.b_first, 0, b.b_first.length)
+    k.b_n = Vec.slice(arena, &b.b_n, 0, b.b_n.length)
+    k.b_term = Vec.slice(arena, &b.b_term, 0, b.b_term.length)
+    k.b_op = Vec.slice(arena, &b.b_op, 0, b.b_op.length)
+    k.b_t0 = Vec.slice(arena, &b.b_t0, 0, b.b_t0.length)
+    k.b_t1 = Vec.slice(arena, &b.b_t1, 0, b.b_t1.length)
+    k.b_orig = Vec.slice(arena, &b.b_orig, 0, b.b_orig.length)
+    k.s_orig = Vec.slice(arena, &b.s_orig, 0, b.s_orig.length)
+    k.pool = Vec.slice(arena, &b.pool, 0, b.pool.length)
+    k.d_node = Vec.slice(arena, &b.d_node, 0, b.d_node.length)
+    k.cap_outer = Vec.slice(arena, &b.cap_outer, 0, b.cap_outer.length)
+    k.cap_inner = Vec.slice(arena, &b.cap_inner, 0, b.cap_inner.length)
+    k.ia_stmt = Vec.slice(arena, &b.ia_stmt, 0, b.ia_stmt.length)
+    k.ia_arg = Vec.slice(arena, &b.ia_arg, 0, b.ia_arg.length)
+    return k
+end
+
+// A new local of kind @field(kind); its root place is made with it.
+fn Vir_local(b: *VirBody, kind: i64, bid: i64, name: string, t: *Ty) -> i64
+    const l: i64 = b.l_kind.length
+    b.l_kind.push(kind)
+    b.l_bid.push(bid)
+    b.l_name.push(name)
+    b.l_ty.push(t)
+    const p: i64 = b.p_parent.length
+    b.p_parent.push(0 - 1)
+    b.p_local.push(l)
+    b.p_kind.push(0)
+    b.p_arg.push(0 - 1)
+    b.p_text.push("")
+    b.l_root.push(p)
+    return l
+end
+
+// The place @field(parent) projected by @field(kind) (a field's name, a
+// variant's in @field(text); an element's index operand in @field(arg)).
+fn Vir_proj(b: *VirBody, parent: i64, kind: i64, arg: i64, text: string) -> i64
+    const p: i64 = b.p_parent.length
+    b.p_parent.push(parent)
+    b.p_local.push(b.p_local[parent])
+    b.p_kind.push(kind)
+    b.p_arg.push(arg)
+    b.p_text.push(text)
+    return p
+end
+
+fn Vir_operand(b: *VirBody, kind: i64, a: i64, text: string) -> i64
+    const o: i64 = b.o_kind.length
+    b.o_kind.push(kind)
+    b.o_a.push(a)
+    b.o_b.push(0)
+    b.o_n.push(0)
+    b.o_text.push(text)
+    return o
+end
+
+fn Vir_copy(b: *VirBody, place: i64) -> i64
+    return Vir_operand(b, VIR_O_COPY, place, "")
+end
+
+fn Vir_const(b: *VirBody, text: string) -> i64
+    return Vir_operand(b, VIR_O_CONST, 0 - 1, text)
+end
+
+// How many nodes the subtree at @field(n) holds.
+fn Vir_count_nodes(n: *ASTNode) -> i64
+    if n == null return 0 end
+    mut k: i64 = 1 + Vir_count_nodes(n.left) + Vir_count_nodes(n.right) + Vir_count_nodes(n.condition) + Vir_count_nodes(n.body) + Vir_count_nodes(n.alt_body)
+    for i in 0 .. n.children.length
+        k = k + Vir_count_nodes(n.children[i])
+    end
+    return k
+end
+
+// The block statements are appended to; a new one starts empty, unterminated.
+fn Vir_block(b: *VirBody) -> i64
+    const k: i64 = b.b_first.length
+    b.b_first.push(0 - 1)
+    b.b_n.push(0)
+    b.b_term.push(VIR_T_NONE)
+    b.b_op.push(0 - 1)
+    b.b_t0.push(0 - 1)
+    b.b_t1.push(0 - 1)
+    return k
+end
+
+// Does statement @field(s) hand an address that no `&` spells?
+fn Vir_implies(b: *VirBody, s: i64) -> bool
+    if b.s_kind[s] != VIR_S_CALL and b.s_kind[s] != VIR_S_SPAWN return false end
+    for i in 0 .. b.s_n[s]
+        const o: i64 = b.pool[b.s_a0[s] + i]
+        if o >= 0 and b.o_kind[o] == VIR_O_ADDR and b.o_b[o] == VIR_B_IMPLIED return true end
+    end
+    return false
+end
+
+// Is assignment @field(s) a spread's: its source, stored over the whole of the literal? (Vir_aggregate.)
+fn Vir_isSpread(b: *VirBody, s: i64) -> bool
+    return b.s_kind[s] == VIR_S_ASSIGN and b.s_sub[s] == VIR_R_USE and b.s_text[s].eq("...")
+end
+
+// Append a statement to block @field(blk); its operand list is the pool slice
+// @field(a0) .. @field(a0) + @field(n).
+fn Vir_stmt(b: *VirBody, blk: i64, kind: i64, sub: i64, dst: i64, a0: i64, n: i64, text: string, node: *ASTNode) -> i64
+    const s: i64 = b.s_kind.length
+    b.s_kind.push(kind)
+    b.s_sub.push(sub)
+    b.s_dst.push(dst)
+    b.s_a0.push(a0)
+    b.s_n.push(n)
+    b.s_aux.push(0 - 1)
+    if kind == VIR_S_ASSIGN and node != null and node.ovf_proven b.s_flags.push(VIR_F_PROVEN) else b.s_flags.push(0) end
+    b.s_text.push(text)
+    b.s_node.push(node)
+    b.s_block.push(blk)
+    if b.b_first[blk] < 0 b.b_first[blk] = s end
+    b.b_n[blk] = b.b_n[blk] + 1
+    return s
+end
+
+fn Vir_term(b: *VirBody, blk: i64, kind: i64, op: i64, t0: i64, t1: i64)
+    b.b_term[blk] = kind
+    b.b_op[blk] = op
+    b.b_t0[blk] = t0
+    b.b_t1[blk] = t1
+end
+
+@doc(
+    purpose: "The lowering of a whole program: every body, and the counts the measurement reports."
+    why: "The counts are the result, so each is kept where it is decided: an UNSUPPORTED statement adds to @field(uns_kind)/@field(uns_count) by its node kind, a call to a callee SET to @field(set_calls), a name-only emitted call left out to @field(nameonly_kind)."
+)
+struct VirProg
+    // The bodies being lowered are written into these, one for each body a
+    // group holds at once, and again for the next group (VirBody_renew).
+    spare: Vec<*VirBody>
+    uns_kind: Vec<string>
+    uns_count: Vec<i64>
+    nameonly_kind: Vec<string>
+    nameonly_count: Vec<i64>
+    set_calls: i64
+    calls: i64
+    emitted_calls: i64
+    ambient_calls: i64
+    recv_addr: i64
+    unresolved_calls: i64
+    synth_calls: i64
+    addr_conversions: i64
+    implicit_locals: i64
+    implicit_kind: Vec<string>
+    implicit_count: Vec<i64>
+    form_bytes: i64
+    lower_bytes: i64
+    bodyless: i64
+    rejects: i64
+    // Totals over every body, kept as bodies are lowered (a body freed one at
+    // a time is counted before it is freed).
+    n_bodies: i64
+    n_complete: i64
+    n_with_set: i64
+    n_stmts: i64
+    n_blocks: i64
+    n_places: i64
+    n_locals: i64
+    n_operands: i64
+    n_pool: i64
+    check_fail: i64
+end
+
+fn VirProg_new(arena: *Arena) -> *VirProg
+    mut p: *VirProg = VirProg.alloc(arena)
+    p.spare = Vec.new(arena, 8)
+    p.uns_kind = Vec.new(arena, 16)
+    p.uns_count = Vec.new(arena, 16)
+    p.nameonly_kind = Vec.new(arena, 16)
+    p.nameonly_count = Vec.new(arena, 16)
+    p.implicit_kind = Vec.new(arena, 8)
+    p.implicit_count = Vec.new(arena, 8)
+    return p
+end
+
+// Add one to the tally @field(kind) in the columns @field(names)/@field(counts).
+fn Vir_tally(arena: *Arena, names: *Vec<string>, counts: *Vec<i64>, kind: string)
+    for i in 0 .. names.length
+        if names[i].eq(kind)
+            counts[i] = counts[i] + 1
+            return
+        end
+    end
+    names.push(kind.clone(arena))
+    counts.push(1)
+end
+
+// --- The dump -------------------------------------------------------------
+
+fn Vir_local_text(arena: *Arena, b: *VirBody, l: i64) -> string
+    const k: i64 = b.l_kind[l]
+    mut tag: string = "_"
+    if k == VIR_L_RET tag = "ret" end
+    if k == VIR_L_PARAM tag = "arg" end
+    if k == VIR_L_LOCAL tag = "b" end
+    if k == VIR_L_TEMP tag = "t" end
+    if k == VIR_L_CAPTURE tag = "cap" end
+    if k == VIR_L_AMBIENT tag = "amb" end
+    if k == VIR_L_IMPLICIT tag = "imp" end
+    if k == VIR_L_ARENA tag = "arena" end
+    if k == VIR_L_TEMP return f"%t{l}" end
+    if b.l_bid[l] > 0 return f"%{tag}{l}:{b.l_name[l]}#{b.l_bid[l]}" end
+    return f"%{tag}{l}:{b.l_name[l]}"
+end
+
+fn Vir_place_text(arena: *Arena, b: *VirBody, p: i64) -> string
+    if p < 0 return "_" end
+    const k: i64 = b.p_kind[p]
+    if k == 0 return Vir_local_text(arena, b, b.p_local[p]) end
+    const inner: string = Vir_place_text(arena, b, b.p_parent[p])
+    if k == VIR_P_FIELD return f"{inner}.{b.p_text[p]}" end
+    if k == VIR_P_DEREF return f"(*{inner})" end
+    if k == VIR_P_INDEX return f"{inner}[{Vir_operand_text(arena, b, b.p_arg[p])}]" end
+    if k == VIR_P_PAYLOAD return f"{inner}.#{b.p_text[p]}" end
+    return f"{inner}.!err"
+end
+
+fn Vir_operand_text(arena: *Arena, b: *VirBody, o: i64) -> string
+    if o < 0 return "_" end
+    const k: i64 = b.o_kind[o]
+    if k == VIR_O_COPY return Vir_place_text(arena, b, b.o_a[o]) end
+    if k == VIR_O_ADDR return f"&{Vir_place_text(arena, b, b.o_a[o])}" end
+    if k == VIR_O_CONST return b.o_text[o] end
+    if k == VIR_O_GLOBAL return f"@{b.o_text[o]}" end
+    mut s: string = f"closure#{b.o_a[o]}["
+    for i in 0 .. b.o_n[o]
+        if i > 0 s = s.concat(arena, ", ") end
+        s = s.concat(arena, Vir_operand_text(arena, b, b.pool[b.o_b[o] + i]))
+    end
+    return s.concat(arena, "]")
+end
+
+fn Vir_ops_text(arena: *Arena, b: *VirBody, s: i64) -> string
+    mut t: string = ""
+    for i in 0 .. b.s_n[s]
+        if i > 0 t = t.concat(arena, ", ") end
+        t = t.concat(arena, Vir_operand_text(arena, b, b.pool[b.s_a0[s] + i]))
+    end
+    return t
+end
+
+fn Vir_assert_kind(k: i64) -> string
+    if k == VIR_A_REQUIRE return "require" end
+    if k == VIR_A_ENSURE return "ensure" end
+    if k == VIR_A_BOUNDS return "bounds" end
+    if k == VIR_A_OVF return "ovf" end
+    if k == VIR_A_INVARIANT return "invariant" end
+    return "test"
+end
+
+fn Vir_stmt_text(arena: *Arena, b: *VirBody, s: i64) -> string
+    const k: i64 = b.s_kind[s]
+    const dst: string = Vir_place_text(arena, b, b.s_dst[s])
+    const ops: string = Vir_ops_text(arena, b, s)
+    mut where: string = ""
+    if b.s_node[s] != null where = f"  ; L{b.s_node[s].line}" end
+    if k == VIR_S_ASSIGN
+        const r: i64 = b.s_sub[s]
+        if r == VIR_R_USE return f"{dst} = {ops}{where}" end
+        if r == VIR_R_UNARY return f"{dst} = {b.s_text[s]} {ops}{where}" end
+        if r == VIR_R_BINARY return f"{dst} = {b.s_text[s]}({ops}){where}" end
+        if r == VIR_R_AGG return f"{dst} = agg {b.s_text[s]}({ops}){where}" end
+        if r == VIR_R_ALLOC return f"{dst} = alloc {b.s_text[s]} in {ops}{where}" end
+        return f"{dst} = test {b.s_text[s]}({ops}){where}"
+    end
+    if k == VIR_S_CALL or k == VIR_S_SPAWN
+        mut cls: string = ""
+        const c: i64 = b.s_sub[s]
+        if c == VIR_C_SET cls = "set " end
+        if c == VIR_C_CLOSURE cls = "closure " end
+        if c == VIR_C_INTRINSIC cls = "intrinsic " end
+        if c == VIR_C_UNRESOLVED cls = "UNRESOLVED " end
+        mut fl: string = ""
+        const f: i64 = b.s_flags[s]
+        if (f & VIR_F_EMITTED) != 0 fl = fl.concat(arena, " [emitted]") end
+        if (f & VIR_F_AMBIENT) != 0 fl = fl.concat(arena, " [ambient]") end
+        if (f & VIR_F_CLEANUP_OF_FREE) != 0 fl = fl.concat(arena, " [cleanup of free]") end
+        if (f & VIR_F_RECV_ADDR) != 0 fl = fl.concat(arena, " [recv by addr]") end
+        if (f & VIR_F_IN_BUILD) != 0 fl = fl.concat(arena, " [in build]") end
+        if (f & VIR_F_BUILD) != 0 fl = fl.concat(arena, " [build]") end
+        mut verb: string = "call"
+        if k == VIR_S_SPAWN verb = "spawn" end
+        mut callee: string = b.s_text[s]
+        if c == VIR_C_CLOSURE and b.s_aux[s] >= 0 callee = Vir_local_text(arena, b, b.s_aux[s]) end
+        return f"{dst} = {verb} {cls}{callee}({ops}){fl}{where}"
+    end
+    if k == VIR_S_FREE
+        mut u: string = ""
+        if (b.s_flags[s] & VIR_F_UNKEPT) != 0 u = " unkept" end
+        return f"free{u} {b.s_text[s]}({ops}){where}"
+    end
+    if k == VIR_S_CLEANUP return f"cleanup_reg {b.s_text[s]}({ops}){where}" end
+    if k == VIR_S_ASSERT return f"assert {Vir_assert_kind(b.s_sub[s])} {b.s_text[s]}({ops}){where}" end
+    if k == VIR_S_ASSUME return f"assume {Vir_assert_kind(b.s_sub[s])}({ops}){where}" end
+    if k == VIR_S_ARENA_NEW return f"{dst} = arena_new({ops}){where}" end
+    if k == VIR_S_DREG return f"defer_reg d{b.s_aux[s]} {b.s_text[s]}{where}" end
+    if k == VIR_S_DRUN return f"defer_run d{b.s_aux[s]}{where}" end
+    if k == VIR_S_DEAD return f"dead {Vir_local_text(arena, b, b.s_aux[s])}" end
+    return f"UNSUPPORTED({b.s_text[s]}){where}"
+end
+
+// Print @field(b) to stderr, one line per local, statement and terminator.
+fn Vir_dump(arena: *Arena, b: *VirBody)
+    mut c: string = "complete"
+    if b.complete == false c = "INCOMPLETE" end
+    eprintln(f"vir body {b.name} ({b.file}) {c}")
+    for l in 0 .. b.l_kind.length
+        mut ty: string = "?"
+        if b.l_ty[l] != null ty = Ty_source(arena, b.l_ty[l]) end
+        eprintln(f"  local {Vir_local_text(arena, b, l)}: {ty}")
+    end
+    for k in 0 .. b.cap_outer.length
+        eprintln(f"  capture {k} <- parent local {b.cap_outer[k]}")
+    end
+    for blk in 0 .. b.b_first.length
+        eprintln(f"  bb{blk}:")
+        if b.b_first[blk] >= 0
+            for i in 0 .. b.b_n[blk]
+                eprintln(f"    {Vir_stmt_text(arena, b, b.b_first[blk] + i)}")
+            end
+        end
+        const t: i64 = b.b_term[blk]
+        if t == VIR_T_GOTO eprintln(f"    goto bb{b.b_t0[blk]}") end
+        if t == VIR_T_SWITCH eprintln(f"    switch {Vir_operand_text(arena, b, b.b_op[blk])} ? bb{b.b_t0[blk]} : bb{b.b_t1[blk]}") end
+        if t == VIR_T_RETURN eprintln("    return") end
+        if t == VIR_T_ABORT eprintln("    abort") end
+        if t == VIR_T_UNREACHABLE eprintln("    unreachable") end
+        if t == VIR_T_NONE eprintln("    <no terminator>") end
+    end
+end
+
+// The name of node kind @field(t), for an UNSUPPORTED count.
+fn Vir_kind_name(t: NodeType) -> string
+    match t
+        case NodeType.Program => return "Program"
+        case NodeType.FunctionDef => return "FunctionDef"
+        case NodeType.VariableDecl => return "VariableDecl"
+        case NodeType.Assignment => return "Assignment"
+        case NodeType.IfStmt => return "IfStmt"
+        case NodeType.LoopStmt => return "LoopStmt"
+        case NodeType.ReturnStmt => return "ReturnStmt"
+        case NodeType.FunctionCall => return "FunctionCall"
+        case NodeType.BinaryOp => return "BinaryOp"
+        case NodeType.UnaryOp => return "UnaryOp"
+        case NodeType.NumberLiteral => return "NumberLiteral"
+        case NodeType.StringLiteral => return "StringLiteral"
+        case NodeType.Identifier => return "Identifier"
+        case NodeType.Block => return "Block"
+        case NodeType.FieldInit => return "FieldInit"
+        case NodeType.StructDef => return "StructDef"
+        case NodeType.ResourceDef => return "ResourceDef"
+        case NodeType.EnumDef => return "EnumDef"
+        case NodeType.UnionDef => return "UnionDef"
+        case NodeType.UnionVariant => return "UnionVariant"
+        case NodeType.MatchStmt => return "MatchStmt"
+        case NodeType.MachineDef => return "MachineDef"
+        case NodeType.Import => return "Import"
+        case NodeType.ForStmt => return "ForStmt"
+        case NodeType.MethodCall => return "MethodCall"
+        case NodeType.Pipeline => return "Pipeline"
+        case NodeType.ProtocolDef => return "ProtocolDef"
+        case NodeType.ProtocolFuncDecl => return "ProtocolFuncDecl"
+        case NodeType.ImplementDef => return "ImplementDef"
+        case NodeType.LifetimeDef => return "LifetimeDef"
+        case NodeType.RequireClause => return "RequireClause"
+        case NodeType.EnsureClause => return "EnsureClause"
+        case NodeType.OldExpr => return "OldExpr"
+        case NodeType.InvariantDecl => return "InvariantDecl"
+        case NodeType.TransitionDef => return "TransitionDef"
+        case NodeType.FileBoundary => return "FileBoundary"
+        case NodeType.AllowDecl => return "AllowDecl"
+        case NodeType.CapConstraint => return "CapConstraint"
+        case NodeType.TraceDecl => return "TraceDecl"
+        case NodeType.GenericDef => return "GenericDef"
+        case NodeType.SpawnExpr => return "SpawnExpr"
+        case NodeType.FunctionLiteral => return "FunctionLiteral"
+        case NodeType.ChannelType => return "ChannelType"
+        case NodeType.ComposeDef => return "ComposeDef"
+        case NodeType.ComposeGuard => return "ComposeGuard"
+        case NodeType.InterpolatedString => return "InterpolatedString"
+        case NodeType.FormatSpec => return "FormatSpec"
+        case NodeType.SpreadField => return "SpreadField"
+        case NodeType.DeferStmt => return "DeferStmt"
+        case NodeType.WithArenaStmt => return "WithArenaStmt"
+        case NodeType.TestDef => return "TestDef"
+        case NodeType.AllocExpr => return "AllocExpr"
+        case NodeType.OverflowForm => return "OverflowForm"
+        case NodeType.Unread => return "Unread"
+    end
+end

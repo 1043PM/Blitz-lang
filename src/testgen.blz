@@ -1,0 +1,1058 @@
+// --- blitzc Native Test Generator ---
+// Generates a .blz test file of native `test` blocks from AST analysis:
+// - Paths, invalid transitions and self-loops of a machine (testgen_machine.blz)
+// - Boundary value tests from require clauses (a violation is a `stops` test)
+
+import "src/decl_index.blz"
+import "src/error_kinds.blz"
+import "src/tc_held.blz"
+import "src/contract_verifier.blz"
+import "src/parser.blz"
+import "src/json_emit.blz"
+import "src/testgen_carry.blz"
+import "src/testgen_machine.blz"
+import "src/prelude.blz"
+import "src/error_collector.blz"
+import "src/ty.blz"
+import "src/typechecker.blz"
+import "std/hashset.blz"
+import "src/pkg_qualify.blz"
+
+@doc(
+    purpose: "Streaming context for emitting an adversarial .blz test file from an analyzed AST."
+    why: "Tests are written straight to a file handle as we walk the spec, not buffered — a spec"
+    why: "with many machines/unions can produce a large file, and streaming keeps memory flat."
+    why: "@field(test_names) records every emitted test block, which the certificate counts; the"
+    why: "blocks are native `test` blocks, so the compiler emits the harness that runs them."
+    why: "@field(is_json_mode) appends a certificate summary."
+    why: "@field(structs) and @field(enum_first) are the program's non-generic structs and each enum's first member — the types a union variant's payload can be given a value of (TestGen_payload_default)."
+    why: "@field(carried) names the functions the file carries verbatim (testgen_carry.blz) because something it restates calls them; such a function is not stubbed as well, and its boundary tests call the copy."
+    why: "@field(files) are the files written, the root module's (@field(out_path)) first: one per module that holds a tested declaration (TestGen_generate)."
+    why: "@field(left_out) are the tests that were not written, each with its reason, in the file and in the report alike (TestGen_leave_out)."
+)
+struct TestGen
+    arena: *Arena
+    file: File
+    // The Error of the first write the file refused, Ok while every write has
+    // landed: TestGen_emit has no failure channel of its own (it is called once
+    // per line), so the first refusal is kept, later writes are skipped, and
+    // TestGen_close reports it.
+    write_failure: Result<void>
+    test_names: Vec<string>
+    is_json_mode: bool
+    carried: HashSet<string>
+    out_path: string
+    structs: HashSet<string>
+    enum_first: HashMap<string, string>
+    files: Vec<string>
+    left_out: Vec<TGLeftOut>
+end
+
+@doc(
+    purpose: "A test that was not written: @field(what), and @field(reason)."
+)
+struct TGLeftOut
+    what: string
+    reason: string
+end
+
+@doc(
+    purpose: "Open the output file and build a TestGen ready to stream generated tests into it."
+    why: "Fallible because the file open can fail — a bad path surfaces as an Error value the"
+    why: "caller propagates, never a panic. @field(out_path) is opened eagerly here so a broken"
+    why: "path is caught before any spec analysis runs."
+)
+@path(out_path)
+fn TestGen_new(arena: *Arena, out_path: string, is_json: bool) -> Result<TestGen>
+    const file: File = File.openWrite(arena, out_path)?
+    mut tg: TestGen = TestGen {
+        arena: arena,
+        file: file,
+        write_failure: Ok(),
+        test_names: Vec.new(arena, 256),
+        is_json_mode: is_json,
+        carried: HashSet.new(arena, 8),
+        out_path: out_path,
+        structs: HashSet.new(arena, 8),
+        enum_first: HashMap.new(arena, 8),
+        files: Vec.new(arena, 2),
+        left_out: Vec.new(arena, 4)
+    }
+    return Ok(tg)
+end
+
+@doc(
+    purpose: "Close the output file: Ok, or the Error of the first write it refused, else of a close the OS refused."
+    why: "The first refused write is reported over the close's own result: it is the earlier failure, and the file on disk already lacks what followed it."
+)
+fn TestGen_close(tg: *TestGen) -> Result<void>
+    const closed: Result<void> = tg.file.close()
+    if tg.write_failure.ok == false return tg.write_failure end
+    return closed
+end
+
+@doc(
+    purpose: "Write @field(text) to the output file, or remember why it could not be written."
+    why: "Every generated line goes through here, so the failure is kept rather than returned: the first refusal is recorded in @field(tg) for TestGen_close to report, and later writes are skipped — the file is already incomplete, and a full disk would refuse each of them again."
+)
+fn TestGen_emit(tg: *TestGen, text: string)
+    if tg.write_failure.ok == false return end
+    // Generated SOURCE: it names declarations as their authors wrote them,
+    // never by a module-qualified C name (pkg_qualify.blz).
+    const wrote: Result<void> = tg.file.writeStr(tg.arena, PkgQ_demangle(tg.arena, text))
+    if not wrote.ok tg.write_failure = wrote end
+end
+
+fn TestGen_emit_line(tg: *TestGen, text: string)
+    TestGen_emit(tg, text)
+    TestGen_emit(tg, "\n")
+end
+
+@doc(
+    purpose: "Say in the file, and keep for the report, that @field(what) is not generated, and why: @field(reason)."
+    why: "A test that is not there says nothing, and its reader would take the file for the whole of what the machine declares."
+)
+fn TestGen_leave_out(tg: *TestGen, what: string, reason: string)
+    TestGen_emit(tg, "// Not generated: ")
+    TestGen_emit(tg, what)
+    TestGen_emit(tg, ": ")
+    TestGen_emit_line(tg, reason)
+    TestGen_emit_line(tg, "")
+    tg.left_out.push(TGLeftOut { what: PkgQ_demangle(tg.arena, what), reason: PkgQ_demangle(tg.arena, reason) })
+end
+
+fn TestGen_register_test(tg: *TestGen, name: string)
+    tg.test_names.push(name)
+end
+
+@doc(
+    purpose: "Open one generated test: `test \"<name>\"`, followed by `stops \"<text>\"` when @field(stops) is not empty, and record the name."
+    why: "Every generated test is a native `test` block, so each runs in its own process and a stop FAILS or PASSES that one test instead of ending a hand-written main. That is what lets a violated `require` be generated at all: it stops the program (R69 D1), and only a `stops` test can ask for a stop."
+)
+fn TestGen_open_test(tg: *TestGen, name: string, stops: string)
+    TestGen_emit(tg, "test \"")
+    TestGen_emit(tg, name)
+    TestGen_emit(tg, "\"")
+    if stops.length > 0
+        TestGen_emit(tg, " stops \"")
+        TestGen_emit(tg, stops)
+        TestGen_emit(tg, "\"")
+    end
+    TestGen_emit_line(tg, "")
+    TestGen_register_test(tg, name)
+end
+
+// Close a generated test.
+fn TestGen_close_test(tg: *TestGen)
+    TestGen_emit_line(tg, "end")
+    TestGen_emit_line(tg, "")
+end
+
+// Generate variant instantiation tests for a single union
+@doc(
+    purpose: "Emit one test per union variant: construct that tag, set a type-appropriate payload, and match over every arm asserting only the constructed arm is taken."
+    why: "The match over ALL variants (not just the constructed one) is the point — it proves the"
+    why: "tag dispatch lands on exactly the right arm, so every non-matching arm is a fail+exit."
+    why: "A payload is given a value by TestGen_payload_default; a variant whose payload type has"
+    why: "none it can write gets no test, rather than one that does not compile. The union's own"
+    why: "definition is carried verbatim (TestGen_carry). @field(node) is the UnionDef AST subtree."
+)
+fn TestGen_generate_union_variants(tg: *TestGen, node: *ASTNode)
+    const uname: string = node.lexeme
+
+    if node.children.length == 0
+        return
+    end
+
+    // The definition itself is carried verbatim (TestGen_carry), beside the
+    // declarations its payloads name.
+
+    // Generate one test per variant
+    for i in 0 .. node.children.length
+        mut vname: string = node.children[i].lexeme
+        mut has_payload: bool = false
+        mut payload: string = ""
+        if node.children[i].condition != null
+            has_payload = true
+            payload = TestGen_payload_default(tg, node.children[i].condition)
+            // A payload this generator cannot write a value of: the variant
+            // cannot be built, so it gets its reason rather than a test that does
+            // not compile.
+            if payload.length == 0
+                TestGen_leave_out(tg, "a test of the variant `".concat(tg.arena, uname).concat(tg.arena, ".").concat(tg.arena, vname).concat(tg.arena, "`"), "no value of its payload's type `".concat(tg.arena, ContractVerifier_type_str(tg.arena, node.children[i].condition)).concat(tg.arena, "` can be written here"))
+                continue
+            end
+        end
+
+        mut test_name: string = "test_".concat(tg.arena, uname)
+        test_name = test_name.concat(tg.arena, "_variant_")
+        test_name = test_name.concat(tg.arena, vname)
+
+        TestGen_open_test(tg, test_name, "")
+
+        // Instantiate the variant through its constructor — `Shape.Circle(0)`,
+        // or `Verdict.Pass` for a variant without a payload. The tag and the
+        // payload are set by one expression, the only way a union is built.
+        TestGen_emit(tg, "    mut v: ")
+        TestGen_emit(tg, uname)
+        TestGen_emit(tg, " = ")
+        TestGen_emit(tg, uname)
+        TestGen_emit(tg, ".")
+        TestGen_emit(tg, vname)
+        if has_payload
+            TestGen_emit(tg, "(")
+            TestGen_emit(tg, payload)
+            TestGen_emit(tg, ")")
+        end
+        TestGen_emit_line(tg, "")
+
+        // Assert tag matches
+        TestGen_emit(tg, "    assert(v.tag == ")
+        TestGen_emit(tg, uname)
+        TestGen_emit(tg, ".")
+        TestGen_emit(tg, vname)
+        TestGen_emit_line(tg, ")?")
+
+        // Match on the variant to exercise the match path
+        TestGen_emit(tg, "    match v")
+        TestGen_emit_line(tg, "")
+        for j in 0 .. node.children.length
+            TestGen_emit(tg, "        case ")
+            TestGen_emit(tg, uname)
+            TestGen_emit(tg, ".")
+            TestGen_emit(tg, node.children[j].lexeme)
+            if node.children[j].condition != null
+                TestGen_emit(tg, "(_)")
+            end
+            TestGen_emit(tg, " =>")
+            TestGen_emit_line(tg, "")
+            // Only the matching variant should pass
+            if j == i
+                TestGen_emit(tg, "            mut dummy")
+                TestGen_emit_line(tg, " = 1")
+            else
+                TestGen_emit(tg, "            return Error(AssertError.Failed, \"")
+                TestGen_emit(tg, test_name)
+                TestGen_emit_line(tg, ": wrong match branch\")")
+            end
+        end
+        TestGen_emit_line(tg, "    end")
+        TestGen_close_test(tg)
+    end
+end
+
+@doc(
+    purpose: "Record the types that a generated test can write a value of: each enum's first member, and each non-generic struct whose empty literal `T {}` compiles and holds."
+    why: "`T {}` fills the declared defaults and zeroes the rest. That is no value where the zero holds a machine (E_MACHINE_STATE), a Result (E_ZERO_RESULT) or, at any depth, a struct with an `invariant`, which the program is stopped at if the zero breaks it; whether it does is not computed here. And a struct that std/ declares is built by std's functions alone (E_READONLY_FIELD): each FileBoundary of @field(tree) names the file that follows, and its real path says whether it is in std/'s folder."
+)
+fn TestGen_collect_payload_types(tg: *TestGen, tree: *ASTNode) performs env, fs
+    const a: *Arena = tg.arena
+    const decls: *DeclIndex = DeclIndex_of(a, null, tree)
+    const std_prefix: string = TGCarry_std_prefix(a)
+    mut of_std: bool = false
+    for i in 0 .. tree.children.length
+        const n: *ASTNode = tree.children[i]
+        if n == null continue end
+        if n.type == NodeType.FileBoundary
+            const file: string = Path_canonical(a, n.lexeme) ?? n.lexeme
+            of_std = std_prefix.length > 0 and file.startsWith(std_prefix)
+        elif n.type == NodeType.EnumDef and n.children.length > 0
+            tg.enum_first.insert(n.lexeme, n.children[0].lexeme)
+        elif n.type == NodeType.StructDef and of_std == false
+            const t: *Ty = Ty_named(a, n.lexeme)
+            const held: string = Held_zero_machine(decls, a, t).concat(a, Held_zero_result(decls, a, t)).concat(a, Held_first_at(decls, a, t, true, HeldWant.AnInvariant))
+            if held.length == 0 tg.structs.insert(n.lexeme) end
+        end
+    end
+end
+
+@doc(
+    purpose: "A value of the payload type @field(t) for a generated variant test to build its variant with, or \"\" when the type has none this generator can write."
+    why: "A scalar or string takes its default literal, a pointer `null`, a non-generic struct of the program its empty literal `T {}` (declared defaults, zero elsewhere), an enum its first member. Anything else — a generic container, a union, a machine, which has no default state — has no value to write, and the variant is left without a test: the old fallback wrote `0` for every type it did not know, so a struct payload produced `Shape.At(0)`, which does not compile."
+)
+fn TestGen_payload_default(tg: *TestGen, t: *ASTNode) -> string
+    const ty: string = ContractVerifier_type_str(tg.arena, t)
+    const lit: string = TestGen_default_literal(ty)
+    if lit.length > 0 return lit end
+    if ty.startsWith("*") return "null" end
+    if tg.structs.contains(ty) return ty.concat(tg.arena, " {}") end
+    const first: Result<string> = tg.enum_first.get(ty)
+    if first.ok return ty.concat(tg.arena, ".").concat(tg.arena, first.value) end
+    return ""
+end
+
+// Helper: convert integer to string for emitting literal values
+fn TestGen_int_to_str(arena: *Arena, val: i64) -> string
+    if val == 0
+        return "0"
+    end
+    mut is_neg: bool = val < 0
+    // Accumulate on the NEGATIVE side — negating the most-negative i64
+    // overflows, which would leave `v` negative and match none of the digit
+    // arms below, silently dropping every digit.
+    mut v: i64 = val
+    if is_neg == false
+        v = 0 - val
+    end
+    // Build digits in reverse
+    mut buf: Vec<string> = Vec.filled(arena, 20, "")
+    mut len: i64 = 0
+    loop
+        if v == 0 break end
+        mut digit: i64 = ((v / 10) * 10) - v
+        if digit == 0 buf[len] = "0" end
+        if digit == 1 buf[len] = "1" end
+        if digit == 2 buf[len] = "2" end
+        if digit == 3 buf[len] = "3" end
+        if digit == 4 buf[len] = "4" end
+        if digit == 5 buf[len] = "5" end
+        if digit == 6 buf[len] = "6" end
+        if digit == 7 buf[len] = "7" end
+        if digit == 8 buf[len] = "8" end
+        if digit == 9 buf[len] = "9" end
+        len = len + 1
+        v = v / 10
+    end
+    mut result: string = ""
+    if is_neg
+        result = "(0 - "
+    end
+    mut i: i64 = len - 1
+    loop
+        if i < 0 break end
+        result = result.concat(arena, buf[i])
+        i = i - 1
+    end
+    if is_neg
+        result = result.concat(arena, ")")
+    end
+    return result
+end
+
+// Safe string for use in identifiers (no parens or spaces)
+fn TestGen_int_to_id(arena: *Arena, val: i64) -> string
+    if val >= 0
+        return TestGen_int_to_str(arena, val)
+    end
+    mut pos: i64 = 0 - val
+    mut s: string = "neg".concat(arena, TestGen_int_to_str(arena, pos))
+    return s
+end
+
+// Check if a node is a NumberLiteral whose value fits the i64 boundary
+// arithmetic below. The lexer admits the full unsigned range, so a wider
+// literal must fail THIS gate: TestGen_get_number could only report 0 for it,
+// and a boundary test generated around a fabricated 0 asserts the wrong thing.
+fn TestGen_is_number(node: *ASTNode) -> bool
+    if node == null return false end
+    if node.type == NodeType.NumberLiteral
+        return node.lexeme.toInt().ok
+    end
+    // Handle negative: UnaryOp with "-" and NumberLiteral child
+    if node.type == NodeType.UnaryOp
+        if node.lexeme.eq("-")
+            if node.right != null
+                if node.right.type == NodeType.NumberLiteral
+                    return node.right.lexeme.toInt().ok
+                end
+            end
+        end
+    end
+    return false
+end
+
+// Extract integer value from a NumberLiteral or UnaryOp("-", NumberLiteral)
+fn TestGen_get_number(node: *ASTNode) -> i64
+    if node.type == NodeType.NumberLiteral
+        mut r = node.lexeme.toInt()
+        if r.ok return r.value end
+        return 0
+    end
+    if node.type == NodeType.UnaryOp
+        if node.lexeme.eq("-")
+            mut r2 = node.right.lexeme.toInt()
+            if r2.ok return 0 - r2.value end
+            return 0
+        end
+    end
+    return 0
+end
+
+// Check if a node is a simple Identifier (parameter reference)
+fn TestGen_is_param(node: *ASTNode) -> bool
+    if node == null return false end
+    return node.type == NodeType.Identifier
+end
+
+// Analyze a require clause condition for boundary generation.
+// Returns true if it's a simple "param OP literal" or "literal OP param".
+// Sets param_name, op_str, literal_val via out pointers.
+// EVIDENCE(machines-testgen-scope): a clause is read only where it compares one parameter with a literal
+@doc(
+    purpose: "Match a require condition against the shape `param OP int-literal` (or the flipped `literal OP param`), extracting the param name, operator, and literal for boundary generation."
+    why: "Boundary tests need a single param, a comparison operator, and a concrete integer to"
+    why: "step across — so only this exact shape is recognized. `literal OP param` is folded into"
+    why: "the canonical form by flipping the operator (5 > x becomes x < 5), so downstream code"
+    why: "handles one orientation. Anything richer (two params, arithmetic, non-integer) returns"
+    why: "false and the clause is left un-tested rather than guessed at. @field(param_name)"
+    why: "@field(op_out) @field(val_out) are out-params filled on a match."
+)
+fn TestGen_analyze_require(arena: *Arena, cond: *ASTNode, param_name: *string, op_out: *string, val_out: *i64) -> bool
+    if cond == null return false end
+    if cond.type != NodeType.BinaryOp return false end
+
+    mut op: string = cond.lexeme
+    // Check for: param OP literal
+    if TestGen_is_param(cond.left) and TestGen_is_number(cond.right)
+        raw(param_name[0]) = cond.left.lexeme
+        raw(op_out[0]) = op
+        raw(val_out[0]) = TestGen_get_number(cond.right)
+        return true
+    end
+    // Check for: literal OP param (flip operator)
+    if TestGen_is_number(cond.left) and TestGen_is_param(cond.right)
+        raw(param_name[0]) = cond.right.lexeme
+        raw(val_out[0]) = TestGen_get_number(cond.left)
+        // Flip: "5 > x" means "x < 5"
+        match op
+            case ">"  => raw(op_out[0]) = "<"
+            case ">=" => raw(op_out[0]) = "<="
+            case "<"  => raw(op_out[0]) = ">"
+            case "<=" => raw(op_out[0]) = ">="
+            case _    => raw(op_out[0]) = op
+        end
+        return true
+    end
+    return false
+end
+
+// Compute boundary values for a given operator and literal
+// Sets pass_val (satisfies constraint) and fail_val (violates constraint)
+// EVIDENCE(machines-testgen-values): the passing and failing value of each operator
+@doc(
+    purpose: "For a comparison operator and its literal, compute the adjacent pass value (just satisfies) and fail value (just violates)."
+    why: "The interesting bug for a contract lives AT the boundary, not far from it — so for `> N`"
+    why: "the pass is N+1 and the fail is exactly N (the off-by-one a naive check misses), and"
+    why: "symmetrically for each operator. Emitting this pair per require clause turns a spec into"
+    why: "a violation test (expect .ok==false) and a satisfaction test (expect .ok==true)."
+    why: "@field(pass_out) @field(fail_out) return the two values."
+)
+fn TestGen_boundary_values(op: string, literal: i64, pass_out: *i64, fail_out: *i64)
+    match op
+        case ">" =>
+            raw(pass_out[0]) = literal + 1
+            raw(fail_out[0]) = literal
+        case ">=" =>
+            raw(pass_out[0]) = literal
+            raw(fail_out[0]) = literal - 1
+        case "<" =>
+            raw(pass_out[0]) = literal - 1
+            raw(fail_out[0]) = literal
+        case "<=" =>
+            raw(pass_out[0]) = literal
+            raw(fail_out[0]) = literal + 1
+        case "==" =>
+            raw(pass_out[0]) = literal
+            raw(fail_out[0]) = literal + 1
+        case "!=" =>
+            raw(pass_out[0]) = literal + 1
+            raw(fail_out[0]) = literal
+        case _ =>
+            raw(pass_out[0]) = 1
+            raw(fail_out[0]) = 0
+    end
+end
+
+// Compute a safe default value for a parameter based on all require clauses
+fn TestGen_default_for_param(arena: *Arena, func_node: *ASTNode, pname: string) -> i64
+    mut req: *ASTNode = func_node.left
+    loop
+        if req == null break end
+        if req.type == NodeType.RequireClause
+            mut rp: string = ""
+            mut rop: string = ""
+            mut rval: i64 = 0
+            mut rp_ptr_slot: string = ""
+            mut rp_ptr: *string = &rp_ptr_slot
+            mut rop_ptr_slot: string = ""
+            mut rop_ptr: *string = &rop_ptr_slot
+            mut rval_ptr_slot: i64 = 0
+            mut rval_ptr: *i64 = &rval_ptr_slot
+            if TestGen_analyze_require(arena, req.condition, rp_ptr, rop_ptr, rval_ptr)
+                if String.eq(raw(rp_ptr[0]), pname)
+                    // Found a require for this param, compute a satisfying value
+                    mut pass_v: i64 = 0
+                    mut fail_v: i64 = 0
+                    mut pass_ptr_slot: i64 = 0
+                    mut pass_ptr: *i64 = &pass_ptr_slot
+                    mut fail_ptr_slot: i64 = 0
+                    mut fail_ptr: *i64 = &fail_ptr_slot
+                    TestGen_boundary_values(raw(rop_ptr[0]), raw(rval_ptr[0]), pass_ptr, fail_ptr)
+                    return raw(pass_ptr[0])
+                end
+            end
+        end
+        req = req.right
+    end
+    return 1
+end
+
+// Check if all parameters of a function are simple i64 (no pointers, no structs)
+fn TestGen_all_params_i64(tg: *TestGen, node: *ASTNode) -> bool
+    for i in 0 .. node.children.length
+        if node.children[i].condition != null
+            const ptype: *Ty = Ty_of_written(tg.arena, node.children[i].condition)
+            if Ty_is_named(ptype, "i64") == false and Ty_is_named(ptype, "f64") == false
+                return false
+            end
+        end
+    end
+    return true
+end
+
+// Check if a function returns a Result type. Read off the return type NODE —
+// `Result<i64>` is the lexeme `Result` with its argument hanging off `left`.
+// This used to test for the mangled prefix `Result_`, a spelling Blitz source
+// may not write (E_MANGLED_NAME), so every canonically-written contracted
+// function was skipped and no contract test was ever generated for it.
+fn TestGen_returns_result(tg: *TestGen, node: *ASTNode) -> bool
+    const rt: *Ty = Ty_of_written(tg.arena, node.condition)
+    return Ty_is_result(rt) and rt.args.length > 0
+end
+
+// A literal of scalar or string type @field(t) for a stub to return, or "" when
+// the type has no default this generator can write.
+fn TestGen_default_literal(t: string) -> string
+    match t
+        case "bool"         => return "true"
+        case "string"       => return "\"\""
+        case _              =>
+            if Ty_is_float(t) return "0.0" end
+            if Ty_int_width(t) > 0 return "0" end
+            return ""
+    end
+end
+
+@doc(
+    purpose: "The `return` a stub of @field(node) ends with — \"\" for a function with no return type — or \"?\" when its return type has no value this generator can write."
+    why: "A contract no longer needs a `Result` return (R69 D2), so the stub returns whatever the function declares: `Ok(<default>)` inside a `Result<T>`, `Ok()` inside `Result<void>`, the default itself otherwise. A declared type with no writable default (a struct, a pointer) makes the function one this generator skips rather than covers with a stub that cannot compile — the same stance it takes on a parameter it cannot drive."
+)
+fn TestGen_stub_return(tg: *TestGen, node: *ASTNode) -> string
+    if node.condition == null return "" end
+    const rt: *Ty = Ty_of_written(tg.arena, node.condition)
+    if TestGen_returns_result(tg, node)
+        const payload: *Ty = rt.args[0]
+        if Ty_is_named(payload, "void") return "return Ok()" end
+        const lit: string = TestGen_default_literal(Ty_plain_name(payload))
+        if lit.length == 0 return "?" end
+        return "return Ok(".concat(tg.arena, lit).concat(tg.arena, ")")
+    end
+    const lit: string = TestGen_default_literal(Ty_plain_name(rt))
+    if lit.length == 0 return "?" end
+    return "return ".concat(tg.arena, lit)
+end
+
+// Emit a stub function with require clauses and minimal body
+@doc(
+    purpose: "Emit a compilable stub of the function under test — its signature, its require clauses, and a minimal body returning a default of the declared type — so the generated boundary tests have something to call."
+    why: "The generated test file must stand alone and compile without the original source, so the"
+    why: "contract carrier is reproduced here. The body is deliberately trivial: the require clauses"
+    why: "are the thing under test, so the body only needs to let a satisfying call return and let"
+    why: "a violating one stop. @field(ret) is the return statement TestGen_stub_return chose."
+    why: "@field(node) is the FunctionDef AST subtree."
+)
+fn TestGen_emit_function_stub(tg: *TestGen, node: *ASTNode, ret: string)
+    mut fname: string = node.lexeme
+    mut ret_type: string = ""
+    if node.condition != null
+        ret_type = ContractVerifier_type_str(tg.arena, node.condition)
+    end
+
+    // fn name(params) -> RetType
+    TestGen_emit(tg, "fn ")
+    TestGen_emit(tg, fname)
+    TestGen_emit(tg, "(")
+    for i in 0 .. node.children.length
+        if i > 0
+            TestGen_emit(tg, ", ")
+        end
+        TestGen_emit(tg, node.children[i].lexeme)
+        TestGen_emit(tg, ": ")
+        if node.children[i].condition != null
+            TestGen_emit(tg, ContractVerifier_type_str(tg.arena, node.children[i].condition))
+        else
+            TestGen_emit(tg, "i64")
+        end
+    end
+    TestGen_emit(tg, ")")
+    if ret_type.eq("") == false
+        TestGen_emit(tg, " -> ")
+        TestGen_emit(tg, ret_type)
+    end
+    TestGen_emit_line(tg, "")
+
+    // Require clauses
+    mut req: *ASTNode = node.left
+    loop
+        if req == null break end
+        if req.type == NodeType.RequireClause
+            // The clause as the author wrote it — the renderer the verifier's
+            // notes, the certificate and a violation report all print.
+            TestGen_emit(tg, "    require ")
+            TestGen_emit_line(tg, ContractVerifier_expr_str(tg.arena, req.condition))
+        end
+        req = req.right
+    end
+
+    if ret.length > 0
+        TestGen_emit(tg, "    ")
+        TestGen_emit_line(tg, ret)
+    end
+    TestGen_emit_line(tg, "end")
+    TestGen_emit_line(tg, "")
+end
+
+// @field(text) with `\` and `"` escaped, for the inside of a string literal.
+fn TestGen_escape_str(tg: *TestGen, text: string) -> string
+    mut out: StringBuilder = StringBuilder.new(tg.arena, text.length + 8)
+    for i in 0 .. text.length
+        const c: u8 = text[i]
+        if c == 92 or c == 34 out.appendChar(92) end
+        out.appendChar(c)
+    end
+    return out.build()
+end
+
+@doc(
+    purpose: "Emit the body of one boundary test: a call of @field(node) with @field(target) at @field(value) and every other parameter at a satisfying default, then — for a satisfying call of a Result function — the check that it returned Ok."
+    why: "A violating call stops the program, so its test is a `stops` test and the body is the call alone. A satisfying call of a function that returns anything but a Result has nothing to inspect: that it returns at all is the assertion."
+)
+fn TestGen_emit_boundary_call(tg: *TestGen, node: *ASTNode, target: string, value: i64, check_ok: bool)
+    // The Result is bound only where the test reads it; a call made for its
+    // stop alone discards it, in the one spelling that does (`_ = f()`).
+    const returns_result: bool = TestGen_returns_result(tg, node)
+    if returns_result and check_ok == false
+        TestGen_emit(tg, "    _ = ")
+    elif node.condition != null
+        TestGen_emit(tg, "    const r = ")
+    else
+        TestGen_emit(tg, "    ")
+    end
+    TestGen_emit(tg, node.lexeme)
+    TestGen_emit(tg, "(")
+    for pi in 0 .. node.children.length
+        if pi > 0
+            TestGen_emit(tg, ", ")
+        end
+        if String.eq(node.children[pi].lexeme, target)
+            TestGen_emit(tg, TestGen_int_to_str(tg.arena, value))
+        else
+            mut def: i64 = TestGen_default_for_param(tg.arena, node, node.children[pi].lexeme)
+            TestGen_emit(tg, TestGen_int_to_str(tg.arena, def))
+        end
+    end
+    TestGen_emit_line(tg, ")")
+    if check_ok and returns_result
+        TestGen_emit_line(tg, "    assert(r.ok)?")
+    end
+end
+
+// EVIDENCE(machines-testgen-scope): parameters all i64 or f64, a return value it can write
+@doc(
+    purpose: "Is @field(node) a function this generator writes boundary tests for — and so a stub of?"
+    why: "One predicate for both questions: TestGen_generate_function_contracts asks it before generating, and the carry pass asks it to know which require clauses the file will restate. `main` is excluded, and so is a function with no require clause to bound, no parameter, a parameter that is not a number, or a return type the stub cannot produce a value of."
+)
+fn TestGen_contract_target(tg: *TestGen, node: *ASTNode) -> bool
+    if node.lexeme.eq("main") return false end
+    if node.left == null return false end
+    if TestGen_all_params_i64(tg, node) == false return false end
+    if node.children.length == 0 return false end
+    return TestGen_stub_return(tg, node).eq("?") == false
+end
+
+// Generate boundary tests for a single function
+// EVIDENCE(machines-testgen-boundary): a violating and a satisfying test per require that compares a parameter with a literal
+@doc(
+    purpose: "Emit the stub plus a violate/satisfy boundary test pair for every analyzable require clause on one contracted function."
+    why: "Gated to functions with all-i64 params, at least one require, and a return type the stub"
+    why: "can produce a value of — those are exactly the functions whose contracts this generator"
+    why: "can drive: a boundary integer is meaningful and there's a clause to bound. The violating"
+    why: "call is a `stops \"precondition: <clause>\"` test (a violated require stops the program,"
+    why: "R69 D1), so the function need not return a Result for its contract to be tested."
+    why: "The target param takes its boundary value while the others take a satisfying default (so"
+    why: "only the tested constraint decides pass/fail). Functions outside that shape are skipped,"
+    why: "not partially covered. @field(node) is the FunctionDef AST subtree; main is excluded."
+)
+fn TestGen_generate_function_contracts(tg: *TestGen, node: *ASTNode)
+    mut fname: string = node.lexeme
+    if TestGen_contract_target(tg, node) == false return end
+
+    // Emit the function stub — unless the file carries the function itself,
+    // because something it restates calls it (testgen_carry.blz).
+    if tg.carried.contains(fname) == false
+        TestGen_emit_function_stub(tg, node, TestGen_stub_return(tg, node))
+    end
+
+    // Analyze each require clause
+    mut req: *ASTNode = node.left
+    loop
+        if req == null break end
+        if req.type == NodeType.RequireClause
+            mut p_name_slot: string = ""
+            mut p_name: *string = &p_name_slot
+            mut p_op_slot: string = ""
+            mut p_op: *string = &p_op_slot
+            mut p_val_slot: i64 = 0
+            mut p_val: *i64 = &p_val_slot
+
+            if TestGen_analyze_require(tg.arena, req.condition, p_name, p_op, p_val)
+                mut param: string = raw(p_name[0])
+                mut op: string = raw(p_op[0])
+                mut literal: i64 = raw(p_val[0])
+
+                mut pass_val_slot: i64 = 0
+                mut pass_val: *i64 = &pass_val_slot
+                mut fail_val_slot: i64 = 0
+                mut fail_val: *i64 = &fail_val_slot
+                TestGen_boundary_values(op, literal, pass_val, fail_val)
+
+                // --- Violation test: the call stops, naming the clause ---
+                mut vtest: string = "test_".concat(tg.arena, fname)
+                vtest = vtest.concat(tg.arena, "_violate_")
+                vtest = vtest.concat(tg.arena, param)
+                vtest = vtest.concat(tg.arena, "_")
+                vtest = vtest.concat(tg.arena, TestGen_int_to_id(tg.arena, raw(fail_val[0])))
+                const stops: string = "precondition: ".concat(tg.arena, ContractVerifier_expr_str(tg.arena, req.condition))
+                TestGen_open_test(tg, vtest, TestGen_escape_str(tg, stops))
+                TestGen_emit_boundary_call(tg, node, param, raw(fail_val[0]), false)
+                TestGen_close_test(tg)
+
+                // --- Boundary pass test: the call returns ---
+                mut ptest: string = "test_".concat(tg.arena, fname)
+                ptest = ptest.concat(tg.arena, "_satisfy_")
+                ptest = ptest.concat(tg.arena, param)
+                ptest = ptest.concat(tg.arena, "_")
+                ptest = ptest.concat(tg.arena, TestGen_int_to_id(tg.arena, raw(pass_val[0])))
+                TestGen_open_test(tg, ptest, "")
+                TestGen_emit_boundary_call(tg, node, param, raw(pass_val[0]), true)
+                TestGen_close_test(tg)
+            end
+        end
+        req = req.right
+    end
+end
+
+@doc(
+    purpose: "Compute what the file must carry: the by-name closure (testgen_carry.blz) seeded with everything the file restates — each stubbed function's `require` clauses and return type, and each union and machine it tests, which it carries verbatim."
+    why: "A stub repeats its function's clauses, and a clause can name a helper, a const, a struct or a std/ method; the file used to declare only the stub, so `require helper(m) >= 0` made the file it wrote fail with E_UNKNOWN_FN. A union and a machine are carried by their own source text rather than re-rendered, so a definition is the program's, not a second rendering of it that could drift: the old re-rendering of a union wrote each payload type's bare lexeme, and that of a machine left out every arm with parameters or a contract, and with it, at times, the only way out of a state (#2308). @field(tree)"
+)
+fn TestGen_carry(tg: *TestGen, tree: *ASTNode, quals: *Vec<string>, group: string) -> TGCarry
+    mut c: TGCarry = TGCarry_new(tg.arena, tree)
+    for i in 0 .. tree.children.length
+        const n: *ASTNode = tree.children[i]
+        if n == null or quals[i].eq(group) == false continue end
+        if n.type == NodeType.MachineDef or (n.type == NodeType.UnionDef and n.children.length > 0)
+            TGCarry_add_token(&c, n.lexeme)
+        elif n.type == NodeType.FunctionDef and TestGen_contract_target(tg, n)
+            TGCarry_scan(&c, n.condition)
+            mut req: *ASTNode = n.left
+            loop
+                if req == null break end
+                if req.type == NodeType.RequireClause TGCarry_scan(&c, req.condition) end
+                req = req.right
+            end
+        end
+    end
+    TGCarry_close(&c)
+    return c
+end
+
+@doc(
+    purpose: "Emit the import of each std/ module outside the prelude that the carried material reaches."
+    why: "The closure is by name, so an import may be carried for a name that turned out to be something else; TestGen_verify drops each one the checker reports unused. @field(c)"
+)
+fn TestGen_emit_carried_imports(tg: *TestGen, c: *TGCarry)
+    const imports: Vec<string> = TGCarry_imports(c, Prelude_line_for(tg.arena, tg.out_path) ?? Prelude_compiler_line(tg.arena))   // a manifest that cannot be read is told when the file is compiled
+    for i in 0 .. imports.length
+        TestGen_emit(tg, "import \"")
+        TestGen_emit(tg, imports[i])
+        TestGen_emit_line(tg, "\"")
+    end
+    if imports.length > 0 TestGen_emit_line(tg, "") end
+end
+
+@doc(
+    purpose: "Copy each carried declaration of the program's own files from its source span, in the program's order, reading each file once."
+    why: "A function copied here is not stubbed as well: @field(tg) records it in `carried`, and its boundary tests call the copy. @field(c)"
+)
+fn TestGen_emit_carried_copies(tg: *TestGen, c: *TGCarry)
+    mut file: string = ""
+    mut lines: Vec<string> = Vec.new(tg.arena, 1)
+    for i in 0 .. c.decls.length
+        if c.taken[i] == 0 continue end
+        const d: TGDecl = c.decls[i]
+        if d.std_module.length > 0 continue end
+        if ASTNode_span_start(d.node) <= 0 continue end
+        if d.file.eq(file) == false
+            file = d.file
+            const src: Result<string> = File.read(tg.arena, file)
+            lines = Vec.new(tg.arena, 1)
+            if src.ok lines = src.value.split(tg.arena, "\n") end
+        end
+        TestGen_emit(tg, "// Carried from ")
+        TestGen_emit(tg, d.shown)
+        TestGen_emit(tg, ":")
+        TestGen_emit_line(tg, TestGen_int_to_str(tg.arena, ASTNode_span_start(d.node)))
+        for ln in ASTNode_span_start(d.node) .. ASTNode_end_line(d.node) + 1
+            if ln - 1 < lines.length
+                mut text: string = lines[ln - 1]
+                if text.endsWith("\r") text = text.slice(tg.arena, 0, text.length - 1) end
+                TestGen_emit_line(tg, text)
+            end
+        end
+        TestGen_emit_line(tg, "")
+        if d.node.type == NodeType.FunctionDef tg.carried.insert(d.name) end
+    end
+end
+
+@doc(
+    purpose: "Hold the file testgen wrote at @field(out_path) to the rule that it compiles: parse and typecheck it, drop each import the checker reports unused, and answer Error with the first diagnostic that remains."
+    why: "The carry pass is by name, so it may import a std/ module for a name that turned out to be something else; the checker knows which imports are used, and E_UNUSED_IMPORT names the line exactly, so removing those lines is exact — removing an unused import cannot make anything else fail. Anything else the checker reports is a file this generator could not make compile, and the caller removes it rather than leave a file that fails the moment it is run."
+)
+@path(out_path)
+fn TestGen_verify(arena: *Arena, out_path: string) -> Result<void>
+    mut pass: i64 = 0
+    loop
+        const read: Result<string> = File.read(arena, out_path)
+        if const Error(e) = read return Error(e, "could not read the generated file back") end
+        const text: string = read.value
+        // EVIDENCE(src-tools): testgen reads what it wrote with the compiler's parser
+        mut p: Parser = Parser_new_program(arena, text, true, out_path)
+        const ast: *ASTNode = Parser_parseProgram(&p)
+        if p.has_error
+            return Error(SourceError.Malformed, f"{out_path}:{p.errors.lines[0]}: {p.errors.messages[0]}")
+        end
+        // EVIDENCE(src-std-kept): testgen's TypeChecker is made with naming off
+        mut tc: TypeChecker = TypeChecker.new(arena, true)
+        TypeChecker_check(&tc, ast)
+        if tc.has_error == false return Ok() end
+        // Drop the imports the checker reports unused — once: what remains
+        // after that is not an import's doing.
+        mut unused: HashSet<string> = HashSet.new(arena, 4)
+        mut others: i64 = -1
+        for i in 0 .. ErrorList_count(tc.errors)
+            if tc.errors.messages[i].startsWith("E_UNUSED_IMPORT") and tc.errors.fix_olds[i].length > 0
+                unused.insert(tc.errors.fix_olds[i])
+            elif others < 0
+                others = i
+            end
+        end
+        if others >= 0 or unused.length == 0 or pass > 0
+            mut first: i64 = others
+            if first < 0 first = 0 end
+            return Error(SourceError.Malformed, f"{out_path}:{tc.errors.lines[first]}: {tc.errors.messages[first]}")
+        end
+        const src_lines: Vec<string> = text.split(arena, "\n")
+        mut sb: StringBuilder = StringBuilder.new(arena, text.length)
+        for i in 0 .. src_lines.length
+            if unused.contains(src_lines[i]) continue end
+            sb.append(src_lines[i])
+            if i + 1 < src_lines.length sb.append("\n") end
+        end
+        File.write(out_path, sb.build())?
+        pass = pass + 1
+    end
+end
+
+// --- JSON output for certificate ---
+fn TestGen_emit_json_full(tg: *TestGen, tree: *ASTNode)
+    // Count stats by category
+    mut path_tests: i64 = 0
+    mut invalid_tests: i64 = 0
+    mut cycle_tests: i64 = 0
+    mut boundary_violate: i64 = 0
+    mut boundary_satisfy: i64 = 0
+    mut variant_tests: i64 = 0
+    for i in 0 .. tg.test_names.length
+        mut name: string = tg.test_names[i]
+        if name.contains("_path_")
+            path_tests = path_tests + 1
+        end
+        if name.contains("_invalid_")
+            invalid_tests = invalid_tests + 1
+        end
+        if name.contains("_cycle_")
+            cycle_tests = cycle_tests + 1
+        end
+        if name.contains("_violate_")
+            boundary_violate = boundary_violate + 1
+        end
+        if name.contains("_satisfy_")
+            boundary_satisfy = boundary_satisfy + 1
+        end
+        if name.contains("_variant_")
+            variant_tests = variant_tests + 1
+        end
+    end
+
+    print("{")
+    JSON_emitToolIdent()
+    print("\"test_generation\":{")
+    print("\"state_machine_path_tests\":")
+    print(path_tests)
+    print(",\"invalid_transition_tests\":")
+    print(invalid_tests)
+    print(",\"cycle_tests\":")
+    print(cycle_tests)
+    print(",\"contract_boundary_tests\":")
+    print(boundary_violate + boundary_satisfy)
+    print(",\"union_variant_tests\":")
+    print(variant_tests)
+    print(",\"total_generated\":")
+    print(tg.test_names.length)
+    // The files written, the root module's first (TestGen_generate).
+    print(",\"files\":[")
+    for i in 0 .. tg.files.length
+        if i > 0 print(",") end
+        print("\"")
+        JSON_printEscaped(tg.files[i])
+        print("\"")
+    end
+    // What was not generated, each with its reason.
+    print("],\"left_out\":[")
+    for i in 0 .. tg.left_out.length
+        if i > 0 print(",") end
+        print("{")
+        JSON_emitKeyStr("test", tg.left_out[i].what)
+        print(",")
+        JSON_emitKeyStr("reason", tg.left_out[i].reason)
+        print("}")
+    end
+    println("]}}")
+end
+
+// --- Entry point: scan AST for machines, generate tests ---
+@doc(
+    purpose: "Write the tests of @field(tree): one file per module that declares something tested — a machine, a union with variants, a function with a contract the generator can drive — the root module's at @field(tg).out_path, another module's beside it (TestGen_module_path)."
+    why: "The generated file restates and COPIES declarations (testgen_carry.blz), and a module's private names are its own: two modules may each declare a private `Light`, and one file holding both copies is a duplicate. Each module's tests, with the copies they carry, are a file of their own, so no file holds two modules' privates; within a module the names are one namespace, as in the program. The module is the one the parse recorded on each FileBoundary (PkgQ_qualify_program)."
+)
+fn TestGen_generate(tg: *TestGen, tree: *ASTNode) performs fs, env
+    if tree == null return end
+    if tree.type != NodeType.Program return end
+    // The module of each top-level declaration, and the modules that hold a
+    // tested one, the root's first.
+    mut quals: Vec<string> = Vec.new(tg.arena, tree.children.length + 1)
+    mut groups: Vec<string> = Vec.new(tg.arena, 2)
+    groups.push("")
+    mut cur: string = ""
+    for i in 0 .. tree.children.length
+        const n: *ASTNode = tree.children[i]
+        if n != null and n.type == NodeType.FileBoundary cur = n.scope end
+        quals.push(cur)
+        if cur.length > 0 and TestGen_tested(tg, n)
+            mut seen: bool = false
+            for k in 0 .. groups.length
+                if groups[k].eq(cur) seen = true end
+            end
+            if seen == false groups.push(cur) end
+        end
+    end
+    tg.files.push(tg.out_path)
+    TestGen_generate_module(tg, tree, &quals, "")
+    const root_file: File = tg.file
+    for k in 1 .. groups.length
+        const path: string = TestGen_module_path(tg.arena, tg.out_path, groups[k])
+        const opened: Result<File> = File.openWrite(tg.arena, path)
+        if const Error(e) = opened
+            if tg.write_failure.ok tg.write_failure = Error(e, e) end
+            continue
+        end
+        tg.file = opened.value
+        tg.files.push(path)
+        TestGen_generate_module(tg, tree, &quals, groups[k])
+        const closed: Result<void> = tg.file.close()
+        if closed.ok == false and tg.write_failure.ok tg.write_failure = closed end
+    end
+    tg.file = root_file
+end
+
+// Does @field(n) get tests of its own — a machine, a union with variants, a
+// function whose contract the generator can drive?
+fn TestGen_tested(tg: *TestGen, n: *ASTNode) -> bool
+    if n == null return false end
+    if n.type == NodeType.MachineDef return true end
+    if n.type == NodeType.UnionDef return n.children.length > 0 end
+    if n.type == NodeType.FunctionDef return TestGen_contract_target(tg, n) end
+    return false
+end
+
+@doc(
+    purpose: "The file the tests of the module qualified @field(q) are written to: @field(out_path) itself for the root module, else @field(out_path) with the qualifier's text before its `.blz` — `testgen_output.mod_net_shttp.blz` for `net/http/`."
+    why: "The qualifier is the module's identity as the C names it, injective and read off the directory, so two modules never write one file and the name says which module a file tests."
+)
+fn TestGen_module_path(arena: *Arena, out_path: string, q: string) -> string
+    if q.length == 0 return out_path end
+    mut tag: string = q
+    if tag.endsWith("__") tag = tag.slice(arena, 0, tag.length - 2) end
+    if out_path.endsWith(".blz")
+        return out_path.slice(arena, 0, out_path.length - 4).concat(arena, ".").concat(arena, tag).concat(arena, ".blz")
+    end
+    return out_path.concat(arena, ".").concat(arena, tag)
+end
+
+// The tests of the declarations of the module qualified @field(group) (the
+// root module's for ""), with what they carry, into the open file.
+// EVIDENCE(machines-testgen-sources): tests are written for machines, unions and contracted functions
+@doc(
+    purpose: "Write the complete test file of one module: native `test` blocks — machine path/invalid/cycle tests, union variant tests, and contract boundary tests — which `blz test` runs."
+    why: "Tests are generated FROM the spec (machines, unions, contracts) rather than hand-written,"
+    why: "so coverage tracks the spec automatically and can't drift from it. The three passes run in"
+    why: "a fixed order (machines, then unions, then contracts) after what they carry, so a definition is"
+    why: "emitted before any test that references it. The tests are `test` blocks, so the compiler emits the"
+    why: "harness that runs each in a process of its own; a violated `require` can therefore be"
+    why: "generated as a `stops` test. Whatever a restated clause, union or machine names is carried first"
+    why: "(TestGen_emit_carried_copies), so the file compiles on its own."
+    why: "@field(tree) must be the Program root."
+)
+fn TestGen_generate_module(tg: *TestGen, tree: *ASTNode, quals: *Vec<string>, group: string)
+    // What this file carries is its own: a function copied into another
+    // module's file is not copied into this one.
+    tg.carried = HashSet.new(tg.arena, 8)
+    // Emit file header
+    TestGen_emit_line(tg, "// Auto-generated by blitz testgen — run with `blz test <this file>`")
+    TestGen_emit_line(tg, "// Path coverage tests for state machines")
+    TestGen_emit_line(tg, "// Boundary tests from function contracts")
+    TestGen_emit_line(tg, "")
+
+    // The types a union payload can be given a value of.
+    TestGen_collect_payload_types(tg, tree)
+
+    // What the file restates can name what it does not declare: carry it.
+    // The imports go first, at the head of the file.
+    mut carry: TGCarry = TestGen_carry(tg, tree, quals, group)
+    TestGen_emit_carried_imports(tg, &carry)
+
+    TestGen_emit_carried_copies(tg, &carry)
+
+    // Generate tests for each machine
+    const decls: *DeclIndex = DeclIndex_of(tg.arena, null, tree)
+    for i in 0 .. tree.children.length
+        if quals[i].eq(group) and tree.children[i].type == NodeType.MachineDef
+            TestGen_generate_machine(tg, decls, tree.children[i])
+        end
+    end
+
+    // Generate variant tests for each tagged union
+    for i in 0 .. tree.children.length
+        if quals[i].eq(group) and tree.children[i].type == NodeType.UnionDef
+            TestGen_generate_union_variants(tg, tree.children[i])
+        end
+    end
+
+    // Generate boundary tests for functions with contracts
+    for i in 0 .. tree.children.length
+        if quals[i].eq(group) and tree.children[i].type == NodeType.FunctionDef
+            TestGen_generate_function_contracts(tg, tree.children[i])
+        end
+    end
+end

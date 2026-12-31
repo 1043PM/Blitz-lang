@@ -1,0 +1,366 @@
+// =========================================================================
+// tc_generic_call.blz — generic call-site checking for the typechecker
+// =========================================================================
+// Defines: TC_mangle_targ_node, TC_generic_call_index, TC_generic_call_display,
+//          TC_subst_type_params, TC_generic_call_ret, TC_check_generic_call,
+//          TC_generic_binding, TC_ty_mentions_type_param, TC_check_generic_args.
+//
+// WHY THIS EXISTS: `Vec<T>` / `HashMap<K, V>` are the flagship container API and
+// their call sites were the last unchecked call form. A mistyped argument
+// escaped to GCC and surfaced as an error naming `Vec_i64_push_grow` — a mangled
+// symbol the author never typed. That is the same defect class E_ARITY /
+// E_ARG_TYPE closed for plain calls and namespace calls.
+//
+// A generic signature is per-instantiation, which is exactly why FnSigRegistry
+// holds no generic entry: a positional lookup on `T` means nothing on its own.
+// The move that makes it checkable is that a call site SUPPLIES the missing
+// half — `Vec_push_grow<i64>` binds T = i64 — so the template's declared
+// parameter list can be substituted into a concrete one and handed to the same
+// TC_types_assignable every other call form uses.
+//
+// The "" -means-unknown invariant is inherited unchanged: every step that cannot
+// pin something down returns "" or bails, so an unrecognised call is silent.
+// =========================================================================
+
+import "src/chars.blz"
+import "src/parser.blz"
+import "src/tc_call.blz"
+import "src/tc_callform.blz"
+import "src/tc_hints.blz"
+import "src/tc_registries.blz"
+import "src/tc_templates.blz"
+import "src/tc_typeresolve.blz"
+import "src/tc_unknown_fn.blz"
+import "src/ty.blz"
+import "src/typechecker.blz"
+
+// Mangle one call-site type-argument node the way the parser did when it built
+// the call's lexeme. MUST agree with Parser_mangle_targ_node (parser_expr.blz)
+// and Ty_ident (src/ty.blz), which codegen names instances by — the three are the same
+// transformation read at three stages, and this one exists so a template can be
+// identified by RECONSTRUCTING the parser's output and comparing for equality
+// rather than by reversing it heuristically. An exact match cannot mis-identify
+// a template, which a prefix/suffix reversal can.
+//   "i64"       → "i64"
+//   "Point*"    → "ptr_Point"      (a star is not a C identifier character)
+//   "Vec<i64>"  → "Vec_i64"        (nested args splice in recursively)
+fn TC_mangle_targ_node(tc: *TypeChecker, n: *ASTNode) -> string
+    return Ty_ident(tc.arena, TC_denotes(tc, n))
+end
+
+// The call site's type-argument chain, or null when the author wrote the
+// already-mangled name (`Vec_i64_push_grow(...)`, which the compiler's own
+// source and the stdlib do). Without the chain there is nothing to bind, so
+// every caller treats null as "not a checkable generic call".
+fn TC_generic_call_targs(node: *ASTNode) -> *ASTNode
+    if node.left == null return null end
+    if node.left.type != NodeType.Identifier return null end
+    return node.left.left
+end
+
+// How many type arguments the call site wrote (`Vec_new<i64, string>` → 2),
+// or 0 when it wrote none (the already-mangled spelling).
+fn TC_generic_call_targ_count(node: *ASTNode) -> i64
+    mut targ: *ASTNode = TC_generic_call_targs(node)
+    mut n: i64 = 0
+    loop
+        if targ == null break end
+        n = n + 1
+        targ = targ.right
+    end
+    return n
+end
+
+@doc(
+    purpose: "Index of the generic fn template whose NAME this call reconstructs, ignoring whether the type-argument COUNT is right, or -1 when nothing matches."
+    why: "Identifies the template by REBUILDING the mangled name the parser produced from the template name plus the call site's own type-argument nodes, then comparing for equality. A prefix/suffix reversal would be ambiguous between neighbouring templates (`Vec_push` vs `Vec_push_grow`); an exact reconstruction cannot be."
+    why: "Both manglings the parser emits are tried — standalone (`assertOk<i64>` → `assert_ok_i64`) and method-style (`Vec_push_grow<i64>` → `Vec_i64_push_grow`) — because which one fires depends on whether a prefix of the name is itself a registered generic. A tie between two templates returns -1: ambiguity is silence, never a guess. Both candidates are rebuilt from @field(node)'s own type-argument chain."
+    why: "The count is deliberately NOT a precondition here, which is what makes a WRONG count reportable: the reconstruction still matches, because the parser spliced whatever arguments were written into the name. Callers that need a usable binding go through TC_generic_call_index, which adds the count check back."
+)
+fn TC_generic_call_template(tc: *TypeChecker, node: *ASTNode) -> i64
+    mut targ: *ASTNode = TC_generic_call_targs(node)
+    if targ == null return 0 - 1 end
+
+    // Join the mangled type arguments once; both candidate spellings splice the
+    // same string in at different positions.
+    mut jsb: StringBuilder = StringBuilder.new(tc.arena, 32)
+    mut ntargs: i64 = 0
+    loop
+        if targ == null break end
+        if ntargs > 0 Ty_write_joint(&jsb) end
+        jsb.append(TC_mangle_targ_node(tc, targ))
+        ntargs = ntargs + 1
+        targ = targ.right
+    end
+    const joined: string = jsb.build()
+    if ntargs == 0 return 0 - 1 end
+
+    // Read the name back: a head that is one segment, a `_`, the arguments, and
+    // for a member of a generic struct a `_` and its name. The head ends at the
+    // first joint, or before it at an escaped `_0` where the arguments' text
+    // begins as the escape goes on.
+    const want: string = node.lexeme
+    mut found: i64 = 0 - 1
+    mut e: i64 = 0
+    loop
+        if e >= want.length break end
+        if want[e] != CH_UNDERSCORE
+            e = e + 1
+            continue
+        end
+        const p: i64 = e + 1 + joined.length
+        if p <= want.length and want.view(e + 1, joined.length).eq(joined)
+            mut gi: i64 = 0 - 1
+            if p == want.length
+                gi = GenericTemplateRegistry_spelled(tc.generics, want, e, 0 - 1)
+            elif want[p] == CH_UNDERSCORE
+                gi = GenericTemplateRegistry_spelled(tc.generics, want, e, p + 1)
+            end
+            if gi >= 0 and gi != found
+                // Two templates, or two declarations of one: ambiguous — stay silent.
+                if found >= 0 or tc.generics.next_fn[gi] >= 0 return 0 - 1 end
+                found = gi
+            end
+        end
+        if e + 1 >= want.length or want[e + 1] != 48 break end
+        e = e + 2
+    end
+    return found
+end
+
+// The template this call instantiates AND supplies a usable type-parameter
+// binding for — i.e. TC_generic_call_template plus the requirement that the
+// written type-argument count matches what the template declares. Substitution
+// is only meaningful when they agree: with a wrong count the bindings are
+// off-by-N and every substituted parameter type would be nonsense, so every
+// consumer of a BINDING goes through here rather than through the lookup.
+fn TC_generic_call_index(tc: *TypeChecker, node: *ASTNode) -> i64
+    const gi: i64 = TC_generic_call_template(tc, node)
+    if gi < 0 return 0 - 1 end
+    if tc.generics.param_counts[gi] != TC_generic_call_targ_count(node) return 0 - 1 end
+    return gi
+end
+
+// The call as the AUTHOR wrote it (`Vec_push_grow<i64>`), for a diagnostic that
+// must not name the mangled symbol it exists to stop leaking.
+fn TC_generic_call_display(tc: *TypeChecker, gi: i64, node: *ASTNode) -> string
+    return String.concat(tc.arena, tc.generics.names[gi], TC_generic_call_targs_shown(tc, node))
+end
+
+// Its type arguments alone, `<i64>`.
+fn TC_generic_call_targs_shown(tc: *TypeChecker, node: *ASTNode) -> string
+    mut out: string = "<"
+    mut targ: *ASTNode = TC_generic_call_targs(node)
+    mut first: bool = true
+    loop
+        if targ == null break end
+        if first == false out = out.concat(tc.arena, ", ") end
+        out = out.concat(tc.arena, Ty_source(tc.arena, TC_denotes(tc, targ)))
+        first = false
+        targ = targ.right
+    end
+    return out.concat(tc.arena, ">")
+end
+
+// Substitute the call site's type arguments into one declared type spelling:
+// every base that IS a declared type parameter, at every depth of the parsed
+// type (Ty_subst) — `T` → `i64`, `T*` → `i64*`, `Result<PoolKey<T>>` →
+// `Result<PoolKey<i64>>`. What it is handed decides what it can do: a
+// parameter type from GenericTemplateRegistry.params is a full canonical
+// type (`Vec<T>*` → `Vec<i64>*`), but a RETURN from `rets` is the declared
+// lexeme with its arguments already dropped (`Vec*`), which nothing here can
+// restore — it comes back unchanged. The bindings are canonical (TC_written_ty).
+fn TC_subst_type_params(tc: *TypeChecker, gi: i64, declared: *Ty, node: *ASTNode) -> *Ty
+    if declared == null return null end
+    const params: string = tc.generics.type_params[gi]
+    mut bind: TyBindings = TyBindings_new(tc.arena, 4)
+    mut targ: *ASTNode = TC_generic_call_targs(node)
+    mut idx: i64 = 0
+    loop
+        if targ == null break end
+        const p: string = Parser_name_at(tc.arena, params, idx)
+        if p.length == 0 break end
+        TyBindings_add(&bind, String.trim(tc.arena, p), TC_written_ty(tc, targ))
+        idx = idx + 1
+        targ = targ.right
+    end
+    if bind.names.length == 0 return declared end
+    return Ty_subst(tc.arena, declared, &bind)
+end
+
+// Declared return type of a generic call with its type arguments substituted,
+// or "" when the call is not a recognisable generic instantiation. Feeds
+// TC_resolve_expr_type so a value produced by `v.pop()` resolves
+// like any other call result.
+//
+// NOT wired into E_UNUSED_RESULT, which reads FnSigRegistry directly: a bare
+// `v.push(x)` statement is the documented canonical form for these,
+// and their Result is per-instantiation rather than a value the author chose to
+// produce (CLAUDE.md, "Result<T> is must-use" — generic callees are exempt).
+fn TC_generic_call_ret(tc: *TypeChecker, node: *ASTNode) -> *Ty
+    const gi: i64 = TC_generic_call_index(tc, node)
+    if gi < 0 return null end
+    if TC_generic_is_noreturn(tc, gi) return TC_implicit_ret_node(tc).denotes end
+    return TC_subst_type_params(tc, gi, tc.generics.rets[gi], node)
+end
+
+@doc(
+    purpose: "Run E_ARITY and E_ARG_TYPE on a generic call site in the PREFIX form, whether its type arguments are written (`pick<i64>(v, r)`) or deduced (`pick(v, r)`)."
+    why: "The last call form reaching GCC unchecked. `v.push_grow(\"oops\")` produced 'incompatible type for argument 2 of Vec_i64_push_grow' — a mangled name the author never typed, which is the exact reader-facing failure GR#7's discriminator names."
+    why: "A call with NO written type arguments was exempt whole, although the documented canonical form writes none: `pick(v, r)` deduces T from `r`, and a value where the template declares `*Vec<T>` reached GCC as 'incompatible type for argument 1 of pick_i64', as did one argument too many. The template is found by its exact name, and the binding comes from TC_instance_of_call — the one answer the checker already gives for which instantiation a call performs."
+    why: "Silent bails: an unidentified or ambiguous template, a `generic struct` (arity -1). A pipeline right-hand @field(node) is written one argument short and is judged with the piped value in the slot its type fits — the call the pipeline is written for, which is the call codegen emits.")
+fn TC_check_generic_call(tc: *TypeChecker, node: *ASTNode)
+    TC_check_generic_call_as(tc, node, false)
+end
+
+// TC_check_generic_call with @field(counts_only): for a call whose written type
+// argument was refused (TC_check_call_type_args), which names no instance — its
+// template is the one its written name names, and only what does not depend on
+// the binding is asked: how many type arguments, how many arguments. Their
+// types under a binding nothing can make would restate the refused type.
+fn TC_check_generic_call_as(tc: *TypeChecker, node: *ASTNode, counts_only: bool)
+    if TC_call_is_struct_literal(node) return end
+    mut gi: i64 = TC_generic_call_template(tc, node)
+    if counts_only gi = TC_generic_index_by_name(tc, TC_written_template_name(tc, node)) end
+    mut shown: string = ""
+    if gi >= 0
+        // Wrong NUMBER of type arguments. This was the worst-behaved shape in the
+        // whole call-checking surface: `Vec_new<i64, string>(a, 4)` was accepted by
+        // the front end, emitted clean C, compiled without a GCC warning and RAN —
+        // the surplus argument was simply dropped on the floor. Not a leaked
+        // mangled name like the other escapes; no signal at any stage at all.
+        //
+        // Reported here and nowhere else, and the checks below are skipped: with a
+        // wrong count the type parameters bind off-by-N, so every substituted
+        // parameter type would be nonsense and any E_ARG_TYPE built on it would be
+        // noise stacked on top of the real complaint.
+        //
+        // Reuses the hint the TYPE-ANNOTATION path already emits (`Vec<i64, string>`
+        // in a declaration) rather than minting a call-site-specific code: it is one
+        // author mistake — the wrong number of type arguments — and GR#6 argues
+        // against teaching two spellings of one diagnostic for it.
+        const want_targs: i64 = tc.generics.param_counts[gi]
+        const got_targs: i64 = TC_generic_call_targ_count(node)
+        if want_targs != got_targs
+            TCHint_generic_arg_count(tc, tc.generics.names[gi], want_targs, got_targs, node.line)
+            return
+        end
+        shown = TC_generic_call_display(tc, gi, node)
+    else
+        // Written type arguments that reconstruct no template: nothing to bind.
+        if node.left != null and node.left.left != null return end
+        // No type arguments written: the lexeme IS the template's name. The
+        // already-mangled spelling (`Vec_i64_push(...)`) names no template and
+        // stays out, as it always has.
+        gi = TC_generic_index_by_name(tc, node.lexeme)
+        if gi < 0 return end
+        shown = node.lexeme
+    end
+
+    const want: i64 = tc.generics.arities[gi]
+    if want < 0 return end
+
+    mut got: i64 = node.children.length
+    // `x |> f(a)` writes one argument fewer: codegen injects the piped value.
+    if node == tc.pipeline_rhs
+        got = got + 1
+    end
+    if got != want
+        TCHint_arity(tc, tc.generics.names[gi], shown, want, got, 0 - 1, node.line)
+        return
+    end
+    if counts_only return end
+
+    // A pipeline RHS is judged as the call it is written for: the piped value
+    // spliced into the slot its type fits (TC_pipe_inject_slot, the slot codegen
+    // emits it in), so `x |> Num_pick<i64>(3)` is checked as `Num_pick<i64>(x, 3)`.
+    if node == tc.pipeline_rhs
+        if tc.pipeline_lhs == null return end
+        // Written without its type arguments, the call has no binding but the
+        // one its written arguments deduce without the piped value — which is
+        // E_TARG_CTX (TC_check_pipe_generic), the complaint to stand alone.
+        if node.left == null or node.left.left == null return end
+        mut slot: i64 = TC_pipe_inject_slot(tc, node.lexeme, tc.pipeline_lhs, node)
+        if slot < 0 slot = TC_pipe_fallback_slot(node) end
+        mut synth: *ASTNode = ASTNode_stand_in(tc.arena, node, NodeType.FunctionCall, node.lexeme)
+        mut wi: i64 = 0
+        for p in 0 .. want
+            if p == slot
+                ASTNode_addChild(synth, tc.pipeline_lhs)
+            else
+                ASTNode_addChild(synth, node.children[wi])
+                wi = wi + 1
+            end
+        end
+        TC_check_generic_args(tc, synth, gi, TC_generic_binding(tc, node, gi), 0 - 1, shown)
+        return
+    end
+
+    TC_check_generic_args(tc, node, gi, TC_generic_binding(tc, node, gi), 0 - 1, shown)
+end
+
+@doc(
+    purpose: "The type arguments @field(node) binds for template @field(gi), or none when no source answers."
+    why: "Read off TC_instance_of_call, which already knows every source an instantiation's arguments come from — written, the receiver's, a numeric receiver itself, an annotation, deduced from an argument. Asking it rather than re-deriving a binding here is what keeps the argument check and the instance walk on ONE answer: a second derivation is a second chance to disagree about which instantiation a call is."
+    why: "An answer for a DIFFERENT template than @field(gi) is refused, so a call is never checked against a signature it does not instantiate."
+)
+fn TC_generic_binding(tc: *TypeChecker, node: *ASTNode, gi: i64) -> Vec<*Ty>
+    mut nm_slot: string = ""
+    mut nm: *string = &nm_slot
+    raw(nm[0]) = ""
+    const targs: Vec<*Ty> = TC_instance_of_call(tc, node, nm)
+    if String.eq(raw(nm[0]), tc.generics.names[gi]) == false return Vec_new<*Ty>(tc.arena, 1) end
+    return targs
+end
+
+// Does the declared type @field(t) name one of the type parameters in the
+// comma-joined @field(params), at any depth (`T`, `*Vec<T>`,
+// `Result<PoolKey<T>>`)? A parameter names a type with no arguments.
+fn TC_ty_mentions_type_param(tc: *TypeChecker, t: *Ty, params: string) -> bool
+    if t == null return false end
+    if t.args.length == 0
+        mut k: i64 = 0
+        loop
+            const p: string = Parser_name_at(tc.arena, params, k)
+            if p.length == 0 break end
+            if String.trim(tc.arena, p).eq(t.base) return true end
+            k = k + 1
+        end
+        return false
+    end
+    for i in 0 .. t.args.length
+        if TC_ty_mentions_type_param(tc, t.args[i], params) return true end
+    end
+    return false
+end
+
+@doc(
+    purpose: "E_ARG_TYPE for the written arguments of a call to generic template @field(gi): argument i is judged against the parameter it fills, Call_written_param(i, @field(recv)) — @field(recv) the parameter a receiver call's receiver fills, -1 for none — its declared type with the call's type arguments @field(targs) substituted."
+    why: "The rule is the plain call's — TC_types_assignable, the Arena-only auto-ref included — asked of the parameter's type once it is KNOWN. A binding makes every parameter known. Without one, a parameter that names no type parameter (`k: i64`, `arena: *Arena`) is known anyway, since substitution cannot change it; only a parameter that names one stays unjudged, because reading the callee's `T` unbound would let an instance walk substitute the CALLER's binding into it."
+    why: "A closure parameter (`fn(T) -> R`) is a parameter like any other: TC_types_assignable admits a closure for it and nothing else, as it does for a plain fn's. Skipping it let an integer reach that slot and the generated instance name an undeclared function (the #797 shape, one call form over)."
+)
+fn TC_check_generic_args(tc: *TypeChecker, node: *ASTNode, gi: i64, targs: Vec<*Ty>, recv: i64, shown: string)
+    const params: string = tc.generics.type_params[gi]
+    const want: i64 = tc.generics.arities[gi]
+    for i in 0 .. node.children.length
+        const p: i64 = Call_written_param(i, recv)
+        if p >= want break end
+        const raw: *Ty = GenericTemplateRegistry_param(tc.generics, gi, p)
+        if raw == null continue end
+        mut declared: *Ty = raw
+        if targs.length > 0
+            declared = TC_subst_targs(tc, params, targs, declared)
+        elif TC_ty_mentions_type_param(tc, raw, params)
+            continue
+        end
+        // A closure slot converts nothing, so it records no slot type.
+        if Ty_names_fn_phantom(declared)
+            TC_check_slot_value(tc, node.children[i], declared)
+        else
+            TC_note_slot_ty(tc, node.children[i], declared)
+        end
+        const actual: *Ty = TC_canonical_value_type(tc, node.children[i])
+        if TC_types_assignable(tc, declared, actual) continue end
+        TCHint_arg_type(tc, shown, p, node.children[i], declared, actual, node.line)
+    end
+end

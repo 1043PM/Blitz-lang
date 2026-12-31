@@ -1,0 +1,285 @@
+name: Merge train
+
+# THE merge gate for master. Label a pull request `merge-ready`; nobody merges
+# or pushes to master by hand. Each run takes every labeled pull request (in the
+# order the label was applied), merges them onto current master with one
+# --no-ff merge commit each, runs the gate (.github/scripts/blitz_gate.sh — the
+# same script ci.yml runs) ONCE on the combined tree, and fast-forwards master
+# to the exact commit that passed. A generated file both sides changed is no
+# conflict: master's generators rewrite it on the combined tree inside the gate
+# (tools/regen.sh). A pull request whose description lacks the project's shape
+# (tools/lint_pr_body.py) is dropped before any gate runs. Any other conflict
+# drops that pull request; a red
+# batch is bisected and only the culprits are dropped. Each dropped pull request
+# loses the label and gets a comment saying why. The logic is
+# .github/scripts/merge_train.sh; the rules are docs/ai/skills/09_github.md.
+#
+# SETUP (owner, once):
+#   - a deploy key with WRITE access (Settings > Deploy keys), its private half
+#     in the secret MERGE_TRAIN_DEPLOY_KEY. It is the only credential that moves
+#     master, and the one actor the master ruleset should let update it.
+#   - the label `merge-ready`.
+#   GITHUB_TOKEN covers the rest: pull-requests/issues write (comments, label),
+#   checks write (the required check on the landed commit), actions write
+#   (re-running the train).
+
+# EVIDENCE(readme-train-gates): the train merges the labelled pull requests onto master and lands them only when blz check passes
+# EVIDENCE(contrib-train): the train runs on a pull request when it is labelled
+on:
+  pull_request_target:
+    types: [labeled]   # the base branch's workflow runs; no pull-request code is trusted
+  push:
+    branches: [master] # master moved: re-run if anything is still queued
+  workflow_dispatch:
+    inputs:
+      max_gates:
+        description: Most gate runs one train may spend (bisection included)
+        required: false
+        default: "16"
+
+# One train at a time, never cancelled mid-run. A newer pending run replaces an
+# older pending one, which loses nothing: every run reads the queue afresh when
+# it starts. That is also why the plan job never filters on the event's label.
+concurrency:
+  group: merge-train
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  plan:
+    name: queue
+    runs-on: ${{ fromJSON(vars.BLITZ_RUNS_ON || '["ubuntu-latest"]') }}
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+      actions: read   # looking up master's verified-tree artifact
+    outputs:
+      count: ${{ steps.plan.outputs.count }}
+      master_verified_tree: ${{ steps.master.outputs.tree }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: master
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+
+      - name: List merge-ready pull requests in label order
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_PR: ${{ github.event.label.name == 'merge-ready' && github.event.pull_request.number || '' }}
+        run: |
+          set -euo pipefail
+          .github/scripts/merge_train.sh plan "$RUNNER_TEMP/queue.json"
+          echo "count=$(jq length "$RUNNER_TEMP/queue.json")" >> "$GITHUB_OUTPUT"
+
+      # A red pull request with nothing accepted ahead of it is blamed only
+      # once master alone is known green, which used to cost a whole gate run
+      # on master. The tree a gate passed is recorded as `verified-tree-<tree>`
+      # (by this workflow and by ci.yml); when master's tree has one, that IS
+      # the verdict. The tree is handed on, not a yes/no: the test job compares
+      # it with the master it checked out, so a master that moved in between
+      # is gated as before.
+      - name: Has master's tree already passed the gate?
+        id: master
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tree=$(git rev-parse 'HEAD^{tree}')
+          run_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=verified-tree-$tree&per_page=20" \
+                     --jq '[.artifacts[] | select(.expired | not)][0].workflow_run.id // empty')
+          if [ -n "$run_id" ]; then
+            echo "master's tree $tree passed the gate in run $run_id"
+            echo "tree=$tree" >> "$GITHUB_OUTPUT"
+            echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+          else
+            echo "master's tree $tree has no verified record — a red batch gates master before blaming"
+          fi
+
+      # That run's output.c builds master's compiler, so it seeds the first
+      # batch: the checkpoint tag is republished by ci.yml after master moves,
+      # and a train that starts before it would seed from the master before.
+      - name: Fetch master's verified output.c
+        if: steps.master.outputs.run_id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download "${{ steps.master.outputs.run_id }}" -R "$GITHUB_REPOSITORY" \
+            -n "verified-tree-${{ steps.master.outputs.tree }}" -D "$RUNNER_TEMP/master-c"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: merge-train-queue
+          path: |
+            ${{ runner.temp }}/queue.json
+            ${{ runner.temp }}/master-c/output.c
+          retention-days: 14
+
+  # Runs pull-request code, so it holds no write credential: a read-only token,
+  # used by one fetch step and stored nowhere in the clone.
+  test:
+    name: bootstrap + blz check (combined tree)
+    needs: plan
+    if: needs.plan.outputs.count != '0'
+    runs-on: ${{ fromJSON(vars.BLITZ_RUNS_ON || '["ubuntu-latest"]') }}
+    # ~10-15 min per gate run; MAX_GATES bounds a bisection to fit.
+    timeout-minutes: 330
+    permissions:
+      contents: read
+    outputs:
+      landed: ${{ steps.train.outputs.landed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: master
+          # Full history + tags: the seed is a blob on a tag that is NOT an
+          # ancestor of master, and the PR heads are merged onto master.
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false   # the clone the gate runs in keeps no token
+
+      # The train's own scripts are master's, copied out of the tree before any
+      # pull request is merged into it: a pull request cannot rewrite its judge.
+      # That includes the merge driver and the registry of generated files
+      # (tools/regen.sh, tools/generated.tsv): which files a merge leaves to a
+      # generator, and the generators themselves, are master's (regen.sh runs
+      # master's copy of each generator on the merged tree). And the description
+      # check (tools/lint_pr_body.py) with the commit-msg hook whose rules it
+      # asks (hooks/ beside it): a pull request cannot rewrite what judges its
+      # description either.
+      - name: Pin the train and gate scripts
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/train/hooks"
+          cp .github/scripts/merge_train.sh .github/scripts/blitz_gate.sh \
+             tools/regen.sh tools/generated.tsv tools/lint_pr_body.py tools/closing_issues.py "$RUNNER_TEMP/train/"
+          cp tools/hooks/commit-msg tools/hooks/ratchet_values.py "$RUNNER_TEMP/train/hooks/"
+          # The template sits where the checker's self-test (the train's canary)
+          # looks for it: ../.github/ beside the checker.
+          mkdir -p "$RUNNER_TEMP/.github"
+          cp .github/pull_request_template.md "$RUNNER_TEMP/.github/"
+
+      - name: Gate setup (git identity + wasm32-wasip1 toolchain)
+        uses: ./.github/actions/blitz-gate-setup
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: merge-train-queue
+          path: ${{ runner.temp }}/plan
+
+      - name: Fetch the queued heads
+        env:
+          FETCH_TOKEN: ${{ github.token }}
+        run: bash "$RUNNER_TEMP/train/merge_train.sh" fetch "$RUNNER_TEMP/plan/queue.json"
+
+      - name: Merge, gate, bisect
+        id: train
+        env:
+          MAX_GATES: ${{ inputs.max_gates || '16' }}
+          MASTER_VERIFIED_TREE: ${{ needs.plan.outputs.master_verified_tree }}
+          MASTER_VERIFIED_C: ${{ runner.temp }}/plan/master-c/output.c
+        run: |
+          set -euo pipefail
+          export BASE SEED GATE="$RUNNER_TEMP/train/blitz_gate.sh" REGEN="$RUNNER_TEMP/train/regen.sh" \
+                 PR_LINT="$RUNNER_TEMP/train/lint_pr_body.py" CLOSING_LINT="$RUNNER_TEMP/train/closing_issues.py"
+          BASE=$(git rev-parse origin/master)
+          SEED=$(git rev-parse 'blitz-checkpoint^{commit}')
+          rc=0
+          bash "$RUNNER_TEMP/train/merge_train.sh" test "$RUNNER_TEMP/plan/queue.json" "$RUNNER_TEMP/out" || rc=$?
+          if [ -f "$RUNNER_TEMP/out/result.json" ]; then
+            echo "landed=$(jq '.landed | length' "$RUNNER_TEMP/out/result.json")" >> "$GITHUB_OUTPUT"
+            jq -r '"### Merge train",
+                   "- base: `\(.base)`  final: `\(.final)`  gate runs: \(.gates)",
+                   "- landing: \(.landed | map("#\(.number)") | join(", "))",
+                   "- conflicts: \(.conflicts | map("#\(.number)") | join(", "))",
+                   "- one step asked alone: \((.asks // []) | map("\(if .number then "#\(.number)" else "the tip" end) \(.answer) \(.step) (\(.seconds) s)") | join(", "))",
+                   "- culprits: \(.culprits | map("#\(.number)") | join(", "))",
+                   "- refused (Bootstrap-via): \(.refused | map(select(.kind == "via") | "#\(.number)") | join(", "))",
+                   "- refused (description shape): \(.refused | map(select(.kind == "shape") | "#\(.number)") | join(", "))",
+                   "- refused (a manifest row waits on an issue it closes): \(.refused | map(select(.kind == "closing") | "#\(.number)") | join(", "))",
+                   "- a check faulted (kept labelled, not gated): \((.faulted // []) | map("#\(.number)") | join(", "))",
+                   (.regenerated[]? | "- regenerated for \(.prs | map("#\(.)") | join(", ")): \(.paths | join(", ")) in `\(.commit)`"),
+                   "- not reached: \(.untested | map("#\(.)") | join(", "))",
+                   (if .master_red then "- **master fails the gate on its own; nothing lands**" else empty end)' \
+              "$RUNNER_TEMP/out/result.json" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          exit "$rc"
+
+      - name: Upload the train result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: merge-train-result
+          path: ${{ runner.temp }}/out
+          retention-days: 14
+          if-no-files-found: ignore
+
+      # ci.yml's push run looks a tree up by this name and reuses the verified
+      # output.c instead of checking the same tree a second time.
+      - name: Record the verified tree
+        id: tree
+        if: steps.train.outputs.landed != '0'
+        run: echo "tree=$(git rev-parse "$(jq -r .final "$RUNNER_TEMP/out/result.json")^{tree}")" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the verified output.c
+        if: steps.train.outputs.landed != '0'
+        uses: actions/upload-artifact@v4
+        with:
+          name: verified-tree-${{ steps.tree.outputs.tree }}
+          path: ${{ runner.temp }}/out/final/output.c
+          retention-days: 14
+          if-no-files-found: error
+
+  # Holds the write credentials and never runs pull-request code.
+  land:
+    name: land
+    needs: test
+    runs-on: ${{ fromJSON(vars.BLITZ_RUNS_ON || '["ubuntu-latest"]') }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      checks: write
+      actions: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: master
+          fetch-depth: 0       # the bundle's prerequisite is the master the train started from
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: merge-train-result
+          path: ${{ runner.temp }}/in
+
+      - name: Load the deploy key
+        env:
+          KEY: ${{ secrets.MERGE_TRAIN_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$KEY" ]; then
+            echo "::error::secret MERGE_TRAIN_DEPLOY_KEY is not set — see the SETUP note at the top of merge-train.yml"
+            exit 1
+          fi
+          install -m 700 -d "$RUNNER_TEMP/ssh"
+          printf '%s\n' "$KEY" > "$RUNNER_TEMP/ssh/key"
+          chmod 600 "$RUNNER_TEMP/ssh/key"
+          # GitHub's published host key (GET /meta .ssh_keys).
+          echo "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" > "$RUNNER_TEMP/ssh/known_hosts"
+
+      - name: Fast-forward master, comment, unlabel
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REMOTE: git@github.com:${{ github.repository }}.git
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          export GIT_SSH_COMMAND="ssh -i $RUNNER_TEMP/ssh/key -o IdentitiesOnly=yes -o UserKnownHostsFile=$RUNNER_TEMP/ssh/known_hosts -o StrictHostKeyChecking=yes"
+          .github/scripts/merge_train.sh land "$RUNNER_TEMP/in"

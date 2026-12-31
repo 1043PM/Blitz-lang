@@ -1,0 +1,1128 @@
+// =========================================================================
+// live_elide.blz — which string-generation checks one earlier check covers
+// =========================================================================
+// Every read of a string's bytes (`s.data`, `s[i]`) checks that the arena the bytes were allocated in has not been reset
+// or destroyed since (lib/preamble.h, __blitz_live). The check's outcome can
+// change only at a reset or a destroy; between two of them a check of the
+// same value answers the same. So a check of a string binding is left out
+// when an earlier check of the SAME binding dominates it with nothing in
+// between that may free an arena, and a loop that frees nothing tests each
+// binding it reads once, before its first pass.
+//
+// THE RULE. A binding is tracked when it is never assigned, never
+// has its address taken, is not a receiver of a method taking a pointer, and
+// is not mentioned from a closure body: its value — and so its `gen` — is the
+// one it was bound with at every read. A read of a tracked binding is left
+// unchecked (ASTNode.lv_plan = -1) when, on every path to it, a statement
+// that read it unconditionally ran with no possible free after it. A loop
+// with no possible free tests each tracked binding it reads, bound outside
+// it, once before it (`__gl<id>`), and each read inside takes its check only
+// when that test failed (lv_plan = -(id + 2)): the test never stops the
+// program, so a loop that never reads stops nowhere new.
+//
+// A POSSIBLE FREE is a reset or destroy written in the code, a `with arena`
+// block's end, and a call of something that can reach one of those
+// (LiveElide_reaches_free), or of something this pass cannot read.
+//
+// A CALL is every call the emitted C makes, not only the ones a call node
+// spells: a field write and a struct literal run the invariant check of each
+// struct they change or build, an interpolation or a comparison of a struct
+// its helper, a machine event its clauses, a function its own contract. The
+// typechecker records each on the node where it decides the lowering
+// (tc_emitted.blz), and every question below — what a statement may free, what
+// a body may reach, what may change a field — asks it of every node
+// (ASTNode_emitted_n), by the rule a written call is asked by. The unit the
+// compiler emits under such a name has a body (emitted_body.blz) and is read
+// like a function's.
+//
+// POINTERS. A dereference of a pointer binding (`p.f`, `p[i]`, `*p`) is checked
+// the same way in a build with pointer tags (lib/preamble.h, "Pointer tags"):
+// its tag against its page's generation, which changes only at a reset or a
+// destroy. So the same rule covers it, by the same sets: a tracked pointer
+// binding — never assigned, its own address never taken, not
+// mentioned from a closure — keeps the one check that dominates, and a
+// dereference it covers only takes the tag off (lv_plan = -1). A string read
+// and a pointer dereference are told apart by the binding's type, which a
+// name has one of; a method call hands a pointer binding's VALUE on, so being
+// a receiver disqualifies a string and not a pointer. Only a compile for the
+// checked build plans them (`blitzc --checked`, TypeChecker.ptr_checked): any
+// other emits no pointer check to plan.
+//
+// WHAT CODEGEN READS. A tracked pointer binding is a parameter of a function or
+// a declared local, and its binding node is marked (lv_plan = -1 on the
+// parameter's name, or on the declaration): codegen declares its ALIAS there,
+// the same pointer with the tag taken off, once. Every dereference of it then
+// names the alias, and its plan says what comes first: nothing (-1, covered),
+// the check under a loop's flag (-(id + 2)), or the check (1).
+//
+// Defines: LiveElide_every_read, LiveElide_root
+
+import "std/os.blz"
+import "src/arena_hint.blz"
+import "src/ast_flow.blz"
+import "src/c_env.blz"
+import "src/decl_index.blz"
+import "src/emitted_body.blz"
+import "src/loop_version_ir.blz"
+import "src/ovf_range.blz"
+import "src/parser.blz"
+import "src/tc_call.blz"
+import "src/tc_emitted.blz"
+import "src/tc_failure.blz"
+import "src/tc_generated.blz"
+import "src/tc_typeresolve.blz"
+import "src/ty.blz"
+import "src/typechecker.blz"
+
+allow env
+
+// The loop flag @field(id) a hoisted test of the binding @field(binding) set.
+struct LeFlag
+    binding: i64
+    id: i64
+end
+
+struct LeCtx
+    ovf: *OvfCtx
+    lv: *LvState
+    decls: *DeclIndex
+    arena: *Arena
+    // The bindings (ASTNode.binding_id) that are not tracked whatever their
+    // type (LiveElide_collect_bad).
+    bad: HashMap<i64, bool>
+    // The tracked bindings that are pointers (LiveElide_deref_name).
+    ptrs: HashMap<i64, bool>
+    // Whether pointer dereferences are planned at all (TypeChecker.ptr_checked).
+    ptr_on: bool
+    // The typechecker, or null where the pass runs with none: LiveElide_runtime_c.
+    tc: *TypeChecker
+    flags: Vec<LeFlag>
+    // FIELD LOADS (a checked compile). The pointers loaded from a field of a
+    // tracked pointer binding, `p.f`, that were checked at this point of the
+    // walk and are known to be what the field still holds — as `<binding of
+    // p>.f` (LiveElide_field_path). A dereference of one is its address alone.
+    fld: Vec<string>
+    // Those the statement being marked checks: they join @field(fld) once the
+    // statement is marked, so no dereference in a statement rests on a check
+    // of the same statement.
+    fld_new: Vec<string>
+    // How many times @field(fld) was emptied (LiveElide_fld_kill): a block
+    // whose walk saw one leaves nothing known behind it.
+    fld_kills: i64
+end
+
+// BLITZ_LIVE_EVERY_READ=1 leaves no check out: every read of a string's bytes
+// is checked. It is the soundness reference of the elision above, and nothing
+// else: tools/g_grid.py runs the grid under both and requires that every cell
+// the every-read build stops, the elided build stops too, at the same read.
+// No build, test or command sets it otherwise.
+@doc(purpose: "Whether every string read is checked (BLITZ_LIVE_EVERY_READ=1, the grid's soundness reference for the elision) instead of the elided set.")
+fn LiveElide_every_read(arena: *Arena) -> bool
+    return OS.getenv(arena, "BLITZ_LIVE_EVERY_READ").eq("1")
+end
+
+fn LiveElide_has(s: *Vec<string>, name: string) -> bool
+    for i in 0 .. s.length
+        if s[i].eq(name) return true end
+    end
+    return false
+end
+
+fn LiveElide_copy(arena: *Arena, s: *Vec<string>) -> Vec<string>
+    mut out: Vec<string> = Vec.new(arena, s.length + 4)
+    for i in 0 .. s.length
+        out.push(s[i])
+    end
+    return out
+end
+
+fn LiveElide_clear(s: *Vec<i64>)
+    s.truncate(0)
+end
+
+// The binding sets the walk carries hold binding ids (ASTNode.binding_id).
+fn LiveElide_has_id(s: *Vec<i64>, id: i64) -> bool
+    for i in 0 .. s.length
+        if s[i] == id return true end
+    end
+    return false
+end
+
+fn LiveElide_copy_ids(arena: *Arena, s: *Vec<i64>) -> Vec<i64>
+    mut out: Vec<i64> = Vec.new(arena, s.length + 4)
+    for i in 0 .. s.length
+        out.push(s[i])
+    end
+    return out
+end
+
+// The binding (ASTNode.binding_id) a read of a string's bytes at @field(n)
+// reads — `s.data` or `s[i]` with `s` a tracked value `string` — or 0.
+fn LiveElide_read_name(le: *LeCtx, n: *ASTNode) -> i64
+    if n == null return 0 end
+    if le.ptr_on
+        const pn: i64 = LiveElide_deref_name(le, n)
+        if pn != 0 return pn end
+    end
+    if n.type != NodeType.BinaryOp or n.left == null return 0 end
+    if n.left.type != NodeType.Identifier return 0 end
+    mut is_read: bool = false
+    if n.index_class == IndexClass.Str
+        is_read = true
+    elif n.lexeme.eq(".") and n.right != null and n.right.type == NodeType.Identifier and n.right.lexeme.eq("data")
+        is_read = true
+    end
+    if is_read == false return 0 end
+    const t: *Ty = n.left.value_ty
+    if t == null or t.ptrs != 0 or t.args.length != 0 or t.base.eq("string") == false return 0 end
+    const name: i64 = n.left.binding_id
+    if name == 0 or le.bad.has(name) return 0 end
+    const v: *OvfVar = OvfRange_var(le.ovf, name)
+    if v == null or v.writes != 0 return 0 end
+    return name
+end
+
+// The pointer binding (ASTNode.binding_id) the node @field(n) dereferences —
+// `p.f`, `p[i]` (a raw subscript, or a `*Vec` / `*string` indexed) or `*p`,
+// with `p` a tracked binding of pointer type — or 0.
+fn LiveElide_deref_name(le: *LeCtx, n: *ASTNode) -> i64
+    if le.ptr_on == false return 0 end
+    mut id: *ASTNode = null
+    if n.type == NodeType.BinaryOp and (n.lexeme.eq(".") or n.lexeme.eq("[]"))
+        id = n.left
+    elif n.type == NodeType.UnaryOp and n.lexeme.eq("*")
+        id = n.right
+    end
+    if id == null or id.type != NodeType.Identifier return 0 end
+    const t: *Ty = id.value_ty
+    if t == null or t.ptrs == 0 return 0 end
+    const name: i64 = id.binding_id
+    if name == 0 or le.bad.has(name) return 0 end
+    const v: *OvfVar = OvfRange_var(le.ovf, name)
+    if v == null or v.writes != 0 or v.at == null return 0 end
+    if le.ptrs.has(name) return name end
+    // The binding codegen can declare an alias beside: a declared local, or a
+    // parameter a function names (not a transition's or a closure's, which
+    // are emitted by their own emitters, nor an implicit `self` or `result`).
+    mut home: *ASTNode = null
+    if v.at.type == NodeType.VariableDecl
+        home = v.at
+    elif v.at.type == NodeType.FunctionDef
+        for i in 0 .. v.at.children.length
+            const prm: *ASTNode = v.at.children[i]
+            if prm != null and prm.type == NodeType.Identifier and prm.binding_id == name home = prm end
+        end
+    end
+    if home == null
+        le.bad.insert(name, true)
+        return 0
+    end
+    home.lv_plan = 0 - 1
+    le.ptrs.insert(name, true)
+    return name
+end
+
+// WHAT MAY FREE, FOR WHOM. Two answers are kept apart, as two bits of one
+// mask: LE_STR, whether a string binding's check must be taken again, and
+// LE_PTR, the same for a pointer binding's.
+//   - A reset, a destroy, a `with arena` block's end, a call of a function
+//     that can reach one, a call through a function value, and a call of a
+//     name nothing names: both.
+//   - A call written by name of a function that can free no arena at all
+//     (LiveElide_reaches_free): neither. A call is through a function
+//     VALUE only when its callee resolves to a binding of the frame
+//     (OvfRange_calls_binding), and a closure literal passed to the call is
+//     walked as part of it.
+//   - A call of an `@extern` function whose declaration says it frees an
+//     operand's arenas (`@frees(p)`, LiveElide_extern_frees): both. Its C is
+//     not read; the mark is.
+const LE_STR: i64 = 1
+const LE_PTR: i64 = 2
+const LE_ALL: i64 = 3
+
+fn LiveElide_or(a: i64, b: i64) -> i64
+    if a == LE_ALL or b == LE_ALL return LE_ALL end
+    if a == 0 return b end
+    if b == 0 or a == b return a end
+    return LE_ALL
+end
+
+@doc(
+    purpose: "May the C of the `@extern` function @field(decl) reset or destroy an arena one of its operands leads to?"
+    why: "Its C is not read, so the declaration says: `@frees(p)` names each parameter whose arenas it frees, `@frees(none)` that it frees none, and the typechecker refuses a binding that takes an operand leading to an arena — an arena, a pointer to a struct that holds one, at any depth — and states neither (E_EXTERN_ATTR, tc_ffi.blz). So the mark is read as declared, whatever the parameter's type; a binding that states nothing takes no operand that leads to an arena, and is counted a free only where it is handed an arena itself."
+)
+fn LiveElide_extern_frees(decl: *ASTNode) -> bool
+    if decl == null or ASTNode_is_extern(decl) == false return false end
+    const said: bool = ASTNode_frees_said(decl)
+    for k in 0 .. decl.children.length
+        const pt: *ASTNode = decl.children[k]
+        if pt == null continue end
+        if ASTNode_frees(pt) return true end
+        if said == false and pt.condition != null and pt.condition.denotes != null and pt.condition.denotes.base.eq("Arena") return true end
+    end
+    return false
+end
+
+@doc(
+    purpose: "Does a call of the declaration @field(d) run a body — statements it writes, or a `require` or an `ensure` of its own?"
+    why: "A function's clauses run in its body (Emitted_run), whatever it writes between them: `fn touch(m: *M) require drop(m) end` runs `drop`. Only a declaration with neither is a binding of the runtime's C."
+)
+fn LiveElide_has_body(d: *ASTNode) -> bool
+    if d.left != null or d.alt_body != null return true end
+    return d.body != null and d.body.children.length > 0
+end
+
+// The name of the @field(i)-th call the emitted program makes at @field(n)
+// with no call node (ASTNode_emitted_at), made where the tables that keep a
+// callee's name live (the units read, the answers per callee): they outlive
+// the scratch arena of the function being planned.
+fn LiveElide_emitted_name(le: *LeCtx, n: *ASTNode, i: i64) -> string
+    return ASTNode_emitted_at(le.decls.units.arena, n, i)
+end
+
+// Does @field(n), in the body of @field(f), free an arena itself, or call
+// something this pass cannot follow? Every callee it can follow — a function
+// declared by name with a body — is pushed on @field(callees).
+//   - a free (an ARENA_CLEANUP_OP), a `with arena` block's end, a `spawn`;
+//   - a call of one of @field(f)'s parameters: a closure is only ever an
+//     argument, so a parameter is the only name one can be called by;
+//   - an `@extern` function that states a free (LiveElide_extern_frees);
+//   - a callee whose body cannot be read (LiveElide_reach_free_all): it may
+//     free;
+//   - a name with no declaration that is none of a unit the compiler emits,
+//     the runtime's C and a generated allocator.
+// A declaration with no body is a runtime builtin: it frees nothing but a free
+// op. A name with no declaration is a unit the compiler emits, followed like a
+// function; or the runtime's C (LiveElide_runtime_c), which frees nothing but
+// a free op; or a generated allocator, followed through the checks it runs
+// (LiveElide_alloc_runs); or nothing this pass can read — which may free.
+// LiveElide_direct_free's question of ONE declaration @field(name) a call
+// names: true when it is something this pass cannot follow (a free, one of
+// @field(f)'s parameters, an `@extern` function that states a free, a declared
+// callee whose body cannot be read); a declaration it can follow is pushed on
+// @field(callees).
+fn LiveElide_callee_frees_direct(le: *LeCtx, f: *ASTNode, name: string, callees: *Vec<string>) -> bool
+    if name.length == 0 or ArenaHint_is_free_op(name) return true end
+    for k in 0 .. f.children.length
+        if f.children[k] != null and f.children[k].lexeme.eq(name) return true end
+    end
+    const d: *ASTNode = DeclIndex_resolve_callable(le.decls, name)
+    if d != null
+        if LiveElide_extern_frees(d) return true end
+        // A body is followed wherever it is declared — a function of the
+        // program, a generic's template (its calls are recorded for every
+        // instance, ASTNode_callees_n and ASTNode_emitted_n) — by the name of
+        // its declaration.
+        if LiveElide_has_body(d) callees.push(d.lexeme) end
+        return false
+    end
+    // No declaration: a unit the compiler emits has a body like any function's
+    // and is followed by its name; the runtime's C frees nothing but a free op
+    // (LiveElide_runtime_c); a generated allocator runs the checks it names
+    // (LiveElide_alloc_runs); any other name is nothing this pass can read,
+    // which is no proof that it frees nothing.
+    if Emitted_unit(le.decls, name) == null
+        if LiveElide_runtime_c(le, name) return false end
+        return LiveElide_alloc_runs(le, name, callees) == false
+    end
+    callees.push(name)
+    return false
+end
+
+fn LiveElide_direct_free(le: *LeCtx, walk: *ASTWalk, f: *ASTNode, callees: *Vec<string>) -> bool
+    walk.from(f.body)
+    loop
+        const n: *ASTNode = walk.next()
+        if n == null return false end
+        if n.type == NodeType.WithArenaStmt or n.type == NodeType.SpawnExpr return true end
+        if (n.type == NodeType.FunctionCall or n.type == NodeType.MethodCall) and LiveElide_is_call(le, n)
+            // Each declaration the call names (one per instance of a generic body
+            // whose receiver is typed by a type parameter): any that may free
+            // makes the call one that may.
+            const nc: i64 = ASTNode_callees_n(n)
+            if nc == 0 return true end
+            for c in 0 .. nc
+                if LiveElide_callee_frees_direct(le, f, ASTNode_callees_at(n, c), callees) return true end
+            end
+        end
+        // The calls the emitted program makes here that no call node spells: the
+        // record is on the annex, which nearly no node has.
+        if n.annex != null
+            for i in 0 .. ASTNode_emitted_n(n)
+                if LiveElide_callee_frees_direct(le, f, LiveElide_emitted_name(le, n, i), callees) return true end
+            end
+        end
+    end
+end
+
+// Which functions may free any arena at all, whatever they are handed: each
+// function's own body answers for itself (LiveElide_direct_free), and a
+// function that calls one that may free may free — propagated backwards along
+// the calls, once, over the whole program: the least fixpoint, so a cycle of
+// functions that free nothing answers no. It is the whole question: a call of
+// a function that can free nothing frees nothing, and a call of one that can
+// is a free, whichever arena it is.
+fn LiveElide_reach_free_all(le: *LeCtx)
+    le.lv.live_reach_done = true
+    mut callers: HashMap<string, Vec<string>> = HashMap.new(le.arena, 256)
+    mut work: Vec<string> = Vec.new(le.arena, 64)
+    // Every declared function and every unit the compiler emits under a name
+    // of its own (Emitted_index_units: an invariant checker, a derived helper,
+    // a machine event, a key dispatch) — whoever calls it: a generic body,
+    // which this walk reads no instance of, calls units too. Then each name a
+    // body read so far follows that is neither (LiveElide_callee_frees_direct
+    // pushes it): the list grows as it is walked.
+    mut names: Vec<string> = le.lv.fns.keys(le.arena)
+    Emitted_index_units(le.decls)
+    const units: Vec<string> = le.decls.units.keys(le.arena)
+    for u in 0 .. units.length
+        if le.lv.fns.has(units[u]) or le.lv.live_units.has(units[u]) continue end
+        le.lv.live_units.insert(units[u], true)
+        names.push(units[u])
+    end
+    mut walk: ASTWalk = ASTWalk.new(le.arena, AST_kind_bit(NodeType.WithArenaStmt) | AST_kind_bit(NodeType.SpawnExpr) | AST_call_kinds())
+    mut i: i64 = 0
+    loop
+        if i >= names.length break end
+        const name: string = names[i]
+        i = i + 1
+        // The body the emitted program runs (Emitted_callable): a function's
+        // own `require` and `ensure` clauses are in it, a unit's is all it has.
+        mut f: *ASTNode = Emitted_callable(le.decls, name)
+        if f == null f = le.lv.fns.get(name) ?? null end
+        if f == null
+            const d: *ASTNode = DeclIndex_resolve_callable(le.decls, name)
+            if d != null and (d.left != null or d.alt_body != null)
+                f = Emitted_run(le.decls, d)
+            else
+                f = d
+            end
+        end
+        mut callees: Vec<string> = Vec.new(le.arena, 8)
+        // A name whose body cannot be read is no proof that it frees nothing.
+        if f == null or LiveElide_direct_free(le, &walk, f, &callees)
+            if le.lv.live_reach.has(name) == false
+                le.lv.live_reach.insert(name, true)
+                work.push(name)
+            end
+        end
+        for k in 0 .. callees.length
+            mut row: Vec<string> = callers.get(callees[k]) ?? Vec.new(le.arena, 4)
+            row.push(name)
+            callers.insert(callees[k], row)
+            if le.lv.fns.has(callees[k]) == false and le.lv.live_units.has(callees[k]) == false
+                le.lv.live_units.insert(callees[k], true)
+                names.push(callees[k])
+            end
+        end
+    end
+    mut at: i64 = 0
+    loop
+        if at >= work.length break end
+        const row: Vec<string> = callers.get(work[at]) ?? Vec.new(le.arena, 0)
+        for k in 0 .. row.length
+            if le.lv.live_reach.has(row[k]) == false
+                le.lv.live_reach.insert(row[k], true)
+                work.push(row[k])
+            end
+        end
+        at = at + 1
+    end
+end
+
+// May a call of @field(decl), named @field(name), free any arena at all
+// (LiveElide_reach_free_all)? A declaration that question read no body of
+// may.
+fn LiveElide_reaches_free(le: *LeCtx, decl: *ASTNode, name: string) -> bool
+    if LiveElide_has_body(decl) == false return false end
+    if le.lv.live_reach_done == false LiveElide_reach_free_all(le) end
+    if le.lv.fns.has(decl.lexeme) or le.lv.live_units.has(decl.lexeme) return le.lv.live_reach.has(decl.lexeme) end
+    if le.lv.live_units.has(name) return le.lv.live_reach.has(name) end
+    return true
+end
+
+@doc(
+    purpose: "Is the call node @field(call) a value constructor — a struct literal, a variant constructor, or the `Ok`/`Error` of a Result — as the parser and the typechecker recorded it?"
+    why: "A constructor names no declaration because it is no call: the emitted C builds the value in place. What building it RUNS — the invariant check of a struct it holds — is the node's emitted calls (ASTNode_emitted_n), which every reader of this asks about separately. Any other call node that names no declaration is a call nothing here can read."
+)
+fn LiveElide_is_ctor(call: *ASTNode) -> bool
+    if call.type != NodeType.FunctionCall return false end
+    // A call through a binding of the frame calls what it is handed, whatever
+    // the binding is named.
+    if OvfRange_calls_binding(call) return false end
+    if TC_call_is_struct_literal(call) or ASTNode_is_variant(call) return true end
+    return TC_fail_is_any_ctor(call)
+end
+
+@doc(
+    purpose: "Is @field(name), which no declaration and no emitted unit answers to, a function or a macro of the runtime's C (src/c_env.blz, derived from lib/preamble*.h)?"
+    why: "A name with no Blitz declaration is still something the emitted C calls, and there are two things it can be. The runtime's C — `Arena_new`, a typed arena allocator, `eprintln` — is defined in lib/, runs no code of the author's, and frees an arena only in the operations ArenaHint_is_free_op names, which every question here asks about first. Anything else is C the compiler generates per program, and this pass has not read it: that is no proof that it frees nothing."
+)
+fn LiveElide_runtime_c(le: *LeCtx, name: string) -> bool
+    if le.tc == null return false end
+    // The derived list leaves out every `__` name, so a macro of std/'s own
+    // that takes a type is read off the table that declares it.
+    return C_env_class(name) != 0 or Ty_type_slot_of(le.arena, name) >= 0
+end
+
+@doc(
+    purpose: "When @field(name) is an allocator the compiler generates for a struct of the program (`S_alloc`, TC_names_generated_alloc), append to @field(out) every call its body makes into the program — the invariant checker of each struct the zero value it hands out holds by value (TC_invariants_reached, the walk TC_generated_units names the allocator's edges by) — and answer true; false for any other name."
+    why: "A generated allocator has no declaration and no body to read, and what it runs is still known: one allocation by the runtime's C, then those checks. Read off the walk that emits them, it is followed like a function instead of being counted a free."
+)
+fn LiveElide_alloc_runs(le: *LeCtx, name: string, out: *Vec<string>) -> bool
+    if le.tc == null or TC_names_generated_alloc(le.arena, le.decls, name) == false return false end
+    mut owner: string = ""
+    if TC_helper_split(le.tc, name, &owner).length == 0 return false end
+    // The walk below is of a struct's zero value; a resource's allocator is
+    // not read here.
+    const od: *ASTNode = TC_owner_decl(le.tc, owner)
+    if od == null or od.type != NodeType.StructDef return false end
+    mut seen: HashMap<string, bool> = HashMap.new(le.arena, 8)
+    mut inv: Vec<string> = Vec.new(le.arena, 2)
+    TC_invariants_reached(le.tc, TC_ty(le.tc, owner), &seen, &inv, null)
+    // Each name is kept by the tables that follow it (the units read, the
+    // answers per callee), which outlive this function's scratch: it is made
+    // in the typechecker's arena, where the names of the AST are.
+    for k in 0 .. inv.length
+        out.push(inv[k].concat(le.tc.arena, "__check_invariants"))
+    end
+    return true
+end
+
+// Is @field(n) a call node that calls something: a method call, or a function
+// call that is not a value constructor (LiveElide_is_ctor)?
+fn LiveElide_is_call(le: *LeCtx, n: *ASTNode) -> bool
+    if n.type == NodeType.MethodCall return true end
+    return n.type == NodeType.FunctionCall and LiveElide_is_ctor(n) == false
+end
+
+// What the call @field(call) may free (a mask of LE_STR and LE_PTR).
+fn LiveElide_call_frees(le: *LeCtx, call: *ASTNode) -> i64
+    // A call through a binding of the frame — a closure, a function value —
+    // calls whatever it is handed.
+    if OvfRange_calls_binding(call) return LE_ALL end
+    // Each declaration the call names (one per instance of a generic body
+    // whose receiver is typed by a type parameter): what any of them may free.
+    const nc: i64 = ASTNode_callees_n(call)
+    if nc == 0 return LE_ALL end
+    mut mask: i64 = 0
+    for c in 0 .. nc
+        mask = mask | LiveElide_callee_frees(le, ASTNode_callees_at(call, c))
+    end
+    return mask
+end
+
+// LiveElide_call_frees for ONE declaration @field(callee) the call names.
+fn LiveElide_callee_frees(le: *LeCtx, callee: string) -> i64
+    if callee.length == 0 return LE_ALL end
+    if ArenaHint_is_free_op(callee) return LE_ALL end
+    mut f: bool = false
+    const known: Result<bool> = le.lv.live_frees.get(callee)
+    // The declaration the name resolves to, or the unit the compiler emits
+    // under it: an invariant checker, a derived helper and a machine event have
+    // a body the emitted program runs and no declaration (emitted_body.blz).
+    mut decl: *ASTNode = DeclIndex_resolve_callable(le.decls, callee)
+    if decl == null decl = Emitted_unit(le.decls, callee) end
+    // A name with neither is the runtime's C, which frees nothing but a free
+    // op (asked above); a generated allocator, which frees what the checks it
+    // runs free; or nothing this pass can read — and that is no proof that the
+    // call frees nothing.
+    if decl == null
+        if known.ok == false
+            mut runs: Vec<string> = Vec.new(le.arena, 2)
+            if LiveElide_runtime_c(le, callee)
+                f = false
+            elif LiveElide_alloc_runs(le, callee, &runs)
+                for i in 0 .. runs.length
+                    if LiveElide_callee_frees(le, runs[i]) != 0 f = true end
+                end
+            else
+                f = true
+            end
+            le.lv.live_frees.insert(callee, f)
+        else
+            f = known.value
+        end
+        if f return LE_ALL end
+        return 0
+    end
+    if known.ok
+        f = known.value
+    else
+        // A declaration with no body and no clause is a runtime builtin, which
+        // frees nothing but an ARENA_CLEANUP_OP. A declaration or a unit that
+        // can free no arena at all (LiveElide_reaches_free) frees none a caller
+        // holds; one that can is a free, in every build. Which arenas it frees
+        // is not asked: the lifetime checker's summary of a parameter follows
+        // what the checker tracks, and a free it does not see — through an
+        // alias of a field — would let a check go.
+        if LiveElide_reaches_free(le, decl, callee) f = true end
+        le.lv.live_frees.insert(callee, f)
+    end
+    if f or LiveElide_extern_frees(decl) return LE_ALL end
+    return 0
+end
+
+// What the calls the emitted program makes at @field(n) with no call node may
+// free (a mask): an invariant check a field write or a literal runs, a helper
+// an interpolation or a comparison dispatches to, in the body as written and in
+// every instance of a generic body (ASTNode_emitted_n) — each asked as a
+// call of that name is (LiveElide_callee_frees).
+fn LiveElide_emitted_frees(le: *LeCtx, n: *ASTNode) -> i64
+    mut m: i64 = 0
+    for i in 0 .. ASTNode_emitted_n(n)
+        m = LiveElide_or(m, LiveElide_callee_frees(le, LiveElide_emitted_name(le, n, i)))
+        if m == LE_ALL return m end
+    end
+    return m
+end
+
+// What anything in @field(n) may free when it runs (a mask).
+fn LiveElide_frees(le: *LeCtx, n: *ASTNode) -> i64
+    if n == null return 0 end
+    if AST_may_hold(n, NodeType.FunctionCall) == false and AST_may_hold(n, NodeType.MethodCall) == false and AST_may_hold(n, NodeType.WithArenaStmt) == false and AST_may_emit(n) == false
+        return 0
+    end
+    if n.type == NodeType.WithArenaStmt return LE_ALL end
+    mut m: i64 = 0
+    if (n.type == NodeType.FunctionCall or n.type == NodeType.MethodCall) and LiveElide_is_call(le, n) m = LiveElide_call_frees(le, n) end
+    if m == LE_ALL return m end
+    if n.annex != null
+        m = LiveElide_or(m, LiveElide_emitted_frees(le, n))
+        if m == LE_ALL return m end
+    end
+    m = LiveElide_or(m, LiveElide_frees(le, n.left))
+    if m == LE_ALL return m end
+    m = LiveElide_or(m, LiveElide_frees(le, n.right))
+    if m == LE_ALL return m end
+    m = LiveElide_or(m, LiveElide_frees(le, n.condition))
+    if m == LE_ALL return m end
+    m = LiveElide_or(m, LiveElide_frees(le, n.body))
+    if m == LE_ALL return m end
+    m = LiveElide_or(m, LiveElide_frees(le, n.alt_body))
+    for i in 0 .. n.children.length
+        if m == LE_ALL return m end
+        m = LiveElide_or(m, LiveElide_frees(le, n.children[i]))
+    end
+    return m
+end
+
+// Is the tracked binding @field(id) a pointer (LiveElide_deref_name recorded
+// it) rather than a string?
+fn LiveElide_is_ptr(le: *LeCtx, id: i64) -> bool
+    return le.ptrs.has(id)
+end
+
+// The bindings of @field(s) a free of mask @field(m) leaves checked: all of them
+// for 0, none for LE_ALL, else those of the other kind.
+fn LiveElide_left(le: *LeCtx, s: *Vec<i64>, m: i64) -> Vec<i64>
+    mut out: Vec<i64> = Vec.new(le.arena, s.length + 4)
+    if m == LE_ALL return out end
+    for i in 0 .. s.length
+        if m == 0 or LiveElide_is_ptr(le, s[i]) == (m == LE_STR) out.push(s[i]) end
+    end
+    return out
+end
+
+// @field(s) after a free of mask @field(m), in place.
+fn LiveElide_drop(le: *LeCtx, s: *Vec<i64>, m: i64)
+    if m == 0 return end
+    const kept: Vec<i64> = LiveElide_left(le, s, m)
+    s.truncate(0)
+    for i in 0 .. kept.length
+        s.push(kept[i])
+    end
+end
+
+// FIELD LOADS. `p.generations[i]` dereferences a pointer LOADED from a field
+// of the tracked binding `p`: not a binding, so its check is taken at every
+// one. It need not be where the field provably still holds the pointer an
+// earlier dereference checked, and nothing was freed since:
+//   - `p` is a tracked pointer binding (never assigned), so `p.f`
+//     names one place for the whole function;
+//   - the earlier check is in an earlier statement of the same straight line
+//     (@field(LeCtx.fld) is restored at a block's end and emptied at a loop's
+//     two ends), at a position that statement always evaluates;
+//   - nothing between them may have changed the field or freed its target
+//     (LiveElide_fld_kill): a free, a call of anything (its body is not read
+//     for what it writes), a store of a pointer anywhere but a local of its
+//     own, a store of an aggregate or of a value whose type is a template's
+//     parameter (either may hold the field's own struct by value: a
+//     `Vec<Node>` whose header lies in one of its elements), a `defer`, a
+//     `with arena` block. A store of a scalar or a string changes no pointer
+//     field: a place has one type, and nothing converts a pointer.
+// The plan is one per node of a generic's template, so it holds for every
+// instantiation: what an instantiation could decide more precisely (that its
+// element type holds no header) is not decided.
+fn LiveElide_fld_kill(le: *LeCtx)
+    le.fld.truncate(0)
+    le.fld_kills = le.fld_kills + 1
+end
+
+// `<binding of p>.f` when @field(n) dereferences the pointer the field `f` of
+// the tracked pointer binding `p` holds; "" for any other node.
+fn LiveElide_field_path(le: *LeCtx, n: *ASTNode) -> string
+    if le.ptr_on == false return "" end
+    mut op: *ASTNode = null
+    if n.type == NodeType.BinaryOp and (n.lexeme.eq(".") or n.lexeme.eq("[]"))
+        op = n.left
+    elif n.type == NodeType.UnaryOp and n.lexeme.eq("*")
+        op = n.right
+    end
+    if op == null or op.type != NodeType.BinaryOp or op.lexeme.eq(".") == false return "" end
+    if op.left == null or op.left.type != NodeType.Identifier or op.right == null or op.right.type != NodeType.Identifier return "" end
+    if op.value_ty == null or op.value_ty.ptrs == 0 return "" end
+    if LiveElide_deref_name(le, op) == 0 return "" end
+    return String.fromInt(le.arena, op.left.binding_id).concat(le.arena, ".").concat(le.arena, op.right.lexeme)
+end
+
+// May the statement-level expression @field(n) change what a pointer field
+// holds (the rule above)? A call of any kind, or a store that is not a scalar's
+// or a string's, a local pointer's aside.
+fn LiveElide_writes_field(le: *LeCtx, n: *ASTNode) -> bool
+    if n == null return false end
+    if AST_may_hold(n, NodeType.FunctionCall) or AST_may_hold(n, NodeType.MethodCall) or AST_may_hold(n, NodeType.Pipeline) return true end
+    if AST_may_hold(n, NodeType.SpawnExpr) or AST_may_hold(n, NodeType.AllocExpr) or AST_may_hold(n, NodeType.InterpolatedString) return true end
+    // A call with no call node is a call: an invariant check runs its
+    // predicates, which store where they like.
+    if AST_may_emit(n) return true end
+    if n.type != NodeType.Assignment return false end
+    if n.right == null or n.right.value_ty == null return true end
+    const t: *Ty = n.right.value_ty
+    if t.ptrs > 0 return n.left == null or n.left.type != NodeType.Identifier end
+    if t.args.length > 0 return true end
+    if Ty_is_scalar(t.base) or t.base.eq("string") return false end
+    return le.decls == null or le.decls.enums.has(t.base) == false
+end
+
+fn LiveElide_flag_of(le: *LeCtx, binding: i64) -> i64
+    for i in 0 .. le.flags.length
+        if le.flags[i].binding == binding return le.flags[i].id end
+    end
+    return 0 - 1
+end
+
+@doc(purpose: "Mark the reads in the expression @field(n): a read of a binding in @field(s) leaves out its check, one under a hoisted flag takes the flag; every read at a position that always runs (not the right of `and`/`or`/`??`) is added to @field(u).")
+fn LiveElide_expr(le: *LeCtx, n: *ASTNode, s: *Vec<i64>, u: *Vec<i64>, always: bool)
+    if n == null return end
+    if n.type == NodeType.FunctionLiteral
+        LiveElide_fn(le, n.body)
+        return
+    end
+    const name: i64 = LiveElide_read_name(le, n)
+    if name != 0
+        if LiveElide_has_id(s, name)
+            n.lv_plan = 0 - 1
+        else
+            const f: i64 = LiveElide_flag_of(le, name)
+            if f >= 0
+                n.lv_plan = 0 - (f + 2)
+            else
+                // A pointer's dereference that takes its check says so: codegen
+                // names the binding's alias after it (a string's needs no mark).
+                if LiveElide_is_ptr(le, name) n.lv_plan = 1 end
+                if always and LiveElide_has_id(u, name) == false u.push(name) end
+            end
+        end
+        // The index of a subscript is an expression of its own; a field's
+        // name is not, and a `*p` has nothing beside the binding.
+        if n.type == NodeType.BinaryOp and n.lexeme.eq("[]") LiveElide_expr(le, n.right, s, u, always) end
+        return
+    end
+    if le.ptr_on
+        const fp: string = LiveElide_field_path(le, n)
+        if fp.length > 0
+            if LiveElide_has(&le.fld, fp)
+                n.lv_plan = 2
+            elif always and LiveElide_has(&le.fld_new, fp) == false
+                le.fld_new.push(fp)
+            end
+        end
+    end
+    if n.type == NodeType.BinaryOp and (n.lexeme.eq("and") or n.lexeme.eq("or") or n.lexeme.eq("??"))
+        LiveElide_expr(le, n.left, s, u, always)
+        LiveElide_expr(le, n.right, s, u, false)
+        return
+    end
+    // A statement form inside an expression runs its parts conditionally.
+    const t: NodeType = n.type
+    if t == NodeType.MatchStmt or t == NodeType.IfStmt or t == NodeType.LoopStmt or t == NodeType.ForStmt or t == NodeType.Block
+        LiveElide_expr(le, n.condition, s, u, always and t != NodeType.LoopStmt and t != NodeType.ForStmt and t != NodeType.Block)
+        LiveElide_expr(le, n.left, s, u, false)
+        LiveElide_expr(le, n.right, s, u, false)
+        LiveElide_expr(le, n.body, s, u, false)
+        LiveElide_expr(le, n.alt_body, s, u, false)
+        for i in 0 .. n.children.length
+            LiveElide_expr(le, n.children[i], s, u, false)
+        end
+        return
+    end
+    const inner: bool = always and n.body == null and n.alt_body == null
+    LiveElide_expr(le, n.left, s, u, inner)
+    LiveElide_expr(le, n.right, s, u, inner)
+    LiveElide_expr(le, n.condition, s, u, inner)
+    LiveElide_expr(le, n.body, s, u, false)
+    LiveElide_expr(le, n.alt_body, s, u, false)
+    for i in 0 .. n.children.length
+        LiveElide_expr(le, n.children[i], s, u, inner)
+    end
+end
+
+// One statement-level expression: marked against what its own possible free
+// leaves of @field(s) — a binding of a kind it may free is marked against
+// nothing — then what it read joins @field(s), for the kinds it does not free.
+// Answers what it may free.
+fn LiveElide_simple(le: *LeCtx, n: *ASTNode, s: *Vec<i64>) -> i64
+    if n == null return 0 end
+    if le.ptr_on == false return LiveElide_simple_marks(le, n, s) end
+    // The field loads (LiveElide_fld_kill): a statement that may change a
+    // field or free is marked against nothing known and leaves nothing known.
+    const kills: bool = LiveElide_frees(le, n) != 0 or LiveElide_writes_field(le, n)
+    if kills LiveElide_fld_kill(le) end
+    le.fld_new.truncate(0)
+    const m: i64 = LiveElide_simple_marks(le, n, s)
+    if kills
+        LiveElide_fld_kill(le)
+    else
+        for i in 0 .. le.fld_new.length
+            if LiveElide_has(&le.fld, le.fld_new[i]) == false le.fld.push(le.fld_new[i]) end
+        end
+    end
+    le.fld_new.truncate(0)
+    return m
+end
+
+fn LiveElide_simple_marks(le: *LeCtx, n: *ASTNode, s: *Vec<i64>) -> i64
+    mut u: Vec<i64> = Vec.new(le.arena, 4)
+    const m: i64 = LiveElide_frees(le, n)
+    if m != 0
+        mut view: Vec<i64> = LiveElide_left(le, s, m)
+        LiveElide_expr(le, n, &view, &u, true)
+        LiveElide_drop(le, s, m)
+        if m != LE_ALL
+            for i in 0 .. u.length
+                if LiveElide_is_ptr(le, u[i]) == (m == LE_STR) and LiveElide_has_id(s, u[i]) == false s.push(u[i]) end
+            end
+        end
+        return m
+    end
+    LiveElide_expr(le, n, s, &u, true)
+    for i in 0 .. u.length
+        if LiveElide_has_id(s, u[i]) == false s.push(u[i]) end
+    end
+    return 0
+end
+
+// The statements of @field(b) in order; whether any of them may free.
+fn LiveElide_block(le: *LeCtx, b: *ASTNode, s: *Vec<i64>) -> i64
+    if b == null return 0 end
+    if le.ptr_on == false return LiveElide_block_stmts(le, b, s) end
+    // What a block's own statements checked of field loads is not known after
+    // it (it may not have run to its end, or at all): what was known before
+    // it is, unless something in it emptied the record.
+    const before: Vec<string> = LiveElide_copy(le.arena, &le.fld)
+    const kills: i64 = le.fld_kills
+    const any: i64 = LiveElide_block_stmts(le, b, s)
+    le.fld.truncate(0)
+    // A block that always exits (`return`, `break`, `continue`) is followed by
+    // nothing it ran: what it emptied, it emptied for no statement after it.
+    if AST_always_exits(b) le.fld_kills = kills end
+    if le.fld_kills == kills
+        for i in 0 .. before.length
+            le.fld.push(before[i])
+        end
+    end
+    return any
+end
+
+fn LiveElide_block_stmts(le: *LeCtx, b: *ASTNode, s: *Vec<i64>) -> i64
+    if b.type != NodeType.Block return LiveElide_stmt(le, b, s) end
+    mut any: i64 = 0
+    for i in 0 .. b.children.length
+        any = LiveElide_or(any, LiveElide_stmt(le, b.children[i], s))
+    end
+    return any
+end
+
+// The tracked bindings read in @field(n), outside closures and defers, whose
+// one binding is made outside @field(lp).
+fn LiveElide_loop_reads(le: *LeCtx, lp: *ASTNode, n: *ASTNode, out: *Vec<*ASTNode>)
+    if n == null return end
+    if n.type == NodeType.FunctionLiteral or n.type == NodeType.DeferStmt return end
+    const name: i64 = LiveElide_read_name(le, n)
+    if name != 0
+        const v: *OvfVar = OvfRange_var(le.ovf, name)
+        if v != null and AST_contains(lp, v.at) == false
+            mut seen: bool = false
+            for i in 0 .. out.length
+                if out[i].binding_id == name seen = true end
+            end
+            if seen == false
+                if n.type == NodeType.UnaryOp out.push(n.right) else out.push(n.left) end
+            end
+        end
+    end
+    LiveElide_loop_reads(le, lp, n.left, out)
+    LiveElide_loop_reads(le, lp, n.right, out)
+    LiveElide_loop_reads(le, lp, n.condition, out)
+    LiveElide_loop_reads(le, lp, n.body, out)
+    LiveElide_loop_reads(le, lp, n.alt_body, out)
+    for i in 0 .. n.children.length
+        LiveElide_loop_reads(le, lp, n.children[i], out)
+    end
+end
+
+// The body of loop @field(lp), which may free what @field(frees) says. The
+// tests hoisted before it are emitted before the loop statement, so before a
+// `for`'s bounds run: a binding of a kind a bound may free (@field(bounds)) is
+// not hoisted, and a binding of a kind the body may free is neither hoisted
+// nor carried in — its reads keep their checks, and @field(s) loses it.
+fn LiveElide_loop(le: *LeCtx, lp: *ASTNode, s: *Vec<i64>, frees: i64, bounds: i64)
+    // A field load checked before the loop is not known at its second pass,
+    // nor one checked in the body after it: nothing is carried in or out.
+    LiveElide_fld_kill(le)
+    LiveElide_loop_body(le, lp, s, frees, bounds)
+    LiveElide_fld_kill(le)
+end
+
+fn LiveElide_loop_body(le: *LeCtx, lp: *ASTNode, s: *Vec<i64>, frees: i64, bounds: i64)
+    if frees == LE_ALL
+        mut none: Vec<i64> = Vec.new(le.arena, 4)
+        LiveElide_block(le, lp.body, &none)
+        LiveElide_clear(s)
+        return
+    end
+    mut inner: Vec<i64> = LiveElide_left(le, s, frees)
+    const no_hoist: i64 = LiveElide_or(frees, bounds)
+    const base: i64 = le.flags.length
+    if no_hoist != LE_ALL
+        mut reads: Vec<*ASTNode> = Vec.new(le.arena, 4)
+        LiveElide_loop_reads(le, lp, lp.body, &reads)
+        for i in 0 .. reads.length
+            const name: i64 = reads[i].binding_id
+            // Only the kind neither the body nor a bound may free.
+            if no_hoist != 0 and LiveElide_is_ptr(le, name) != (no_hoist == LE_STR) continue end
+            if LiveElide_has_id(&inner, name) or LiveElide_flag_of(le, name) >= 0 continue end
+            const id: i64 = le.lv.live_seq
+            le.lv.live_seq = id + 1
+            le.lv.live_hoists.push(LiveHoist { lp: lp, recv: reads[i], id: id })
+            le.flags.push(LeFlag { binding: name, id: id })
+        end
+    end
+    LiveElide_block(le, lp.body, &inner)
+    le.flags.truncate(base)
+    LiveElide_drop(le, s, frees)
+end
+
+// A `match` on a value string whose guards cannot free tests the scrutinee's
+// generation once before its arms (ASTNode.lv_plan = -(id + 2) on the match):
+// its arms compare the one value the scrutinee evaluated to, with nothing that
+// can free in between.
+fn LiveElide_match_hoist(le: *LeCtx, n: *ASTNode, guards_free: bool)
+    if guards_free or n.condition == null return end
+    mut t: *Ty = n.condition.value_ty
+    if t == null t = n.value_ty end
+    if t == null or t.ptrs != 0 or t.args.length != 0 or t.base.eq("string") == false return end
+    if n.condition.type == NodeType.Identifier
+        if le.bad.has(n.condition.binding_id) return end
+    end
+    const id: i64 = le.lv.live_seq
+    le.lv.live_seq = id + 1
+    n.lv_plan = 0 - (id + 2)
+end
+
+// One statement: its reads marked, @field(s) carried past it; what it may
+// free (a `defer` frees where its block exits, so its block's answer has it).
+fn LiveElide_stmt(le: *LeCtx, n: *ASTNode, s: *Vec<i64>) -> i64
+    if n == null return 0 end
+    const t: NodeType = n.type
+    if t == NodeType.Block
+        mut inner: Vec<i64> = LiveElide_copy_ids(le.arena, s)
+        const f: i64 = LiveElide_block(le, n, &inner)
+        LiveElide_drop(le, s, f)
+        return f
+    end
+    if t == NodeType.IfStmt
+        const fc: i64 = LiveElide_simple(le, n.condition, s)
+        mut a: Vec<i64> = LiveElide_copy_ids(le.arena, s)
+        const fa: i64 = LiveElide_block(le, n.body, &a)
+        mut b: Vec<i64> = LiveElide_copy_ids(le.arena, s)
+        const fb: i64 = LiveElide_block(le, n.alt_body, &b)
+        LiveElide_drop(le, s, LiveElide_or(fa, fb))
+        return LiveElide_or(fc, LiveElide_or(fa, fb))
+    end
+    if t == NodeType.ForStmt
+        // A `for`'s bounds run once, before the first pass, the start then
+        // the end (SYNTAX.md "For Loop (range)"): two statements before the
+        // loop, not part of any pass.
+        const f0: i64 = LiveElide_simple(le, n.left, s)
+        const f1: i64 = LiveElide_simple(le, n.right, s)
+        const frees: i64 = LiveElide_frees(le, n.body)
+        LiveElide_loop(le, n, s, frees, LiveElide_or(f0, f1))
+        return LiveElide_or(frees, LiveElide_or(f0, f1))
+    end
+    if t == NodeType.LoopStmt
+        const frees: i64 = LiveElide_frees(le, n.body)
+        LiveElide_loop(le, n, s, frees, 0)
+        return frees
+    end
+    if t == NodeType.MatchStmt
+        const fc: i64 = LiveElide_simple(le, n.condition, s)
+        // Between the scrutinee and an arm's body only the arm tests before it
+        // and their guards run: a guard that may free is the one thing that
+        // can stale what was checked before the match.
+        mut guards: i64 = 0
+        for i in 0 .. n.children.length
+            if n.children[i] != null guards = LiveElide_or(guards, LiveElide_frees(le, n.children[i].right)) end
+        end
+        LiveElide_match_hoist(le, n, guards == LE_STR or guards == LE_ALL)
+        mut any: i64 = guards
+        for i in 0 .. n.children.length
+            mut arm: *ASTNode = n.children[i]
+            if arm == null continue end
+            mut a: Vec<i64> = LiveElide_left(le, s, guards)
+            mut u: Vec<i64> = Vec.new(le.arena, 1)
+            LiveElide_expr(le, arm.right, &a, &u, false)
+            any = LiveElide_or(any, LiveElide_block(le, arm.body, &a))
+        end
+        LiveElide_drop(le, s, any)
+        return LiveElide_or(fc, any)
+    end
+    if t == NodeType.WithArenaStmt
+        LiveElide_simple(le, n.left, s)
+        LiveElide_simple(le, n.right, s)
+        mut inner: Vec<i64> = LiveElide_copy_ids(le.arena, s)
+        LiveElide_fld_kill(le)
+        LiveElide_block(le, n.body, &inner)
+        LiveElide_fld_kill(le)
+        LiveElide_clear(s)
+        return LE_ALL
+    end
+    if t == NodeType.DeferStmt
+        // It runs at the block's exit, not here: its reads keep their checks.
+        // What it may change of a field it changes then, so the block leaves
+        // nothing known of field loads behind it.
+        le.fld_kills = le.fld_kills + 1
+        return LiveElide_frees(le, n)
+    end
+    return LiveElide_simple(le, n, s)
+end
+
+// A function or closure body: its own frame, with nothing checked yet.
+fn LiveElide_fn(le: *LeCtx, body: *ASTNode)
+    if body == null return end
+    mut saved: Vec<LeFlag> = Vec.new(le.arena, le.flags.length + 1)
+    for i in 0 .. le.flags.length
+        saved.push(le.flags[i])
+    end
+    le.flags.truncate(0)
+    // Its own frame for field loads too: nothing known on entry, and what the
+    // enclosing statement had gathered is put back.
+    const fld_outer: Vec<string> = LiveElide_copy(le.arena, &le.fld)
+    const new_outer: Vec<string> = LiveElide_copy(le.arena, &le.fld_new)
+    le.fld.truncate(0)
+    le.fld_new.truncate(0)
+    mut s: Vec<i64> = Vec.new(le.arena, 8)
+    LiveElide_block(le, body, &s)
+    le.fld.truncate(0)
+    le.fld_new.truncate(0)
+    for i in 0 .. fld_outer.length
+        le.fld.push(fld_outer[i])
+    end
+    for i in 0 .. new_outer.length
+        le.fld_new.push(new_outer[i])
+    end
+    le.flags.truncate(0)
+    for i in 0 .. saved.length
+        le.flags.push(saved[i])
+    end
+end
+
+// Bindings that are not tracked whatever their type: an address taken, a
+// receiver of a method whose receiver parameter is not a plain `string`, one
+// mentioned inside a closure body.
+fn LiveElide_collect_bad(le: *LeCtx, decl: *ASTNode)
+    mut walk: ASTWalk = ASTWalk.new(le.arena, AST_kind_bit(NodeType.UnaryOp) | AST_kind_bit(NodeType.MethodCall) | AST_kind_bit(NodeType.FunctionLiteral))
+    walk.from(decl)
+    loop
+        const n: *ASTNode = walk.next()
+        if n == null return end
+        // What a closure names is mentioned in it, whatever holds the name.
+        if n.type == NodeType.FunctionLiteral
+            mut names: ASTWalk = ASTWalk.new(le.arena, AST_kind_bit(NodeType.Identifier))
+            names.from(n)
+            loop
+                const x: *ASTNode = names.next()
+                if x == null break end
+                if x.binding_id != 0 le.bad.insert(x.binding_id, true) end
+            end
+        end
+        if n.type == NodeType.UnaryOp and n.lexeme.eq("&") and n.right != null and n.right.type == NodeType.Identifier and n.right.binding_id != 0
+            le.bad.insert(n.right.binding_id, true)
+        end
+        if n.type == NodeType.MethodCall and n.left != null and n.left.type == NodeType.Identifier and (n.left.value_ty == null or n.left.value_ty.ptrs == 0)
+            // Plain only when every declaration the call names takes its receiver
+            // by value (one per instance of a generic body whose receiver is
+            // typed by a type parameter); a call that names none is not.
+            const nc: i64 = ASTNode_callees_n(n)
+            mut plain: bool = nc > 0
+            for c in 0 .. nc
+                const name: string = ASTNode_callees_at(n, c)
+                const decl: *ASTNode = DeclIndex_resolve_callable(le.decls, name)
+                const r: i64 = ASTNode_callees_recv_at(n, c)
+                mut this_plain: bool = false
+                if decl == null
+                    this_plain = name.length > 0
+                elif r >= 0 and r < decl.children.length
+                    const p: *ASTNode = decl.children[r]
+                    if p != null and p.condition != null and p.condition.denotes != null and p.condition.denotes.ptrs == 0 this_plain = true end
+                end
+                if this_plain == false plain = false end
+            end
+            if plain == false and n.left.binding_id != 0 le.bad.insert(n.left.binding_id, true) end
+        end
+    end
+end
+
+@doc(purpose: "Mark the string-generation checks of the declaration @field(decl) that an earlier check covers, reading the bindings its collect walk (@field(ovf)) recorded.")
+fn LiveElide_root(ovf: *OvfCtx, lv: *LvState, tc: *TypeChecker, decl: *ASTNode)
+    if lv == null or lv.live_every_read or decl == null or decl.body == null return end
+    mut le: LeCtx = LeCtx {
+        ovf: ovf,
+        lv: lv,
+        decls: DeclIndex_for(tc),
+        arena: ovf.arena,
+        bad: HashMap.new(ovf.arena, 16),
+        ptrs: HashMap.new(ovf.arena, 16),
+        ptr_on: tc != null and tc.ptr_checked,
+        tc: tc,
+        flags: Vec.new(ovf.arena, 4),
+        fld: Vec.new(ovf.arena, 4),
+        fld_new: Vec.new(ovf.arena, 4),
+        fld_kills: 0
+    }
+    LiveElide_collect_bad(&le, decl)
+    // A flag's number is this declaration's alone: every C function made of it holds no other's.
+    lv.live_seq = 0
+    LiveElide_fn(&le, decl.body)
+    // A contract's clauses run at the function's entry and exits, outside the
+    // body's order: each dereference in them takes its check.
+    LiveElide_mark_checks(&le, decl.left)
+    LiveElide_mark_checks(&le, decl.alt_body)
+end
+
+// Every dereference of a tracked pointer binding in @field(n), marked as
+// taking its check (lv_plan = 1).
+fn LiveElide_mark_checks(le: *LeCtx, n: *ASTNode)
+    if n == null or le.ptr_on == false return end
+    if n.type == NodeType.FunctionLiteral return end
+    if LiveElide_deref_name(le, n) != 0 n.lv_plan = 1 end
+    LiveElide_mark_checks(le, n.left)
+    LiveElide_mark_checks(le, n.right)
+    LiveElide_mark_checks(le, n.condition)
+    LiveElide_mark_checks(le, n.body)
+    LiveElide_mark_checks(le, n.alt_body)
+    for i in 0 .. n.children.length
+        LiveElide_mark_checks(le, n.children[i])
+    end
+end

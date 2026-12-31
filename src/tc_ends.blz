@@ -1,0 +1,285 @@
+// =========================================================================
+// tc_ends.blz — which functions never return
+// =========================================================================
+// A call of a function that ends the program on every path is a statement that
+// leaves, as `exit(n)` is. Which functions those are is a fact of their bodies:
+// no `return` and no `?` in one, and every path ends in `exit(n)`, in a `loop`
+// with no `break`, or in a call of another such function. `exit` is the one the
+// language gives; every other, std/'s own included, is found here and named
+// nowhere. The answer is recorded on the call (ASTNode.annex.ends), where
+// AST_always_exits (src/ast_flow.blz) reads it for every stage that asks.
+//
+// A function that was refused gives no such answer: what its body does is known when it
+// is mended (TC_ends_take_back).
+//
+// Defines: RefusedAt, TC_note_refusal, TC_refused_in, TC_ends_take_back, TC_ends_refused,
+//          TC_find_enders, TC_ends_settle, TC_ends_asked, TC_ends_consider, TC_note_ender_call, TC_ends_can_return,
+//          TC_ends_calls, TC_ends_callee, TC_ends_named_otherwise
+// Inbound: TypeChecker_check (before any body is walked), and the walk, where it
+//          records what a call calls.
+// =========================================================================
+
+import "std/hashset.blz"
+import "src/ast_flow.blz"
+import "src/parser.blz"
+import "src/tc_call.blz"
+import "src/parser_func.blz"
+import "src/tc_match_rest.blz"
+import "src/tc_members.blz"
+import "src/tc_named.blz"
+import "src/tc_unknown_fn.blz"
+import "src/typechecker.blz"
+
+// A function that may turn out never to return, the qualifier of the module it is
+// written in, and whether it is a generic's template.
+struct EnderFn
+    node: *ASTNode
+    qual: string
+    is_generic: bool
+end
+
+// A statement of such a function that is a call, and the function's index.
+struct EnderCall
+    node: *ASTNode
+    inside: i64
+end
+
+@doc(
+    purpose: "Find every function of @field(tree) that never returns, into `tc.enders`."
+    why: "Before the bodies are walked, because the walk asks: E_MISSING_RETURN, E_UNREACHABLE and definite assignment read each statement as soon as it is checked, and a function may stand after the one that calls it. So a call is resolved here by what is written, and one on a value (`x.stop()`), whose type only the walk knows, does not make the function around it one of these. That under-claims, which costs a `return`, and never a real path."
+    why: "The least fixpoint: two functions that only call each other never return either, and are not found, which again only under-claims."
+)
+fn TC_find_enders(tc: *TypeChecker, tree: *ASTNode)
+    tc.enders.insert("exit", null)
+    mut fns: Vec<EnderFn> = Vec.new(tc.arena, 16)
+    mut calls: Vec<EnderCall> = Vec.new(tc.arena, 16)
+    mut qual: string = ""
+    for i in 0 .. tree.children.length
+        mut f: *ASTNode = tree.children[i]
+        if f == null continue end
+        if f.type == NodeType.FileBoundary qual = f.scope end
+        if f.type == NodeType.ImplementDef
+            for k in 0 .. f.children.length
+                TC_ends_consider(tc, &fns, &calls, EnderFn { node: f.children[k], qual: qual, is_generic: false })
+            end
+        elif f.type == NodeType.GenericDef
+            TC_ends_consider(tc, &fns, &calls, EnderFn { node: f.body, qual: qual, is_generic: true })
+        else
+            TC_ends_consider(tc, &fns, &calls, EnderFn { node: f, qual: qual, is_generic: false })
+        end
+    end
+    TC_ends_settle(tc, &fns, &calls)
+end
+
+// Give each function of @field(fns) its answer, by those of the functions that its @field(calls) call.
+fn TC_ends_settle(tc: *TypeChecker, fns: *Vec<EnderFn>, calls: *Vec<EnderCall>)
+    loop
+        mut more: bool = false
+        mut i: i64 = 0
+        loop
+            if i >= calls.length break end
+            mut c: EnderCall = calls[i]
+            i = i + 1
+            const f: EnderFn = fns[c.inside]
+            if AST_marked_leaving(c.node) or TC_ends_callee(tc, c.node, f, fns, calls) == false continue end
+            ASTNode_annex(tc.arena, c.node).ends = true
+            tc.ender_calls.push(c.node)
+            if AST_always_exits(f.node.body) and tc.enders.has(f.node.lexeme) == false
+                tc.enders.insert(f.node.lexeme, f.node)
+                more = true
+            end
+        end
+        if more == false break end
+    end
+end
+
+// Is the function @field(name) one that never returns? One of std/ whose body the parse left is read
+// for it, and joins @field(fns): a call names it, so the walk reads it too (TC_read_body).
+fn TC_ends_asked(tc: *TypeChecker, name: string, fns: *Vec<EnderFn>, calls: *Vec<EnderCall>) -> bool
+    if tc.enders.has(name) return true end
+    const k: i64 = tc.named.at.get(name) ?? -1
+    if k < 0 return false end
+    const w: StdWaiting = tc.named.all[k]
+    if AST_unread_at(w.decl) < 0 return false end
+    TC_read_named(tc, name)
+    const is_generic: bool = w.decl.type == NodeType.GenericDef
+    mut d: *ASTNode = w.decl
+    if is_generic d = w.decl.body end
+    TC_ends_consider(tc, fns, calls, EnderFn { node: d, qual: w.file.scope, is_generic: is_generic })
+    return tc.enders.has(name)
+end
+
+// The declaration @field(f), read by itself: one that never returns goes into
+// `tc.enders`, and one that may turn out not to, for a function it calls, into
+// @field(fns), with its calls in @field(calls).
+fn TC_ends_consider(tc: *TypeChecker, fns: *Vec<EnderFn>, calls: *Vec<EnderCall>, f: EnderFn)
+    const d: *ASTNode = f.node
+    if d == null or d.type != NodeType.FunctionDef or d.body == null or d.body.children.length == 0 return end
+    if TC_ends_can_return(d.body) return end
+    TC_settle_covered_in(tc, d.body)
+    if AST_always_exits(d.body)
+        tc.enders.insert(d.lexeme, d)
+        return
+    end
+    fns.push(f)
+    TC_ends_calls(calls, d.body, fns.length - 1)
+end
+
+// Record on the call @field(node) whether it never returns, by the declaration
+// @field(callee) that the walk resolved it to. The walk has the scopes, so its answer
+// stands, over the one read off the names in TC_find_enders too.
+fn TC_note_ender_call(tc: *TypeChecker, node: *ASTNode, callee: string)
+    mut ends: bool = callee.length > 0 and tc.enders.has(callee)
+    if callee.length > 0 and ends == false and tc.named.at.has(callee)
+        mut fns: Vec<EnderFn> = Vec.new(tc.arena, 0)
+        mut calls: Vec<EnderCall> = Vec.new(tc.arena, 0)
+        TC_ends_asked(tc, callee, &fns, &calls)
+        TC_ends_settle(tc, &fns, &calls)
+        ends = tc.enders.has(callee)
+    end
+    if ends and AST_marked_leaving(node) == false tc.ender_calls.push(node) end
+    if ends or AST_marked_leaving(node) ASTNode_annex(tc.arena, node).ends = ends end
+end
+
+// Where a report was made: a line of the file @field(file).
+struct RefusedAt
+    file: string
+    line: i64
+end
+
+// Note that something on the line @field(line) of the file being checked is refused.
+fn TC_note_refusal(tc: *TypeChecker, line: i64)
+    tc.refusals.push(RefusedAt { file: tc.current_file, line: line })
+end
+
+// Is something refused in the lines @field(first) to @field(last) of the file @field(file)?
+fn TC_refused_in(tc: *TypeChecker, file: string, first: i64, last: i64) -> bool
+    for i in 0 .. tc.refusals.length
+        const r: RefusedAt = tc.refusals[i]
+        if r.line >= first and r.line <= last and r.file.eq(file) return true end
+    end
+    return false
+end
+
+@doc(
+    purpose: "Take the answer \"never returns\" back from every function that was refused, and from every one whose own answer rests on such a function; the calls of them are marked no more."
+    why: "A function whose `match` lacks an arm leaves on every arm it has, and the arm it lacks is its way back: its caller was told besides that a right line can never run. Whether a function was refused is asked of the reports themselves, where they are made (TC_note_refusal), by the lines of its declaration, so a check that is added later counts with no word here."
+    why: "What is left is found from nothing, as TC_find_enders found it: two functions that call each other, one of them through a refused one, would each hold the other's answer up."
+)
+fn TC_ends_take_back(tc: *TypeChecker)
+    const refused: HashSet<string> = TC_ends_refused(tc)
+    if refused.length == 0 return end
+    mut calls: Vec<*ASTNode> = Vec.new(tc.arena, tc.ender_calls.length)
+    for i in 0 .. tc.ender_calls.length
+        mut c: *ASTNode = tc.ender_calls[i]
+        // (The walk may have found another function of the name.)
+        if AST_marked_leaving(c) == false continue end
+        ASTNode_annex(tc.arena, c).ends = false
+        calls.push(c)
+    end
+    loop
+        mut more: bool = false
+        for i in 0 .. calls.length
+            mut c: *ASTNode = calls[i]
+            const callee: string = ASTNode_recorded_callee(c)
+            if AST_marked_leaving(c) or refused.contains(callee) or tc.enders.has(callee) == false continue end
+            const d: *ASTNode = tc.enders.get(callee) ?? null
+            if d != null and AST_always_exits(d.body) == false continue end
+            ASTNode_annex(tc.arena, c).ends = true
+            more = true
+        end
+        if more == false break end
+    end
+end
+
+// The names of the functions that never return, by their bodies, and that a report was made in.
+fn TC_ends_refused(tc: *TypeChecker) -> HashSet<string>
+    mut out: HashSet<string> = HashSet.new(tc.arena, 4)
+    if tc.refusals.length == 0 return out end
+    mut file: string = ""
+    for i in 0 .. tc.program.children.length
+        const d: *ASTNode = tc.program.children[i]
+        if d.type == NodeType.FileBoundary file = d.lexeme end
+        if d.type != NodeType.FunctionDef and d.type != NodeType.GenericDef and d.type != NodeType.ImplementDef continue end
+        if TC_refused_in(tc, file, ASTNode_span_start(d), ASTNode_end_line(d)) == false continue end
+        if d.type == NodeType.GenericDef
+            out.insert(d.body.lexeme)
+        elif d.type == NodeType.FunctionDef
+            out.insert(d.lexeme)
+        else
+            for k in 0 .. d.children.length
+                out.insert(d.children[k].lexeme)
+            end
+        end
+    end
+    return out
+end
+
+// Does @field(node), a part of a function's body, hold a way back to the
+// function's caller: a `return`, or a `?`, which returns the Error? What a
+// closure literal holds is the literal's.
+fn TC_ends_can_return(node: *ASTNode) -> bool
+    if node == null or node.type == NodeType.FunctionLiteral return false end
+    if node.type == NodeType.ReturnStmt return true end
+    if AST_error_handed_back(node) != null return true end
+    if TC_ends_can_return(node.left) or TC_ends_can_return(node.right) return true end
+    if TC_ends_can_return(node.condition) or TC_ends_can_return(node.body) return true end
+    if TC_ends_can_return(node.alt_body) return true end
+    // From the end: a function that returns does so in its last statement, mostly.
+    for i in 0 .. node.children.length
+        if TC_ends_can_return(node.children[node.children.length - 1 - i]) return true end
+    end
+    return false
+end
+
+// Every call that is a statement by itself in @field(node), of the function
+// @field(inside), into @field(out): the calls AST_always_exits can meet.
+fn TC_ends_calls(out: *Vec<EnderCall>, node: *ASTNode, inside: i64)
+    if node == null return end
+    if node.type == NodeType.FunctionCall or node.type == NodeType.MethodCall
+        out.push(EnderCall { node: node, inside: inside })
+        return
+    end
+    if node.type == NodeType.Pipeline
+        TC_ends_calls(out, node.right, inside)
+        return
+    end
+    if node.type != NodeType.Block and node.type != NodeType.IfStmt and node.type != NodeType.MatchStmt and node.type != NodeType.LoopStmt and node.type != NodeType.WithArenaStmt return end
+    TC_ends_calls(out, node.body, inside)
+    TC_ends_calls(out, node.alt_body, inside)
+    for i in 0 .. node.children.length
+        TC_ends_calls(out, node.children[i], inside)
+    end
+end
+
+// Is what the call @field(node), in the function @field(f), names one of the
+// functions that never return? `Type.name(…)` names a function as the walk resolves
+// it (TC_namespace_call_name), in the module of @field(f), when nothing in
+// @field(f) is called `Type`. In a template `Type` may be a type parameter.
+//
+// A plain `name(…)`, or `name<T>(…)`, names the function of that name, and nothing in @field(f) can
+// change that: the parser has given each closure parameter an internal name that no
+// function can have (AST_own_closure_params), and its calls with it; a call of any
+// other binding is refused (E_CALL_NONFN); and a module's private function has its
+// qualified name on both sides already (PkgQ_qualify_program).
+fn TC_ends_callee(tc: *TypeChecker, node: *ASTNode, f: EnderFn, fns: *Vec<EnderFn>, calls: *Vec<EnderCall>) -> bool
+    if node.type == NodeType.FunctionCall return TC_ends_asked(tc, TC_written_template_name(tc, node), fns, calls) end
+    const at: *ASTNode = node.left
+    if f.is_generic or TC_ident_is_namespace(tc, at) == false return false end
+    const name: string = TC_module_member_in(tc, f.qual, at.lexeme.concat(tc.arena, "_").concat(tc.arena, node.lexeme))
+    return TC_ends_named_otherwise(f.node, at.lexeme) == false and TC_ends_asked(tc, name, fns, calls)
+end
+
+// Does @field(node) hold a node called @field(name) that is not the receiver of a
+// call: a parameter, a binding, a use of either?
+fn TC_ends_named_otherwise(node: *ASTNode, name: string) -> bool
+    if node == null return false end
+    if node.lexeme.eq(name) return true end
+    if node.left != null and (node.type != NodeType.MethodCall or node.left.type != NodeType.Identifier) and TC_ends_named_otherwise(node.left, name) return true end
+    if TC_ends_named_otherwise(node.right, name) or TC_ends_named_otherwise(node.condition, name) return true end
+    if TC_ends_named_otherwise(node.body, name) or TC_ends_named_otherwise(node.alt_body, name) return true end
+    for i in 0 .. node.children.length
+        if TC_ends_named_otherwise(node.children[i], name) return true end
+    end
+    return false
+end

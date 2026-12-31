@@ -1,0 +1,197 @@
+import "std/process.blz"
+import "tools/run/pipe.blz"
+import "tools/run/signals.blz"
+
+// The programs that a build starts: blitzc, the C compiler, the linker.
+//
+// Every one is started to make a file, and has done its work when that file is there, made by it: what
+// stood at the path is removed before it starts, and `finish` gives the path back only when it ended with
+// 0 and the file holds something. An exit of 0 alone says nothing of a file.
+//
+// Each leads a process group of its own, so a Ctrl-C at the terminal reaches this program alone. What it
+// started is then ended and waited for before anything else is done, and nothing more is started: when
+// `end` returns, nobody writes in the build's folder.
+
+// A program that was not started, since this one was asked to end, or one that made
+// nothing: what it says of itself is on the terminal.
+pub enum JobError
+    Stopped
+    Failed
+end
+
+pub struct Job
+    process: Process
+    made: string
+    input: i64      // the end of the pipe that it still waits for its text by, or -1
+end
+
+pub struct Jobs
+    running: Vec<Job>
+    signal: i64     // the one that asked this program to end, or 0
+    status: i64     // of the last that was finished, as a shell says it
+end
+
+// How long, in milliseconds, a signal may stay unnoticed that came just before a program was given its text.
+const PAUSE: i64 = 200
+
+pub fn Jobs_new() -> Jobs allocs
+    return Jobs { running: Vec.new(ambient, 8), signal: 0, status: 0 }
+end
+
+@doc(
+    purpose: "Whether a signal asked this program to end; the first time, everything it started is killed."
+    why: "Killed, and not asked: a compiler leaves nothing behind that this build would not remove or write again."
+)
+pub fn Jobs_stopped(self: *Jobs) -> bool performs proc, env, unsafe
+    const by: i64 = Signals.by()
+    if by == 0 return self.signal != 0 end
+    if self.signal == 0 self.signal = by end
+    for i in 0 .. self.running.length
+        _ = self.running[i].process.kill()
+    end
+    return true
+end
+
+@doc(
+    purpose: "Remove what stands at @field(path), a link that leads nowhere included; an Error when something still stands there."
+    why: "What an earlier build left there would be taken for what this one made."
+)
+@path(path) @writes(path)
+pub fn Jobs_clear(path: string) -> Result<void, FsError> performs fs allocs
+    if const Error(e) = File.remove(path)
+        if File.exists(ambient, path)? return Error(e) end
+    end
+    return Ok()
+end
+
+@doc(
+    purpose: "Start @field(c), which makes the file @field(made)."
+)
+@path(made) @writes(made)
+pub fn Jobs_start(self: *Jobs, c: *Command, made: string) -> Result<void, FsError | JobError.Stopped | ProcessError> performs proc, env, fs, unsafe allocs
+    if Jobs_stopped(self) return Error(JobError.Stopped, "the build was asked to end") end
+    Jobs.clear(made)?
+    c.ownGroup()
+    self.running.push(Job { process: c.start(ambient)?, made: made, input: -1 })
+    return Ok()
+end
+
+@doc(
+    purpose: "Start @field(c), whose errors are what it makes: they go to the new file @field(made)."
+)
+@path(made) @writes(made)
+pub fn Jobs_capture(self: *Jobs, c: *Command, made: string) -> Result<void, FsError | JobError.Stopped | ProcessError> performs proc, env, fs, unsafe allocs
+    if Jobs_stopped(self) return Error(JobError.Stopped, "the build was asked to end") end
+    Jobs.clear(made)?
+    const f: File = File.createOwnerOnly(ambient, made)?
+    defer _ = f.close()
+    c.stderrTo(f)
+    c.ownGroup()
+    self.running.push(Job { process: c.start(ambient)?, made: made, input: -1 })
+    return Ok()
+end
+
+@doc(
+    purpose: "Start @field(c), which makes the file @field(made) of a text that @Jobs_feed gives it later."
+    why: "Without the text it makes nothing: @Jobs_finish ends it. An input that is closed is a whole text to a C compiler, an empty one too, and it ends with 0 and leaves an object. So whoever has no text for it kills it, and never closes its input."
+)
+@path(made) @writes(made)
+pub fn Jobs_await(self: *Jobs, c: *Command, made: string) -> Result<void, FsError | JobError.Stopped | ProcessError | SystemError.Refused> performs proc, env, fs, unsafe allocs
+    if Jobs_stopped(self) return Error(JobError.Stopped, "the build was asked to end") end
+    Jobs.clear(made)?
+    const pipe: Pipe = Pipe.new()?
+    c.stdinPath(Pipe.path(pipe.from))
+    c.ownGroup()
+    const begun: Result<Process> = c.start(ambient)
+    // That program holds the end that is read, and this one may not: a program that has died would be written to.
+    Pipe.close(pipe.from)
+    if const Error(e) = begun
+        Pipe.close(pipe.to)
+        return Error(e)
+    end
+    self.running.push(Job { process: begun.value, made: made, input: pipe.to })
+    return Ok()
+end
+
+@doc(
+    purpose: "Give the program that makes @field(made) its text, all of it, and end its input. An Error is one that did not take it, and that one is killed."
+)
+pub fn Jobs_feed(self: *Jobs, made: string, text: string) -> Result<void, JobError> performs proc, env, unsafe allocs
+    const at: i64 = job_at(self, made)?
+    if Jobs_stopped(self) return Error(JobError.Stopped, "the build was asked to end") end
+    const job: Job = self.running[at]
+    if job.input < 0 return Error(JobError.Failed, f"what makes '{made}' has its text") end
+    mut given: i64 = 0
+    loop
+        if given == text.length break end
+        const some: Result<i64> = Pipe.write(job.input, text.view(given, text.length - given), PAUSE)
+        if not some.ok or Jobs_stopped(self)
+            _ = job.process.kill()
+            return Error(JobError.Failed, "the text was not taken")
+        end
+        given = given + some.value
+    end
+    Pipe.close(job.input)
+    self.running[at] = Job { process: job.process, made: made, input: -1 }
+    return Ok()
+end
+
+@doc(
+    purpose: "End the program that makes @field(made), which has no text, and wait for none of it: whoever ends the build does."
+)
+pub fn Jobs_dismiss(self: *Jobs, made: string) performs proc allocs
+    const at: Result<i64> = job_at(self, made)
+    if at.ok _ = self.running[at.value].process.kill() end
+end
+
+fn job_at(self: *Jobs, made: string) -> Result<i64> allocs
+    for i in 0 .. self.running.length
+        if self.running[i].made.eq(made) return Ok(i) end
+    end
+    return Error(JobError.Failed, f"nothing was started to make '{made}'")
+end
+
+@doc(
+    purpose: "Wait for the program that makes @field(made): its path, or an Error when it made nothing."
+    why: "What one that failed had written by then is removed: half a file is no file."
+)
+@path(made) @writes(made)
+pub fn Jobs_finish(self: *Jobs, made: string) -> Result<string, FsError | JobError.Failed | ProcessError.Lost> performs proc, env, fs, unsafe allocs
+    const at: i64 = job_at(self, made)?
+    const process: Process = self.running[at].process
+    // One without its text ends by this and by nothing else, and its input is closed when it is dead.
+    const input: i64 = self.running[at].input
+    if input >= 0 _ = process.kill() end
+    loop
+        const over: Result<bool> = process.ended(-1)
+        if not over.ok or over.value break end
+        Jobs_stopped(self)
+    end
+    self.running.removeAt(at)
+    const how: Result<ProcessExit> = process.wait()
+    if input >= 0 Pipe.close(input) end
+    match how?
+        case ProcessExit.Exited(status) => self.status = status
+        case ProcessExit.Signalled(signal) => self.status = 128 + signal
+        case ProcessExit.TimedOut => self.status = 1
+    end
+    if Jobs_stopped(self) or self.status != 0 or input >= 0
+        _ = File.remove(made)
+        return Error(JobError.Failed, f"what makes '{made}' ended with {self.status}")
+    end
+    if File.size(ambient, made)? == 0 return Error(JobError.Failed, f"'{made}' is empty") end
+    return Ok(made)
+end
+
+@doc(
+    purpose: "End what still runs, and wait for each."
+)
+pub fn Jobs_end(self: *Jobs) performs proc, env, fs, unsafe allocs
+    for i in 0 .. self.running.length
+        _ = self.running[i].process.kill()
+    end
+    loop
+        if self.running.length == 0 break end
+        _ = Jobs_finish(self, self.running[0].made)
+    end
+end

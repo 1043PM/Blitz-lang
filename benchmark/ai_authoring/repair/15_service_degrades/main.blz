@@ -1,0 +1,229 @@
+// Repair set 15 (R76 §8 task 13) — planted defect: a service that
+// degrades after N requests. The rate limiter keeps every accepted hit in
+// `log` and `maintain` is meant to drop the hits older than the retention
+// horizon. `retention_horizon` returns a time in SECONDS while every hit's `at`
+// is in milliseconds, so the horizon is a thousand times too early and nothing
+// is ever dropped: `count_recent` scans the whole history on every request, and
+// each request costs more than the last. The answers stay right (the count
+// filters by time), so only the time grows. The instrument is the trace file:
+// `prune_before`'s own `ensure` records the log's length on every request,
+// never shrinking.
+
+const REQUESTS: i64 = 500000
+const CLIENTS: i64 = 40
+const KEYS: i64 = 64
+const LIMIT: i64 = 6
+const WINDOW_MS: i64 = 1000
+const RETENTION_S: i64 = 2
+const HOT_KEEP: i64 = 8
+
+union Op
+    Get(i64)
+    Put(i64)
+    Del(i64)
+end
+
+struct Request
+    id: i64
+    client: i64
+    at_ms: i64
+    op: Op
+    value: i64
+end
+
+struct Hit
+    client: i64
+    at: i64
+end
+
+struct Clock
+    now: i64
+    secs: i64
+end
+
+struct Service
+    clock: Clock
+    log: Vec<Hit>
+    table: HashMap<i64, i64>
+    hot: Vec<i64>
+    accepted: i64
+    rejected: i64
+    misses: i64
+    checksum: u64
+end
+
+// ---------------------------------------------------------------------------
+// The traffic: a deterministic stream of requests, about 4 ms apart.
+// ---------------------------------------------------------------------------
+
+fn mix(x: u64) -> u64
+    return wrapping((x ^ (x >> 31)) * 7046029254386353131)
+end
+
+fn request(i: i64, at_ms: i64) -> Request
+    const seed: u64 = wrapping(i * 2654435761 + 97)
+    const r: i64 = wrapping(mix(mix(seed)) >> 8)
+    const client: i64 = r % CLIENTS
+    const key: i64 = (r / CLIENTS) % KEYS
+    const value: i64 = (r / 4096) % 100000
+    mut op: Op = Op.Get(key)
+    match (r / 8192) % 10
+        case 0 | 1 | 2 => op = Op.Put(key)
+        case 3 => op = Op.Del(key)
+        case _ => op = Op.Get(key)
+    end
+    return Request { id: i + 1, client: client, at_ms: at_ms, op: op, value: value }
+end
+
+fn next_gap(i: i64) -> i64
+    return 2 + (i * 7) % 5
+end
+
+// ---------------------------------------------------------------------------
+// Time.
+// ---------------------------------------------------------------------------
+
+fn tick(c: *Clock, at_ms: i64)
+    require at_ms >= c.now
+    c.now = at_ms
+    c.secs = at_ms / 1000
+end
+
+// The oldest time a hit can still matter at.
+fn retention_horizon(c: *Clock) -> i64
+    return c.secs - RETENTION_S
+end
+
+// ---------------------------------------------------------------------------
+// The rate limiter: at most LIMIT accepted requests per client in any
+// WINDOW_MS. `log` holds the accepted hits in time order.
+// ---------------------------------------------------------------------------
+
+fn count_recent(log: *Vec<Hit>, client: i64, since: i64) -> i64
+    mut n: i64 = 0
+    for i in 0 .. log.length
+        const h: Hit = log[i]
+        if h.client == client and h.at > since
+            n = n + 1
+        end
+    end
+    return n
+end
+
+fn admit(svc: *Service, r: *Request) -> bool
+    const recent: i64 = count_recent(&svc.log, r.client, r.at_ms - WINDOW_MS)
+    if recent >= LIMIT return false end
+    svc.log.push(Hit { client: r.client, at: r.at_ms })
+    return true
+end
+
+// Drops the hits older than `horizon` from the front of the log.
+fn prune_before(log: *Vec<Hit>, horizon: i64)
+    ensure log.length <= old(log.length)
+    mut first_kept: i64 = 0
+    loop
+        if first_kept == log.length break end
+        if log[first_kept].at >= horizon break end
+        first_kept = first_kept + 1
+    end
+    if first_kept == 0 return end
+    const kept: i64 = log.length - first_kept
+    for i in 0 .. kept
+        log[i] = log[first_kept + i]
+    end
+    log.truncate(kept)
+end
+
+fn maintain(svc: *Service)
+    prune_before(&svc.log, retention_horizon(&svc.clock))
+end
+
+// ---------------------------------------------------------------------------
+// The table.
+// ---------------------------------------------------------------------------
+
+fn touch_hot(hot: *Vec<i64>, key: i64)
+    for i in 0 .. hot.length
+        if hot[i] == key
+            hot.removeAt(i)
+            hot.push(key)
+            return
+        end
+    end
+    if hot.length == HOT_KEEP
+        hot.removeAt(0)
+    end
+    hot.push(key)
+end
+
+fn fold(sum: u64, x: i64) -> u64
+    const bits: u64 = wrapping(x)
+    return wrapping(sum * 1099511628211 + bits)
+end
+
+fn apply(svc: *Service, r: *Request) -> Result<i64>
+    match r.op
+        case Op.Put(k) =>
+            svc.table.insert(k, r.value)?
+            touch_hot(&svc.hot, k)
+            return Ok(r.value)
+        case Op.Get(k) =>
+            const got: Result<i64> = svc.table.get(k)
+            if not got.ok
+                svc.misses = svc.misses + 1
+                return Ok(-1)
+            end
+            touch_hot(&svc.hot, k)
+            return Ok(got.value)
+        case Op.Del(k) =>
+            if svc.table.has(k)
+                svc.table.remove(k)?
+                return Ok(0)
+            end
+            svc.misses = svc.misses + 1
+            return Ok(-1)
+    end
+end
+
+fn handle(svc: *Service, r: *Request) -> Result<void>
+    tick(&svc.clock, r.at_ms)
+    if not admit(svc, r)
+        svc.rejected = svc.rejected + 1
+        svc.checksum = fold(svc.checksum, -r.id)
+        return Ok()
+    end
+    const answer: i64 = apply(svc, r)?
+    svc.accepted = svc.accepted + 1
+    svc.checksum = fold(svc.checksum, answer)
+    maintain(svc)
+    return Ok()
+end
+
+fn serve(a: *Arena, n: i64) -> Result<Service>
+    mut svc: Service = Service {
+        clock: Clock { now: 0, secs: 0 },
+        log: Vec.new(a, 256),
+        table: HashMap.new(a, 128),
+        hot: Vec.new(a, HOT_KEEP),
+        accepted: 0,
+        rejected: 0,
+        misses: 0,
+        checksum: 14695981039346656037,
+    }
+    mut at_ms: i64 = 0
+    for i in 0 .. n
+        at_ms = at_ms + next_gap(i)
+        mut r: Request = request(i, at_ms)
+        handle(&svc, &r)?
+    end
+    return Ok(svc)
+end
+
+fn main()
+    mut arena = Arena.new(1024 * 1024)
+    defer arena.destroy()
+    const svc: Service = serve(&arena, REQUESTS)?
+    println(f"accepted {svc.accepted} rejected {svc.rejected} misses {svc.misses}")
+    println(f"keys {svc.table.length} hot {svc.hot.length}")
+    println(f"checksum {svc.checksum:x}")
+end

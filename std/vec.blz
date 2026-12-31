@@ -1,0 +1,429 @@
+// std/vec.blz — Generic Vec<T> stdlib
+//
+// Monomorphized generic container. Vec<i64>, Vec<string>, Vec<Point>, etc.
+// each produce a distinct C struct with no vtables or runtime dispatch.
+//
+// Memory: arena-allocated. Caller owns the arena lifetime.
+// Safety: `v[i]` is checked and stops the program out of range. The value forms
+// (`at`, `pop`, `last`) answer an out-of-range index or an empty Vec with an
+// Error; the commands (`truncate`, `swap`, `insertAt`, `removeAt`) state what
+// their caller must pass as `require` clauses, whose violation stops the
+// program at the caller's call (R69).
+
+import "std/error.blz"
+
+@doc(
+    purpose: "A growable, arena-backed array monomorphized per element type."
+    why: "@field(arena) is carried so mutating ops need no arena argument. Each instantiation is a"
+    why: "distinct C struct — no vtable, no runtime dispatch, no boxing."
+)
+@owner
+pub generic struct Vec<T>
+    data: *T
+    length: i64
+    capacity: i64
+    arena: *Arena      // owning arena — carried so mutating ops need not re-take it
+end
+
+// Shared by every GROWING container's constructor (Vec here; HashMap in
+// std/hashmap.blz, which already imports this file) — a capacity hint below
+// this floor would let 0 or a negative count reach the allocator or a later
+// `% capacity`, which is undefined/UB rather than a diagnosed error. A growing
+// container's capacity is a SIZING HINT (CLAUDE.md), never a real "must stay
+// zero" limit, so flooring it loses no caller intent.
+pub const CONTAINER_MIN_CAPACITY: i64 = 1
+
+@doc(
+    purpose: "What `displace(place, v)` calls: store @field(v) in @field(place) and return the value it held."
+    why: "The place keeps a whole value at every moment, so taking one out of a struct field or an element needs no empty state and no second name for the storage."
+    why: "The form writes the place first and is evaluated as a store is, the value and then the place, so @field(v) is this function's first parameter and the parser puts the two in that order."
+)
+@takes(v)
+pub generic fn displace<T>(v: T, place: *T) -> T
+    const held: T = __move_out(raw(place[0]))
+    raw(place[0]) = v
+    return held
+end
+
+@doc(
+    purpose: "Floor a growing container's capacity HINT to the minimum viable size."
+    why: "One normalization point for every growing container (Vec, HashMap, and HashSet through"
+    why: "HashMap) instead of a guard at each downstream allocation/modulo site — a hint of 0 or"
+    why: "negative could otherwise reach an arena allocation (size overflow) or a `% capacity` (divide"
+    why: "by zero), both undefined rather than diagnosed."
+)
+pub fn Container_minCapacity(hint: i64) -> i64
+    if hint < CONTAINER_MIN_CAPACITY return CONTAINER_MIN_CAPACITY end
+    return hint
+end
+
+@doc(
+    purpose: "Allocate a fresh Vec<T> of `capacity` slots; length starts at 0."
+    why: "The arena is stored on the Vec (@field(arena)) rather than re-taken per call, so every"
+    why: "mutating op reads it from the receiver — that is what makes `v.push(x)` the whole call."
+    why: "`capacity` is a sizing HINT, not a limit — a hint below Container_minCapacity (0 or"
+    why: "negative) is floored to it rather than handed to the allocator, which would otherwise see"
+    why: "a negative byte count and abort with an allocation-size overflow."
+)
+pub generic fn Vec_new<T>(arena: *Arena, capacity: i64) -> Vec<T>
+    const cap: i64 = Container_minCapacity(capacity)
+    // The buffer is not cleared, here or where it grows: what is read is
+    // [0, length), and `length` counts a slot only after it is written.
+    return Vec<T> {
+        data: __arena_alloc_uncleared(arena, cap, T),
+        length: 0,
+        capacity: cap,
+        arena: arena
+    }
+end
+
+@doc(
+    purpose: "An empty Vec that holds no buffer yet: length and capacity 0, growing in @field(arena) at its first push."
+    why: "Vec.new allocates its minimum capacity at once, which is wasted on a Vec that usually stays empty — a tree's leaf has a child list and no children. The first push allocates as a full Vec's growth does."
+)
+pub generic fn Vec_empty<T>(arena: *Arena) -> Vec<T>
+    return Vec<T> { data: null, length: 0, capacity: 0, arena: arena }
+end
+
+@doc(
+    purpose: "A Vec of `n` copies of `item` — the length-carrying replacement for a raw array."
+    why: "Every element is written, so the whole of [0, n) is initialized and indexable with a"
+    why: "checked `v[i]` from the start. A count below zero yields an empty Vec, as the range `0 .. n` is empty."
+)
+pub generic fn Vec_filled<T>(arena: *Arena, n: i64, item: T) -> Vec<T>
+    mut v: Vec<T> = Vec_new<T>(arena, n)
+    // Vec_new reserved at least `n` slots, so each is written in place: a
+    // push per element would test the capacity and both of push's `ensure`s
+    // n times over to learn nothing.
+    for i in 0 .. n
+        raw(v.data[i]) = item
+    end
+    if n > 0 v.length = n end
+    return v
+end
+
+@doc(
+    purpose: "A fresh Vec in `arena` holding the elements [start, end_idx) of @field(v) — a copy, so the two never share a buffer."
+    why: "The one way a run of a Vec's elements becomes a Vec of its own: one allocation of exactly the run and one copy of it (Vec_copyRun), where the hand-written form — Vec.filled then an indexed loop — writes every slot twice."
+    why: "The bounds are `require` clauses, like `truncate`'s and `swap`'s: a run outside the Vec is a defect of the caller, and it stops at the caller's call."
+)
+pub generic fn Vec_slice<T>(arena: *Arena, v: *Vec<T>, start: i64, end_idx: i64) -> Vec<T>
+require 0 <= start
+require start <= end_idx
+require end_idx <= v.length
+    const n: i64 = end_idx - start
+    mut out: Vec<T> = Vec_new<T>(arena, n)
+    Vec_copyRun<T>(out.data, v.data + start, n)
+    out.length = n
+    return out
+end
+
+@doc(
+    purpose: "A copy of @field(v) in @field(arena) that shares no memory with it: a buffer of its own, and each element copied as deeply."
+    why: "The one way to have a second Vec of the same elements: a Vec's fields are a pointer and counts, so copying them names one buffer twice."
+)
+pub generic fn Vec_clone<T>(v: *Vec<T>, arena: *Arena) -> Vec<T>
+    mut out: Vec<T> = Vec_new<T>(arena, v.length)
+    for i in 0 .. v.length
+        const item: T = __deep_clone_into(raw(v.data[i]), arena)
+        raw(out.data[i]) = item
+    end
+    out.length = v.length
+    return out
+end
+
+@doc(
+    purpose: "Copy @field(n) elements from @field(src) to @field(dst), two buffers that do not overlap."
+    why: "The copy under every bulk move of a Vec's elements (Vec_slice, a push that grows): the two buffers arrive as plain pointers, so the loop is a run copy that reloads no Vec field and checks no index per element, which an indexed loop over `v[i]` does unless the C compiler can hoist both."
+)
+generic fn Vec_copyRun<T>(dst: *T, src: *T, n: i64)
+    for i in 0 .. n
+        raw(dst[i]) = raw(src[i])
+    end
+end
+
+@doc(
+    purpose: "Move @field(n) elements from @field(src) to @field(dst), two buffers that do not overlap: @field(src) is abandoned with them gone."
+    why: "The copy under a Vec that grows. The same loop as Vec_copyRun, apart from it because what is left behind differs: a slice leaves its source whole, a growth leaves a buffer nothing reads again."
+)
+generic fn Vec_moveRun<T>(dst: *T, src: *T, n: i64)
+    for i in 0 .. n
+        raw(dst[i]) = __move_out(raw(src[i]))
+    end
+end
+
+// Append an item, growing the buffer in-arena when full. The arena is read
+// from the Vec itself (v->arena) — no arena argument at the call site.
+// Growth doubles capacity (or starts at 8), allocates a new buffer, and
+// shallow-copies the existing elements; the old buffer is orphaned until
+// Memory_reset_arena, which the arena lifecycle accounts for.
+//
+// A command: the Result is a failure channel, not a value — handing `item`
+// back would only echo what the caller already holds.
+//
+// Whether this CAN fail is a property of the arena, not of the call site.
+// Under the default OomPolicy.Abort an exhausted arena aborts the process and the
+// Error is unreachable; an arena set to OomPolicy.Fail (which also requires a
+// growth capacity) gets Error(LimitError.ArenaBudget) instead. That is why one `push` covers both
+// and there is no separate `_or_fail` spelling.
+@takes(item)
+pub generic fn Vec_push<T>(v: *Vec<T>, item: T) -> Result<void, LimitError.ArenaBudget>
+ensure v.length == old(v.length) + 1
+ensure v.length <= v.capacity
+    if v.length == v.capacity
+        mut new_capacity: i64 = 8
+        if v.capacity > 0
+            new_capacity = v.capacity * 2
+        end
+        // In place when the buffer is the arena's last allocation and its chunk
+        // has room: no copy, no block left behind. Otherwise move it; past the
+        // arena's chunk size the move takes a chunk with room for the NEXT
+        // doubling (lib/preamble.h, "Growth reserve"), and the old buffer stays
+        // valid arena memory until the reset — an arena has no per-block free.
+        if __arena_try_extend_uncleared(v.arena, v.data, v.capacity, new_capacity, T)
+            v.capacity = new_capacity
+        else
+            mut new_data: *T = __arena_try_alloc_uncleared(v.arena, new_capacity, T)
+            if new_data == null
+                return Error(LimitError.ArenaBudget, "oom")
+            end
+            Vec_moveRun<T>(new_data, v.data, v.length)
+            v.data = new_data
+            v.capacity = new_capacity
+        end
+    end
+    // The slot at `length` is the first of the slack [length, capacity): it
+    // becomes an element only on the next line, so it is written raw.
+    raw(v.data[v.length]) = item
+    v.length = v.length + 1
+    return Ok()
+end
+
+// EVIDENCE(errors-at-value): v.at returns a Result
+// EVIDENCE(errors-at-pop-written): an if returns the Error
+@doc(
+    purpose: "Read the element at `index`, or Error when it is out of range."
+    why: "The value form of `v[i]`: an out-of-range index is an EXPECTED input here, so it is an"
+    why: "Error the caller handles, said by the `if` in the body. A `require` would say the caller"
+    why: "must never pass one — and a violated `require` stops the program (R69), which is"
+    why: "what `v[i]` already does."
+)
+pub generic fn Vec_at<T>(v: *Vec<T>, index: i64) -> Result<T, LookupError.NoSuchIndex>
+ensure v.length == old(v.length)
+    if index < 0 or index >= v.length
+        return Error(LookupError.NoSuchIndex, "index out of range")
+    end
+    return Ok(v[index])
+end
+
+@doc(
+    purpose: "A pointer to the element at `index`, or Error when it is out of range."
+    why: "The way to read or change an element where it is, once the element owns storage and cannot be copied out: `(v.ref(i)?).push(x)`."
+)
+pub generic fn Vec_ref<T>(v: *Vec<T>, index: i64) -> Result<*T, LookupError.NoSuchIndex>
+    if index < 0 or index >= v.length
+        return Error(LookupError.NoSuchIndex, "index out of range")
+    end
+    // DEBT(elem-pointer-across-growth): the pointer is to the buffer of now. A
+    // push that grows moves the elements, and a write through it is then lost.
+    return Ok(&raw(v.data[index]))
+end
+
+@doc(
+    purpose: "How many elements fit before the next push has to grow the buffer."
+    why: "Capacity is a sizing hint, not a limit — this answers `will the next push copy?`,"
+    why: "which is the only reason to care, since growth is otherwise transparent."
+)
+pub generic fn Vec_remaining<T>(v: *Vec<T>) -> i64
+    return v.capacity - v.length
+end
+
+// EVIDENCE(errors-at-pop-written): an if returns the Error
+@doc(
+    purpose: "Remove the last element and return it, or Error when the vector is empty."
+    why: "A query, not a command: the element is the answer, so it is a Result<T> and must be used."
+    why: "An empty Vec is how a drain ends, so popping one is an expected input and returns an Error"
+    why: "rather than a zero that reads like data. @ensure pins the length on the Ok path."
+)
+pub generic fn Vec_pop<T>(v: *Vec<T>) -> Result<T, LookupError.Empty>
+ensure v.length == old(v.length) - 1
+    if v.length == 0
+        return Error(LookupError.Empty, "pop from an empty Vec")
+    end
+    v.length = v.length - 1
+    return Ok(__move_out(raw(v.data[v.length])))     // the element just released into the slack
+end
+
+@doc(
+    purpose: "Return the last element, leaving the vector unchanged, or Error when it is empty."
+    why: "@ensure pins the no-mutation half — the difference from pop is the whole point of the name."
+    why: "An empty Vec is an expected input, like pop's, so it is an Error the caller handles."
+)
+pub generic fn Vec_last<T>(v: *Vec<T>) -> Result<T, LookupError.Empty>
+ensure v.length == old(v.length)
+    if v.length == 0
+        return Error(LookupError.Empty, "last of an empty Vec")
+    end
+    return Ok(v[v.length - 1])
+end
+
+@doc(
+    purpose: "Reset the vector to empty without releasing its buffer."
+    why: "@field(v.capacity) survives on purpose: an arena has no per-block free, so dropping the buffer"
+    why: "would strand it and the next fill would re-grow from scratch. Clearing is for reuse."
+)
+pub generic fn Vec_clear<T>(v: *Vec<T>)
+    v.length = 0
+end
+
+@doc(
+    purpose: "Shorten the vector to its first `n` elements, keeping its buffer."
+    why: "The one way to lower @field(v.length) from outside std/: the length is what `v[i]` checks"
+    why: "against, so it is read-only there, and a shortened Vec must still describe elements it holds."
+    why: "@require states that `n` is neither negative nor past the current length — truncation never"
+    why: "grows. Passing either is the caller's defect and stops at its call, so there is no Error to"
+    why: "return: a bare call is the whole spelling."
+)
+pub generic fn Vec_truncate<T>(v: *Vec<T>, n: i64)
+require n >= 0
+require n <= v.length
+ensure v.length == n
+    v.length = n
+end
+
+@doc(
+    purpose: "Exchange the elements at positions `i` and `j`."
+    why: "A command with nothing to hand back and nothing to fail on: both indices carry @require"
+    why: "clauses, so an out-of-range swap stops at the caller's call rather than making two wild"
+    why: "writes. A bare call is the whole spelling."
+)
+pub generic fn Vec_swap<T>(v: *Vec<T>, i: i64, j: i64)
+require i >= 0
+require i < v.length
+require j >= 0
+require j < v.length
+ensure v.length == old(v.length)
+    mut tmp: T = __move_out(v[i])
+    v[i] = __move_out(v[j])
+    v[j] = tmp
+end
+
+@doc(
+    purpose: "Remove the element at `index`, shifting the rest left, and return it."
+    why: "Ordered removal: it costs O(n) but preserves relative order, which is what callers that"
+    why: "index into a Vec are relying on. Swap-remove would be O(1) and would silently reorder."
+    why: "@require states the index is in range; an index outside it is the caller's defect and stops"
+    why: "at its call, so the element is returned as itself, not as a Result."
+)
+pub generic fn Vec_removeAt<T>(v: *Vec<T>, index: i64) -> T
+require index >= 0
+require index < v.length
+ensure v.length == old(v.length) - 1
+    mut removed: T = __move_out(v[index])
+    for i in index .. v.length - 1
+        v[i] = __move_out(v[i + 1])
+    end
+    v.length = v.length - 1
+    return removed
+end
+
+@doc(
+    purpose: "Insert `item` at `index`, shifting the tail right to make room."
+    why: "@require admits index == @field(v.length), so inserting at the end is an append rather than"
+    why: "an off-by-one error — the boundary a caller walking a list will hit first. An index past"
+    why: "it stops at the caller's call, so a bare call is the whole spelling."
+    why: "Grows through the Vec's own arena when full, like push."
+)
+@takes(item)
+pub generic fn Vec_insertAt<T>(v: *Vec<T>, index: i64, item: T)
+require index >= 0
+require index <= v.length
+ensure v.length == old(v.length) + 1
+    if v.length == v.capacity
+        mut new_capacity: i64 = 8
+        if v.capacity > 0
+            new_capacity = v.capacity * 2
+        end
+        // Vec_push's rule: extend in place when the buffer is the arena's
+        // last allocation and its chunk has room, else move it.
+        if __arena_try_extend_uncleared(v.arena, v.data, v.capacity, new_capacity, T)
+            v.capacity = new_capacity
+        else
+            mut new_data: *T = __arena_alloc_uncleared(v.arena, new_capacity, T)
+            for i in 0 .. v.length
+                raw(new_data[i]) = __move_out(v[i])
+            end
+            v.data = new_data
+            v.capacity = new_capacity
+        end
+    end
+    mut i: i64 = v.length
+    loop
+        if i <= index
+            break
+        end
+        raw(v.data[i]) = __move_out(v[i - 1])        // i starts at `length`: the first write is into the slack
+        i = i - 1
+    end
+    raw(v.data[index]) = item            // index may equal `length`: an insert at the end
+    v.length = v.length + 1
+end
+
+@doc(
+    purpose: "Reverse the vector in place."
+    why: "Two converging cursors, so no second buffer — an arena cannot free the temporary one."
+)
+pub generic fn Vec_reverse<T>(v: *Vec<T>)
+    mut lo: i64 = 0
+    mut hi: i64 = v.length - 1
+    loop
+        if lo >= hi
+            break
+        end
+        mut tmp: T = __move_out(v[lo])
+        v[lo] = __move_out(v[hi])
+        v[hi] = tmp
+        lo = lo + 1
+        hi = hi - 1
+    end
+end
+
+@doc(
+    purpose: "Append every element of `src` onto `dst`."
+    why: "The two must not alias: dst grows as it goes, so a self-extend would read a buffer that"
+    why: "reallocated underneath the loop. Not expressible as a contract, hence the note."
+)
+pub generic fn Vec_extend<T>(dst: *Vec<T>, src: *Vec<T>)
+    for i in 0 .. src.length
+        dst.push(src[i])
+    end
+end
+
+@doc(
+    purpose: "Keep the elements @field(keep) answers true for, in their order, and drop the rest."
+    why: "In place: the kept elements move down over the dropped ones, so an element that owns storage is never copied, as a filter into a second Vec would."
+)
+pub generic fn Vec_retain<T>(v: *Vec<T>, keep: fn(T) -> bool)
+ensure v.length <= old(v.length)
+    mut kept: i64 = 0
+    for i in 0 .. v.length
+        if keep(v[i])
+            if kept < i v[kept] = __move_out(v[i]) end
+            kept = kept + 1
+        end
+    end
+    v.length = kept
+end
+
+@doc(
+    purpose: "Move every element of @field(src) to the end of @field(v), which takes @field(src) over."
+    why: "The elements themselves go across, where `extend` copies them: an element that owns storage has one holder before and after."
+    why: "The Result is a push's: an arena set to refuse growth answers an Error, with the elements moved so far in @field(v)."
+)
+@takes(src)
+pub generic fn Vec_append<T>(v: *Vec<T>, src: Vec<T>) -> Result<void, LimitError.ArenaBudget>
+    for i in 0 .. src.length
+        v.push(__move_out(src[i]))?
+    end
+    return Ok()
+end

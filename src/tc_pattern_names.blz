@@ -1,0 +1,153 @@
+// =========================================================================
+// tc_pattern_names.blz — what a pattern compares with is an expression
+// =========================================================================
+// A name, a place (`s.v`) and an expression in a pattern denote what they denote
+// in an expression where the arm stands, and are held to the same rules
+// (TypeChecker_check_expr). They are compared as `==` compares, and read before
+// the arm binds anything.
+//
+// Defines: TC_settle_dotted_arms, TC_settle_dotted, TC_names_value, TC_pattern_reads, TC_check_pattern_fields, TC_check_pattern_operands
+// Inbound: TypeChecker_visit_MatchStmt, TypeChecker_check_match_pattern_type.
+// =========================================================================
+
+import "src/contract_verifier.blz"
+import "src/parser.blz"
+import "src/scope.blz"
+import "src/tc_match_rest.blz"
+import "src/tc_members.blz"
+import "src/tc_operators.blz"
+import "src/tc_typenames.blz"
+import "src/tc_typeresolve.blz"
+import "src/tc_valuepos.blz"
+import "src/ty.blz"
+import "src/typechecker.blz"
+
+// Give each pattern `A.b` of the arms of the `match` @field(node) the shape of what stands left of its dot.
+fn TC_settle_dotted_arms(tc: *TypeChecker, node: *ASTNode)
+    for i in 0 .. node.children.length
+        const arm: *ASTNode = node.children[i]
+        if arm == null or arm.type != NodeType.Block or arm.lexeme.eq("case") == false continue end
+        TC_settle_dotted(tc, arm.condition)
+        for ai in 0 .. arm.children.length
+            TC_settle_dotted(tc, arm.children[ai])
+        end
+    end
+end
+
+@doc(
+    purpose: "Give the pattern @field(pat), `A.b`, the shape of what stands left of its dot: a field's read where `A` is a value there, and the member's flat name where `A` is a union, in parentheses too."
+    why: "The parser takes a name with a capital letter for a type's (Parser_at_place), and a const or a local may begin with one: `case Origin.x` was compared with whatever `Origin_x` was, in silence. In parentheses it reads an expression, where a variant is a constructor's call and no tag."
+)
+fn TC_settle_dotted(tc: *TypeChecker, pat: *ASTNode)
+    if pat == null return end
+    if pat.type == NodeType.BinaryOp and pat.lexeme.eq("..=")
+        TC_settle_dotted(tc, pat.left)
+        TC_settle_dotted(tc, pat.right)
+        return
+    end
+    if pat.type == NodeType.BinaryOp and pat.lexeme.eq(".") and TC_member_owner_kind(tc, pat.left).eq("union")
+        const union_name: string = pat.left.lexeme
+        const variant: string = pat.right.lexeme
+        pat.type = NodeType.Identifier
+        pat.lexeme = union_name.concat(tc.arena, "_").concat(tc.arena, variant)
+        ASTNode_annex(tc.arena, pat).member = union_name.concat(tc.arena, ".").concat(tc.arena, variant)
+        pat.left = null
+        pat.right = null
+        return
+    end
+    if pat.type != NodeType.Identifier or ASTNode_member(pat).length == 0 return end
+    const written: string = ASTNode_member(pat)
+    const dot: i64 = written.indexOf(".")
+    const field: string = written.slice(tc.arena, dot + 1, written.length)
+    mut of: string = written.slice(tc.arena, 0, dot)
+    // What the file declares, but for a local, which has the name it is written with.
+    const s: *Symbol = Scope_lookup(tc.current_scope, of)
+    if s == null or s.binding_id == 0 of = TC_member_owner(tc, pat) end
+    if TC_names_value(tc, of) == false return end
+    pat.type = NodeType.BinaryOp
+    pat.lexeme = "."
+    pat.left = ASTNode.new(tc.arena, NodeType.Identifier, of, pat.line)
+    pat.right = ASTNode.new(tc.arena, NodeType.Identifier, field, pat.line)
+    ASTNode_annex(tc.arena, pat).member = ""
+end
+
+// Is @field(name) the name of a value here: a local, a parameter or a const?
+fn TC_names_value(tc: *TypeChecker, name: string) -> bool
+    const s: *Symbol = Scope_lookup(tc.current_scope, name)
+    return s != null and (s.kind == SymbolKind.Variable or s.kind == SymbolKind.Constant)
+end
+
+@doc(
+    purpose: "Is the pattern @field(pat) a bare name that denotes a value where the arm stands: a local, or a top-level const?"
+    why: "`case n` compares with what `n` is in an expression at that place, so it is checked as one, and that ties it to its binding (Symbol_resolve_binding): codegen, the captures of a closure and the lifetime model read the binding off the node. Asked by its name of the table of consts, a const of the file won over the local that shadowed it, and an outer local over an inner one, in silence (#2196). A member (`Color.Red`), written flat or not, is a tag and no name of a scope."
+)
+fn TC_pattern_reads(tc: *TypeChecker, pat: *ASTNode) -> bool
+    if pat == null or pat.type != NodeType.Identifier or ASTNode_member(pat).length > 0 return false end
+    const p: string = pat.lexeme
+    if p.eq("_") or p.eq("null") or p.eq("true") or p.eq("false") or p.eq("Ok") or p.eq("Error") return false end
+    return Scope_lookup(tc.current_scope, p) != null and TC_member_written(tc, p).length == 0
+end
+
+@doc(
+    purpose: "Check what the fields of the struct pattern @field(pat), whose struct has the type arguments @field(targs), are compared with, at every depth."
+    why: "Asked before any field binds its name, so that `P { a: n, b: (n + 1) }` reads the `n` outside, whatever the order of its fields."
+    why: "A name in a field is what the field binds, for every pass that reads the pattern. A checked member becomes a name (TC_member_become_name), so `Door.Open` is checked on a copy, and stays as it is written: no binding is lost, since it has none."
+)
+fn TC_check_pattern_fields(tc: *TypeChecker, pat: *ASTNode, line: i64, targs: Vec<*Ty>)
+    for i in 0 .. pat.children.length
+        const fld: *ASTNode = pat.children[i]
+        if fld == null or fld.type != NodeType.FieldInit or fld.left == null continue end
+        mut v: *ASTNode = fld.left
+        if v.type == NodeType.BinaryOp and v.lexeme.eq(".") and TC_member_owner_kind(tc, v.left).eq("union")
+            TypeChecker_error(tc, "E_PATTERN_CALL: a variant opens a value, and is an arm of its own: bind the field `".concat(tc.arena, fld.lexeme).concat(tc.arena, "`, and `match` it in this arm's body."), line)
+            continue
+        end
+        const reads: bool = v.type == NodeType.BinaryOp or v.type == NodeType.UnaryOp
+        if v.type == NodeType.BinaryOp and v.lexeme.eq(".") and TC_ident_is_namespace(tc, v.left)
+            const member: *ASTNode = ASTNode.new(tc.arena, NodeType.BinaryOp, ".", v.line)
+            member.left = ASTNode.new(tc.arena, NodeType.Identifier, v.left.lexeme, v.line)
+            member.right = v.right
+            v = member
+        end
+        if ASTNode_is_struct_pattern(v) == false and v.type != NodeType.Identifier TypeChecker_check_expr(tc, v) end
+        TC_check_pattern_field(tc, pat, fld, line)
+        const t: *Ty = TC_pattern_field_ty(tc, pat, fld.lexeme, targs)
+        if ASTNode_is_struct_pattern(v)
+            // It names a type as the outer pattern does, and matches the FIELD, whose arguments its struct has.
+            if TC_type_name_resolves(tc, v.lexeme)
+                TC_check_pattern_fields(tc, v, line, Ty_args_list(tc.arena, t))
+            else
+                TC_report_unknown_type(tc, v.lexeme, line)
+            end
+        elif reads
+            TC_check_pattern_operands(tc, v, t, null, fld.lexeme, line)
+        end
+    end
+end
+
+@doc(
+    purpose: "Can the value @field(pat) of a pattern be compared with `==` to one of type @field(t): the scrutinee @field(scrutinee), or the field @field(field)? True when it reported: T044 where one of them is a string, E_TYPE_UNRESOLVED where @field(pat) has no type."
+    why: "The C compares them with its `==`, which no string has. Only a literal and a top-level const, whose text is known, are compared by their bytes."
+)
+fn TC_check_pattern_operands(tc: *TypeChecker, pat: *ASTNode, t: *Ty, scrutinee: *ASTNode, field: string, line: i64) -> bool
+    const got: *Ty = TC_resolve_expr_type(tc, pat)
+    const pk: string = TC_operand_kind_ty(tc, got)
+    if pk.eq("unknown")
+        if TC_mentions_unknown_name(tc, pat) == false TC_report_unresolved(tc, "the pattern `".concat(tc.arena, ContractVerifier_expr_str(tc.arena, pat)).concat(tc.arena, "`"), line) end
+        return true
+    end
+    const k: string = TC_operand_kind_ty(tc, t)
+    if (pk.eq("string") or k.eq("string")) == false or pk.eq("param") or k.eq("param") or k.eq("unknown") return false end
+    // (On a pointer and a struct it is T055.)
+    if t.ptrs > 0 or TC_ty_is_struct(tc, t) return false end
+    if pk.eq(k) == false
+        TC_report_comparison(tc, "==", t, got, line)
+        return true
+    end
+    if ASTNode_names_top_const(pat) return false end
+    const text: string = ContractVerifier_expr_str(tc.arena, pat)
+    mut fix: string = "A pattern is compared as `==` compares. Bind the field, and ask it in the arm's guard: `{ ".concat(tc.arena, field).concat(tc.arena, " } if ").concat(tc.arena, field)
+    if scrutinee != null fix = "A pattern is compared as `==` compares. Ask it in a guard: `case _ if ".concat(tc.arena, ContractVerifier_expr_str(tc.arena, scrutinee)) end
+    TC_report_operator(tc, "==", "string", "string", fix.concat(tc.arena, ".eq(").concat(tc.arena, text).concat(tc.arena, ") =>`."), line)
+    return true
+end

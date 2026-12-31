@@ -1,0 +1,431 @@
+// =========================================================================
+// tc_valuepos.blz — positions where a value's TYPE decides validity
+// =========================================================================
+// Each check here is a position whose validity depends on the type of the value
+// in it, and which asked nothing: a `??` default, a `?`'s enclosing context, a
+// `return` in a function that declares no result, an expression statement, a
+// struct pattern's field, a constructor's payload, a field access's receiver
+// name. Every one of them reached GCC — as `type mismatch in conditional
+// expression` inside a preamble macro, `incompatible types when returning`,
+// `'P' has no member named 'nope'`, or `'cfg' undeclared` — against generated C.
+// They all read the one resolver (TC_resolve_expr_type) and the one
+// assignability predicate (TC_types_assignable), so none of them is a second
+// opinion about what a type is.
+//
+// Defines: TC_check_try_operand, TC_check_try_context, TC_check_coalesce_default,
+//          TC_receiver_name_is_value, TC_is_expression_node,
+//          TC_check_expression_statement, TC_check_loop_exit, TC_check_statement,
+//          TC_check_return_has_slot,
+//          TC_check_pattern_field, TC_check_result_ctor_arity,
+//          TC_check_ctor_payload, TC_match_takes_event
+
+
+import "src/tc_error_kind.blz"
+import "src/contract_verifier.blz"
+import "src/parser.blz"
+import "src/scope.blz"
+import "src/tc_bounds.blz"
+import "src/tc_call.blz"
+import "src/tc_failure.blz"
+import "src/tc_hints.blz"
+import "src/tc_members.blz"
+import "src/tc_operators.blz"
+import "src/tc_typenames.blz"
+import "src/tc_typeresolve.blz"
+import "src/ty.blz"
+import "src/typechecker.blz"
+import "src/tc_templates.blz"
+import "src/tc_registries.blz"
+
+@doc(
+    purpose: "E_TRY_CTX: a `?` whose enclosing function (or closure) has no Result to propagate the error into."
+    why: "`?` lowers to `if (!r.ok) return Error_<T>(r.error)` — a return of the ENCLOSING function's type. In a function declared `-> i64` that is `return Result_void` from an `i64` function: GCC's `incompatible types when returning`, reported inside the preamble's `?` macro. Legal contexts are read off the declaration: a `-> Result<T>`, a function with no declared return (an implicit `Result<void>`), `main` (a failing `?` exits 1), and a `test` block (a `Result<void>`). A closure answers for itself: its own declared return must be a Result. @field(node)"
+)
+fn TC_check_try_context(tc: *TypeChecker, node: *ASTNode)
+    if tc.closure_depth > 0
+        const cret: *Ty = TC_inst_ty(tc, TC_denotes(tc, tc.closure_ret_node))
+        if TC_ty_is_result(tc, cret) return end
+        mut msg: string = "E_TRY_CTX: `?` propagates an error by RETURNING it, but this closure "
+        if cret == null
+            msg = msg.concat(tc.arena, "declares no return type")
+        else
+            msg = msg.concat(tc.arena, "returns '")
+            msg = msg.concat(tc.arena, Ty_source(tc.arena, cret))
+            msg = msg.concat(tc.arena, "'")
+        end
+        msg = msg.concat(tc.arena, ", so there is no Result to return it in.")
+        TypeChecker_error_with_fix(tc, msg, node.line, TCHintAction_hint(), node.line, "?", "??",
+            "Declare the closure `-> Result<T>`, or handle the failure inside it — `??` substitutes a default, `match` inspects both cases.")
+        return
+    end
+    mut f: *ASTNode = tc.current_fn_node
+    if f == null return end
+    if f.lexeme.eq("main") return end
+    if f.condition == null return end
+    if TC_ty_is_result(tc, TC_denotes(tc, f.condition)) return end
+    mut msg2: string = "E_TRY_CTX: `?` propagates an error by RETURNING it, but '".concat(tc.arena, f.lexeme)
+    msg2 = msg2.concat(tc.arena, "' returns '")
+    msg2 = msg2.concat(tc.arena, TC_source_type(tc, f.condition))
+    msg2 = msg2.concat(tc.arena, "', not a Result, so there is nothing to return it in.")
+    mut how2: string = "Declare the function `-> Result<T>` so the error can propagate, or handle it here — `?? default` substitutes a value, `match` inspects both cases."
+    if TC_is_result_void(TC_resolve_expr_type(tc, node.right))
+        how2 = "Declare the function `-> Result<T>` so the error can propagate, or handle it here — bind the call and branch on `.ok` (`const r = <call>` then `if not r.ok`); a `Result<void>` carries no value for `??` to substitute."
+    end
+    TypeChecker_error_with_fix(tc, msg2, node.line, TCHintAction_hint(), node.line, "?", "??", how2)
+end
+
+@doc(
+    purpose: "E_TRY_OPERAND: a `?` on a value whose type is known and is not a Result — there is no Error in it to propagate."
+    why: "`?` lowers to a read of the operand's `.ok`, `.error` and `.value`, so on an i64 or a struct it reached GCC as `request for member 'ok' in something not a structure or union`, against generated C. The case is live whenever a function stops returning a Result — `v.removeAt(i)` answers its element itself since a violated precondition stops (R69 D5) — and a `?` left on such a call must be named where it is written. An operand whose type does not resolve stays silent here: that is its own diagnostic. @field(node)"
+)
+fn TC_check_try_operand(tc: *TypeChecker, node: *ASTNode)
+    if node.right == null return end
+    const t: *Ty = TC_resolve_expr_type(tc, node.right)
+    if t == null return end
+    if TC_ty_is_result(tc, t) return end
+    if TC_operand_kind_ty(tc, t).eq("param") return end
+    mut msg: string = "E_TRY_OPERAND: `?` unwraps a Result, but `".concat(tc.arena, ContractVerifier_expr_str(tc.arena, node.right))
+    msg = msg.concat(tc.arena, "` is '")
+    msg = msg.concat(tc.arena, TC_ty_display(tc, t))
+    msg = msg.concat(tc.arena, "', which has no Error to propagate.")
+    mut how: string = "Drop the `?`: the value is already the value."
+    // A pointer to a Result: what it points at has the Error.
+    const deref: string = TC_result_deref(tc, ContractVerifier_expr_str(tc.arena, node.right), t)
+    if deref.length > 0
+        how = "This is a POINTER to a Result, and `?` unwraps a Result value: read the Result through the pointer first — `".concat(tc.arena, deref).concat(tc.arena, "?` — or pass the Result itself rather than its address.")
+    end
+    TypeChecker_error_with_fix(tc, msg, node.line, TCHintAction_hint(), node.line, "?", deref, how)
+end
+
+@doc(
+    purpose: "E_COALESCE_TYPE: a `??` default whose type does not fit the value it stands in for."
+    why: "`r ?? d` is `r.ok ? r.value : d` (or `p ? p : d`) in C, so the default must have the payload's type — the one TC_coalesce_type already computes for the whole expression. `r() ?? \"fallback\"` on a `Result<i64>` reached GCC as `type mismatch in conditional expression` inside BLITZ_COALESCE_RESULT. Judged by TC_types_assignable, the predicate every other value-meets-type position uses, so a float default for an integer payload is refused here exactly as it is in a declaration. @field(node)"
+)
+fn TC_check_coalesce_default(tc: *TypeChecker, node: *ASTNode)
+    if node.right == null return end
+    const want: *Ty = TC_coalesce_type(tc, node)
+    if want == null return end
+    if TC_slot_type_is_known(tc, want) == false return end
+    // The default flows into the payload's slot, so it is RECORDED as one:
+    // the integer-conversion walk (E_INT_CONVERT) judges every recorded slot,
+    // and a slot nobody records is a conversion nobody judges — `r ?? w` with
+    // a u64 `w` for an i64 payload compiled into a silent reinterpretation.
+    // Recorded before the default is walked, so it is also ANNOUNCED: a generic
+    // call as the default is performed in the payload's type. And recorded
+    // BEFORE the default's type is read: the slot is what tells a
+    // `checked(...)` there its conversion target.
+    TC_announce_slot_ty(tc, node.right, want)
+    TC_note_slot_ty(tc, node.right, want)
+    // A default with no type is reported where its slot is recorded
+    // (TC_check_slot_value).
+    const got: *Ty = TC_canonical_value_type(tc, node.right)
+    if TC_value_slot_assignable(tc, want, got) return end
+    mut msg: string = "E_COALESCE_TYPE: the `??` default is '".concat(tc.arena, TC_ty_display(tc, got))
+    msg = msg.concat(tc.arena, "', but it stands in for a '")
+    msg = msg.concat(tc.arena, Ty_source(tc.arena, want))
+    msg = msg.concat(tc.arena, "' — both sides of `??` are the one value the expression yields, so they must have one type.")
+    TypeChecker_error_with_fix(tc, msg, node.line, TCHintAction_hint(), node.line, "", "",
+        "Give the default the payload's type, or convert the value before defaulting it.")
+end
+
+@doc(
+    purpose: "Is the bare name on the left of a field access a VALUE to be checked, rather than a type used as a namespace?"
+    why: "`Color.Red` reads an enum member through its TYPE's name, which resolves to no value — the one reason the receiver used to be skipped. Skipping every bare name let an UNDECLARED receiver through: `cfg?.timeout` with no `cfg` reached GCC as `'cfg' undeclared`. A `?.` receiver is always a value (a type cannot be null); otherwise the name is a namespace exactly when it resolves to a type and to nothing else in scope. @field(name)"
+)
+fn TC_receiver_name_is_value(tc: *TypeChecker, name: string, optional: bool) -> bool
+    if optional return true end
+    mut sym: *Symbol = Scope_lookup(tc.current_scope, name)
+    if sym != null
+        if sym.kind == SymbolKind.Struct or sym.kind == SymbolKind.Enum or sym.kind == SymbolKind.Machine return false end
+        return true
+    end
+    if TC_type_name_resolves(tc, name) return false end
+    return true
+end
+
+// Node kinds that are EXPRESSIONS — a value, not an action — when they stand
+// alone as a statement. A call, a pipeline, a spawn and an overflow form are
+// routed through the expression pass on their own; everything listed here used
+// to fall to the generic statement fallback, which never checks an expression.
+fn TC_is_expression_node(node: *ASTNode) -> bool
+    if node == null return false end
+    const t: NodeType = node.type
+    if t == NodeType.Identifier or t == NodeType.BinaryOp or t == NodeType.UnaryOp return true end
+    if t == NodeType.NumberLiteral or t == NodeType.StringLiteral or t == NodeType.InterpolatedString return true end
+    if t == NodeType.AllocExpr or t == NodeType.FunctionLiteral or t == NodeType.OldExpr return true end
+    return false
+end
+
+@doc(
+    purpose: "Check an expression written as a STATEMENT, and reject it when its value is simply discarded (E_EXPR_STMT)."
+    why: "A statement is an action: a call, a declaration, an assignment, a control-flow form. An expression that is none of those computes a value and drops it, so it is either a mistake — `x == 1` meant as `x = 1`, a `p.nope` typo, the juxtaposed words of `region Mem bound_to X` — or dead code. Two shapes are actions despite their node kind and stay legal: `break`/`continue` (parsed as Identifiers) and a propagation `f()?`, whose effect is the early return — its value is still asked for a Result (TC_check_unused_result, @field(deferred)). The expression is checked first, so an undeclared name inside it reports as itself. @field(node)"
+)
+fn TC_check_expression_statement(tc: *TypeChecker, node: *ASTNode, deferred: bool)
+    if node.type == NodeType.Identifier and (node.lexeme.eq("break") or node.lexeme.eq("continue"))
+        TC_check_loop_exit(tc, node)
+        return
+    end
+    TypeChecker_check_expr(tc, node)
+    if node.type == NodeType.UnaryOp and node.lexeme.eq("?")
+        TC_check_unused_result(tc, node, deferred)
+        return
+    end
+    mut msg: string = "E_EXPR_STMT: this expression is a statement on its own, so its value is computed and discarded."
+    mut expl: string = "A statement must DO something: call a function, assign (`x = ...`), declare (`const x = ...`), or control flow. If this was meant as an assignment, write `=`; if it is a leftover, delete it."
+    if node.type == NodeType.BinaryOp and node.lexeme.eq("==")
+        expl = "`==` compares; `=` assigns. If this was meant to store a value, write `=`."
+    end
+    TypeChecker_error_with_fix(tc, msg, node.line, TCHintAction_hint(), node.line, "", "", expl)
+end
+
+@doc(
+    purpose: "E_LOOP_EXIT: the `break` or `continue` @field(node) stands in no loop of its own body."
+    why: "Either one leaves a turn of a loop around it, in the same function, test block or closure. With none it named nothing to leave and reached GCC as `break statement not within loop or switch`. A closure's body is a function of its own, so a loop around the literal is not one it can leave."
+)
+fn TC_check_loop_exit(tc: *TypeChecker, node: *ASTNode)
+    if tc.loop_depth > 0 return end
+    mut msg: string = "E_LOOP_EXIT: `".concat(tc.arena, node.lexeme)
+    mut expl: string = "Delete it, or write `return` to leave the function."
+    if tc.closure_depth > 0
+        mut who: string = "closure"
+        if tc.in_task_body who = "task" end
+        msg = msg.concat(tc.arena, "` leaves no loop — the ").concat(tc.arena, who).concat(tc.arena, "'s body has none around it, and a loop outside the ")
+        msg = msg.concat(tc.arena, who).concat(tc.arena, " is not one its body can leave.")
+        expl = "`return` ends this call of the closure. To end a loop outside it, have the closure return a value the loop tests."
+        if tc.in_task_body expl = "`return` ends the task. To end a loop outside it, send the loop a message it tests, over a `Channel`." end
+    else
+        msg = msg.concat(tc.arena, "` leaves no loop — none is around it in this body.")
+    end
+    TypeChecker_error_with_fix(tc, msg, node.line, TCHintAction_hint(), node.line, "", "", expl)
+end
+
+@doc(
+    purpose: "Judge @field(node) as a STATEMENT: an expression that only computes a value is E_EXPR_STMT, and any other statement is visited and its Result must be consumed (E_UNUSED_RESULT) — @field(deferred) when it is the expression a `defer` runs."
+    why: "A statement is a statement wherever it is written. A Block's children and the expression after `defer` are the two places one stands; when only the Block asked this, `defer n` compiled to `n;` and `defer v[0]` reached GCC as a subscript of a non-array. One function, so a statement rule added later is asked at both."
+)
+fn TC_check_statement(tc: *TypeChecker, node: *ASTNode, deferred: bool)
+    tc.reported_before = tc.reported
+    if TC_is_expression_node(node)
+        TC_check_expression_statement(tc, node, deferred)
+        return
+    end
+    TypeChecker_visit(tc, node)
+    TC_check_unused_result(tc, node, deferred)
+end
+
+@doc(
+    purpose: "E_RETURN_VALUE: `return <value>` in a function (or closure) that declares no result to put it in."
+    why: "A function written with no return type returns an implicit `Result<void>` — a failure channel with no payload — so `return 5` in it was `return 5` from a `Result_void` C function, which GCC rejected as `incompatible types when returning`. `main` is the same mistake: its exit code is declared `fn main() -> i64`. A value of type `Result<void>` IS what such a function returns, so forwarding one (`return other_command()`) stays legal. A closure with no declared return type likewise has no slot. @field(node)"
+)
+fn TC_check_return_has_slot(tc: *TypeChecker, node: *ASTNode)
+    if node.right == null return end
+    mut who: string = ""
+    if tc.in_task_body
+        const sent: *Ty = TC_resolve_expr_type(tc, node.right)
+        if tc.closure_ret_node != TC_implicit_ret_node(tc) or sent == null return end
+        if sent.ptrs == 0 and Ty_names_result_void(sent) return end
+        TypeChecker_error_with_fix(tc, "E_RETURN_VALUE: a task has no caller to return a value to.", node.line, TCHintAction_hint(), node.line, "", "",
+            "Send it over a `Channel` the task captures, `ch.send(v)?`, and write a bare `return`.")
+        return
+    end
+    if tc.closure_depth > 0
+        if tc.closure_ret_node != null return end
+        who = "this closure"
+    else
+        mut f: *ASTNode = tc.current_fn_node
+        if f == null return end
+        if f.condition != null return end
+        who = "'".concat(tc.arena, f.lexeme)
+        who = who.concat(tc.arena, "'")
+    end
+    const got: *Ty = TC_resolve_expr_type(tc, node.right)
+    if got != null and got.ptrs == 0 and Ty_names_result_void(got) return end
+    mut msg: string = "E_RETURN_VALUE: ".concat(tc.arena, who)
+    msg = msg.concat(tc.arena, " declares no return type, so this `return` has nowhere to put its value.")
+    mut expl: string = "Declare the type the value has — `-> i64`, `-> Result<T>` — or drop the value and write a bare `return`."
+    if who.eq("'main'")
+        expl = "`main`'s exit code is declared: `fn main() -> i64`."
+    end
+    TypeChecker_error_with_fix(tc, msg, node.line, TCHintAction_hint(), node.line, "", "", expl)
+end
+
+@doc(
+    purpose: "E_RETURN_VALUE: the bare `return` @field(node) in a function (or closure) that promises a value of the type @field(slot)."
+    why: "The other half of TC_check_return_has_slot: a `return` has a value exactly where its function declares one. One without passed, and codegen emitted the `Ok_void()` of a function that promises nothing, which gcc refused at a line the author never wrote — or, in `fn main() -> i64`, ended the program with 0 (#1918). `Result<void>` is what a function with no declared type returns, so both take a bare one."
+)
+fn TC_check_return_gives_value(tc: *TypeChecker, node: *ASTNode, slot: *Ty)
+    // (Said of a template as written: it is wrong whatever its parameters are.)
+    if node.right != null or slot == null or tc.inst_walk != 0 return end
+    if slot.ptrs == 0 and (slot.base.eq("void") or Ty_names_result_void(slot)) return end
+    mut who: string = "this closure"
+    if tc.closure_depth == 0 and tc.current_fn_node != null who = "'".concat(tc.arena, tc.current_fn_node.lexeme).concat(tc.arena, "'") end
+    const ty: string = Ty_source(tc.arena, slot)
+    const msg: string = "E_RETURN_VALUE: ".concat(tc.arena, who).concat(tc.arena, " returns `").concat(tc.arena, ty).concat(tc.arena, "`, and this `return` gives no value.")
+    mut expl: string = "Write the value after it."
+    if Ty_is_result(slot)
+        expl = "Write the result after it: `return Ok(<value>)`, or `return ".concat(tc.arena, TC_error_form(tc)).concat(tc.arena, "` where there is none to give.")
+    else
+        expl = expl.concat(tc.arena, " Where there is none to give, declare `-> Result<").concat(tc.arena, ty).concat(tc.arena, ">` and write `return ").concat(tc.arena, TC_error_form(tc)).concat(tc.arena, "`.")
+    end
+    TypeChecker_error_with_fix(tc, msg, node.line, TCHintAction_hint(), node.line, "", "", expl)
+end
+
+@doc(
+    purpose: "Check one field of a struct PATTERN: the field must exist (T051), and a literal it is tested against must fit the field's type (T055)."
+    why: "A struct pattern lowers to field reads on the scrutinee (`p.nope == 1`), so an unknown field reached GCC as `'P' has no member named 'nope'` — T051 has always reported the same mistake in a struct LITERAL, one position over. A literal the field cannot hold (`case P { a: \"x\" }` on an i64) compared a struct with an integer in C. Same predicates as the literal's own checks, so a pattern and a literal cannot disagree. Silent for a struct this unit cannot see into (TC_struct_lacks_field's own rule). @field(pat) @field(fld)"
+)
+fn TC_check_pattern_field(tc: *TypeChecker, pat: *ASTNode, fld: *ASTNode, line: i64)
+    if fld.lexeme.length == 0 return end
+    if TC_check_opaque_pattern(tc, pat, line) return end
+    if TC_struct_lacks_field(tc, pat.lexeme, fld.lexeme)
+        mut m: string = "T051: '".concat(tc.arena, pat.lexeme)
+        m = m.concat(tc.arena, "' has no field '")
+        m = m.concat(tc.arena, fld.lexeme)
+        m = m.concat(tc.arena, "', so this pattern cannot test it. Fix: correct the spelling, or match on a field the struct declares.")
+        TypeChecker_error(tc, m, line)
+        return
+    end
+    mut v: *ASTNode = fld.left
+    if v == null return end
+    const lit: bool = v.type == NodeType.NumberLiteral or v.type == NodeType.StringLiteral or (v.type == NodeType.Identifier and (v.lexeme.eq("true") or v.lexeme.eq("false")))
+    if lit == false return end
+    const want: *Ty = TC_struct_field_ty(tc, pat.lexeme, fld.lexeme)
+    if TC_slot_type_is_known(tc, want) == false return end
+    const got: *Ty = TC_resolve_expr_type(tc, v)
+    if TC_types_assignable(tc, want, got) return end
+    mut what: string = "a struct pattern's field '".concat(tc.arena, fld.lexeme)
+    what = what.concat(tc.arena, "'")
+    TCHint_fixed_slot_type(tc, what, want, got, line)
+end
+
+@doc(
+    purpose: "E_ARITY for a Result constructor: `Error(m)` takes its message, `Ok(v)` its payload — one operand each — and an `Ok` of a `Result<void>` none."
+    why: "A constructor is a call whose operand count its Result fixes, and it was the one call nobody counted: `return Ok()` in a `-> Result<i64>` function emitted `Ok_i64()` and `Ok(1, 2)` emitted `Ok_i64(1, 2)`, and GCC reported the preamble's macro arity against a symbol the author never wrote (#647). The count is read off the Result the call builds (TC_result_ctor_payload, the same one its payload is checked against), so a bare and an explicit constructor are counted alike."
+    why: "An `Ok` of a `Result<void>` with an operand is not counted here: written bare it is E_OK_VOID_ARG (TypeChecker_check_bare_result_ctor), and written `Ok<R>(f())` in a template it is the sequenced operand a `R = void` instance needs. A payload that is a type parameter of the template being walked is counted in each instance, where it is a type. @field(node)"
+)
+fn TC_check_result_ctor_arity(tc: *TypeChecker, node: *ASTNode)
+    const name: string = node.lexeme
+    const got: i64 = node.children.length
+    if TC_fail_is_ctor(node, "Error")
+        if got == 1 or ASTNode_is_error_ctor(node) or ASTNode_error_kind(node) == ERRK_OPEN or ASTNode_error_kind(node) == ERRK_REFUSED return end
+        mut e: string = "E_ARITY: `Error(...)` takes a kind and its text, `Error(kind, text)`, or one of the two, but "
+        e = e.concat(tc.arena, String.fromInt(tc.arena, got)).concat(tc.arena, " were given.")
+        TypeChecker_error_with_fix(tc, e, node.line, TCHintAction_hint(), node.line, "", "", "The kind is a member of an enum, and the text one string: build it with an f-string to say more.")
+        return
+    end
+    if TC_fail_is_ctor(node, "Ok") == false return end
+    const rt: *Ty = TC_result_ctor_type(tc, node)
+    if rt == null or rt.args.length != 1 return end
+    const payload: *Ty = rt.args[0]
+    // A bare `Ok` with operands for a `Result<void>` is E_OK_VOID_ARG, once.
+    if Ty_is_named(payload, "void") and (got <= 1 or name.eq("Ok")) return end
+    if Ty_is_named(payload, "void") == false and got == 1 return end
+    if got <= 1 and TC_ty_is_param(tc, payload) return end
+    mut want: i64 = 1
+    if Ty_is_named(payload, "void") want = 0 end
+    mut m: string = "E_ARITY: `Ok(...)` builds a `".concat(tc.arena, TC_ty_display(tc, rt))
+    m = m.concat(tc.arena, "`, so it takes ").concat(tc.arena, String.fromInt(tc.arena, want))
+    if want == 1
+        m = m.concat(tc.arena, " argument, its payload of type `").concat(tc.arena, TC_ty_display(tc, payload)).concat(tc.arena, "`, but ")
+    else
+        m = m.concat(tc.arena, " arguments, but ")
+    end
+    m = m.concat(tc.arena, String.fromInt(tc.arena, got)).concat(tc.arena, " were given.")
+    mut fix: string = "A Result carries one payload: to hand back several values, return a struct of them."
+    if got == 0 fix = "`Ok()` is the form of a `Result<void>`, which carries no payload; a Result with a payload is built with it, `Ok(value)`." end
+    TypeChecker_error_with_fix(tc, m, node.line, TCHintAction_hint(), node.line, "", "", fix)
+end
+
+@doc(
+    purpose: "E_ARG_TYPE for a constructor's payload: `Ok(x)` against its Result's payload, `Error(m)` against `string`, and a union variant constructor against the variant's declared payload."
+    why: "A constructor IS a call whose one argument has a declared type, and it was the one call nobody checked: `Ok(2.5)` in a `-> Result<i64>` function and `U_A(2.5)` on an `A(i64)` variant both truncated in silence (C's conversion), while the same value passed to a plain `fn f(x: i64)` was E_ARG_TYPE. The payload slot is also RECORDED (TC_note_slot), so the integer-conversion walk judges it like any other slot. @field(node)"
+)
+fn TC_check_ctor_payload(tc: *TypeChecker, node: *ASTNode)
+    if node.children.length != 1 and ASTNode_is_error_ctor(node) == false return end
+    // (Refused as the template has it, so an instance has nothing to add.)
+    if ASTNode_error_kind(node) == ERRK_REFUSED return end
+    mut arg: *ASTNode = TC_error_text(node)
+    const name: string = node.lexeme
+    mut want: *Ty = null
+    if TC_fail_is_ctor(node, "Ok")
+        want = TC_result_ctor_payload(tc, node)
+        if Ty_is_named(want, "void") return end
+    elif TC_fail_is_ctor(node, "Error")
+        want = TC_ty(tc, "string")
+    else
+        // The variant's declared payload, as the variant registry holds it;
+        // null for a name that is no variant, or a variant that carries none.
+        want = UnionVariantRegistry_payload(tc.union_variants_reg, name)
+        if want == null return end
+        TC_note_slot_ty(tc, arg, want)
+    end
+    if want == null return end
+    if TC_slot_type_is_known(tc, want) == false return end
+    // A payload with no type is reported where its slot is recorded
+    // (TC_check_slot_value).
+    const got: *Ty = TC_canonical_value_type(tc, arg)
+    if TC_value_slot_assignable(tc, want, got) return end
+    TCHint_arg_type(tc, TC_member_display(tc, name), node.children.length - 1, null, want, got, node.line)
+end
+
+@doc(
+    purpose: "Does the `match` @field(node) read a value whose type is each instance's own (TC_dependent_type) for a `Result<void>`? So it does where an arm is a Result's, `Ok` or `Error`. An instance where the value is anything else is refused (T055), and so is an arm that binds what `Ok` holds."
+    why: "The body as written can't say what `x.door.shut()` is on an `x: *T`, and an event gives a `Result<void>` in every machine, so the arms of one can be checked before any instance is. The name says nothing: a struct may have a `door` with a `shut` of its own that returns a number, or a `Result<i64>`. So each instance is asked, by the type that the call has there."
+)
+fn TC_match_takes_event(tc: *TypeChecker, node: *ASTNode) -> bool
+    const arena: *Arena = tc.arena
+    const e: *ASTNode = node.condition
+    if Ty_is_dependent(e.value_ty) == false or e.value_ty.ptrs > 0 return false end
+    if tc.inst != null and TC_ty_is_result(tc, node.value_ty) == false return false end
+    mut takes: bool = false
+    mut takes_error: bool = false
+    mut held: *ASTNode = null
+    for i in 0 .. node.children.length
+        const arm: *ASTNode = node.children[i]
+        const pat: *ASTNode = arm.condition
+        if arm.type != NodeType.Block or pat == null or pat.type != NodeType.Identifier continue end
+        if pat.lexeme.eq("Ok") == false and pat.lexeme.eq("Error") == false continue end
+        takes = true
+        if pat.lexeme.eq("Error") takes_error = true end
+        if held == null and arm.left != null and pat.lexeme.eq("Ok") held = arm end
+    end
+    // (The body as written is asked first, so that its own mistake isn't each instance's too.)
+    if takes == false or (tc.inst != null and held != null) return takes end
+    const src: string = ContractVerifier_expr_str(arena, e)
+    // What has the value in a local already has the place to write the type.
+    mut bind: string = f"bind it, `const r = {src}`, and "
+    mut name: string = "r"
+    if e.type == NodeType.Identifier
+        bind = ""
+        name = src
+    end
+    const again: bool = ASTNode_is_while_match(node) and e.type != NodeType.Identifier
+    // (A `Result<void>` has no `value`, and an event in another instance is one.)
+    mut fields: string = f"{bind}read `{name}.ok` and `{name}.error`, and `{name}.value` if no instance has an event there"
+    if again
+        // The value before the loop is one value, and this loop reads another on each turn.
+        mut ends: string = "`if r.ok == false break end`"
+        if takes_error ends = "`if r.ok break end`" end
+        fields = f"write the loop as `loop`, with `const r = {src}` and {ends} for its first lines, and read `r.error`, or `r.value` if no instance has an event there"
+    end
+    if tc.inst == null
+        if held != null
+            TypeChecker_error_with_fix(tc, f"T055: this `match` takes `{src}` for a `Result<void>`, what an event gives, because its type is each instance's own, and `case Ok({held.left.lexeme})` reads a value from it.", held.line, TCHintAction_hint(), held.line, "", "",
+                f"For an event, write `Ok` alone. For another call, {fields}.")
+        end
+        return true
+    end
+    const got: *Ty = TC_canonical_value_type(tc, e)
+    // (With no value to read, or no type, it is refused as any `match` is: TC_check_value_typed.)
+    if got == null or Ty_is_named(got, "void") or (got.ptrs == 0 and TC_is_result_void(got)) return true end
+    const shown: string = TC_ty_display(tc, got)
+    mut fix: string = "These arms are a Result's: have the call return a `Result<void>`, or fire an event."
+    if TC_ty_is_result(tc, got)
+        mut typed: string = f"`const r: {shown} = {src}`, and match `r`"
+        if e.type == NodeType.Identifier typed = f"`{src}: {shown}` where it is bound" end
+        fix = f"Where every instance has this type, write it, {typed}. Where they differ, {fields}."
+        if again fix = f"This loop reads a new one on each turn: {fields}." end
+    end
+    TypeChecker_error_with_fix(tc, f"T055: this `match` takes `{src}` for a `Result<void>`, what an event gives, but here it is `{shown}`.", node.line, TCHintAction_hint(), node.line, "", "", fix)
+    return true
+end

@@ -1,0 +1,418 @@
+// Binary-operator emission.
+//
+// One cohesive emitter ("how does a binary operator lower to C") with a
+// SINGLE caller (CodeGen_visit_expr's BinaryOp arm, in codegen.blz). It calls
+// back only into the shared emit/visit primitives — never into the statement
+// dispatch.
+//
+// Defines:
+//   CodeGen_emit_binop — lower ONE BinaryOp node: '.' (enum/method flatten
+//                        vs struct field), '->', '?.' (null-safe chain with
+//                        type-aware zero), '??' (Result/pointer coalesce),
+//                        arithmetic/comparison/logical/bitwise operators
+//   CodeGen_emit_optchain_coalesce — `a?.b?.c ?? d`: test the chain's pointer
+//                        links, never the leaf value
+//   CodeGen_coalesce_untyped — E_COALESCE_UNTYPED
+//   CodeGen_coalesce_not_ptr — E_COALESCE_LHS
+//
+
+import "src/codegen_bounds.blz"
+import "src/codegen.blz"
+import "src/codegen_contract.blz"
+import "src/codegen_function.blz"
+import "src/codegen_overflow.blz"
+import "src/codegen_typeresolve.blz"
+import "src/parser.blz"
+import "src/tc_registries.blz"
+import "src/ty.blz"
+
+// --- Emit binary op, handling '.' and '->' specially ---
+fn CodeGen_emit_binop(cg: *CodeGen, node: *ASTNode)
+    if node.lexeme.eq(".")
+        const whole: *ASTNode = CodeGen_part_of(cg, node)
+        if whole != null and whole != cg.site.part_of
+            cg.site.part_of = whole
+            cg.site.part = node
+        end
+        // Determine if this is enum access / method pattern (flatten with _)
+        // or struct field access (keep .)
+        // Heuristic: if left is a simple Identifier, flatten for enum/method
+        // If left is a BinaryOp (chained access), keep .
+        // A namespace (a type or enum name) flattens; a VALUE — whatever its
+        // case — is a field access (CodeGen_ident_is_namespace).
+        mut is_type_or_enum: bool = CodeGen_ident_is_namespace(cg, node.left)
+        if is_type_or_enum and StringSet_contains(cg.tc.unions, node.left.lexeme)
+            // A union's `Union.Variant` means the constructor or the tag by the
+            // type it is expected to have, and the typechecker resolves every
+            // one it walks into that flat shape (TC_resolve_member). One that
+            // arrives here was never walked, so flattening it would guess the
+            // TAG — a wrong value in silence. Stop instead. It is a backstop for
+            // an invariant of the compiler, not a diagnostic about the program
+            // (every position the typechecker walks resolves), so it carries no
+            // user-facing code: `internal:` is what says so.
+            mut um: string = "internal: `".concat(cg.arena, node.left.lexeme)
+            um = um.concat(cg.arena, ".")
+            if node.right != null um = um.concat(cg.arena, node.right.lexeme) end
+            um = um.concat(cg.arena, "` reached code generation without the typechecker resolving it to the variant's value or its tag.")
+            CodeGen_error(cg, node.line, um, "This position is one the typechecker does not walk; it is a compiler defect — report it with the source line.")
+        elif is_type_or_enum
+            // Simple Identifier on left: TokenType.Keyword, String.eq, etc. → flatten
+            CodeGen_flatten_name(cg, node)
+        else
+            // The receiver decides the C separator: a POINTER takes `->`, a value
+            // takes `.`. The dot already erased this distinction for METHOD calls
+            // — a value receiver gets its `&` injected, a pointer passes through —
+            // and this is the same unification applied to FIELD access, the one
+            // position it had never covered.
+            //
+            // The type is the one the TYPECHECKER recorded for the receiver
+            // (CodeGen_recv_type: its value_ty, or for a bare identifier the
+            // type its binding was declared with) — never a re-derivation, and
+            // never a default. A receiver with no record stops here with
+            // E_TYPE_UNRESOLVED (CodeGen_dot_recv_untyped): `.` applied to a pointer is a hard C error, and GCC's
+            // advice on it ("did you mean to use `->`?") names a spelling
+            // Blitz does not have, reported against correct Blitz.
+            const recv_ct: *Ty = CodeGen_recv_type(cg, node.left)
+            mut sep: string = "."
+            if recv_ct == null
+                CodeGen_dot_recv_untyped(cg, node)
+            elif recv_ct.ptrs > 0
+                sep = "->"
+            end
+            // A read of a string's bytes checks the arena generation they were
+            // allocated under: `s.data` is the bytes only while
+            // that arena has not been reset or destroyed since.
+            const tags: bool = CodeGen_tags(cg)
+            const str_data: bool = recv_ct != null and recv_ct.base.eq("string") and recv_ct.args.length == 0 and recv_ct.ptrs <= 1 and node.right != null and node.right.type == NodeType.Identifier and node.right.lexeme.eq("data")
+            if str_data and CodeGen_live_call(cg, node, IndexClass.Str, "__blitz_live_data").length > 0
+                // In a checked compile the bytes' pointer leaves the string
+                // tagged (__BLZ_PTAG), as any pointer into arena memory is.
+                if tags CodeGen_emit(cg, "__BLZ_PTAG(") end
+                CodeGen_emit(cg, CodeGen_live_call(cg, node, IndexClass.Str, "__blitz_live_data"))
+                if recv_ct.ptrs > 0 and tags
+                    CodeGen_emit(cg, "*")
+                    CodeGen_emit_deref(cg, node, node.left)
+                else
+                    if recv_ct.ptrs > 0 CodeGen_emit(cg, "*(") else CodeGen_emit(cg, "(") end
+                    if node.left != null CodeGen_visit_expr(cg, node.left) end
+                    CodeGen_emit(cg, ")")
+                end
+                CodeGen_emit3(cg, ", ", CodeGen_live_site(cg, node), ")")
+                if tags CodeGen_emit(cg, ")") end
+                return
+            end
+            // A string's length is the low 40 bits of its length word; the high
+            // 24 are the generation its bytes were allocated under: the C field is `tlen`, read through
+            // __BLZ_SLEN, so no read of the count can see the tag.
+            if recv_ct != null and recv_ct.base.eq("string") and recv_ct.args.length == 0 and recv_ct.ptrs <= 1 and node.right != null and node.right.type == NodeType.Identifier and node.right.lexeme.eq("length")
+                if recv_ct.ptrs > 0 and tags
+                    CodeGen_emit(cg, "__BLZ_SLEN(*")
+                    CodeGen_emit_deref(cg, node, node.left)
+                    CodeGen_emit(cg, ")")
+                    return
+                end
+                if recv_ct.ptrs > 0 CodeGen_emit(cg, "__BLZ_SLEN(*(") else CodeGen_emit(cg, "__BLZ_SLEN((") end
+                if node.left != null CodeGen_visit_expr(cg, node.left) end
+                CodeGen_emit(cg, "))")
+                return
+            end
+            // Complex expression on left: p.current.lexeme → keep .
+            // In a checked compile a string's `data` whose generation check an
+            // earlier one covers is tagged like a checked one, and a field
+            // reached through a pointer is reached through its checked address.
+            if tags and str_data CodeGen_emit(cg, "__BLZ_PTAG(") end
+            if tags and sep.eq("->")
+                CodeGen_emit_deref(cg, node, node.left)
+            elif node.left != null
+                CodeGen_visit_expr(cg, node.left)
+            end
+            CodeGen_emit(cg, sep)
+            // The right side of a field access is a field name, never a value
+            // expression: emit it verbatim so value-position rewrites (`(*cap)`,
+            // `ambient`, `result`, shadow C names, const folding) never touch a
+            // field that shares a spelling with a binding or contextual keyword.
+            if node.right != null
+                if node.right.type == NodeType.Identifier
+                    CodeGen_emit(cg, node.right.lexeme)
+                else
+                    CodeGen_visit_expr(cg, node.right)
+                end
+            end
+            if tags and str_data CodeGen_emit(cg, ")") end
+        end
+        return
+    end
+    // The "." branch above returns. Everything below handles non-"." ops.
+    // Flat dispatch chain: each branch is an independent if/end —
+    // no nested else pyramid, no indentation drift. Single return at top kept
+    // out because Blitz `elif` doesn't chain across an early-return `if`.
+    // A `->` node no longer comes from SOURCE — the parser retires that spelling
+    // and directs the author to `.`. It survives here because codegen SYNTHESIZES
+    // these nodes: a contract or invariant rewrites a bare field name into
+    // BinaryOp("->", self, field) (see CodeGen_rewrite_inv_fields), and such a node
+    // asserts its receiver is a pointer rather than asking. Emitting it verbatim
+    // is therefore not a guess; it is the synthesizer's own statement.
+    if node.lexeme.eq("->")
+        if CodeGen_tags(cg)
+            CodeGen_emit_deref(cg, node, node.left)
+        elif node.left != null
+            CodeGen_visit_expr(cg, node.left)
+        end
+        CodeGen_emit(cg, "->")
+        // Field position: emit the field name verbatim rather than routing it
+        // through value-expression emission.
+        if node.right != null
+            if node.right.type == NodeType.Identifier
+                CodeGen_emit(cg, node.right.lexeme)
+            else
+                CodeGen_visit_expr(cg, node.right)
+            end
+        end
+        return
+    end
+    if node.lexeme.eq("?.")
+        // Optional chaining: short-circuit to the field's zero value when the
+        // receiver is null. It is written `(<type>){0}`, which C has for every
+        // type, where a cast is for scalars alone: a list of the types that
+        // are none left out each instance of a generic (#1846).
+        // `__exact_opt` is an EXACT-TYPED temporary (the `__exact_` prefix
+        // tools/lint_auto_type.sh admits): its initializer is the receiver, a
+        // POINTER expression, and a pointer's C type is its declared pointee
+        // type with no promotion or literal default in play.
+        CodeGen_emit(cg, "({ __auto_type __exact_opt = (")
+        if node.left != null
+            CodeGen_visit_expr(cg, node.left)
+        end
+        // The null test reads the pointer, not what it points to; the field
+        // read past it is checked (a checked compile).
+        if CodeGen_tags(cg) CodeGen_emit(cg, "); __exact_opt = (__exact_opt == NULL ? NULL : __BLZ_PD(__exact_opt)") end
+        CodeGen_emit(cg, "); __exact_opt == NULL ? (__typeof__(__exact_opt->")
+        if node.right != null
+            if node.right.type == NodeType.Identifier
+                CodeGen_emit(cg, node.right.lexeme)
+            else
+                CodeGen_visit_expr(cg, node.right)
+            end
+        end
+        CodeGen_emit(cg, ")){0} : __exact_opt->")
+        if node.right != null
+            if node.right.type == NodeType.Identifier
+                CodeGen_emit(cg, node.right.lexeme)
+            else
+                CodeGen_visit_expr(cg, node.right)
+            end
+        end
+        CodeGen_emit(cg, "; })")
+        return
+    end
+    if node.lexeme.eq("[]")
+        CodeGen_emit_index(cg, node)
+        return
+    end
+    if node.lexeme.eq("??")
+        // Three ways a left side can be ABSENT, and each has its own lowering:
+        //   Result_T        → BLITZ_COALESCE_RESULT (.ok / .value)
+        //   an optional chain (`a?.b?.c`) → CodeGen_emit_optchain_coalesce,
+        //                     which tests the chain's pointer LINKS
+        //   a pointer       → BLITZ_COALESCE_PTR (NULL test)
+        // The typechecker admits nothing else (TC_coalesce_lhs_ok).
+        if CodeGen_expr_is_result(cg, node.left)
+            // The default is the payload the Result stands in for — the type
+            // TC_check_coalesce_default holds it to — so `r ?? d` is
+            // `r.ok ? r.value : d` whatever the payload is, a Result included:
+            // `g() ?? Error("d")` on a `Result<Result<i64>>` substitutes a
+            // `Result<i64>`. Choosing a second form by whether the default IS a
+            // Result read that one as a whole second Result to fall back to,
+            // and GCC rejected the conditional (#653). The macro reads the LHS
+            // type with __auto_type instead of enumerating Result
+            // instantiations — the enumeration is what sent Result<Vec<i64>>
+            // to an int64_t helper.
+            CodeGen_emit(cg, "BLITZ_COALESCE_RESULT(")
+            CodeGen_visit_taken(cg, node, node.left)
+            CodeGen_emit(cg, ", ")
+            if node.right != null CodeGen_visit_expr(cg, node.right) end
+            CodeGen_emit(cg, ")")
+            return
+        end
+        if node.left != null and node.left.type == NodeType.BinaryOp and node.left.lexeme.eq("?.")
+            CodeGen_emit_optchain_coalesce(cg, node)
+            return
+        end
+        // What is left is the POINTER form, and it is only a null test on a
+        // pointer: a value left side here would compare a value against NULL
+        // (the defect the chain lowering above removes), so a left side whose
+        // type is not a pointer stops rather than reaching the macro.
+        const lt: *Ty = CodeGen_recorded_ty(cg, node.left)
+        if lt == null or lt.ptrs == 0
+            CodeGen_coalesce_not_ptr(cg, node, CodeGen_node_c_type(cg, node.left))
+            return
+        end
+        CodeGen_emit(cg, "BLITZ_COALESCE_PTR(")
+        if node.left != null CodeGen_visit_expr(cg, node.left) end
+        CodeGen_emit(cg, ", ")
+        if node.right != null CodeGen_visit_expr(cg, node.right) end
+        CodeGen_emit(cg, ")")
+        return
+    end
+    // Inside a `checked`/`wrapping` region an integer operator lowers per the
+    // region (codegen_overflow.blz).
+    const ovf_t: string = CodeGen_ovf_governed_type(cg, node)
+    if ovf_t.length > 0
+        CodeGen_emit_ovf_binop(cg, node, ovf_t)
+        return
+    end
+    // Inside a contract predicate an integer comparison over arithmetic is
+    // evaluated exactly, in 128 bits (codegen_overflow.blz, R63 D5).
+    if CodeGen_contract_wide_compare(cg, node)
+        CodeGen_emit_contract_compare(cg, node)
+        return
+    end
+    // Two pointers are equal when they hold the same ADDRESS, in every build:
+    // the tag a checked build carries in a pointer's high bits is not part of
+    // its value (a stale pointer and a fresh one to the same bytes are equal in
+    // a release build, so they are here). `p == null` needs nothing: a tagged
+    // pointer is never 0.
+    // `==` and `!=` are the only operators two pointers meet (TC_op_admits: a
+    // program never observes an address, so no ordering and no difference).
+    if CodeGen_tags(cg) and CodeGen_operand_is_ptr(cg, node.left) and CodeGen_operand_is_ptr(cg, node.right)
+        CodeGen_emit(cg, "(__BLZ_PA(")
+        CodeGen_visit_expr(cg, node.left)
+        CodeGen_emit3(cg, ") ", node.lexeme, " __BLZ_PA(")
+        CodeGen_visit_expr(cg, node.right)
+        CodeGen_emit(cg, "))")
+        return
+    end
+    // Generic binary op: arithmetic, comparison, logical-word translation.
+    CodeGen_emit(cg, "(")
+    if node.left != null
+        CodeGen_visit_expr(cg, node.left)
+    end
+    CodeGen_emit(cg, " ")
+    if node.lexeme.eq("and")
+        CodeGen_emit(cg, "&&")
+    elif node.lexeme.eq("or")
+        CodeGen_emit(cg, "||")
+    else
+        CodeGen_emit(cg, node.lexeme)
+    end
+    CodeGen_emit(cg, " ")
+    if node.right != null
+        CodeGen_visit_expr(cg, node.right)
+    end
+    CodeGen_emit(cg, ")")
+end
+
+// Is @field(e) a pointer-typed operand (a `*T` the typechecker recorded; `null` records none)?
+fn CodeGen_operand_is_ptr(cg: *CodeGen, e: *ASTNode) -> bool
+    if e == null return false end
+    if e.type == NodeType.Identifier and e.lexeme.eq("null") return false end
+    return CodeGen_value_is_ptr(cg, e)
+end
+
+@doc(
+    purpose: "Lower `a?.b?.c ?? d`: yield @field(node) right side exactly when the chain is ABSENT — some pointer link is NULL, or the leaf is itself a NULL pointer — and the leaf value otherwise, for every leaf type."
+    why: "A `?.` on its own short-circuits to the leaf type's ZERO, so the old lowering could only ask the leaf whether it was zero: `up?.address?.code ?? -1` answered -1 for a present code of 0, `pp?.on ?? true` answered true for a present `false`, a present empty string took the default, and an f64 or struct leaf reached GCC as `!=` against NULL. Presence is a property of the LINKS, which is what `?` in `?.` tests, so the links are tested here and the leaf is never compared with anything."
+    why: "A POINTER leaf is part of the test because a pointer is itself nullable, so `u?.address ?? &fallback` asks of `address` what `p ?? q` asks of any pointer. A value leaf (i64, bool, f64, string, struct) is never absent once reached."
+    why: "Every temporary is declared with the type the TYPECHECKER recorded (CodeGen_recorded_c_type), including the result — which is what keeps `pp?.on ?? true` a `bool` rather than whatever C's conditional operator promotes the pair to (`int`, so `println` printed 1). A link or result with no recorded type stops with E_COALESCE_UNTYPED rather than letting C infer one."
+)
+fn CodeGen_emit_optchain_coalesce(cg: *CodeGen, node: *ASTNode)
+    // The chain's `?.` links, outermost first; `root` is what the first one reads.
+    mut links: Vec<*ASTNode> = Vec.new(cg.arena, 4)
+    mut root: *ASTNode = node.left
+    loop
+        if root == null break end
+        if root.type != NodeType.BinaryOp or root.lexeme.eq("?.") == false break end
+        links.push(root)
+        root = root.left
+    end
+    const res_t: string = CodeGen_recorded_c_type(cg, node)
+    const root_t: string = CodeGen_node_c_type(cg, root)
+    if res_t.length == 0 or root_t.length == 0
+        CodeGen_coalesce_untyped(cg, node)
+        return
+    end
+    // Every pointer that is DEREFERENCED: the root, then every link but the
+    // outermost (whose value is the leaf).
+    mut ptr_types: Vec<string> = Vec.new(cg.arena, 4)
+    ptr_types.push(root_t)
+    mut li: i64 = links.length - 1
+    loop
+        if li < 1 break end
+        const lt: string = CodeGen_node_c_type(cg, links[li])
+        if lt.length == 0
+            CodeGen_coalesce_untyped(cg, node)
+            return
+        end
+        ptr_types.push(lt)
+        li = li - 1
+    end
+    CodeGen_emit3(cg, "({ ", res_t, " __blitz_ocr; bool __blitz_och = false; ")
+    // Open one guarded scope per dereferenced pointer: `T k = <prev>->f; if (k != NULL) {`
+    for k in 0 .. ptr_types.length
+        const tname: string = "__blitz_oc".concat(cg.arena, String.fromInt(cg.arena, k))
+        CodeGen_emit3(cg, ptr_types[k], " ", tname)
+        CodeGen_emit(cg, " = ")
+        if k == 0
+            CodeGen_emit(cg, "(")
+            CodeGen_visit_expr(cg, root)
+            CodeGen_emit(cg, ")")
+        else
+            // links[length - k] is the link whose value this temporary holds.
+            CodeGen_emit3(cg, "__blitz_oc", String.fromInt(cg.arena, k - 1), "->")
+            CodeGen_emit(cg, links[links.length - k].right.lexeme)
+        end
+        CodeGen_emit3(cg, "; if (", tname, " != NULL) { ")
+        // Past the null test the pointer is dereferenced: checked once, here.
+        if CodeGen_tags(cg) CodeGen_emit4(cg, tname, " = __BLZ_PD(", tname, "); ") end
+    end
+    CodeGen_emit3(cg, "__blitz_ocr = __blitz_oc", String.fromInt(cg.arena, ptr_types.length - 1), "->")
+    CodeGen_emit(cg, links[0].right.lexeme)
+    CodeGen_emit(cg, "; __blitz_och = true; ")
+    for k in 0 .. ptr_types.length
+        CodeGen_emit(cg, "} ")
+    end
+    // A pointer leaf is nullable in its own right; a value leaf is present once reached.
+    if CodeGen_recorded_ty(cg, node).ptrs > 0
+        CodeGen_emit(cg, "if (__blitz_och == false || __blitz_ocr == NULL) __blitz_ocr = (")
+    else
+        CodeGen_emit(cg, "if (__blitz_och == false) __blitz_ocr = (")
+    end
+    if node.right != null CodeGen_visit_expr(cg, node.right) end
+    CodeGen_emit(cg, "); __blitz_ocr; })")
+end
+
+@doc(
+    purpose: "Report E_COALESCE_UNTYPED: an optional-chain `??` whose chain or result carries no type the typechecker recorded."
+    why: "The lowering declares every temporary with a recorded type. Guessing one — or deferring to C's `__auto_type` and conditional-operator promotion — is exactly how the result used to become `int` for a `bool` leaf, so a missing record stops the emission instead."
+)
+fn CodeGen_coalesce_untyped(cg: *CodeGen, node: *ASTNode)
+    CodeGen_error(cg, node.line, "E_COALESCE_UNTYPED: the optional chain on the left of `??` has a link with no resolved type, so its NULL tests cannot be lowered.", "  hint: bind the chain's root to an annotated local first (`const u: *User = ...`), then write the chain on that binding.")
+    CodeGen_emit(cg, "0")
+end
+
+@doc(
+    purpose: "Report E_COALESCE_LHS: a `??` whose left side is neither a Result, an optional chain, nor a pointer — so it has no way to be absent that the lowering could test."
+    why: "The typechecker admits a left side of UNKNOWN type (TC_coalesce_lhs_ok answers yes for \"\"), and the pointer macro used to accept anything: a value compared against NULL, which is either a GCC error inside a macro the author never wrote or, for a scalar, a silent `!= 0` test. Neither is the language's `??`. @field(lhs_t) is what codegen found, \"\" when nothing."
+)
+fn CodeGen_coalesce_not_ptr(cg: *CodeGen, node: *ASTNode, lhs_t: string)
+    mut m: string = "E_COALESCE_LHS: the left side of `??` must be a Result, a pointer, or an optional chain (`a?.b`), and this one "
+    if lhs_t.length == 0
+        m = m.concat(cg.arena, "has no resolved type.")
+    else
+        m = m.concat(cg.arena, "is '").concat(cg.arena, lhs_t).concat(cg.arena, "', a value that is never absent.")
+    end
+    CodeGen_error(cg, node.line, m, "  hint: annotate the binding the left side reads, or drop the `??` — a value that is always present needs no default.")
+    CodeGen_emit(cg, "0")
+end
+
+@doc(
+    purpose: "The field access's receiver has no type the typechecker recorded, so the C separator (`.` or `->`) cannot be chosen: stop with E_TYPE_UNRESOLVED on the access's line."
+    why: "The separator is a fact about the receiver's type, and choosing one without it is the \"plausible when resolution failed\" shape: the value form compiled for a value and failed in GCC for a pointer, with advice naming `->`, which Blitz does not have. The typechecker rejects an unresolved receiver with this same code before codegen runs (TypeChecker_check_expr's field-access arm), so this is the backstop for a receiver its walk did not reach — the same meaning, reported by the stage that found it. @field(node)"
+)
+fn CodeGen_dot_recv_untyped(cg: *CodeGen, node: *ASTNode)
+    mut m: string = "E_TYPE_UNRESOLVED: the receiver of `."
+    if node.right != null m = m.concat(cg.arena, node.right.lexeme) end
+    m = m.concat(cg.arena, "` has no type the type checker recorded, so whether it is a pointer (`->`) or a value (`.`) is unknown.")
+    const h: string = "  hint: bind the receiver with a type annotation first (`const x: T = ...`), so the type is written down where the checker can see it."
+    CodeGen_error(cg, node.line, m, h)
+end

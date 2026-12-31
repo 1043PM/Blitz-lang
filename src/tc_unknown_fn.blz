@@ -1,0 +1,932 @@
+// Callee resolution failure — does anybody declare this name, and if not, what
+// did the author mean?
+//
+// One concept, and it is the complement of tc_call.blz: that file checks whether a
+// call FITS its callee, this one decides whether the callee exists at all. The
+// hard part is that most legitimate callees have no FunctionDef — codegen
+// synthesizes them from a type, a deriver, a generic template, or a union variant
+// — so each helper here reverses ONE synthesis rule against the registry that
+// would have produced the name, rather than pattern-matching its shape. Only when
+// every rule declines does E_UNKNOWN_FN fire, with a bounded-Levenshtein spelling
+// hint drawn from the declared names in scope.
+//
+// Defines: TC_starts_with, TC_ends_with, TC_matches_generic_mangling,
+//   TC_generic_index_for_call, TC_is_helper_owner, TC_generic_alloc_owner, TC_is_type_helper,
+//   TC_is_synthesized_callee, TypeChecker_check_unknown_fn, TC_nearest_fn_name,
+//   TC_nearest_method_in_scope, TC_ufcs_unknown_symbol,
+//   TypeChecker_check_ufcs_known
+//
+
+// --- E_UNKNOWN_FN helpers: recognizing a callee nobody declared ---
+// Many legitimate callees have no FunctionDef: codegen synthesizes them from a
+// type, a deriver, a generic template, or a union variant. Each helper below
+// reverses ONE synthesis rule against a registry, so the check validates the
+// name against the thing that would actually generate it rather than guessing
+// from its shape.
+
+import "src/edit_distance.blz"
+import "src/decl_index.blz"
+import "src/chars.blz"
+import "src/foreign_prior.blz"
+import "src/parser.blz"
+import "src/pkg_qualify.blz"
+import "src/prelude.blz"
+import "src/scope.blz"
+import "src/std_unread.blz"
+import "src/tc_call.blz"
+import "src/tc_callform.blz"
+import "src/tc_cnames.blz"
+import "src/tc_failure.blz"
+import "src/tc_generated.blz"
+import "src/tc_hints.blz"
+import "src/tc_imports.blz"
+import "src/tc_operators.blz"
+import "src/tc_registries.blz"
+import "src/tc_typenames.blz"
+import "src/tc_typeresolve.blz"
+import "src/tc_visibility.blz"
+import "src/ty.blz"
+import "src/typechecker.blz"
+import "src/error_path.blz"
+
+fn TC_starts_with(s: string, prefix: string) -> bool
+    const pl: i64 = prefix.length
+    if pl > s.length return false end
+    for i in 0 .. pl
+        if s[i] != prefix[i] return false end
+    end
+    return true
+end
+
+fn TC_ends_with(s: string, suffix: string) -> bool
+    const sl: i64 = suffix.length
+    const l: i64 = s.length
+    if sl > l return false end
+    for i in 0 .. sl
+        if s[l - sl + i] != suffix[i] return false end
+    end
+    return true
+end
+
+// Does `t` name a real Blitz type — one a type ANNOTATION could resolve to?
+// Used to validate a mangled generic-instantiation SUFFIX (see
+// TC_generic_index_for_call), so "garbage" in `assert_ok_garbage` is rejected
+// the same way `const x: garbage = 1` would be, rather than admitted because
+// it happens to follow a real template's name.
+fn TC_is_known_type_name(tc: *TypeChecker, t: string) -> bool
+    if t.length == 0 return false end
+    // A mangled pointer argument spells each `*` as a `ptr_` prefix
+    // (`add_k<*Node>` is `add_k_ptr_Node`); strip them and ask about the base.
+    // `t` is written as an instance name's segments (Ty_write_segment).
+    mut base: string = t
+    loop
+        if base.length > 4 and base.slice(tc.arena, 0, 3).eq("ptr") and Ty_joint_at(base, 3)
+            base = base.slice(tc.arena, 4, base.length)
+        else
+            break
+        end
+    end
+    // ONE oracle answers "does this name a type" — the one every annotation
+    // goes through, which also knows the type parameters of the template being
+    // walked (`add_k<T>` inside `twice_add<T>` is `add_k_T`). A type with no
+    // arguments is one segment, read back to the name it spells.
+    if Ty_first_joint(base, 0) == base.length and TC_type_name_resolves(tc, Ty_unsegment(tc.arena, base)) return true end
+    // A NESTED generic instantiation, mangled ("Vec_i64" for `Vec<i64>`) —
+    // TC_is_helper_owner already answers this for the exact same shape
+    // E_UNKNOWN_FN's alloc/clone/equal/... suffix checks read it for.
+    if TC_is_helper_owner(tc, base) return true end
+    return false
+end
+
+// Is `name` the mangled form of a call to a registered `generic fn`?
+// Two manglings exist (both built in Parser_parsePrimary):
+//   standalone   `assertOk<i64>`  → assert_ok_i64      = G + "_" + <targs>
+//   method-style `Vec_new<i64>`    → Vec_i64_new        = head + "_" + <targs> + "_" + tail
+// Callers usually write the `<>` form, which the parser mangles for us — but
+// the compiler's own source and the stdlib also write the mangled name
+// directly, and those calls must be admitted too.
+fn TC_matches_generic_mangling(tc: *TypeChecker, name: string) -> bool
+    return TC_generic_index_for_call(tc, name) >= 0
+end
+
+// Same match, but yielding the template's index so callers can read what it
+// declares. -1 when `name` is not a generic instantiation.
+//
+// A member's name is one segment (`Box<i64>.put_at` is `Box_i64_put_0at`),
+// so `Vec_at` does not end it. Where two templates still match (one standalone
+// template's arguments are unchecked), the longest name wins.
+//
+// The name's parts are segments of the C name (Ty_write_segment), in which a
+// `_` is a joint or the first byte of `_0`. So the head ends at the first
+// joint and a member's name begins after the last, and at most two declared
+// names can have written it: the member's, `H_T` of `H_<args>_T`, and the
+// standalone template's, `H` with everything after it for its arguments. The
+// member's is the longer. Of two declarations of one name, the first whose
+// parameters the arguments can be.
+fn TC_generic_index_for_call(tc: *TypeChecker, name: string) -> i64
+    const he: i64 = Ty_first_joint(name, 0)
+    if he >= name.length return 0 - 1 end
+    // Method-style: type args spliced in after a leading segment — the generic
+    // STRUCT's name, which may itself contain underscores (`My_Box_get<i64>` is
+    // `My_0Box_i64_get`) — and a byte of them at least.
+    const spelled: string = GenericTemplateRegistry_member(tc.generics, name)
+    if spelled.length > 0
+        const member: i64 = GenericTemplateRegistry_fn(tc.generics, spelled)
+        if member >= 0 return member end
+    end
+    // Standalone: G + "_" + type args. A SINGLE-type-param template's suffix is
+    // one whole type argument, and every one is checkable against the same
+    // registries a type ANNOTATION resolves through — so it is checked, rather
+    // than admitted on the prefix alone. Before this, `assert_ok_garbage(5)` and
+    // `Vec_push_back(&v, 5)` both matched here (a real template happens to share
+    // their prefix) and reached GCC as "implicit declaration of function", a
+    // symbol the author never wrote, because E_UNKNOWN_FN never got the chance to
+    // run. Multi-param suffixes are admitted on the prefix and the joint.
+    mut gi: i64 = GenericTemplateRegistry_fn(tc.generics, GenericTemplateRegistry_head(tc.generics, name))
+    loop
+        if gi < 0 return 0 - 1 end
+        if tc.generics.param_counts[gi] != 1 or TC_is_known_type_name(tc, name.slice(tc.arena, he + 1, name.length)) return gi end
+        gi = tc.generics.next_fn[gi]
+    end
+end
+
+// Does `base` name a type that codegen emits helpers for — a declared struct /
+// union / resource / machine, or one instantiation of a generic struct
+// (`Box_i64` from `generic struct Box<T>`)?
+fn TC_is_helper_owner(tc: *TypeChecker, base: string) -> bool
+    if TypeChecker_has_struct(tc, base) return true end
+    if StringSet_contains(tc.machines, base) return true end
+    return GenericTemplateRegistry_struct_of(tc.generics, base) >= 0
+end
+
+// The generic struct whose instance the allocator @field(name) belongs to
+// (`Box` for `Box_i64_alloc`), as its index among the generics, or -1.
+fn TC_generic_alloc_owner(tc: *TypeChecker, name: string) -> i64
+    if TC_ends_with(name, "_alloc") == false return 0 - 1 end
+    const owner: string = name.slice(tc.arena, 0, name.length - "_alloc".length)
+    return GenericTemplateRegistry_struct_of(tc.generics, owner)
+end
+
+// `<Owner>_<suffix>` where <Owner> is a type codegen emits helpers for.
+fn TC_is_type_helper(tc: *TypeChecker, name: string, suffix: string) -> bool
+    const full: string = "_".concat(tc.arena, suffix)
+    if TC_ends_with(name, full) == false return false end
+    const cut: i64 = name.length - full.length
+    if cut <= 0 return false end
+    return TC_is_helper_owner(tc, name.slice(tc.arena, 0, cut))
+end
+
+@doc(
+    purpose: "Is `name` a method declared inside an `implement <Protocol> for <Type>` block?"
+    why: "Such a method IS declared by an author, but not at top level: the ImplementDef's child FunctionDef already carries the mangled name codegen emits (`Sink_drain`), and nothing registers it in scope. So E_UNKNOWN_FN rejected `Sink_drain(h, v)` — correct code that compiles and runs — while the dot spelling of the same call resolved fine. One rule answers for both spellings, read off the ImplementDef nodes rather than by pattern."
+    why: "Matches on the method's OWN recorded name, so it admits exactly the names an implement block contributes and nothing shaped like them. @field(name)"
+)
+fn TC_is_impl_method(tc: *TypeChecker, name: string) -> bool
+    if tc.program == null return false end
+    return DeclIndex_for(tc).impl_members.has(name)
+end
+
+@doc(
+    purpose: "Is this callee a name codegen synthesizes rather than one an author declares?"
+    why: "The admit-list for E_UNKNOWN_FN. Every entry is validated against the registry that would produce @field(name) — a generic template, a struct/union/machine, the union-variant table — so a hallucinated name that merely LOOKS synthesized (`Vec_len`, `Point_render`) is still rejected. Ok_/Error_ is the one shape admitted on its prefix alone: a Result constructor exists for every instantiated T, including mangled container types the registries never see."
+)
+fn TC_is_synthesized_callee(tc: *TypeChecker, name: string) -> bool
+    // Result constructors, synthesized per instantiated T (`Ok_Vec_PkgLogEntry2`).
+    if Ty_names_ctor(name, "Ok") or Ty_names_ctor(name, "Error") return true end
+    // A generic instantiation written in its mangled form.
+    if TC_matches_generic_mangling(tc, name) return true end
+    // A method of an `implement` block — declared, but not at top level.
+    if TC_is_impl_method(tc, name) return true end
+    // A generic template named WITHOUT type arguments: `Vec.new(arena)` lowers
+    // to `Vec_new`, and codegen mangles it from the type the binding declares.
+    // The instantiation is still checked — TC_check_generic_call resolves the
+    // same template — so admitting the bare name loses nothing.
+    if GenericTemplateRegistry_any(tc.generics, name) >= 0 return true end
+    // No-payload union variant constructor: `Verdict_Pass_()` — the bare
+    // `Verdict_Pass` IS registered, the trailing-underscore form is codegen's.
+    if TC_ends_with(name, "_")
+        const bare: string = name.slice(tc.arena, 0, name.length - 1)
+        if Scope_lookup(tc.current_scope, bare) != null return true end
+    end
+    // Per-type helpers the compiler EMITS for this program: every struct's
+    // allocator, and what each struct's own @derive list generates. A helper
+    // nobody generates — `Pt_equal` on a struct that derives nothing — is no
+    // callee, and used to reach GCC as an implicit declaration. (A hand-written
+    // stand-in is declared, so it never gets here.)
+    if TC_helper_is_generated(tc, name) return true end
+    // The head of a FUSED ITERATOR CHAIN (`Vec_iter(&v).map(f).sum()`). Codegen
+    // recognizes and fuses the chain without any Blitz declaration, so
+    // `Vec_i64_iter` is a callee nobody declares — validated the same way as the
+    // deriver helpers above, against TC_is_helper_owner, so the admit covers a
+    // real generic container and not any name ending in `_iter`.
+    //
+    // It had never been reached: the receiver of a chained MethodCall was not
+    // checked at all, so the chain head was admitted by not being looked at.
+    // Checking the receiver is what made this entry necessary.
+    if TC_is_type_helper(tc, name, "iter") return true end
+    return false
+end
+
+@doc(
+    purpose: "Reject a call spelled with a CONCRETE monomorphized name — `HashMap_string_i64_new(...)`, `Vec_Zed_push(...)`, `Ok_i64(...)` — instead of the template with its type arguments (E_MANGLED_NAME)."
+    why: "The parser pre-mangles `Vec_new<i64>` to `Vec_i64_new` and KEEPS the written type arguments as type nodes on the callee (@field(node) left.left), so a call the author wrote in the canonical form always carries them. A mangled name with no written arguments is therefore one the author typed out by hand, and nothing validates the part spliced between the template's head and tail: TC_generic_index_for_call matches `Vec_<anything>_push`, so `Vec_Zed_push` was admitted as an instantiation and reached GCC as an implicit declaration."
+    why: "Rejected outright rather than validated, because CLAUDE.md fixes the rule: the mangled names exist only in the emitted C. Validating the splice would make a second, unchecked-by-default spelling of every generic call legal — the two-spellings shape Golden Rule #6 closes — and reversing a mangled name is ambiguous once a template takes two arguments (`HashMap_string_string`). The allocator of a generic struct's instance (`Box_i64_alloc`) is one of these names too, though no template declares it: admitted, it had no type, and its `*Box<i64>` filled a slot of any other (#1752). A plain fn that merely LOOKS mangled is declared by an author (@field(node) resolves to a Symbol with a source line) and is left alone."
+)
+fn TC_check_mangled_call(tc: *TypeChecker, node: *ASTNode)
+    if node.left == null or node.left.type != NodeType.Identifier return end
+    if node.left.left != null return end
+    TC_check_mangled_name(tc, node, node.lexeme)
+end
+
+// TC_check_mangled_call of a callee with no type arguments written, by its name
+// @field(name): a prefix call's lexeme, or what a dot call on a type's name names.
+fn TC_check_mangled_name(tc: *TypeChecker, node: *ASTNode, name: string)
+    mut sym: *Symbol = Scope_lookup(tc.current_scope, name)
+    // (A generic's own name is its declaration's, whatever other name it begins with.)
+    if sym != null and sym.line > 0 or TC_generic_index_by_name(tc, name) >= 0 return end
+    mut tmpl: string = ""
+    mut canon: string = ""
+    if name.eq("Ok") or name.eq("Error") return end
+    if Ty_names_ctor(name, "Ok") or Ty_names_ctor(name, "Error")
+        mut ctor: string = "Ok"
+        if Ty_names_ctor(name, "Error") ctor = "Error" end
+        tmpl = ctor
+        canon = ctor.concat(tc.arena, "(...)` — the payload type comes from the enclosing function's `-> Result<T>` — or `")
+        canon = canon.concat(tc.arena, ctor)
+        canon = canon.concat(tc.arena, "<T>(...)")
+    elif TC_generic_alloc_owner(tc, name) >= 0
+        // An instance's allocator, which no template declares.
+        const base: string = tc.generics.names[TC_generic_alloc_owner(tc, name)]
+        tmpl = base.concat(tc.arena, "_alloc")
+        canon = tmpl.concat(tc.arena, "<...>(arena)` — or `alloc ").concat(tc.arena, base).concat(tc.arena, "<...> { ... }")
+    else
+        const gi: i64 = TC_generic_index_for_call(tc, name)
+        if gi < 0 return end
+        tmpl = tc.generics.names[gi]
+        canon = tmpl.concat(tc.arena, "<...>(...)` — or the receiver form `x.")
+        mut cut: i64 = 0 - 1
+        for k in 0 .. tmpl.length
+            if cut < 0 and tmpl[k] == CH_UNDERSCORE cut = k end
+        end
+        if cut > 0
+            canon = canon.concat(tc.arena, tmpl.slice(tc.arena, cut + 1, tmpl.length))
+        else
+            canon = canon.concat(tc.arena, tmpl)
+        end
+        canon = canon.concat(tc.arena, "(...)")
+    end
+    mut msg: string = "E_MANGLED_NAME: '".concat(tc.arena, name)
+    msg = msg.concat(tc.arena, "' is the C name of one instantiation of `")
+    msg = msg.concat(tc.arena, tmpl)
+    msg = msg.concat(tc.arena, "`, not a name the source may call — the mangled names exist only in the emitted C. Write `")
+    msg = msg.concat(tc.arena, canon)
+    msg = msg.concat(tc.arena, "`.")
+    TypeChecker_error_with_fix(tc, msg, node.line, TCHintAction_hint(), node.line, name, "", "Nothing validates the type arguments spliced into a hand-written mangled name, so a misspelled one reaches GCC as an implicit declaration. The template form checks them.")
+end
+
+@doc(
+    purpose: "Reject a call whose callee name resolves — to something that is not a function (E_CALL_NONFN)."
+    why: "E_UNKNOWN_FN asks only whether the name EXISTS, so `n(1)` on an `i64` local passed it and reached GCC as `called object 'n' is not a function or function pointer`. The two things a call may name are a function (any Function-kind symbol: a declaration, a variant constructor, a machine event, a builtin) and a closure PARAMETER — a binding typed by the phantom `fn(...) -> R`, which the HOF's monomorphization turns into a real call. Everything else a name can be — a variable, a constant, a type — is not callable, and is read off the Symbol the lookup already returned. @field(sym)"
+)
+fn TC_check_callee_is_callable(tc: *TypeChecker, sym: *Symbol, node: *ASTNode)
+    if sym.kind == SymbolKind.Function
+        if node.lexeme.eq("main") TCHint_main_call(tc, node.line) end
+        return
+    end
+    if Ty_names_fn_phantom(sym.ty) return end
+    mut what: string = "a variable"
+    if sym.kind == SymbolKind.Constant what = "a constant" end
+    if sym.kind == SymbolKind.Struct or sym.kind == SymbolKind.Enum or sym.kind == SymbolKind.Machine what = "a type" end
+    mut msg: string = "E_CALL_NONFN: '".concat(tc.arena, node.lexeme)
+    msg = msg.concat(tc.arena, "' is ")
+    msg = msg.concat(tc.arena, what)
+    if sym.ty != null
+        msg = msg.concat(tc.arena, " of type '")
+        msg = msg.concat(tc.arena, Ty_source(tc.arena, sym.ty))
+        msg = msg.concat(tc.arena, "'")
+    end
+    msg = msg.concat(tc.arena, ", not a function, so it cannot be called.")
+    mut expl: string = "Only a function, or a closure parameter declared `name: fn(...) -> R`, can be called."
+    if what.eq("a type")
+        expl = "A type is constructed with a literal (`".concat(tc.arena, node.lexeme)
+        expl = expl.concat(tc.arena, " { field: value }`), not called.")
+    end
+    TypeChecker_error_with_fix(tc, msg, node.line, TCHintAction_hint(), node.line, node.lexeme, "", expl)
+end
+
+@doc(
+    purpose: "The name generic call @field(call) was written with before its type arguments were mangled into it — `abs` for `abs<i64>(3)`, `Vec_new` for `Vec_new<i64>(a)` — or its lexeme when it was written without any."
+    why: "Read back from the parts the parser recorded — the name before `targ_at`, the arguments' block (Mangle_targ_block), the rest — as PkgQ_remangle rebuilds it, never by cutting the string at an underscore, which a template's own name may contain."
+)
+fn TC_written_template_name(tc: *TypeChecker, call: *ASTNode) -> string
+    if call.left == null or call.left.left == null return call.lexeme end
+    return ASTNode_written_template(tc.arena, call.left)
+end
+
+@doc(
+    purpose: "Does the callee @field(name) name nothing — neither declared in scope nor synthesized by codegen? The call is then E_UNKNOWN_FN."
+    why: "One predicate, so what else asks of such a call (TC_arg_takes_closure) agrees with the diagnostic it gets."
+)
+fn TC_callee_unresolved(tc: *TypeChecker, name: string) -> bool
+    if name.length == 0 return false end
+    if Scope_lookup(tc.current_scope, name) != null return false end
+    return TC_is_synthesized_callee(tc, name) == false
+end
+
+@doc(
+    purpose: "Reject a call to a name that is neither declared nor synthesized by codegen (E_UNKNOWN_FN)."
+    why: "Hallucinating an API name is the most common LLM authoring failure, and until now it reached GCC as `implicit declaration of function` against generated C — a file the author never wrote. Fires only when scope lookup fails AND the synthesized-callee admit-list declines the name, so the many callees nobody declares (variant constructors, machine events, derived helpers, generic instantiations) stay legal. A near-miss against a declared name is offered as a spelling hint."
+)
+fn TypeChecker_check_unknown_fn(tc: *TypeChecker, node: *ASTNode)
+    const name: string = node.lexeme
+    if name.length == 0 return end
+    const written: string = TC_written_template_name(tc, node)
+    mut found: *Symbol = Scope_lookup(tc.current_scope, name)
+    // `abs<i64>(3)` with no `abs` in the program: the call is reported under
+    // the name it was written with, its template's — the instance name the
+    // parser mangled (`abs_i64`) is a symbol the author never wrote, and no
+    // module declares it, so the import it lacks could not be named. A
+    // declaration that has that name for its own is no `abs`.
+    if written.eq(name) == false
+        if TC_generic_index_by_name(tc, written) >= 0 or TC_fail_is_any_ctor(node) return end
+        if found != null and found.line <= 0 return end
+        if TC_is_impl_method(tc, name) or TC_helper_is_generated(tc, name) or TC_is_type_helper(tc, name, "iter") return end
+        TCHint_unknown_fn(tc, written, TC_nearest_fn_name(tc, written), "", node.line)
+        return
+    end
+    if found != null
+        TC_check_callee_is_callable(tc, found, node)
+        return
+    end
+    // `Deque.push_back(…)` also reads as the instance `Deque_back<push>`: a name
+    // that is a declared one written another way is not taken for one.
+    if TC_callee_unresolved(tc, name) == false
+        if TC_matches_generic_mangling(tc, name) == false or TC_written_template_name(tc, node).eq(name) == false or TC_respelled_fn_name(tc, name).length == 0 return end
+    end
+    // `Net_send_all`, `Http_response_new`: the words of a declared name, which
+    // may stand in another namespace than the one written.
+    const respelled: string = TC_respelled_fn_name(tc, name)
+    if respelled.length > 0
+        const at: i64 = respelled.indexOf("_")
+        if at > 0 and at < respelled.length - 1 and respelled[0] >= 65 and respelled[0] <= 90
+            const home: string = respelled.slice(tc.arena, 0, at)
+            const member: string = respelled.slice(tc.arena, at + 1, respelled.length)
+            const call: string = "`".concat(tc.arena, home).concat(tc.arena, ".").concat(tc.arena, member)
+                .concat(tc.arena, "(").concat(tc.arena, TC_param_list(tc, respelled, -1)).concat(tc.arena, ")`")
+            TCHint_unknown_fn_members(tc, name, home, call, respelled, node.line)
+            return
+        end
+        TCHint_unknown_fn(tc, name, respelled, "", node.line)
+        return
+    end
+    // `Owner_len` / `Owner_size` / `Owner_count` where `Owner` (or its `String`
+    // sugar) genuinely declares a `length` field: the author reached for a
+    // mainstream container-length name that IS a field here, not a call — so
+    // the fix is "read the field", not "here's a similarly-spelled function".
+    const field_syn: string = TC_owner_method_field_synonym(tc, name)
+    if field_syn.length > 0
+        TCHint_unknown_fn_is_field(tc, name, field_syn, node.line)
+        return
+    end
+    // `Turnstile.new(...)` / `Turnstile_new(...)`: a machine has no
+    // constructor at all — checked before the generic near-miss suggestion,
+    // which would otherwise offer an unrelated similarly-spelled function.
+    const machine_ctor: string = TC_machine_new_synonym(tc, name)
+    if machine_ctor.length > 0
+        TCHint_unknown_fn_is_machine_ctor(tc, name, machine_ctor, node.line)
+        return
+    end
+    // `File.open(...)` / `File_open(...)`: a member of a namespace that the
+    // namespace does not declare is answered with the members it does.
+    const cut: i64 = name.indexOf("_")
+    if cut > 0 and cut < name.length - 1 and name[0] >= 65 and name[0] <= 90
+        const owner: string = name.slice(tc.arena, 0, cut)
+        const members: Vec<string> = TC_members_near(tc, owner, owner, "", name.slice(tc.arena, cut + 1, name.length))
+        if members.length > 0
+            mut calls: Vec<string> = Vec.new(tc.arena, members.length)
+            for i in 0 .. members.length
+                const full: string = owner.concat(tc.arena, "_").concat(tc.arena, members[i])
+                calls.push("`".concat(tc.arena, owner).concat(tc.arena, ".").concat(tc.arena, members[i])
+                    .concat(tc.arena, "(").concat(tc.arena, TC_param_list(tc, full, -1)).concat(tc.arena, ")`"))
+            end
+            const first: string = owner.concat(tc.arena, "_").concat(tc.arena, members[0])
+            TCHint_unknown_fn_members(tc, name, owner, TC_join_or(tc.arena, calls), first, node.line)
+            return
+        end
+        const all: string = TC_members_listed(tc, owner)
+        if all.length > 0
+            TCHint_unknown_fn(tc, name, "", all.concat(tc.arena, " "), node.line)
+            return
+        end
+    end
+    mut suggestion: string = TC_bare_name_synonym(tc, name)
+    if suggestion.length == 0 suggestion = TC_nearest_fn_name(tc, name) end
+    TCHint_unknown_fn(tc, name, suggestion, "", node.line)
+end
+
+@doc(
+    purpose: "Reject naming a private declaration from outside its module (E_PRIVATE)."
+    why: "Pairs with TypeChecker_check_unknown_fn at every callee-resolution site: "
+         "the two ask the same resolved name different questions — does it exist, "
+         "and may THIS file name it. A site that resolves a callee needs both. @field(node)"
+    why: "A name the registry does not know answers \"\" and is silently allowed. "
+         "That keeps every unregistered callee legal — FFI stubs, variant "
+         "constructors, machine events, derived helpers, generic instantiations — "
+         "so this check can only ever narrow a name it positively knows the origin "
+         "of, never guess about one it does not."
+)
+fn TypeChecker_check_visibility(tc: *TypeChecker, node: *ASTNode)
+    // The CALLEE half. The TYPE half is TC_check_type_ref_visibility
+    // (tc_visibility.blz), hooked in TypeChecker_check_type_args, and the
+    // `pub`-exposes-private half is E_PRIV_LEAK in the same file.
+    TC_check_name_visibility(tc, TC_written_template_name(tc, node), node.line)
+end
+
+@doc(
+    purpose: "Is `sym_name` a name the AUTHOR could legally write at a callee position — never a suggestion the reader can't act on?"
+    why: "Two exclusions, both because the candidate would compile into something OTHER than what the author asked for: (1) a codegen-internal helper (TypeChecker_is_preamble_name's `String_from`/`String_new` — Golden Rule #5's \"1 place\" category) has no Blitz-facing declaration and a real signature the caller cannot match (an `Arena*`, not the `Arena` value every other builtin takes), so suggesting it sent a real bug report ('String_len' → 'Did you mean String_new?') straight into a GCC argument-type error against a helper the CLAUDE.md itself documents as uncallable. (2) a name PRIVATE to a different module — the visibility check (E_PRIVATE) would reject the very call the suggestion just offered, in the same breath."
+)
+fn TC_suggestable_fn_name(tc: *TypeChecker, sym_name: string) -> bool
+    if TypeChecker_is_preamble_name(sym_name) return false end
+    const there: string = VisibilityRegistry_module(tc.visibility, sym_name)
+    if there.length > 0
+        if VisibilityRegistry_is_pub(tc.visibility, sym_name) == false
+            if tc.current_module.eq(there) == false return false end
+        end
+    end
+    return true
+end
+
+@doc(
+    purpose: "The function or generic in scope whose name is @field(name) written another way (Name_respelled), or \"\"."
+)
+fn TC_respelled_fn_name(tc: *TypeChecker, name: string) -> string
+    mut root: *Scope = tc.current_scope
+    loop
+        if root == null or root.parent == null break end
+        root = root.parent
+    end
+    if root == null return "" end
+    StdReach_respelled(tc.named.reach, name, "TC_respelled_fn_name")
+    for i in 0 .. root.symbols.length
+        mut sym: *Symbol = root.symbols[i]
+        if sym.kind != SymbolKind.Function continue end
+        if Name_respelled(name, sym.name) == false continue end
+        if TC_suggestable_fn_name(tc, sym.name) == false continue end
+        if PkgQ_original(tc.arena, sym.name).length > 0 continue end
+        return sym.name
+    end
+    for gi in 0 .. tc.generics.names.length
+        if tc.generics.is_fn[gi] != 0 and Name_respelled(name, tc.generics.names[gi]) return tc.generics.names[gi] end
+    end
+    for at in 1 .. name.length
+        if name[at] != 95 continue end
+        const owner: string = name.slice(tc.arena, 0, at)
+        const tracked: string = owner.concat(tc.arena, "_allocTracked")
+        if Name_respelled(name, tracked) and TC_helper_is_generated(tc, tracked) return tracked end
+        const opened: string = owner.concat(tc.arena, "_newTracked")
+        if Name_respelled(name, opened) and TC_helper_is_generated(tc, opened) return opened end
+    end
+    return ""
+end
+
+// Closest declared function name to `name` within a small edit distance, or ""
+// when nothing is near enough to suggest. Scans the global scope, which by the
+// time bodies are visited holds every fn in the import closure.
+fn TC_nearest_fn_name(tc: *TypeChecker, name: string) -> string
+    ErrorPath_enter(tc.arena, "nearest function name")
+    mut root: *Scope = tc.current_scope
+    loop
+        if root == null or root.parent == null break end
+        root = root.parent
+    end
+    if root == null return "" end
+    const respelled: string = TC_respelled_fn_name(tc, name)
+    if respelled.length > 0 return respelled end
+    // Tolerate roughly one edit per four characters, capped so short names
+    // can't match everything.
+    mut best_dist: i64 = name.length / 4 + 1
+    if best_dist > 4 best_dist = 4 end
+    StdReach_near(tc.named.reach, name, best_dist, "TC_nearest_fn_name")
+    mut best: string = ""
+    for i in 0 .. root.symbols.length
+        mut sym: *Symbol = root.symbols[i]
+        if sym.kind != SymbolKind.Function continue end
+        const d: i64 = Edit_distance(tc.arena, name, sym.name, best_dist)
+        // (A package's qualified private is nameable only inside its module.)
+        if d < best_dist and TC_suggestable_fn_name(tc, sym.name) and PkgQ_original(tc.arena, sym.name).length == 0
+            best_dist = d
+            best = sym.name
+        end
+    end
+    return best
+end
+
+// True when `t` (a real type, not a template with unresolved parameters) has a
+// field named `field` — the positive-presence twin of TC_type_lacks_field,
+// which only ever answers "known and absent" or "not established either way".
+// Reads the exact two sources a field set becomes known from: an in-file
+// StructDef (or the generic TEMPLATE `TC_find_struct` resolves a bare name
+// like "Vec" to), or the language-fixed set TC_builtin_field_set answers for a
+// preamble type (`string`) — the same two TC_type_lacks_field reads.
+fn TC_type_has_field(tc: *TypeChecker, t: string, field: string) -> bool
+    mut sd: *ASTNode = TC_find_struct(tc, t)
+    if sd != null
+        for i in 0 .. sd.children.length
+            mut f: *ASTNode = sd.children[i]
+            if f != null and f.lexeme.eq(field) return true end
+        end
+        return false
+    end
+    const known: string = TC_builtin_field_set(tc, t)
+    if known.length == 0 return false end
+    mut seg_start: i64 = 1
+    mut i: i64 = 1
+    loop
+        if i > known.length break end
+        if i == known.length or known[i] == 44
+            if known.slice(tc.arena, seg_start, i).eq(field) return true end
+            seg_start = i + 1
+        end
+        i = i + 1
+    end
+    return false
+end
+
+@doc(
+    purpose: "Does `name` spell `<Owner>_<len|size|count>` for an Owner that genuinely has a `length` FIELD — the mainstream container-length name landing on the one Blitz spells as a field, not a call?"
+    why: "Closed, three-entry table (`len`/`size`/`count`, the corpus-observed spellings — see R37 for the source run) checked against the Owner's REAL field set, not assumed: `String_len`/`Vec_len`/`HashMap_len`/a user struct with its own `length` field all resolve through the SAME TC_type_has_field a real `.length` read would use, so the hint can never claim a field that isn't there. `String` is the one owner spelled differently from its type (the namespace sugar over primitive `string`), so it is the one substitution made before the field check."
+    why: "First-underscore split only: every admitted owner (`String`, a generic struct name, a user struct name) is itself underscore-free, so `Owner_method` splits unambiguously at the first `_` the way TC_ufcs_call_name's callers already assume."
+)
+fn TC_owner_method_field_synonym(tc: *TypeChecker, name: string) -> string
+    mut cut: i64 = 0 - 1
+    for k in 0 .. name.length
+        if cut < 0 and name[k] == CH_UNDERSCORE cut = k end
+    end
+    if cut <= 0 or cut >= name.length - 1 return "" end
+    const method: string = name.slice(tc.arena, cut + 1, name.length)
+    if method.eq("len") == false and method.eq("size") == false and method.eq("count") == false
+        return ""
+    end
+    mut owner: string = name.slice(tc.arena, 0, cut)
+    if owner.eq("String") owner = "string" end
+    if TC_type_has_field(tc, owner, "length") return "length" end
+    return ""
+end
+
+@doc(
+    purpose: "`<Machine>_new` (from `Turnstile.new(...)` or the bare `Turnstile_new(...)` spelling), for a REGISTERED machine — the constructor-that-doesn't-exist foreign prior, since a machine has no `_new` at all: it is initialized with a struct literal. Returns the machine's own name, or \"\" when @field(name) is not exactly this shape."
+    why: "Registry-gated like TC_owner_method_field_synonym beside it: the ONLY reason to treat `X_new` specially is that `X` is a machine — for every other type an unresolved `_new` is an ordinary missing-constructor typo, and answering here would misdirect it toward machine advice that doesn't apply. Checked by the type's real declaration (tc.machines), not by the spelling alone."
+)
+fn TC_machine_new_synonym(tc: *TypeChecker, name: string) -> string
+    if name.endsWith("_new") == false return "" end
+    const base: string = name.slice(tc.arena, 0, name.length - 4)
+    if base.length == 0 return "" end
+    if StringSet_contains(tc.machines, base) == false return "" end
+    return base
+end
+
+@doc(
+    purpose: "A closed table of cross-language names for a Blitz BUILTIN, checked against scope before it is ever offered — `Err` (Rust/OCaml) for `Error`."
+    why: "A suggestion is only useful when the author can actually write it, so the mapped name is Scope_lookup'd like any other candidate rather than returned on the table entry alone — the table names the PRIOR, scope resolution decides whether Blitz has the corresponding builtin at all (it always does for this table's one entry, but the check is what makes adding a second entry safe)."
+)
+fn TC_bare_name_synonym(tc: *TypeChecker, name: string) -> string
+    mut candidate: string = ""
+    if name.eq("Err") candidate = "Error" end
+    if candidate.length == 0 return "" end
+    if Scope_lookup(tc.current_scope, candidate) == null return "" end
+    return candidate
+end
+
+// --- A method nothing declares, and the module that does ---
+
+@doc(
+    purpose: "The declared method nearest @field(method) among the functions in scope that a receiver of this type can call — named `<prefix>_<m>` (a struct, container or string receiver) or `<m>_<suffix>` (a numeric receiver) — returned as the bare method name, or \"\"."
+    why: "A misspelled method is answered with the method the type DOES have. Restricted to the receiver's own symbol shape, so the suggestion is always callable on that receiver — a global nearest name would offer a function of another type. Generic templates are candidates too, since a container's methods (`Vec_push`) are templates rather than scope symbols."
+)
+fn TC_nearest_method_in_scope(tc: *TypeChecker, prefix: string, suffix: string, method: string) -> string
+    ErrorPath_enter(tc.arena, "nearest method name")
+    mut best_dist: i64 = method.length / 3 + 1
+    if best_dist > 4 best_dist = 4 end
+    const tails: Vec<string> = TC_member_tails(tc, prefix, suffix)
+    mut best: string = ""
+    for i in 0 .. tails.length
+        if Name_respelled(method, tails[i]) return tails[i] end
+    end
+    for i in 0 .. tails.length
+        const d: i64 = Edit_distance(tc.arena, method, tails[i], best_dist)
+        if d < best_dist
+            best_dist = d
+            best = tails[i]
+        end
+    end
+    return best
+end
+
+@doc(
+    purpose: "The members a receiver or namespace can call, as bare method names in declaration order: the tails of the functions in scope and the generic templates named `<prefix>_<m>` (a struct, container, string or namespace) or `<m>_<suffix>` (a numeric receiver)."
+    why: "The one candidate set every near-member answer reads, so a suggestion is always a member the author can call — a function of another type never is one. A container's methods (`Vec_push`) are templates rather than scope symbols, so both are read."
+)
+fn TC_member_tails(tc: *TypeChecker, prefix: string, suffix: string) -> Vec<string>
+    mut root: *Scope = tc.current_scope
+    loop
+        if root == null or root.parent == null break end
+        root = root.parent
+    end
+    mut out: Vec<string> = Vec.new(tc.arena, 8)
+    if root == null return out end
+    const pfx: string = prefix.concat(tc.arena, "_")
+    const sfx: string = "_".concat(tc.arena, suffix)
+    mut head: string = pfx
+    if prefix.length == 0 head = "" end
+    StdReach_affix(tc.named.reach, head, sfx, "TC_member_tails")
+    mut names: Vec<string> = Vec.new(tc.arena, root.symbols.length + tc.generics.names.length)
+    for i in 0 .. root.symbols.length
+        mut sym: *Symbol = root.symbols[i]
+        if sym.kind != SymbolKind.Function continue end
+        if prefix.length > 0 and sym.name.startsWith(pfx) == false continue end
+        if prefix.length == 0 and sym.name.endsWith(sfx) == false continue end
+        if TC_suggestable_fn_name(tc, sym.name) == false continue end
+        names.push(sym.name)
+    end
+    for gi in 0 .. tc.generics.names.length
+        names.push(tc.generics.names[gi])
+    end
+    for i in 0 .. names.length
+        const cand: string = names[i]
+        mut tail: string = ""
+        if prefix.length > 0
+            if cand.startsWith(pfx) == false continue end
+            tail = cand.slice(tc.arena, pfx.length, cand.length)
+        else
+            if cand.endsWith(sfx) == false continue end
+            tail = cand.slice(tc.arena, 0, cand.length - sfx.length)
+        end
+        mut seen: bool = false
+        for j in 0 .. out.length
+            if out[j].eq(tail) seen = true end
+        end
+        if seen == false out.push(tail) end
+    end
+    return out
+end
+
+@doc(
+    purpose: "The numeric types @field(method) is declared for as a numeric-receiver method — the `<T>` of every program function named `<method>_<T>` with T a numeric scalar (`f64` and `f32` for `fma`, from fma_f64 and fma_f32) — in declaration order."
+    why: "A numeric receiver of another type (`n.fma(…)` on an i64) is told which types the method takes instead of only the symbol it lacks. Read off the program's function symbols, so a method declared at a new width is named the day it exists; a name whose tail is no numeric type (`fma_helper`) is no form of it."
+)
+fn TC_numeric_forms(tc: *TypeChecker, method: string) -> Vec<string>
+    mut root: *Scope = tc.current_scope
+    loop
+        if root == null or root.parent == null break end
+        root = root.parent
+    end
+    mut out: Vec<string> = Vec.new(tc.arena, 2)
+    if root == null return out end
+    const pfx: string = method.concat(tc.arena, "_")
+    StdReach_affix(tc.named.reach, pfx, "", "TC_numeric_forms")
+    for i in 0 .. root.symbols.length
+        mut sym: *Symbol = root.symbols[i]
+        if sym.kind != SymbolKind.Function continue end
+        if sym.name.startsWith(pfx) == false continue end
+        const tail: string = sym.name.slice(tc.arena, pfx.length, sym.name.length)
+        if TC_is_numeric_scalar(tail) == false continue end
+        mut seen: bool = false
+        for j in 0 .. out.length
+            if out[j].eq(tail) seen = true end
+        end
+        if seen == false out.push(tail) end
+    end
+    return out
+end
+
+@doc(
+    purpose: "The members a receiver or namespace DOES declare that an unknown member @field(method) most likely means: its nearest misspelling, else the member a foreign synonym names (`delete` → `remove`), else every member whose name extends it (`open` → `openWrite`, `openAppend`). Empty when none applies."
+    why: "Read off the declarations, so a renamed or split function (`File.open` became `openWrite` and `openAppend`) is answered without an entry anywhere: the name the author reached for is the start of the names that replaced it. A prefix of three characters or more is required, so a short guess does not list a whole namespace."
+)
+fn TC_members_near(tc: *TypeChecker, recv_t: string, prefix: string, suffix: string, method: string) -> Vec<string>
+    mut out: Vec<string> = Vec.new(tc.arena, 4)
+    const near: string = TC_nearest_method_in_scope(tc, prefix, suffix, method)
+    if near.length > 0
+        out.push(near)
+        return out
+    end
+    const syn: string = TC_synonym_method(tc, recv_t, prefix, suffix, method)
+    if syn.length > 0
+        out.push(syn)
+        return out
+    end
+    if method.length < 3 return out end
+    const tails: Vec<string> = TC_member_tails(tc, prefix, suffix)
+    for i in 0 .. tails.length
+        if tails[i].startsWith(method) and tails[i].eq(method) == false out.push(tails[i]) end
+    end
+    return out
+end
+
+@doc(
+    purpose: "A sentence that names every member of the type or namespace @field(owner), those a value calls and those its name does; \"\" when it has none."
+    why: "What an unknown member is answered with when none is near it (@TC_members_near): the name was a guess at an API, as a field's is, and T049 answers that with every field."
+)
+fn TC_members_listed(tc: *TypeChecker, owner: string) -> string
+    const tails: Vec<string> = TC_member_tails(tc, owner, "")
+    if tails.length == 0 return "" end
+    mut out: string = "`".concat(tc.arena, owner).concat(tc.arena, "` declares ")
+    for i in 0 .. tails.length
+        if i > 0 out = out.concat(tc.arena, ", ") end
+        out = out.concat(tc.arena, "`").concat(tc.arena, tails[i]).concat(tc.arena, "`")
+    end
+    return out.concat(tc.arena, ".")
+end
+
+@doc(
+    purpose: "`a`, `a` or `b`, `a`, `b` or `c` — a list of already-quoted calls joined for a message."
+)
+fn TC_join_or(arena: *Arena, items: Vec<string>) -> string
+    mut out: string = ""
+    for i in 0 .. items.length
+        if i > 0
+            if i == items.length - 1
+                out = out.concat(arena, " or ")
+            else
+                out = out.concat(arena, ", ")
+            end
+        end
+        out = out.concat(arena, items[i])
+    end
+    return out
+end
+
+@doc(
+    purpose: "The Blitz method a foreign method name @field(method) means on this receiver — a synonym row of the foreign-prior table (`to_uppercase` → `toUpper`, `copy` → `clone`) whose target the receiver's type declares — as the bare method name, or \"\"."
+    why: "Edit distance answers a misspelling; it cannot answer the same concept under another language's name, and a model writes those first. The table says what the name means; whether the receiver HAS that method is read here off the same symbol shape TC_nearest_method_in_scope matches (`<prefix>_<m>`, or `<m>_<suffix>` on a number), so the suggestion is always callable and is rendered from its own declaration."
+)
+fn TC_synonym_method(tc: *TypeChecker, recv_t: string, prefix: string, suffix: string, method: string) -> string
+    const cands: Vec<string> = ForeignPrior_method_synonyms(tc.arena, recv_t, method)
+    for i in 0 .. cands.length
+        mut full: string = ""
+        if prefix.length > 0
+            full = prefix.concat(tc.arena, "_").concat(tc.arena, cands[i])
+        else
+            full = cands[i].concat(tc.arena, "_").concat(tc.arena, suffix)
+        end
+        if Scope_lookup(tc.current_scope, full) != null return cands[i] end
+        if TC_generic_index_by_name(tc, full) >= 0 return cands[i] end
+    end
+    return ""
+end
+
+@doc(
+    purpose: "The symbol a value-receiver method call names when its receiver's type resolves and NOTHING in this program declares or synthesizes that symbol — `sqrt_f64` for `x.sqrt()` with std/math.blz imported nowhere, `String_to_lower` for `s.to_lower()` — else \"\"."
+    why: "One predicate for the two questions asked of such a call: whether to report it (TypeChecker_check_ufcs_known) and whether an expression built on it already has its error (TC_mentions_unknown_name), so a follow-on diagnostic never restates it. Known means what E_UNKNOWN_FN means by it — a declared symbol, a generic template, or one codegen synthesizes (TC_is_synthesized_callee). @field(node)"
+    why: "A generic body is asked in BOTH walks, and the receiver's type decides which one answers: a type that still names a parameter has no symbol in the template walk, and is answered by each instance walk with the parameter bound — `x.floor()` on `x: T` is `floor_f64` in `fl<f64>`. A concrete receiver is answered by the template walk, and the instance walks' identical report is folded into it (TC_report_template_instances). It used to answer \"\" anywhere inside a generic body, so the one position left to codegen was the one whose type the instance walk had already resolved."
+)
+fn TC_ufcs_unknown_symbol(tc: *TypeChecker, node: *ASTNode) -> string
+    if node == null or node.type != NodeType.MethodCall return "" end
+    if node.left == null or node.lexeme.length == 0 return "" end
+    if TC_namespace_call_name(tc, node).length > 0 return "" end
+    if node == tc.pipeline_rhs return "" end
+    const recv_ty: *Ty = TC_resolve_expr_type(tc, node.left)
+    // A receiver whose type IS a type parameter has no symbol yet: the
+    // template walk sees `T` opaque. The instance walk binds every one
+    // (TC_inst_ty), so the same call is asked again there with `T = f64` —
+    // and there a type spelled like a parameter is the type it was bound to.
+    // The symbol is named by the receiver's base alone, so a `Vec<T>` names
+    // `Vec_<method>` in the template walk already.
+    if tc.inst == null and tc.generic_params.length > 0 and recv_ty != null and TC_ty_is_param_base(tc, recv_ty) return "" end
+    const recv_t: string = Ty_base_name(recv_ty)
+    if recv_t.length == 0 return "" end
+    const method: string = node.lexeme
+    // A chain head (`v.iter()`) names no function — it is lowered with its
+    // chain. Where it ends none, TypeChecker_check_ufcs_known says so.
+    if recv_t.eq("Vec") and Iter_is_receiver_head(node) return "" end
+    if TC_is_numeric_scalar(recv_t)
+        if TC_scalar_method_symbol(tc, recv_t, method).length > 0 return "" end
+        return String.concat(tc.arena, method.concat(tc.arena, "_"), recv_t)
+    end
+    const sym: string = TC_ufcs_call_name(tc, node)
+    if sym.length == 0 return "" end
+    if Scope_lookup(tc.current_scope, sym) != null return "" end
+    if TC_generic_index_by_name(tc, sym) >= 0 return "" end
+    if TC_is_impl_method(tc, sym) or TC_helper_is_generated(tc, sym) or TC_is_type_helper(tc, sym, "iter") return "" end
+    // A dot call's method is the author's word, never a mangled instance: a
+    // symbol only the mangling admits (`Vec_remove_at` reads as `Vec_at<remove>`)
+    // is a method nothing declares, and is reported here rather than by codegen.
+    if TC_matches_generic_mangling(tc, sym) == false and TC_is_synthesized_callee(tc, sym) return "" end
+    return sym
+end
+
+@doc(
+    purpose: "Report, at the TYPECHECKER, a method call whose receiver's type resolves and whose method nothing in the program declares: E_NOT_IMPORTED naming the std/ module that declares it, or E_UFCS_RECV naming the method the type does have, in the receiver form with its parameters. Answers true when it reported."
+    why: "The existence check ran only in codegen, and only when the unit declared SOME method of the receiver's type — so the binding such a call initializes was reported FIRST, as E_DECL_TYPE with the advice to annotate it (which cannot help: the call does not exist), and a numeric receiver was told to import std/math.blz whether or not std/math.blz declares the method."
+    why: "The declaring module is READ off std/ (TC_std_module_declaring), never listed. A prelude module is in every non-std file's program, so a method it declares is never reported here; the import named is therefore one the file really needs — std/math.blz for `x.sqrt()`. A method no module declares at all but another language taught (`s.len()`, or `v.sum()` on a Vec, whose reductions are chain terminals) answers from the foreign-prior table instead. The code is E_NOT_IMPORTED, the same one a method another file of the program declares gets: the fix is the same line. Which calls qualify is TC_ufcs_unknown_symbol's answer, shared with the follow-on suppression. @field(node)"
+)
+fn TypeChecker_check_ufcs_known(tc: *TypeChecker, node: *ASTNode) -> bool
+    // A `v.iter()` that ends no chain: the head is a lowering, not a value.
+    if Iter_is_receiver_head(node) and node != tc.iter_head and TC_is_vec_receiver(tc, node)
+        TypeChecker_error(tc, ForeignPrior_member(tc.arena, Ty_named(tc.arena, "Vec"), "iter"), node.line)
+        return true
+    end
+    const sym: string = TC_ufcs_unknown_symbol(tc, node)
+    if sym.length == 0 return false end
+    const recv_ty: *Ty = TC_resolve_expr_type(tc, node.left)
+    const recv_t: string = Ty_base_name(recv_ty)
+    const method: string = node.lexeme
+    const numeric: bool = TC_is_numeric_scalar(recv_t)
+    // A member another language taught (`s.len()`, `r.unwrap()`) answers from
+    // the foreign-prior table with the Blitz form, as codegen's check does.
+    // A Result is asked by payload (`Result<void>` first), so a foreign
+    // unwrapper is answered with the forms that payload admits.
+    mut prior_recv: *Ty = Ty_named(tc.arena, recv_t)
+    if TC_is_result_void(recv_ty) prior_recv = TC_ty(tc, "Result<void>") end
+    const prior: string = ForeignPrior_member(tc.arena, prior_recv, method)
+    if prior.length > 0
+        TypeChecker_error(tc, prior, node.line)
+        return true
+    end
+    // A member another module declares privately (`fn Box_peek` in a/ and
+    // b/, called from c/) is the E_PRIVATE mistake, not a missing method.
+    if TC_report_pkg_private(tc, sym, node.line) return true end
+    const recv_text: string = TC_receiver_text(tc, node.left, "x")
+    const call_text: string = "`".concat(tc.arena, recv_text).concat(tc.arena, ".").concat(tc.arena, method).concat(tc.arena, "(...)`")
+    mut home: string = TC_std_module_declaring(tc, sym)
+    if home.length == 0 and numeric
+        // A numeric method may be a generic template of the bare name (`abs`):
+        // the module is found by the template, and the call still lowers to
+        // its instance (`abs_i64`), which is what the message names.
+        home = TC_std_module_declaring(tc, method)
+    end
+    if home.length > 0
+        TCHint_not_imported(tc, sym, call_text, home, "", node.line)
+        return true
+    end
+    if tc.imports != null and TC_respelled_fn_name(tc, sym).length == 0
+        const written: string = Prelude_std_respelled(tc.arena, tc.imports.std_dir, sym)
+        if written.length > 0
+            const member: string = written.slice(tc.arena, written.indexOf("_") + 1, written.length)
+            const call: string = "`".concat(tc.arena, recv_text).concat(tc.arena, ".").concat(tc.arena, member).concat(tc.arena, "(...)`")
+            TCHint_not_imported(tc, written, call, TC_std_module_declaring(tc, written), "", node.line)
+            return true
+        end
+    end
+    // A numeric method declared only at OTHER numeric types (`n.fma(…)` on an
+    // i64 when std/math.blz declares fma_f64 and fma_f32): name those forms and how the
+    // receiver gets there, not only the symbol that is missing.
+    if numeric
+        const forms: Vec<string> = TC_numeric_forms(tc, method)
+        if forms.length > 0
+            mut fm: string = "E_UFCS_RECV: '".concat(tc.arena, recv_t)
+            fm = fm.concat(tc.arena, "' has no method '").concat(tc.arena, method)
+            fm = fm.concat(tc.arena, "' — `").concat(tc.arena, method).concat(tc.arena, "` is declared for ")
+            // Each form in the receiver spelling the author writes, its
+            // parameters after the receiver's (TC_param_list skips that slot).
+            mut sigs: Vec<string> = Vec.new(tc.arena, forms.length)
+            for i in 0 .. forms.length
+                const full: string = method.concat(tc.arena, "_").concat(tc.arena, forms[i])
+                sigs.push("`".concat(tc.arena, recv_text).concat(tc.arena, ".").concat(tc.arena, method).concat(tc.arena, "(")
+                    .concat(tc.arena, TC_param_list(tc, full, 0)).concat(tc.arena, ")` on an `").concat(tc.arena, forms[i]).concat(tc.arena, "` (`").concat(tc.arena, full).concat(tc.arena, "`)"))
+            end
+            fm = fm.concat(tc.arena, TC_join_or(tc.arena, forms)).concat(tc.arena, " only: ").concat(tc.arena, TC_join_or(tc.arena, sigs)).concat(tc.arena, ".")
+            const fexpl: string = "Convert the receiver to that type first: a narrower number widens in a binding (`const w: ".concat(tc.arena, forms[0]).concat(tc.arena, " = x`, then `w.").concat(tc.arena, method).concat(tc.arena, "(…)`), and an integer becomes a float with `n.toFloat()`.")
+            TypeChecker_error_with_fix(tc, fm, node.line, TCHintAction_hint(), node.line, method, "", fexpl)
+            return true
+        end
+    end
+    mut prefix: string = ""
+    mut suffix: string = ""
+    if numeric
+        suffix = recv_t
+    else
+        prefix = sym.slice(tc.arena, 0, sym.length - method.length - 1)
+    end
+    mut m: string = "E_UFCS_RECV: '".concat(tc.arena, recv_t)
+    m = m.concat(tc.arena, "' has no method '")
+    m = m.concat(tc.arena, method)
+    m = m.concat(tc.arena, "' — nothing declares `")
+    m = m.concat(tc.arena, sym)
+    m = m.concat(tc.arena, "`.")
+    const members: Vec<string> = TC_members_near(tc, recv_t, prefix, suffix, method)
+    mut near: string = ""
+    if members.length > 0 near = members[0] end
+    mut calls: Vec<string> = Vec.new(tc.arena, members.length)
+    for i in 0 .. members.length
+        mut full: string = ""
+        mut skip: i64 = 0
+        if numeric
+            full = members[i].concat(tc.arena, "_").concat(tc.arena, recv_t)
+        else
+            full = prefix.concat(tc.arena, "_").concat(tc.arena, members[i])
+            skip = TC_ufcs_receiver_slot(tc, node, full)
+        end
+        calls.push("`".concat(tc.arena, recv_text).concat(tc.arena, ".").concat(tc.arena, members[i])
+            .concat(tc.arena, "(").concat(tc.arena, TC_param_list(tc, full, skip)).concat(tc.arena, ")`"))
+    end
+    if calls.length > 0
+        m = m.concat(tc.arena, " Did you mean ").concat(tc.arena, TC_join_or(tc.arena, calls)).concat(tc.arena, "?")
+    elif numeric == false
+        m = m.concat(tc.arena, " ").concat(tc.arena, TC_members_listed(tc, prefix))
+    end
+    const expl: string = "`recv.method()` names the function `<receiver type>_<method>` (`<method>_<type>` on a number). Check the spelling, or add the `import` for the file that declares it (the prelude — ".concat(tc.arena, Prelude_names(tc.arena)).concat(tc.arena, " — needs none).")
+    TypeChecker_error_with_fix(tc, m, node.line, TCHintAction_hint(), node.line, method, near, expl)
+    return true
+end

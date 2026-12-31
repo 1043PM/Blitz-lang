@@ -1,0 +1,192 @@
+// =========================================================================
+// tc_closure.blz — L001-C: what a closure is lent stays in the closure
+// =========================================================================
+// A function that takes `body: fn(*T) -> R` lends the closure an address for
+// the time of the call: `pool.with(key, fn(c) … end)` lends the slot, which the
+// next `remove` gives to another value. So the closure may read and write
+// through it, and hand it to a function that does no more. It may not leave:
+// stored in anything that outlives the call, handed to a function that keeps
+// it, or returned to whoever called.
+//
+// WHERE IT GOES is asked of the value (tc_address.blz), not of how the store is
+// spelled: `sink = c`, `const d = c` then `sink = d`, `h.n = c`,
+// `out.push(c)` and `return Ho { n: c }` are one defect (#1820).
+//
+// WHAT IS LENT is an address the function took itself: `body(&raw(p.slots[i]))`,
+// in its own body or in one it goes through (TC_lends). Where that is shown, every
+// way out is refused. Where it is not (an element of a `Vec<*N>`, the next node of a
+// walk, what another function answered), the pointer may still be to a lent slot,
+// reached some other way, so `sink = c`, a store of the parameter itself in a
+// captured binding, is refused whoever calls the closure.
+// DEBT(closure-loan-unshown): the other ways out are accepted there.
+// A function that declares its closure's return as something of its own
+// (`fn(*N, *N) -> *N`) asks for the address back; one that takes a type parameter
+// there hands out whatever the closure returns.
+//
+// Defines: TypeChecker_check_closure_escape, TC_judge_closure_borrow
+// Inbound: TypeChecker_check_expr (on a FunctionLiteral node), TC_run_held.
+// =========================================================================
+
+
+import "src/contract_verifier.blz"
+import "src/decl_index.blz"
+import "src/parser.blz"
+import "src/tc_address.blz"
+import "src/tc_bounds.blz"
+import "src/tc_inferred.blz"
+import "src/tc_mutparams.blz"
+import "src/tc_typeresolve.blz"
+import "src/ty.blz"
+import "src/typechecker.blz"
+
+// The parameter of the declaration @field(d) that the closure @field(lit) fills
+// in the call @field(call), whose receiver fills slot @field(r); -1 for none.
+fn TC_closure_slot(tc: *TypeChecker, call: *ASTNode, lit: *ASTNode, d: *ASTNode, r: i64) -> i64
+    for slot in 0 .. ASTNode_call_slots_at(call, r)
+        if ASTNode_call_operand_at(call, slot, r) != lit or slot >= d.children.length continue end
+        const t: *Ty = Ty_of_written(tc.arena, d.children[slot].condition)
+        if Ty_names_fn_phantom(t) and t.args.length == lit.children.length + 1 return slot end
+    end
+    return -1
+end
+
+// Does the type @field(t), written in the signature of the generic @field(name), name one of its type parameters?
+fn TC_names_tparam_of(tc: *TypeChecker, name: string, t: *Ty) -> bool
+    const g: *ASTNode = DeclIndex_for(tc).generic_fns.get(name) ?? null
+    if g == null or t == null return false end
+    mut names: Vec<string> = Vec.new(tc.arena, 2)
+    loop
+        const p: string = Parser_name_at(tc.arena, g.lexeme, names.length)
+        if p.length == 0 break end
+        names.push(p)
+    end
+    return Ty_names_any(t, &names)
+end
+
+// Is @field(name) a parameter of the closure @field(clo), or declared in its body?
+fn TC_closure_declares(clo: *ASTNode, name: string) -> bool
+    for i in 0 .. clo.children.length
+        if clo.children[i].lexeme.eq(name) return true end
+    end
+    return TC_declares_under(clo.body, name)
+end
+
+fn TC_declares_under(n: *ASTNode, name: string) -> bool
+    if n == null or n.type == NodeType.FunctionLiteral return false end
+    if n.type == NodeType.VariableDecl and n.lexeme.eq(name) return true end
+    if TC_declares_under(n.left, name) or TC_declares_under(n.right, name) or TC_declares_under(n.condition, name) return true end
+    if TC_declares_under(n.body, name) or TC_declares_under(n.alt_body, name) return true end
+    for i in 0 .. n.children.length
+        if TC_declares_under(n.children[i], name) return true end
+    end
+    return false
+end
+
+@doc(
+    purpose: "Report each store under @field(n), in the body of the closure @field(clo), of the parameter @field(param) itself in a binding that the closure captures (L001-C). A closure in it is judged for its own parameters."
+    why: "It is refused whoever calls the closure: that what the caller passes on is no loan would have to be shown down every call, through a walk of the nodes it reaches and what it puts in a container."
+)
+fn TC_report_bare_stores(tc: *TypeChecker, n: *ASTNode, clo: *ASTNode, param: string)
+    if n == null or n.type == NodeType.FunctionLiteral return end
+    if n.type == NodeType.Assignment and n.left != null and n.right != null and n.left.type == NodeType.Identifier and n.right.type == NodeType.Identifier
+        if n.right.lexeme.eq(param) and TC_closure_declares(clo, n.left.lexeme) == false TC_report_borrow_kept(tc, param, n, n.left) end
+    end
+    TC_report_bare_stores(tc, n.left, clo, param)
+    TC_report_bare_stores(tc, n.right, clo, param)
+    TC_report_bare_stores(tc, n.condition, clo, param)
+    TC_report_bare_stores(tc, n.body, clo, param)
+    TC_report_bare_stores(tc, n.alt_body, clo, param)
+    for i in 0 .. n.children.length
+        TC_report_bare_stores(tc, n.children[i], clo, param)
+    end
+end
+
+// L001-C for the closure literal @field(clo), an argument of the call the walk
+// is in: held until every call names its callee.
+fn TypeChecker_check_closure_escape(tc: *TypeChecker, clo: *ASTNode)
+    mut points: bool = false
+    for i in 0 .. clo.children.length
+        const pt: *Ty = TC_denotes(tc, clo.children[i].condition)
+        if pt != null and pt.ptrs > 0 points = true end
+    end
+    if points == false return end
+    const call: *ASTNode = tc.arg_call
+    if call == null or tc.arg_node != clo
+        TC_judge_closure_loan(tc, clo, null, 0, "")
+    elif tc.inferred
+        TC_judge_closure_borrow(tc, call, tc.arg_index)
+    else
+        TC_hold(tc, HeldKind.Borrow, call, "", "", "", tc.arg_index)
+    end
+end
+
+@doc(
+    purpose: "Report each address that the closure at argument @field(at) of the call @field(call) was lent and lets out (L001-C)."
+)
+fn TC_judge_closure_borrow(tc: *TypeChecker, call: *ASTNode, at: i64)
+    if at >= call.children.length return end
+    const lit: *ASTNode = call.children[at]
+    if lit.type != NodeType.FunctionLiteral or lit.body == null return end
+    const here: *AddrUnit = TC_address_here(tc)
+    const u: *AddrUnit = AddrUnit_callee(tc, here, call)
+    mut slot: i64 = -1
+    mut name: string = ""
+    if u != null
+        slot = TC_closure_slot(tc, call, lit, u.d, ASTNode_callee_recv_in(call, here.key))
+        name = MutParams_unit_decl(u.name)
+    end
+    TC_judge_closure_loan(tc, lit, u, slot, name)
+end
+
+// The same of the closure literal @field(lit) in parameter @field(slot) of the unit
+// @field(u), whose declaration is @field(name): null, or -1, where it is not known.
+fn TC_judge_closure_loan(tc: *TypeChecker, lit: *ASTNode, u: *AddrUnit, slot: i64, name: string)
+    mut hands_out: bool = false
+    if u != null and slot >= 0
+        const sig: *Ty = Ty_of_written(tc.arena, u.d.children[slot].condition)
+        hands_out = TC_names_tparam_of(tc, name, sig.args[lit.children.length])
+    end
+    for i in 0 .. lit.children.length
+        const param: string = lit.children[i].lexeme
+        const pt: *Ty = TC_denotes(tc, lit.children[i].condition)
+        if pt == null or pt.ptrs == 0 continue end
+        if u == null or slot < 0 or TC_lends(tc, u, slot, i) == false
+            TC_report_bare_stores(tc, lit.body, lit, param)
+            continue
+        end
+        const w: AddrWalk = TC_address_in_closure(tc, lit, i)
+        if w.kept != ADDR_NONE
+            TC_report_borrow_kept(tc, param, w.where, w.into)
+        elif hands_out and w.back != ADDR_NONE
+            TC_report_borrow_returned(tc, param, name, w.returned)
+        end
+    end
+end
+
+fn TC_report_borrow_kept(tc: *TypeChecker, param: string, where: *ASTNode, into: *ASTNode)
+    const root: *ASTNode = MutParams_arg_root(into)
+    mut m: string = "L001-C: closure "
+    if where.type == NodeType.Assignment
+        m = m.concat(tc.arena, "stores its borrowed pointer parameter '").concat(tc.arena, param).concat(tc.arena, "' into ")
+        if into.type == NodeType.Identifier
+            m = m.concat(tc.arena, "the captured outer binding '").concat(tc.arena, into.lexeme).concat(tc.arena, "'")
+        else
+            m = m.concat(tc.arena, "`").concat(tc.arena, ContractVerifier_expr_str(tc.arena, into)).concat(tc.arena, "`, which outlives the call")
+        end
+    else
+        m = m.concat(tc.arena, "hands its borrowed pointer parameter '").concat(tc.arena, param).concat(tc.arena, "' to `").concat(tc.arena, ContractVerifier_expr_str(tc.arena, where))
+        m = m.concat(tc.arena, "`, which keeps it")
+        if root != null m = m.concat(tc.arena, " in '").concat(tc.arena, root.lexeme).concat(tc.arena, "'") end
+    end
+    TC_report_borrow(tc, m, where.line)
+end
+
+fn TC_report_borrow_returned(tc: *TypeChecker, param: string, name: string, where: *ASTNode)
+    mut m: string = "L001-C: closure returns its borrowed pointer parameter '".concat(tc.arena, param)
+    m = m.concat(tc.arena, "', which `").concat(tc.arena, TC_fn_shown(tc, name)).concat(tc.arena, "` hands on to its caller")
+    TC_report_borrow(tc, m, where.line)
+end
+
+fn TC_report_borrow(tc: *TypeChecker, what: string, line: i64)
+    TypeChecker_error(tc, what.concat(tc.arena, ". The parameter is valid only during the closure call; afterwards what it points to may be another value's (use-after-free). Fix: copy the value out (`*c` for the whole, or the fields you need; `@derive(Clone)` for what it points to) instead of the borrowed pointer."), line)
+end

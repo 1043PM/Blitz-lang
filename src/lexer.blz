@@ -1,0 +1,1266 @@
+// --- blitzc Lexer ---
+// Responsible for tokenizing the raw .blz source code
+import "src/chars.blz"
+
+enum TokenType
+    Identifier
+    Number
+    String
+    FString
+    Keyword
+    Operator
+    EOF
+    Invalid
+end
+
+@doc(
+    purpose: "A single lexed token: its kind, its exact source text, and where it began."
+    why: "Carries the raw @field(lexeme) verbatim (quotes and f-string braces included), not a decoded value — decoding is the parser's job, so one token type serves strings, numbers, keywords, and operators alike."
+    why: "@field(line) and @field(column) snapshot the START position for diagnostics; keeping them per-token lets the parser point errors at source without a second position map."
+)
+struct Token
+    type: TokenType
+    lexeme: string
+    line: i64
+    column: i64
+end
+
+@doc(
+    purpose: "Tokenizer cursor over one source buffer: current byte offset plus line/column bookkeeping."
+    why: "@field(position) is a byte offset, not a rune index — the lexer works on bytes and treats multi-byte UTF-8 only at the BOM and inside string bodies, which keeps the hot dispatch loop branch-light."
+    why: "Holds an @field(arena) so every emitted lexeme is a slice allocated into caller-owned memory; the lexer never mallocs and never owns the buffer's lifetime."
+)
+struct Lexer
+    source: string
+    position: i64
+    line: i64
+    column: i64
+    arena: *Arena
+    // Set by Lexer_charLiteral: the next token is a Number `0` standing in for the
+    // literal it just reported (see there).
+    placeholder: bool
+    // The first escape of the literal being scanned that is not one of
+    // Blitz's (Lexer_consumeEscape), and the line it sits on; "" while none.
+    esc_error: string = ""
+    esc_line: i64 = 0
+end
+
+@doc(
+    purpose: "Construct a lexer positioned at the first real byte of @field(source)."
+    why: "Skips a leading UTF-8 BOM (EF BB BF) up front so no downstream rule ever sees those three bytes — editors that prepend a BOM would otherwise make the first token Invalid."
+    why: "Line/column start at 1 (human convention, not 0) because these numbers surface directly in compiler diagnostics."
+)
+fn Lexer_new(arena: *Arena, source: string) -> Lexer
+    mut start_pos: i64 = 0
+    // Skip a UTF-8 BOM: exactly the three bytes EF BB BF. `s[i]` yields the
+    // byte as a u8 (0..255), so 0xEF is 239 — never -17.
+    if source.length > 2
+        if source[0] == 239 and source[1] == 187 and source[2] == 191
+            start_pos = 3
+        end
+    end
+    return Lexer {
+        source: source,
+        position: start_pos,
+        line: 1,
+        column: 1,
+        arena: arena,
+        placeholder: false
+    }
+end
+
+@doc(
+    purpose: "True once the cursor has reached or passed the end of the source buffer."
+    why: "Every scanning loop guards on this first so an unterminated string / f-string / comment stops cleanly at EOF instead of reading past the buffer. @field(lexer)"
+)
+fn Lexer_isAtEnd(lexer: *Lexer) -> bool
+    return lexer.position >= lexer.source.length
+end
+
+@doc(
+    purpose: "Read the current byte without advancing the cursor."
+    why: "Non-consuming lookahead is the primitive every dispatch decision is built on; keeping peek separate from advance means a rule can branch on a byte before committing to consume it."
+    why: "Returns the byte widened to i64 — 0..255, or -1 past the end (Lexer_at). A narrower type would turn every byte >= 0x80 negative, and the -1 sentinel would not survive an unsigned one."
+)
+fn Lexer_peek(lexer: *Lexer) -> i64
+    return Lexer_at(lexer, lexer.position)
+end
+
+@doc(
+    purpose: "The byte of the source at @field(pos), or -1 when @field(pos) is outside it."
+    why: "Every lookahead the scanner makes — the current byte, the next one, two past a `.` — may land past the end of the source, and -1 is the scanner's own answer for \"nothing there\": it matches no byte any rule tests for, so a rule that asks at the end simply does not fire. It is the ONE place that answer is given; every other byte read is the checked `s[i]`."
+)
+fn Lexer_at(lexer: *Lexer, pos: i64) -> i64
+    if pos < 0 or pos >= lexer.source.length return 0 - 1 end
+    return lexer.source[pos]
+end
+
+@doc(
+    purpose: "Consume the current byte, returning it, and update line/column tracking."
+    why: "This is the ONLY place the line/column counters move, so newline handling (reset column to 1, bump line) lives here exactly once — every consuming rule inherits correct positions for free. @field(lexer)"
+)
+fn Lexer_advance(lexer: *Lexer) -> i64
+    const c: i64 = Lexer_at(lexer, lexer.position)
+    lexer.position = lexer.position + 1
+    if c == 10 // '\n'
+        lexer.line = lexer.line + 1
+        lexer.column = 1
+    else
+        lexer.column = lexer.column + 1
+    end
+    return c
+end
+
+@doc(
+    purpose: "Stamp a token with the given kind + lexeme and the lexer's CURRENT position."
+    why: "Called AFTER the scan consumed the token, so the recorded line/column reflect where the cursor now sits, not the token's start — an accepted tradeoff since diagnostics only need line-level precision. @field(type) @field(lexeme)"
+)
+fn Lexer_makeToken(lexer: *Lexer, type: TokenType, lexeme: string) -> Token
+    return Token {
+        type: type,
+        lexeme: lexeme,
+        line: lexer.line,
+        column: lexer.column
+    }
+end
+
+@doc(
+    purpose: "Build a token of @field(type) whose position is @field(line):@field(column) rather than where the lexer stands now."
+    why: "A token that ends only at the end of the file — an unterminated string — would otherwise be reported there, a line the author never wrote it on. The rule: a literal's diagnostic carries the position where the literal OPENS."
+)
+fn Lexer_makeTokenAt(type: TokenType, lexeme: string, line: i64, column: i64) -> Token
+    return Token {
+        type: type,
+        lexeme: lexeme,
+        line: line,
+        column: column
+    }
+end
+
+@doc(
+    purpose: "Decode @field(c) as a digit in @field(radix), or -1 when it is not a valid digit there."
+    why: "Letters map by alphabet position BEFORE the radix bound is applied, so 'f' is a digit in base 16 while 'g' — and 'f' in base 8 — both fall out through the same comparison."
+)
+fn Lexer_radixDigit(c: i64, radix: i64) -> i64
+    mut d: i64 = -1
+    if c >= 48 and c <= 57
+        d = c - 48
+    elif c >= 97 and c <= 122
+        d = c - 87
+    elif c >= 65 and c <= 90
+        d = c - 55
+    end
+    if d < 0 or d >= radix
+        return -1
+    end
+    return d
+end
+
+@doc(
+    purpose: "True when @field(c) could continue a number literal: any byte that continues an identifier."
+    why: "Detects trailing junk (`0xFG`, `1e9`) so a literal the lexer cannot represent becomes a diagnostic instead of silently splitting into a Number plus an Identifier and evaluating to the truncated prefix."
+)
+fn Lexer_isNumTail(c: i64) -> bool
+    return Chars_isIdentContinue(c)
+end
+
+@doc(
+    purpose: "Render an unsigned 64-bit value as its decimal digit string in @field(arena)."
+    why: "Radix literals normalize to decimal before the token is emitted, and String_fromInt takes i64 — a full-width mask like 0xFFFFFFFFFFFFFFFF would not survive it."
+)
+fn Lexer_u64ToDecimal(arena: *Arena, v: u64) -> string
+    // The highest power of ten not above v: 10^19 at most, which a u64 holds.
+    mut p: u64 = 1
+    loop
+        if v / p < 10 break end
+        p = p * 10
+    end
+    mut sb: StringBuilder = StringBuilder.new(arena, 21)
+    mut rest: u64 = v
+    loop
+        const digit: u64 = rest / p
+        sb.appendChar(wrapping(digit + 48))     // '0'..'9', a byte by construction
+        rest = rest - digit * p
+        if p == 1 break end
+        p = p / 10
+    end
+    return sb.build()
+end
+
+@doc(
+    purpose: "Copy @field(s) with every '_' removed, into @field(arena)."
+    why: "Separators are presentation only; stripping them here means the emitted lexeme is plain decimal text that every downstream lexeme reader already understands."
+)
+fn Lexer_stripSeparators(arena: *Arena, s: string) -> string
+    mut sb: StringBuilder = StringBuilder.new(arena, s.length + 1)
+    for i in 0 .. s.length
+        const c: u8 = s[i]
+        if c != 95 sb.appendChar(c) end
+    end
+    return sb.build()
+end
+
+@doc(
+    purpose: "Consume the rest of the malformed literal and return an Invalid token carrying @field(msg)."
+    why: "The trailing run MUST be consumed: Parser_advance re-lexes until it sees a non-Invalid token, so returning without moving the cursor would spin forever."
+)
+fn Lexer_numError(lexer: *Lexer, msg: string) -> Token
+    loop
+        if Lexer_isAtEnd(lexer) break end
+        if Lexer_isNumTail(Lexer_at(lexer, lexer.position)) == false break end
+        Lexer_advance(lexer)
+    end
+    return Lexer_makeToken(lexer, TokenType.Invalid, "E_NUMBER_LITERAL: ".concat(lexer.arena, msg))
+end
+
+@doc(
+    purpose: "The length in bytes of the escape whose backslash is at @field(pos) of @field(text) — 2 for `\\n \\t \\r \\0 \\\\ \\\"`, 4 for `\\xHH`, up to 10 for `\\u{H…}` — or 0 when it is not one of Blitz's escapes. Nothing at or past @field(stop) is read."
+    why: "This is the ONE definition of the escape set: the lexer validates a string literal and an f-string's text by it, the f-string splitter steps over an escape by it, and Lexer_literalValue decodes by it — so no reader of a literal can disagree with another about where an escape ends. C's own rules are not Blitz's: `\\x` there consumes every hex digit that follows, which made `\"\\x41BC\"` one byte."
+    why: "`\\u{…}` names a Unicode scalar value: 1 to 6 hex digits, not a surrogate (D800–DFFF), not past 10FFFF. Those are exactly the values UTF-8 can encode, so the bytes an escape stands for are always well-formed UTF-8."
+)
+fn Lexer_escapeLength(text: string, pos: i64, stop: i64) -> i64
+    if pos + 1 >= stop return 0 end
+    const c: u8 = text[pos + 1]
+    // n t r 0 \ "
+    if c == 110 or c == 116 or c == 114 or c == 48 or c == 92 or c == 34 return 2 end
+    if c == 120 // 'x' — exactly two hex digits
+        if pos + 3 >= stop return 0 end
+        if Lexer_radixDigit(text[pos + 2], 16) < 0 or Lexer_radixDigit(text[pos + 3], 16) < 0 return 0 end
+        return 4
+    end
+    if c == 117 // 'u' — `{`, 1 to 6 hex digits, `}`
+        if pos + 2 >= stop or text[pos + 2] != 123 return 0 end
+        mut k: i64 = pos + 3
+        mut v: i64 = 0
+        loop
+            if k >= stop or k - (pos + 3) > 6 return 0 end
+            const d: u8 = text[k]
+            if d == 125 break end
+            const h: i64 = Lexer_radixDigit(d, 16)
+            if h < 0 return 0 end
+            v = v * 16 + h
+            k = k + 1
+        end
+        if k == pos + 3 return 0 end
+        if v > 0x10FFFF or (v >= 0xD800 and v <= 0xDFFF) return 0 end
+        return k + 1 - pos
+    end
+    return 0
+end
+
+@doc(
+    purpose: "The E_STRING_ESCAPE message, after its code, for the escape at @field(pos) of @field(text), which Lexer_escapeLength refused: what was written, the escape set, and the fix for that spelling."
+    why: "Each wrong spelling has a different nearest right one, and most come from another language's prior — C's `\\a` and octal `\\012`, a one-digit `\\xA`, Java's `\\u0041`, an f-string's `\\{` — so the fix is read off what follows the backslash rather than one generic sentence. @field(arena)"
+)
+fn Lexer_escapeError(arena: *Arena, text: string, pos: i64, stop: i64) -> string
+    const set: string = " — a string literal's escapes are \\n \\t \\r \\0 \\\\ \\\" \\xHH (exactly two hex digits) and \\u{H…} (1 to 6 hex digits naming a Unicode scalar value)"
+    mut fix: string = "; write a literal backslash as `\\\\`"
+    if pos + 1 >= stop
+        return "a `\\` ends the file".concat(arena, set).concat(arena, fix)
+    end
+    const c: u8 = text[pos + 1]
+    mut end_at: i64 = pos + 2
+    if c == 120 // 'x'
+        loop
+            if not (end_at < stop and end_at < pos + 4 and Lexer_radixDigit(text[end_at], 16) >= 0) break end
+            end_at = end_at + 1
+        end
+        if end_at == pos + 3
+            fix = "; `\\x` takes exactly two hex digits — write `\\x0".concat(arena, text.slice(arena, pos + 2, pos + 3)).concat(arena, "`")
+        else
+            fix = "; `\\x` takes exactly two hex digits, e.g. `\\x0A`"
+        end
+    elif c == 117 // 'u'
+        if pos + 2 < stop and text[pos + 2] == 123
+            end_at = pos + 3
+            loop
+                if not (end_at < stop and end_at < pos + 12 and text[end_at] != 125 and text[end_at] != 34) break end
+                end_at = end_at + 1
+            end
+            if end_at < stop and text[end_at] == 125 end_at = end_at + 1 end
+            fix = "; `\\u{…}` holds 1 to 6 hex digits naming a Unicode scalar value — at most 10FFFF and not a surrogate (D800–DFFF), e.g. `\\u{1F600}`"
+        else
+            loop
+                if not (end_at < stop and end_at < pos + 8 and Lexer_radixDigit(text[end_at], 16) >= 0) break end
+                end_at = end_at + 1
+            end
+            if end_at > pos + 2
+                fix = "; the code point goes in braces — write `\\u{".concat(arena, text.slice(arena, pos + 2, end_at)).concat(arena, "}`")
+            else
+                fix = "; the code point goes in braces, e.g. `\\u{E9}`"
+            end
+        end
+    elif c >= 49 and c <= 55 // '1'..'7' — a C octal escape
+        fix = "; Blitz has no octal escapes — write the byte as `\\xHH`, e.g. `\\x0A` for C's `\\012`"
+    elif c == 97 // \a
+        fix = "; write the byte as `\\x07`"
+    elif c == 98 // \b
+        fix = "; write the byte as `\\x08`"
+    elif c == 102 // \f
+        fix = "; write the byte as `\\x0C`"
+    elif c == 118 // \v
+        fix = "; write the byte as `\\x0B`"
+    elif c == 101 // \e
+        fix = "; write the byte as `\\x1B`"
+    elif c == 39 // \'
+        fix = "; a `'` needs no escape — write it as is"
+    elif c == 63 // \?
+        fix = "; a `?` needs no escape — write it as is"
+    elif c == 123 // \{
+        fix = "; in an f-string a literal `{` is `{{`, and in a plain string it needs no escape"
+    elif c == 125 // \}
+        fix = "; in an f-string a literal `}` is `}}`, and in a plain string it needs no escape"
+    elif c == 10 or c == 13
+        fix = "; a string literal does not continue onto the next line — write `\\n` for a newline"
+        end_at = pos + 1
+    end
+    if end_at > stop end_at = stop end
+    const shown: string = text.slice(arena, pos, end_at)
+    return "`".concat(arena, shown).concat(arena, "` is not a Blitz escape").concat(arena, set).concat(arena, fix)
+end
+
+@doc(
+    purpose: "Consume the escape at the cursor — its backslash and everything Lexer_escapeLength counts — recording the first invalid one of the literal in @field(lexer) instead of stopping."
+    why: "The literal is scanned to its closing quote either way, so the text after a bad escape is never re-lexed as code; the literal's scanner then returns ONE Invalid token for it (Lexer_finishLiteral), reported at the bad escape's own line."
+)
+fn Lexer_consumeEscape(lexer: *Lexer)
+    const n: i64 = Lexer_escapeLength(lexer.source, lexer.position, lexer.source.length)
+    if n == 0
+        if lexer.esc_error.length == 0
+            lexer.esc_error = Lexer_escapeError(lexer.arena, lexer.source, lexer.position, lexer.source.length)
+            lexer.esc_line = lexer.line
+        end
+        Lexer_advance(lexer)
+        if not Lexer_isAtEnd(lexer) and Lexer_at(lexer, lexer.position) != 10 Lexer_advance(lexer) end
+        return
+    end
+    for k in 0 .. n
+        Lexer_advance(lexer)
+    end
+end
+
+@doc(
+    purpose: "The token for a literal just scanned: the @field(type) token over @field(lexeme), or the Invalid token naming its first bad escape."
+    why: "Clears the record, so each literal is judged on its own escapes. @field(lexer)"
+)
+fn Lexer_finishLiteral(lexer: *Lexer, type: TokenType, lexeme: string) -> Token
+    if lexer.esc_error.length == 0 return Lexer_makeToken(lexer, type, lexeme) end
+    mut t: Token = Lexer_makeToken(lexer, TokenType.Invalid, "E_STRING_ESCAPE: ".concat(lexer.arena, lexer.esc_error))
+    t.line = lexer.esc_line
+    lexer.esc_error = ""
+    return t
+end
+
+@doc(
+    purpose: "The Invalid token for a literal whose line or file ended before its closing quote: @field(msg) reported where the literal OPENS (@field(open_line):@field(open_column)), or the literal's first bad escape when it has one."
+    why: "A string literal ends on the line it starts, so scanning stops at the newline and the next line is lexed as the code it is. A literal that ran on used to reach C with a raw newline in it, and a GCC error; written out byte by byte it would have compiled into a string nobody spelled. The escape, when there is one, is reported instead — `\\` before a line break is usually the cause. @field(lexer)"
+)
+fn Lexer_literalUnclosed(lexer: *Lexer, msg: string, open_line: i64, open_column: i64) -> Token
+    if lexer.esc_error.length > 0 return Lexer_finishLiteral(lexer, TokenType.Invalid, "") end
+    return Lexer_makeTokenAt(TokenType.Invalid, msg, open_line, open_column)
+end
+
+@doc(
+    purpose: "The bytes a string literal stands for: @field(lexeme) without its quotes, each escape replaced by the bytes it names (`\\u{…}` as UTF-8)."
+    why: "Every reader that needs a literal's VALUE at compile time — an import path, a grant pattern, a path judged against a grant, codegen writing it out as C — reads it here, so the escape set means one thing in each of them. The lexer has already refused any other escape; one that reaches here anyway is kept as written rather than guessed at. A lexeme without surrounding quotes is returned unchanged. @field(arena)"
+)
+fn Lexer_literalValue(arena: *Arena, lexeme: string) -> string
+    if lexeme.length < 2 or lexeme[0] != 34 or lexeme[lexeme.length - 1] != 34 return lexeme end
+    const stop: i64 = lexeme.length - 1
+    if lexeme.indexOf("\\") < 0 return lexeme.view(1, stop - 1) end
+    mut sb: StringBuilder = StringBuilder.new(arena, lexeme.length)
+    mut i: i64 = 1
+    loop
+        if not (i < stop) break end
+        const c: u8 = lexeme[i]
+        mut n: i64 = 0
+        if c == 92 n = Lexer_escapeLength(lexeme, i, stop) end
+        if n == 0
+            sb.appendChar(c)
+            i = i + 1
+        else
+            const e: u8 = lexeme[i + 1]
+            if e == 110
+                sb.appendChar(10)
+            elif e == 116
+                sb.appendChar(9)
+            elif e == 114
+                sb.appendChar(13)
+            elif e == 48
+                sb.appendChar(0)
+            elif e == 120
+                sb.appendChar(wrapping(Lexer_radixDigit(lexeme[i + 2], 16) * 16 + Lexer_radixDigit(lexeme[i + 3], 16)))
+            elif e == 117
+                mut v: i64 = 0
+                for k in i + 3 .. i + n - 1
+                    v = v * 16 + Lexer_radixDigit(lexeme[k], 16)
+                end
+                Lexer_appendUtf8(&sb, v)
+            else
+                sb.appendChar(e)   // `\\` and `\"`
+            end
+            i = i + n
+        end
+    end
+    return sb.build()
+end
+
+@doc(
+    purpose: "Append the UTF-8 encoding of the Unicode scalar value @field(v) to @field(sb)."
+    why: "Lexer_escapeLength admits only scalar values, so every value here has an encoding of 1 to 4 bytes."
+)
+fn Lexer_appendUtf8(sb: *StringBuilder, v: i64)
+    if v < 0x80
+        sb.appendChar(wrapping(v))
+    elif v < 0x800
+        sb.appendChar(wrapping(0xC0 + v / 64))
+        sb.appendChar(wrapping(0x80 + v % 64))
+    elif v < 0x10000
+        sb.appendChar(wrapping(0xE0 + v / 4096))
+        sb.appendChar(wrapping(0x80 + (v / 64) % 64))
+        sb.appendChar(wrapping(0x80 + v % 64))
+    else
+        sb.appendChar(wrapping(0xF0 + v / 262144))
+        sb.appendChar(wrapping(0x80 + (v / 4096) % 64))
+        sb.appendChar(wrapping(0x80 + (v / 64) % 64))
+        sb.appendChar(wrapping(0x80 + v % 64))
+    end
+end
+
+@doc(
+    purpose: "Scan an 0x/0b/0o integer literal and emit it as a Number token holding its DECIMAL text."
+    why: "Normalizing here is what keeps the rest of the compiler radix-blind — const folding, match patterns, contract symbolics and testgen all read the lexeme as decimal, and tc_const additionally treats a bare 'E' as a float exponent, so 0xE1 would misclassify as f64 if the prefix were passed through."
+    why: "Accumulates in u64 so a full-width mask survives; a value past that becomes a diagnostic rather than a silently wrapped one. @field(radix)"
+)
+fn Lexer_lexRadix(lexer: *Lexer, radix: i64, no_digits: string, bad_digit: string) -> Token
+    Lexer_advance(lexer) // '0'
+    Lexer_advance(lexer) // radix prefix letter
+
+    mut value: u64 = 0
+    const limit: u64 = 18446744073709551615
+    mut ndigits: i64 = 0
+    mut overflow: bool = false
+
+    loop
+        const c: i64 = Lexer_at(lexer, lexer.position)
+        if c == 95 // '_'
+            const before: i64 = Lexer_radixDigit(Lexer_at(lexer, lexer.position - 1), radix)
+            const after: i64 = Lexer_radixDigit(Lexer_at(lexer, lexer.position + 1), radix)
+            if before < 0 or after < 0
+                return Lexer_numError(lexer, "'_' in a number literal must sit between two digits (e.g. 0xFF_FF)")
+            end
+            Lexer_advance(lexer)
+        else
+            const d: i64 = Lexer_radixDigit(c, radix)
+            if d < 0 break end
+            if overflow == false
+                // Same-width reinterpretations of values known non-negative:
+                // `d >= 0` was just tested, and a radix is 2, 8 or 16.
+                const dv: u64 = wrapping(d)
+                const rv: u64 = wrapping(radix)
+                const room: u64 = (limit - dv) / rv
+                if value > room
+                    overflow = true
+                else
+                    value = (value * rv) + dv
+                end
+            end
+            ndigits = ndigits + 1
+            Lexer_advance(lexer)
+        end
+    end
+
+    if Lexer_isNumTail(Lexer_at(lexer, lexer.position))
+        return Lexer_numError(lexer, bad_digit)
+    end
+    if ndigits == 0
+        return Lexer_numError(lexer, no_digits)
+    end
+    // A fraction directly after the digits (`0x10.5`) would otherwise scan as a
+    // valid literal followed by a stray `.`, and surface as a generic parse
+    // error somewhere downstream.
+    if Lexer_at(lexer, lexer.position) == 46
+        if lexer.source.isDigit(lexer.position + 1)
+            Lexer_advance(lexer) // consume '.'; numError then eats the fraction digits
+            return Lexer_numError(lexer, "a radix literal is an integer and has no fraction — write floats in decimal (e.g. 16.5)")
+        end
+    end
+    if overflow
+        return Lexer_numError(lexer, "integer literal is too large — the widest Blitz integer holds up to 18446744073709551615")
+    end
+
+    return Lexer_makeToken(lexer, TokenType.Number, Lexer_u64ToDecimal(lexer.arena, value))
+end
+
+@doc(
+    purpose: "Consume a run of digits with optional '_' separators; false if a separator is misplaced."
+    why: "One scan for all THREE digit runs of a decimal literal — integer part, fraction, exponent. They were two near-identical copies before the exponent existed, and a third copy is how the separator rule starts differing per position."
+    why: "Sets @field(sep_seen) rather than returning it, so the caller accumulates across runs and strips once."
+)
+fn Lexer_scanDigitRun(lexer: *Lexer, sep_seen: *bool) -> bool
+    const src: string = lexer.source
+    const slen: i64 = src.length
+    mut pos: i64 = lexer.position
+    const start: i64 = pos
+    loop
+        if pos >= slen break end
+        const c: i64 = src[pos]
+        if c == 95 // '_'
+            if pos == 0 or pos + 1 >= slen
+                lexer.position = pos
+                lexer.column = lexer.column + (pos - start)
+                return false
+            end
+            const before: i64 = src[pos - 1]
+            const after: i64 = src[pos + 1]
+            if before < 48 or before > 57 or after < 48 or after > 57
+                lexer.position = pos
+                lexer.column = lexer.column + (pos - start)
+                return false
+            end
+            raw(sep_seen[0]) = true
+            pos = pos + 1
+        elif c >= 48 and c <= 57
+            pos = pos + 1
+        else
+            break
+        end
+    end
+    lexer.position = pos
+    lexer.column = lexer.column + (pos - start)
+    return true
+end
+
+// What E_NUMBER_LITERAL says of the decimal literal @field(text), separators
+// gone, that begins with a zero and another digit: both things it may mean.
+fn Lexer_leadingZeroMsg(arena: *Arena, text: string) -> string
+    mut k: i64 = 0
+    loop
+        if k + 1 >= text.length or text[k] != 48 or text[k + 1] < 48 or text[k + 1] > 57 break end
+        k = k + 1
+    end
+    const plain: string = text.slice(arena, k, text.length)
+    mut octal: bool = plain.eq("0") == false
+    for i in 0 .. plain.length
+        if plain[i] < 48 or plain[i] > 55 octal = false end
+    end
+    mut m: string = "a decimal literal does not begin with a zero — write `".concat(arena, plain).concat(arena, "`")
+    if octal m = m.concat(arena, ", or `0o").concat(arena, plain).concat(arena, "` for octal") end
+    return m
+end
+
+@doc(
+    purpose: "Scan a decimal integer or float literal, allowing '_' separators between digits."
+    why: "The '.' is only consumed when a DIGIT follows, so a tight range (`0..3`) lexes as Number(0) plus the `..` operator instead of the float-looking lexeme `0.`."
+    why: "An exponent is only entered when a DIGIT (or sign then digit) follows the e/E, for the same reason: `1else` must not eat the keyword, and a bare `1e` is a diagnostic naming the missing digits rather than a number token."
+    why: "A leading zero is rejected (`010`, `0_10`, `010.5`): the token's text reaches C, which reads `010` as eight, while every check here reads ten."
+    why: "A trailing letter/digit/underscore is rejected rather than left to lex as a separate Identifier — that split is what made `0xFF` evaluate to 0. @field(start_pos)"
+)
+fn Lexer_lexDecimal(lexer: *Lexer, start_pos: i64) -> Token
+    mut has_sep: bool = false
+    const sep_msg: string = "'_' in a number literal must sit between two digits (e.g. 1_000_000)"
+
+    if Lexer_scanDigitRun(lexer, &has_sep) == false
+        return Lexer_numError(lexer, sep_msg)
+    end
+
+    const src: string = lexer.source
+    const slen: i64 = src.length
+
+    // Fraction — only when a digit actually follows the '.', so `0..3` keeps
+    // its range operator intact.
+    if lexer.position + 1 < slen and src[lexer.position] == 46
+        const fc: i64 = src[lexer.position + 1]
+        if fc >= 48 and fc <= 57
+            lexer.position = lexer.position + 1
+            lexer.column = lexer.column + 1
+            if Lexer_scanDigitRun(lexer, &has_sep) == false
+                return Lexer_numError(lexer, sep_msg)
+            end
+        end
+    end
+
+    // Exponent — `[eE] [+-]? digit+`, and the whole literal is a FLOAT once it
+    // has one (the C/Python/Rust/Go reading, and what tc_const already assumed).
+    // Entered only on a real exponent so `1else` still lexes as 1 then `else`.
+    if lexer.position < slen
+        const ec: i64 = src[lexer.position]
+        if ec == 101 or ec == 69 // 'e' 'E'
+            mut after_e: i64 = lexer.position + 1
+            if after_e < slen
+                const sign_c: i64 = src[after_e]
+                if sign_c == 43 or sign_c == 45 // '+' '-'
+                    after_e = after_e + 1
+                end
+            end
+            if after_e < slen and src[after_e] >= 48 and src[after_e] <= 57
+                const step: i64 = after_e - lexer.position
+                lexer.position = after_e
+                lexer.column = lexer.column + step
+                if Lexer_scanDigitRun(lexer, &has_sep) == false
+                    return Lexer_numError(lexer, sep_msg)
+                end
+            else
+                // `1e`, `1e+`, `1e-`: an exponent was clearly intended — the e is
+                // followed by nothing that could continue an expression — so say
+                // what is missing rather than "unexpected character".
+                return Lexer_numError(lexer, "an exponent needs at least one digit — write 1e9 or 2.5e-3, not a bare 'e'")
+            end
+        end
+    end
+
+    if lexer.position < slen and Lexer_isNumTail(src[lexer.position])
+        return Lexer_numError(lexer, "unexpected character after a number literal — Blitz numbers are decimal (1_000_000 or 2.5e-3), hex (0xFF), binary (0b1010) or octal (0o17)")
+    end
+
+    mut lexeme: string = src.view(start_pos, lexer.position - start_pos)
+    if has_sep
+        lexeme = Lexer_stripSeparators(lexer.arena, lexeme)
+    end
+    if lexeme.length > 1 and lexeme[0] == 48 and lexeme[1] >= 48 and lexeme[1] <= 57
+        return Lexer_numError(lexer, Lexer_leadingZeroMsg(lexer.arena, lexeme))
+    end
+    return Lexer_makeToken(lexer, TokenType.Number, lexeme)
+end
+
+@doc(
+    purpose: "Does this Number-token lexeme denote a FLOAT rather than an integer?"
+    why: "THE one answer to that question. It was open-coded at seven sites and they disagreed: six tested only for '.', while tc_const also counted e/E — so adding the exponent form without unifying them would have made 1e9 an f64 during const folding and an i64 everywhere else."
+    why: "Lives beside Lexer_lexDecimal because it is that scanner's inverse: what the grammar can PRODUCE is what this must RECOGNISE, so the two change in one edit."
+    why: "Safe on any Number lexeme because radix literals are normalised to decimal text before the token is emitted (see Lexer_lexRadix) — 0xE1 arrives here as \"225\", never as something with an 'E' in it."
+)
+fn Lexer_lexemeIsFloat(lexeme: string) -> bool
+    for i in 0 .. lexeme.length
+        const c: i64 = lexeme[i]
+        if c == 46 return true end          // '.'
+        if c == 101 or c == 69 return true end  // 'e' 'E'
+    end
+    return false
+end
+
+@doc(
+    purpose: "The index of the `'` that closes the quote opened at @field(open), on that same line, or -1 when none does."
+    why: "A backslash takes the byte after it with it, so `'\\''` closes at its last quote and `'\\\\'` at the one after the pair. A literal ends on the line it starts, so a `'` that never closes there (a Rust lifetime, an apostrophe typed into code) is -1 and the caller consumes the line. @field(lexer)"
+)
+fn Lexer_quoteEnd(lexer: *Lexer, open: i64) -> i64
+    mut i: i64 = open + 1
+    mut found: i64 = -1
+    loop
+        const c: i64 = Lexer_at(lexer, i)
+        if c == -1 or c == 10 break end
+        if c == 92
+            if Lexer_at(lexer, i + 1) == 10 break end
+            i = i + 2
+        elif c == 39
+            found = i
+            break
+        else
+            i = i + 1
+        end
+    end
+    return found
+end
+
+@doc(
+    purpose: "How the byte @field(v) is written between the double quotes of a Blitz string literal."
+    why: "The diagnostic for `'a'` offers `\"a\"[0]`, so it must spell the byte the way a string accepts it: the escapes a string has (`\\0`, `\\n`, `\\\"`), the byte itself when printable, `\\xHH` otherwise. A `'` needs no escape in a string, so `'\\''` is offered as `\"'\"[0]`."
+)
+fn Lexer_byteSpelling(arena: *Arena, v: i64) -> string
+    if v == 0 return "\\0" end
+    if v == 10 return "\\n" end
+    if v == 9 return "\\t" end
+    if v == 13 return "\\r" end
+    if v == 34 return "\\\"" end
+    if v == 92 return "\\\\" end
+    if v >= 32 and v < 127 return String.fromChar(arena, wrapping(v)) end
+    const digits: string = "0123456789abcdef"
+    return "\\x".concat(arena, digits.slice(arena, v / 16, v / 16 + 1)).concat(arena, digits.slice(arena, v % 16, v % 16 + 1))
+end
+
+@doc(
+    purpose: "The text after `E_CHAR_LITERAL: ` for the quote-delimited literal @field(lit), whose text between the quotes is @field(body)."
+    why: "The Blitz form is read off what the author wrote, so the diagnostic names THEIR character: a single ASCII byte (`'a'`, `'\\n'`, `'\\''`, `'\\x41'`, `'\\u{41}'`) gets its number and its `\"c\"[0]` spelling, a character that is several UTF-8 bytes (`'é'`, `'\\u{e9}'`) is told it is not a `u8` and offered the string, and anything longer or empty (`'hello'`, `''`) is a single-quoted STRING and gets the double-quoted one."
+)
+fn Lexer_charMessage(arena: *Arena, lit: string, body: string) -> string
+    if body.length == 0
+        return f"{lit} is an empty single-quoted literal, and Blitz has no single-quoted literals — the empty string is written `\"\"`"
+    end
+    mut v: i64 = -1
+    mut nbytes: i64 = 0
+    const b0: i64 = body[0]
+    if b0 == 92
+        if body.length == 2
+            const e: i64 = body[1]
+            if e == 110 v = 10 end
+            if e == 116 v = 9 end
+            if e == 114 v = 13 end
+            if e == 48 v = 0 end
+            if e == 92 v = 92 end
+            if e == 34 v = 34 end
+            if e == 39 v = 39 end
+        elif body.length == 4 and body[1] == 120
+            const h1: i64 = Lexer_radixDigit(body[2], 16)
+            const h2: i64 = Lexer_radixDigit(body[3], 16)
+            if h1 >= 0 and h2 >= 0 v = h1 * 16 + h2 end
+        elif body.length >= 5 and body.length <= 10 and body[1] == 117 and body[2] == 123 and body[body.length - 1] == 125
+            mut cp: i64 = 0
+            mut ok: bool = true
+            for i in 3 .. body.length - 1
+                const d: i64 = Lexer_radixDigit(body[i], 16)
+                if d < 0 ok = false else cp = cp * 16 + d end
+            end
+            if ok and cp <= 1114111 and (cp < 55296 or cp > 57343)
+                if cp < 128
+                    v = cp
+                elif cp < 2048
+                    nbytes = 2
+                elif cp < 65536
+                    nbytes = 3
+                else
+                    nbytes = 4
+                end
+            end
+        end
+    else
+        mut len: i64 = 0
+        if b0 < 128
+            len = 1
+        elif b0 >= 240
+            len = 4
+        elif b0 >= 224
+            len = 3
+        elif b0 >= 192
+            len = 2
+        end
+        if len == body.length
+            if len == 1 v = b0 else nbytes = len end
+        end
+    end
+    if v >= 0
+        const spell: string = Lexer_byteSpelling(arena, v)
+        return f"{lit} is a character literal, and Blitz has none — a byte is a `u8`: write its number, `{v}`, or take it from a string, `\"{spell}\"[0]`"
+    end
+    if nbytes > 0
+        return f"{lit} is a character literal, and Blitz has none — it is {nbytes} bytes of UTF-8, not a `u8`; write it as a string, `\"{body}\"`"
+    end
+    mut plain: bool = true
+    for i in 0 .. body.length
+        const c: i64 = body[i]
+        if c == 34 or c == 92 plain = false end
+    end
+    if plain
+        return f"{lit} is a single-quoted literal, and Blitz has none — a string is written with double quotes, `\"{body}\"`"
+    end
+    return f"{lit} is a single-quoted literal, and Blitz has none — a string is written with double quotes (`\"text\"`), a byte is a `u8`: its number or `\"a\"[0]`"
+end
+
+@doc(
+    purpose: "Consume a quote-delimited literal (`'a'`, `'\\n'`, `'hello'`) whole and return an Invalid token carrying its E_CHAR_LITERAL message."
+    why: "Blitz has no character literal and no single-quoted string (Golden Rule #6: the answer to a foreign prior is the message, not a second spelling), but `'a'` is among the commonest priors there are. Reading it as the stray `'` it used to be reported a generic E_SYNTAX naming forms unrelated to what was written, then the letter and the second quote as more errors."
+    why: "The literal is consumed WHOLE — a quote on its own line is consumed to the end of the line — and the Invalid token is followed by a Number `0` placeholder (@field(lexer.placeholder)), because Parser_advance skips an Invalid token and the grammar around it was expecting an operand: `const c: u8 = 'a'` would otherwise report the missing value on top of the real mistake, and so would `case 'a' =>`. The placeholder exists only after a coded diagnostic, so it never reaches the typechecker or codegen."
+)
+fn Lexer_charLiteral(lexer: *Lexer) -> Token
+    const open: i64 = lexer.position
+    const close: i64 = Lexer_quoteEnd(lexer, open)
+    mut msg: string
+    if close < 0
+        msg = "a `'` opens nothing in Blitz, which has no character or single-quoted literals — a string is written with double quotes (`\"text\"`), a byte is a `u8`: its number or `\"a\"[0]`"
+        loop
+            if Lexer_isAtEnd(lexer) or Lexer_peek(lexer) == 10 break end
+            Lexer_advance(lexer)
+        end
+    else
+        msg = Lexer_charMessage(lexer.arena, lexer.source.slice(lexer.arena, open, close + 1), lexer.source.slice(lexer.arena, open + 1, close))
+        loop
+            if lexer.position > close break end
+            Lexer_advance(lexer)
+        end
+    end
+    lexer.placeholder = true
+    return Lexer_makeToken(lexer, TokenType.Invalid, "E_CHAR_LITERAL: ".concat(lexer.arena, msg))
+end
+
+// EVIDENCE(src-lexer): the words that become keyword tokens
+// EVIDENCE(ast-keywords): the table of the words that become keyword tokens
+@doc(
+    purpose: "Is @field(w), a word of the source, one of the language's keywords?"
+    why: "The table is read by the word's first byte, so a word is compared only with the keywords that begin as it does — most words with none or a few, where one flat list compared every word of the program with all of them. A keyword is added to the arm of its own first letter."
+)
+fn Lexer_is_keyword(w: string) -> bool
+    if w.length == 0 return false end
+    match w[0]
+        case 97 =>
+            match w
+                case "alloc" | "allocs" | "allow" | "and" => return true
+                case _ =>
+            end
+        case 98 =>
+            match w
+                case "break" => return true
+                case _ =>
+            end
+        case 99 =>
+            match w
+                case "case" | "cases" | "checked" | "compose" | "const" | "continue" => return true
+                case _ =>
+            end
+        case 100 =>
+            match w
+                case "defer" => return true
+                case _ =>
+            end
+        case 101 =>
+            match w
+                case "elif" | "else" | "end" | "ensure" | "enum" => return true
+                case _ =>
+            end
+        case 102 =>
+            match w
+                case "false" | "fn" | "for" => return true
+                case _ =>
+            end
+        case 103 =>
+            match w
+                case "generic" => return true
+                case _ =>
+            end
+        case 105 =>
+            match w
+                case "if" | "implement" | "import" | "in" | "invariant" => return true
+                case _ =>
+            end
+        case 108 =>
+            match w
+                case "lifetime" | "loop" => return true
+                case _ =>
+            end
+        case 109 =>
+            match w
+                case "machine" | "match" | "mut" => return true
+                case _ =>
+            end
+        case 110 =>
+            match w
+                case "not" | "null" => return true
+                case _ =>
+            end
+        case 111 =>
+            match w
+                case "old" | "or" => return true
+                case _ =>
+            end
+        case 112 =>
+            match w
+                case "performs" | "protocol" | "pub" => return true
+                case _ =>
+            end
+        case 114 =>
+            match w
+                case "require" | "resource" | "return" => return true
+                case _ =>
+            end
+        case 115 =>
+            match w
+                case "spawn" | "store" | "struct" => return true
+                case _ =>
+            end
+        case 116 =>
+            match w
+                case "terminal" | "test" | "trace" | "true" => return true
+                case _ =>
+            end
+        case 117 =>
+            match w
+                case "union" => return true
+                case _ =>
+            end
+        case 119 =>
+            match w
+                case "when" | "while" | "with" | "wrapping" => return true
+                case _ =>
+            end
+        case _ =>
+    end
+    return false
+end
+
+// EVIDENCE(ast-operators): operators are matched here, the longer spelling first
+@doc(
+    purpose: "Scan and return the next token, advancing the cursor past it."
+    why: "Whitespace and `//` comments are DISCARDED here at lex time — never emitted as tokens — so the parser never sees trivia; Blitz has no doc-comment feature that would need them preserved."
+    why: "Dispatch order is deliberate: f-strings (`f\"...\"`) are tested BEFORE the identifier rule so a leading `f` isn't swallowed as an ident; the f-string body (quotes and all) is captured as ONE token and the parser re-lexes each `{...}` later, keeping this file simple."
+    why: "Keywords are not a separate lexer concern — an alphanumeric run is scanned as an identifier, then reclassified to a Keyword token by one table (Lexer_is_keyword); adding a keyword is a one-line edit and never a new scan path. @field(lexer)"
+    why: "Operators use maximal-munch lookahead (`...` beats `..`, `..=` beats `..`, `||`/`:=` tokenized whole) so the parser can emit precise hints for foreign-language priors instead of a cryptic cascade."
+)
+fn Lexer_nextToken(lexer: *Lexer) -> Token
+    if lexer.placeholder
+        lexer.placeholder = false
+        return Lexer_makeToken(lexer, TokenType.Number, "0")
+    end
+    const src: string = lexer.source
+    const slen: i64 = src.length
+    mut pos: i64 = lexer.position
+    mut line: i64 = lexer.line
+    mut col: i64 = lexer.column
+    // Skip whitespace and comments
+    loop
+        if pos >= slen
+            break
+        end
+        const wc: i64 = src[pos]
+        if wc == 32 or wc == 9 or wc == 13
+            pos = pos + 1
+            col = col + 1
+        elif wc == 10
+            pos = pos + 1
+            line = line + 1
+            col = 1
+        elif wc == 47 and pos + 1 < slen and src[pos + 1] == 47
+            // It's a comment, skip to end of line
+            const cstart: i64 = pos
+            pos = Lexer_line_end(src, pos)
+            col = col + (pos - cstart)
+        else
+            break
+        end
+    end
+    lexer.position = pos
+    lexer.line = line
+    lexer.column = col
+
+    if pos >= slen
+        return Lexer_makeToken(lexer, TokenType.EOF, "")
+    end
+
+    const start_pos = pos
+    // Where this token opens: an unterminated literal is reported THERE, not at the
+    // end of the file the scan ran to.
+    const open_line: i64 = line
+    const open_column: i64 = col
+
+    // F-strings: `f"..."` or `F"..."` — recognized BEFORE identifier path so
+    // the leading `f` isn't consumed as an ident. We lex the whole f-string
+    // body (including the surrounding quotes) as ONE token; the parser splits
+    // it into literal/expr segments later. This keeps the lexer simple and
+    // lets the parser reuse Parser_parseExpression on each `{…}`.
+    const c0: i64 = src[pos]
+    if c0 == 102 or c0 == 70 // 'f' or 'F'
+        if pos + 1 < slen
+            if src[pos + 1] == 34 // '"'
+                Lexer_advance(lexer) // consume prefix
+                Lexer_advance(lexer) // consume opening quote
+                // `depth` counts the braces of an interpolation. Inside one the
+                // text is an EXPRESSION, so a `"` there opens a string literal of
+                // that expression — `f"{s.count(",")}"` — not the end of the
+                // f-string. Ending at the first quote regardless cut such an
+                // f-string in two and reported "Unterminated expression".
+                mut depth: i64 = 0
+                loop
+                    if Lexer_isAtEnd(lexer)
+                        return Lexer_literalUnclosed(lexer, "E_UNTERMINATED_STRING: this f-string runs to the end of the file — close it with a `\"`: `f\"total: {n}\"`", open_line, open_column)
+                    end
+                    const curr_c: i64 = src[lexer.position]
+                    if depth > 0
+                        if curr_c == 34 // a string literal inside the interpolation
+                            Lexer_advance(lexer)
+                            loop
+                                if Lexer_isAtEnd(lexer)
+                                    return Lexer_literalUnclosed(lexer, "E_UNTERMINATED_STRING: this f-string runs to the end of the file — close it with a `\"`: `f\"total: {n}\"`", open_line, open_column)
+                                end
+                                const sc: i64 = src[lexer.position]
+                                if sc == 92
+                                    Lexer_advance(lexer)
+                                    if not Lexer_isAtEnd(lexer) Lexer_advance(lexer) end
+                                elif sc == 34
+                                    break
+                                else
+                                    Lexer_advance(lexer)
+                                end
+                            end
+                            Lexer_advance(lexer) // its closing quote
+                        else
+                            if curr_c == 123 depth = depth + 1 end
+                            if curr_c == 125 depth = depth - 1 end
+                            Lexer_advance(lexer)
+                        end
+                    elif curr_c == 92 // '\' — an escape, `\u{…}` braces and all
+                        Lexer_consumeEscape(lexer)
+                    elif curr_c == 123 // '{' — `{{` is a literal brace, one `{` opens an interpolation
+                        if lexer.position + 1 < slen and src[lexer.position + 1] == 123
+                            Lexer_advance(lexer)
+                        else
+                            depth = 1
+                        end
+                        Lexer_advance(lexer)
+                    else
+                        if curr_c == 34 break end // closing '"'
+                        if curr_c == 10 // the line ended first (an interpolation may span lines; the text may not)
+                            return Lexer_literalUnclosed(lexer, "E_UNTERMINATED_STRING: this f-string's text is not closed on its line — close it with a `\"`, and write a line break inside it as `\\n`: `f\"{a}\\n{b}\"`", open_line, open_column)
+                        end
+                        Lexer_advance(lexer)
+                    end
+                end
+                Lexer_advance(lexer) // consume closing quote
+                const lexeme = src.view(start_pos, lexer.position - start_pos)
+                return Lexer_finishLiteral(lexer, TokenType.FString, lexeme)
+            end
+        end
+    end
+
+    // Identifiers and Keywords
+    if Chars_isIdentStart(c0)
+        pos = pos + 1
+        loop
+            if pos >= slen or Chars_isIdentContinue(src[pos]) == false
+                break
+            end
+            pos = pos + 1
+        end
+        lexer.position = pos
+        lexer.column = col + (pos - start_pos)
+        const lexeme = src.view(start_pos, pos - start_pos)
+        
+        if Lexer_is_keyword(lexeme) return Lexer_makeToken(lexer, TokenType.Keyword, lexeme) end
+        return Lexer_makeToken(lexer, TokenType.Identifier, lexeme)
+    end
+    
+    // Numbers
+    if c0 >= 48 and c0 <= 57
+        // A radix prefix only exists directly after a leading '0'.
+        if c0 == 48 and pos + 1 < slen
+            const p1: i64 = src[pos + 1]
+            if p1 == 120 or p1 == 88 // 'x' 'X'
+                return Lexer_lexRadix(lexer, 16, "malformed hex literal — expected at least one digit after '0x' (e.g. 0xFF)", "invalid digit in hex literal — '0x' accepts 0-9, a-f and A-F, with '_' between digits (e.g. 0xFF_FF)")
+            end
+            if p1 == 98 or p1 == 66 // 'b' 'B'
+                return Lexer_lexRadix(lexer, 2, "malformed binary literal — expected at least one digit after '0b' (e.g. 0b1010)", "invalid digit in binary literal — '0b' accepts only 0 and 1, with '_' between digits (e.g. 0b1010_1010)")
+            end
+            if p1 == 111 or p1 == 79 // 'o' 'O'
+                return Lexer_lexRadix(lexer, 8, "malformed octal literal — expected at least one digit after '0o' (e.g. 0o17)", "invalid digit in octal literal — '0o' accepts 0-7, with '_' between digits (e.g. 0o7_5_5)")
+            end
+        end
+        return Lexer_lexDecimal(lexer, start_pos)
+    end
+    
+    // Strings
+    if c0 == 34 // '"'
+        lexer.position = pos + 1
+        lexer.column = col + 1
+        // One whose first `"` comes before any escape and before the line's end
+        // is closed there; every other is read byte by byte.
+        const after: string = src.view(pos + 1, slen - pos - 1)
+        const n: i64 = after.indexOf("\"")
+        if n >= 0
+            const text: string = after.view(0, n)
+            if text.indexOf("\\") < 0 and text.indexOf("\n") < 0
+                lexer.position = pos + n + 2
+                lexer.column = col + n + 2
+                return Lexer_finishLiteral(lexer, TokenType.String, src.view(pos, n + 2))
+            end
+        end
+        loop
+            if lexer.position >= slen
+                return Lexer_literalUnclosed(lexer, "E_UNTERMINATED_STRING: this string runs to the end of the file — close it with a `\"`: `\"hello\"`", open_line, open_column)
+            end
+            const curr_c: i64 = src[lexer.position]
+            if curr_c == 10 // the line ended first
+                return Lexer_literalUnclosed(lexer, "E_UNTERMINATED_STRING: this string is not closed on its line — a string literal ends on the line it starts; close it with a `\"`, and write a line break inside it as `\\n`: `\"one\\ntwo\"`", open_line, open_column)
+            end
+            if curr_c == 92 // '\'
+                Lexer_consumeEscape(lexer)
+            else
+                if curr_c == 34 // '"'
+                    break
+                end
+                lexer.position = lexer.position + 1
+                lexer.column = lexer.column + 1
+            end
+        end
+        lexer.position = lexer.position + 1
+        lexer.column = lexer.column + 1
+        const lexeme = src.view(start_pos, lexer.position - start_pos)
+        return Lexer_finishLiteral(lexer, TokenType.String, lexeme)
+    end
+    
+    // A quote-delimited literal: not Blitz, answered with the Blitz form.
+    if c0 == 39 // '\''
+        return Lexer_charLiteral(lexer)
+    end
+
+    // Operators
+    const single_c: i64 = c0
+    mut op_len = 1
+    
+    // Multi-character Operator Lookahead
+    if pos + 1 < slen
+        const next_c: i64 = src[pos + 1]
+        if single_c == 61 and next_c == 61 // ==
+            op_len = 2
+        end
+        if single_c == 61 and next_c == 62 // =>
+            op_len = 2
+        end
+        if single_c == 33 and next_c == 61 // !=
+            op_len = 2
+        end
+        if single_c == 60 and next_c == 61 // <=
+            op_len = 2
+        end
+        if single_c == 62 and next_c == 61 // >=
+            op_len = 2
+        end
+        if single_c == 45 and next_c == 62 // ->
+            op_len = 2
+        end
+        if single_c == 46 and next_c == 46 // ..
+            op_len = 2
+            // Prefer `...` (struct spread) over `..` (range) when three
+            // consecutive dots appear — maximal-munch. Range `0..N` is
+            // unaffected because it lacks the third dot.
+            // Also prefer `..=` (inclusive range pattern) over `..` when
+            // followed by `=`. Pattern syntax (`case 200 ..= 299 =>`) uses
+            // `..=`; for-loop ranges keep `..`.
+            if pos + 2 < slen
+                const c2: i64 = src[pos + 2]
+                if c2 == 46 or c2 == 61 // ... or ..=
+                    op_len = 3
+                end
+            end
+        end
+        if single_c == 124 and next_c == 62 // |>
+            op_len = 2
+        end
+        if single_c == 124 and next_c == 124 // || — tokenize as one operator
+            // so the parser can give a clean hint when `||` appears in
+            // case-pattern position. Blitz uses `and`/`or` for logical and
+            // `|` for bitwise / or-patterns.
+            op_len = 2
+        end
+        if single_c == 38 and next_c == 38 // && — tokenize as one operator
+            // so the parser can hint `and`. Split as `&` + `&` it would
+            // parse as bitwise-AND + address-of, emit C like
+            // `(a == (1 & (&b)))`, and escape to a GCC lvalue error.
+            op_len = 2
+        end
+        if single_c == 60 and next_c == 60 // <<
+            op_len = 2
+        end
+        if single_c == 62 and next_c == 62 // >>
+            op_len = 2
+        end
+        if single_c == 63 and next_c == 63 // ??
+            op_len = 2
+        end
+        if single_c == 63 and next_c == 46 // ?.
+            op_len = 2
+        end
+        // Recognize `:=` as a single token so the parser can emit a clear
+        // "use const/mut instead of := (Go walrus)" hint rather than the
+        // cryptic "Expected expression" cascade. `:` alone is still a
+        // single-char operator (used in struct fields, declarations).
+        if single_c == 58 and next_c == 61 // :=
+            op_len = 2
+        end
+        // Spellings Blitz does not have — `::` paths, `i++`, `x += 1` and its
+        // siblings — are kept WHOLE for the same reason as `:=`: one token is
+        // one foreign spelling the parser's prior table can name. Split, `x +=
+        // 1` read as `x +` with no right operand and reported the `=`. None of
+        // these pairs can occur inside valid Blitz, so no valid token is
+        // swallowed: a unary operand after `+`/`-`/`*`/`/`/`%` never starts
+        // with `=`, and `::` has no meaning.
+        if single_c == 58 and next_c == 58 // ::
+            op_len = 2
+        end
+        if single_c == 43 and next_c == 43 // ++
+            op_len = 2
+        end
+        if next_c == 61 and (single_c == 43 or single_c == 45 or single_c == 42 or single_c == 47 or single_c == 37) // += -= *= /= %=
+            op_len = 2
+        end
+    end
+    
+    lexer.position = pos + op_len
+    lexer.column = col + op_len
+    
+    const op_lexeme = src.view(start_pos, op_len)
+    return Lexer_makeToken(lexer, TokenType.Operator, op_lexeme)
+end
+
+@doc(
+    purpose: "Moves the cursor of @field(lexer) onto its next token that is the word @field(a) or the word @field(b), both keywords, and says whether there is one."
+    why: "A reader that asks a file only for the places of a word needs no token between them. This passes over exactly what Lexer_nextToken takes as tokens: a comment, a word, and, by that function itself, every literal. No operator of more than one byte holds a byte that begins any of those or a comment, except the `/` that begins one, so an operator is passed byte by byte. The line and column are not kept: only the position is."
+)
+fn Lexer_skip_to_word(lexer: *Lexer, a: string, b: string) -> bool
+    const src: string = lexer.source
+    const slen: i64 = src.length
+    mut pos: i64 = lexer.position
+    loop
+        if pos >= slen
+            lexer.position = pos
+            return false
+        end
+        const c: i64 = src[pos]
+        mut literal: bool = false
+        if c == 32 or c == 10
+            pos = pos + 1
+        elif Chars_isIdentStart(c)
+            const from: i64 = pos
+            pos = pos + 1
+            loop
+                if pos >= slen or Chars_isIdentContinue(src[pos]) == false break end
+                pos = pos + 1
+            end
+            const n: i64 = pos - from
+            if n == a.length or n == b.length
+                const w: string = src.view(from, n)
+                if w.eq(a) or w.eq(b)
+                    lexer.position = from
+                    return true
+                end
+            end
+            // The `f` of an f-string is its prefix, not a word.
+            if n == 1 and (c == 102 or c == 70) and pos < slen and src[pos] == 34
+                pos = from
+                literal = true
+            end
+        elif c == 47 and pos + 1 < slen and src[pos + 1] == 47
+            pos = Lexer_line_end(src, pos)
+        elif c == 34 or c == 39 or (c >= 48 and c <= 57)
+            literal = true
+        else
+            pos = pos + 1
+        end
+        if literal
+            lexer.position = pos
+            Lexer_nextToken(lexer)
+            lexer.placeholder = false
+            pos = lexer.position
+        end
+    end
+end
+
+// Where the line that holds byte @field(pos) of @field(src) ends: at its line
+// break, or at the end of the source.
+fn Lexer_line_end(src: string, pos: i64) -> i64
+    const n: i64 = src.view(pos, src.length - pos).indexOf("\n")
+    if n < 0 return src.length end
+    return pos + n
+end
+
+// Move @field(lexer) to the next line that begins with @field(word), at the first column; false, and
+// nowhere, when none does.
+fn Lexer_to_line(lexer: *Lexer, word: string) -> bool
+    const src: string = lexer.source
+    mut pos: i64 = lexer.position
+    mut lines: i64 = 0
+    loop
+        pos = Lexer_line_end(src, pos) + 1
+        lines = lines + 1
+        if pos + word.length > src.length return false end
+        if src[pos] == word[0] and src.view(pos, word.length).eq(word) break end
+    end
+    lexer.position = pos
+    lexer.line = lexer.line + lines
+    lexer.column = 1
+    return true
+end

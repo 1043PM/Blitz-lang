@@ -1,0 +1,248 @@
+// The cap rule under random sequences (R97): under OomPolicy.Fail, a growth
+// cap counts bytes in use, and after every step of a random mix of
+// allocations (1 byte to three chunks, alignments 1, 8 and the widest,
+// fallible and not), Vec and StringBuilder growth (so in-place extends inside a
+// growth's headroom happen), the cap raised, lowered — below the bytes in use
+// too — removed and set to exactly what is in use, and resets, the arena's own
+// account holds:
+//   - footprint() is above the cap only when overflowed() says it crossed, or
+//     when the cap was set below it and nothing was admitted since;
+//   - a fallible allocation never takes footprint() past the cap;
+//   - a refused fallible allocation leaves footprint() as it was, and was not
+//     admissible: before + size + (align - 1) > cap, and before + size > cap
+//     exactly for bytes;
+//   - an admitted allocation raises footprint() by at least its size and by
+//     less than its size plus its alignment;
+//   - peak() is the highest footprint() seen, and footprint() is 0 after a
+//     reset.
+// Deterministic: a fixed-seed generator written here, four seeds.
+
+struct Rng
+    s: i64
+end
+
+// A linear congruential generator mod 2^31: every product fits an i64.
+fn rng_below(r: *Rng, n: i64) -> i64
+    r.s = (r.s * 1103515245 + 12345) % 2147483648
+    return (r.s / 65536) % n
+end
+
+// The test's own record: the cap it set (0 = none), the footprint() when it
+// set a cap below it (else -1), and the highest footprint() it has seen.
+struct Model
+    cap: i64
+    over_at_set: i64
+    seen_peak: i64
+end
+
+const CHUNK: i64 = 4096
+
+enum Failure
+    Any
+end
+
+// An Error named for the assertion, so a failure says which rule broke.
+fn check(ok: bool, what: string) -> Result<void>
+    if ok == false
+        return Error(Failure.Any, what)
+    end
+    return Ok()
+end
+
+fn invariants(a: *Arena, m: *Model) -> Result<void>
+    const fp: i64 = a.footprint()
+    if fp > m.seen_peak
+        m.seen_peak = fp
+    end
+    check(a.peak() == m.seen_peak, "peak() is the highest footprint() seen")?
+    if m.cap > 0 and fp > m.cap
+        const crossed: bool = a.overflowed()
+        check(crossed or fp == m.over_at_set, "footprint() is above the cap only after a crossing")?
+    end
+    return Ok()
+end
+
+// One fallible allocation of `size` bytes whose alignment is at most `align`:
+// its verdict against the cap, and what it did to footprint().
+fn judge_try(a: *Arena, m: *Model, before: i64, size: i64, align: i64, got: bool, exact: bool) -> Result<void>
+    const after: i64 = a.footprint()
+    if got == false
+        check(after == before, "a refused allocation leaves footprint() unchanged")?
+        check(m.cap > 0, "an allocation is refused only under a cap")?
+        if exact
+            check(before + size > m.cap, "a refused byte allocation was admissible: before + size <= cap")?
+        else
+            check(before + size + (align - 1) > m.cap, "a refused allocation was admissible: before + size + (align - 1) <= cap")?
+        end
+        return Ok()
+    end
+    check(after - before >= size, "an admitted allocation raises footprint() by at least its size")?
+    check(after - before < size + align, "an admitted allocation raises footprint() by less than size + align")?
+    check(m.cap == 0 or after <= m.cap, "a fallible allocation never takes footprint() past the cap")?
+    return Ok()
+end
+
+fn step_try_bytes(a: *Arena, m: *Model, n: i64) -> Result<void>
+    const before: i64 = a.footprint()
+    const p: *u8 = arenaTryAllocTyped(a, n, u8)
+    judge_try(a, m, before, n, 1, p != null, true)?
+    return Ok()
+end
+
+fn step_try_words(a: *Arena, m: *Model, n: i64) -> Result<void>
+    const before: i64 = a.footprint()
+    const p: *i64 = arenaTryAllocTyped(a, n, i64)
+    judge_try(a, m, before, n * 8, 8, p != null, false)?
+    return Ok()
+end
+
+// Arena.tryAllocBytes takes the widest scalar alignment: 16 bounds it.
+fn step_try_wide(a: *Arena, m: *Model, n: i64) -> Result<void>
+    const before: i64 = a.footprint()
+    const p: *u8 = a.tryAllocBytes(n)
+    judge_try(a, m, before, n, 16, p != null, false)?
+    return Ok()
+end
+
+// A non-fallible allocation is always admitted: past the cap it marks.
+fn step_alloc(a: *Arena, m: *Model, n: i64) -> Result<void>
+    const before: i64 = a.footprint()
+    const p: *u8 = a.allocBytes(n)
+    const after: i64 = a.footprint()
+    check(p != null, "a non-fallible allocation returns memory")?
+    check(after - before >= n and after - before < n + 16, "a non-fallible allocation raises footprint() by its size and padding")?
+    return Ok()
+end
+
+fn step_push(a: *Arena, m: *Model, v: *Vec<i64>, k: i64) -> Result<void>
+    for i in 0 .. k
+        const before: i64 = a.footprint()
+        const r = v.push(i)
+        const after: i64 = a.footprint()
+        if r.ok == false
+            check(after == before, "a refused push leaves footprint() unchanged")?
+            check(m.cap > 0, "a push is refused only under a cap")?
+            return Ok()
+        end
+        if after > before
+            check(m.cap == 0 or after <= m.cap, "a push's growth never takes footprint() past the cap")?
+        end
+        invariants(a, m)?
+    end
+    return Ok()
+end
+
+fn step_append(a: *Arena, m: *Model, sb: *StringBuilder, piece: string, k: i64) -> Result<void>
+    for i in 0 .. k
+        const before: i64 = a.footprint()
+        sb.append(piece)
+        check(a.footprint() >= before, "an append never lowers footprint()")?
+        invariants(a, m)?
+    end
+    return Ok()
+end
+
+fn step_cap(a: *Arena, m: *Model, r: *Rng) -> Result<void>
+    const fp: i64 = a.footprint()
+    const pick: i64 = rng_below(r, 6)
+    mut cap: i64 = 0
+    if pick == 1
+        cap = fp + rng_below(r, 3 * CHUNK)
+    elif pick == 2
+        cap = fp + 1 + rng_below(r, 64)
+    elif pick == 3
+        cap = fp
+    elif pick >= 4
+        // Below what is in use (or the smallest cap, on an empty arena).
+        cap = fp - rng_below(r, fp + 1)
+        if cap <= 0
+            cap = 1
+        end
+    end
+    a.setGrowthCap(cap)
+    m.cap = cap
+    m.over_at_set = 0 - 1
+    if cap > 0 and fp > cap
+        m.over_at_set = fp
+    end
+    return Ok()
+end
+
+// Up to the cap exactly, in bytes: admissible, so admitted.
+fn step_fill(a: *Arena, m: *Model) -> Result<void>
+    const fp: i64 = a.footprint()
+    if m.cap > fp
+        const before: i64 = fp
+        const n: i64 = m.cap - fp
+        const p: *u8 = arenaTryAllocTyped(a, n, u8)
+        check(p != null, "an allocation that reaches the cap exactly is admitted")?
+        judge_try(a, m, before, n, 1, true, true)?
+        check(a.footprint() == m.cap, "an allocation that reaches the cap exactly puts footprint() at the cap")?
+    end
+    return Ok()
+end
+
+fn one_round(a: *Arena, m: *Model, r: *Rng, steps: i64) -> Result<void>
+    mut v: Vec<i64> = Vec.new(a, 8)
+    mut sb: StringBuilder = StringBuilder.new(a, 64)
+    const piece: string = "0123456789abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRST"
+    for s in 0 .. steps
+        const op: i64 = rng_below(r, 9)
+        const n: i64 = 1 + rng_below(r, 3 * CHUNK)
+        if op == 0
+            step_try_bytes(a, m, n)?
+        elif op == 1
+            step_try_words(a, m, 1 + n / 8)?
+        elif op == 2
+            step_try_wide(a, m, n)?
+        elif op == 3
+            step_alloc(a, m, n)?
+        elif op == 4
+            step_push(a, m, &v, 1 + rng_below(r, 400))?
+        elif op == 5
+            step_append(a, m, &sb, piece, 1 + rng_below(r, 40))?
+        elif op == 6 or op == 7
+            step_cap(a, m, r)?
+        else
+            step_fill(a, m)?
+        end
+        invariants(a, m)?
+    end
+    return Ok()
+end
+
+fn run_seed(seed: i64) -> Result<void>
+    mut a = Arena.new(CHUNK)
+    defer a.destroy()
+    a.setOomPolicy(1)
+    mut r = Rng { s: seed }
+    mut m = Model { cap: 0, over_at_set: 0 - 1, seen_peak: 0 }
+    for round in 0 .. 25
+        one_round(&a, &m, &r, 40)?
+        // Read before the reset, so a crossing is observed (and the reset is
+        // a plain one).
+        const crossed: bool = a.overflowed()
+        a.reset()
+        check(a.footprint() == 0, "footprint() is 0 after a reset")?
+        check(a.overflowed() == false, "a reset clears the mark")?
+        m.over_at_set = 0 - 1
+        check(a.peak() == m.seen_peak, "peak() keeps the highest footprint() across a reset")?
+    end
+    return Ok()
+end
+
+test "the cap rule holds over random sequences, seed 1"
+    run_seed(1)?
+end
+
+test "the cap rule holds over random sequences, seed 2"
+    run_seed(20261114)?
+end
+
+test "the cap rule holds over random sequences, seed 3"
+    run_seed(777)?
+end
+
+test "the cap rule holds over random sequences, seed 4"
+    run_seed(424242)?
+end

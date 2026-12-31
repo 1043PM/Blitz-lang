@@ -1,0 +1,456 @@
+// =========================================================================
+// codegen_loopver.blz — emitting a versioned loop
+// =========================================================================
+// loop_version.blz decides which loops get a check-free copy and builds the
+// interval computation that proves it safe (an LvPlan). This file prints that
+// plan as C and nothing more: every choice was made by the planner.
+//
+//     {                                  // a `for` (a guarded `loop` has no a/b)
+//         i64 __lvP_a = <a>; i64 __lvP_b = <b>;
+//         if (__lvP_a < __lvP_b && ({ precheck })) { for (...) { fast body } }
+//         else                                     { for (...) { checked body } }
+//     }
+//
+// The precheck's first test is the plan's min_trips: fewer passes than that
+// and the precheck would cost more than the checks it removes.
+//
+// The checked copy is the body exactly as the loop would have been emitted,
+// with the same temporaries: the fast copy is emitted first with the counters
+// that number temporaries saved, and they are restored before the checked copy,
+// so what follows the loop is numbered as it always was. The two copies reuse
+// those names in two separate C blocks.
+//
+// Defines: CodeGen_emit_versioned_loop
+
+import "src/codegen.blz"
+import "src/cg_registries.blz"   // VarRegistry_truncate
+import "src/codegen_contract.blz"
+import "src/codegen_overflow.blz"
+import "src/codegen_typeresolve.blz"
+import "src/loop_version_ir.blz"
+import "src/ovf_range.blz"
+import "src/parser.blz"
+import "src/ty.blz"
+
+// The C name of one precheck value: `__lv<loop>_<what><n>`, the loop by its number
+// in the C function.
+fn CodeGen_lv_name(cg: *CodeGen, p: string, what: string, n: i64) -> string
+    return p.concat(cg.arena, what).concat(cg.arena, String.fromInt(cg.arena, n))
+end
+
+// A 64-bit C constant for @field(v).
+fn CodeGen_lv_lit(cg: *CodeGen, v: i64) -> string
+    return CodeGen_int_literal(cg, String.fromInt(cg.arena, v), "i64")
+end
+
+// `if (!(<cond>)) break; ` — a failed step of the precheck.
+fn CodeGen_lv_require(cg: *CodeGen, cond: string)
+    CodeGen_emit3(cg, "if (!(", cond, ")) break; ")
+end
+
+@doc(
+    purpose: "Emit the C temporaries holding @field(x)'s interval (and its operands' first), returning the number they are named by."
+    why: "Every interval bound is an i64, and every arithmetic step uses `__builtin_{add,sub,mul}_overflow` (or `__blz_lv_mul` for the four corner products of a multiplication), failing the precheck when a bound does not fit 64 bits; a narrower type is then checked or clamped against its own range. The epoch makes one interval's temporaries per emitted precheck, however many C functions emit the plan."
+)
+fn CodeGen_lv_iv(cg: *CodeGen, plan: *LvPlan, p: string, x: *LvIv) -> i64
+    const lv: *LvState = cg.site.lv
+    if x.epoch == lv.epoch and x.id > 0 return x.id end
+    mut ai: i64 = 0
+    mut bi: i64 = 0
+    if x.a != null ai = CodeGen_lv_iv(cg, plan, p, x.a) end
+    if x.b != null bi = CodeGen_lv_iv(cg, plan, p, x.b) end
+    x.epoch = lv.epoch
+    lv.epoch_seq = lv.epoch_seq + 1
+    x.id = lv.epoch_seq
+    const l: string = CodeGen_lv_name(cg, p, "_l", x.id)
+    const h: string = CodeGen_lv_name(cg, p, "_h", x.id)
+    const al: string = CodeGen_lv_name(cg, p, "_l", ai)
+    const ah: string = CodeGen_lv_name(cg, p, "_h", ai)
+    const bl: string = CodeGen_lv_name(cg, p, "_l", bi)
+    const bh: string = CodeGen_lv_name(cg, p, "_h", bi)
+    CodeGen_emit4(cg, "i64 ", l, ", ", h)
+    CodeGen_emit(cg, "; ")
+    if x.kind == LV_CONST
+        CodeGen_emit4(cg, l, " = ", CodeGen_lv_lit(cg, x.lo), "; ")
+        CodeGen_emit4(cg, h, " = ", CodeGen_lv_lit(cg, x.hi), "; ")
+    elif x.kind == LV_POINT
+        CodeGen_emit3(cg, l, " = (i64)(", "")
+        CodeGen_visit_expr(cg, x.node)
+        CodeGen_emit4(cg, "); ", h, " = ", l)
+        CodeGen_emit(cg, "; ")
+    elif x.kind == LV_VAR
+        CodeGen_emit4(cg, l, " = ", p, "_vl; ")
+        CodeGen_emit4(cg, h, " = ", p, "_vh; ")
+    elif x.kind == LV_VAR_AFTER
+        const el: string = CodeGen_lv_name(cg, p, "_l", plan.gstep.id)
+        const eh: string = CodeGen_lv_name(cg, p, "_h", plan.gstep.id)
+        CodeGen_emit4(cg, "if (__builtin_add_overflow(", p, "_i0, ", el)
+        CodeGen_emit4(cg, ", &", l, ") || __builtin_add_overflow(", p)
+        CodeGen_emit4(cg, "_last, ", eh, ", &", h)
+        CodeGen_emit(cg, ")) break; ")
+    elif x.kind == LV_COUNTER
+        CodeGen_emit4(cg, l, " = ", CodeGen_lv_name(cg, p, "_cl", x.idx), "; ")
+        CodeGen_emit4(cg, h, " = ", CodeGen_lv_name(cg, p, "_ch", x.idx), "; ")
+    elif x.kind == LV_COUNTER_PRE
+        CodeGen_emit4(cg, l, " = ", CodeGen_lv_name(cg, p, "_pl", x.idx), "; ")
+        CodeGen_emit4(cg, h, " = ", CodeGen_lv_name(cg, p, "_ph", x.idx), "; ")
+    elif x.kind == LV_LEN
+        const n: string = CodeGen_lv_name(cg, p, "_n", x.idx)
+        CodeGen_emit4(cg, l, " = ", n, "; ")
+        CodeGen_emit4(cg, h, " = ", n, "; ")
+    elif x.kind == LV_ADD
+        CodeGen_emit4(cg, "if (__builtin_add_overflow(", al, ", ", bl)
+        CodeGen_emit4(cg, ", &", l, ") || __builtin_add_overflow(", ah)
+        CodeGen_emit4(cg, ", ", bh, ", &", h)
+        CodeGen_emit(cg, ")) break; ")
+    elif x.kind == LV_SUB
+        CodeGen_emit4(cg, "if (__builtin_sub_overflow(", al, ", ", bh)
+        CodeGen_emit4(cg, ", &", l, ") || __builtin_sub_overflow(", ah)
+        CodeGen_emit4(cg, ", ", bl, ", &", h)
+        CodeGen_emit(cg, ")) break; ")
+    elif x.kind == LV_NEG
+        CodeGen_emit4(cg, "if (__builtin_sub_overflow(0, ", bh, ", &", l)
+        CodeGen_emit4(cg, ") || __builtin_sub_overflow(0, ", bl, ", &", h)
+        CodeGen_emit(cg, ")) break; ")
+    else
+        CodeGen_emit4(cg, "if (!__blz_lv_mul(", al, ", ", ah)
+        CodeGen_emit4(cg, ", ", bl, ", ", bh)
+        CodeGen_emit4(cg, ", &", l, ", &", h)
+        CodeGen_emit(cg, ")) break; ")
+    end
+    if x.ty.length > 0 and x.ty.eq("i64") == false and x.kind >= LV_ADD and x.kind <= LV_NEG
+        const tr: OvfIv = OvfRange_type(x.ty)
+        const tlo: string = CodeGen_lv_lit(cg, tr.lo)
+        const thi: string = CodeGen_lv_lit(cg, tr.hi)
+        if x.check
+            mut c: string = l.concat(cg.arena, " >= ").concat(cg.arena, tlo)
+            c = c.concat(cg.arena, " && ").concat(cg.arena, h).concat(cg.arena, " <= ").concat(cg.arena, thi)
+            CodeGen_lv_require(cg, c)
+        else
+            CodeGen_emit4(cg, "if (", l, " < ", tlo)
+            CodeGen_emit4(cg, ") ", l, " = ", tlo)
+            CodeGen_emit4(cg, "; if (", h, " > ", thi)
+            CodeGen_emit4(cg, ") ", h, " = ", thi)
+            CodeGen_emit(cg, "; ")
+        end
+    elif x.check and (x.kind < LV_ADD or x.kind > LV_NEG)
+        // A check whose operands were all known when compiling: its interval
+        // is a constant the planner found fits.
+        const tr: OvfIv = OvfRange_type(x.ty)
+        mut c: string = l.concat(cg.arena, " >= ").concat(cg.arena, CodeGen_lv_lit(cg, tr.lo))
+        c = c.concat(cg.arena, " && ").concat(cg.arena, h).concat(cg.arena, " <= ").concat(cg.arena, CodeGen_lv_lit(cg, tr.hi))
+        CodeGen_lv_require(cg, c)
+    end
+    return x.id
+end
+
+// Counter @field(ci)'s interval after between 0 and @field(writes) increments
+// of [el, eh] from its entry value @field(k0), clamped to its type: the
+// temporaries `<lo_n><ci>` / `<hi_n><ci>`. Products and sums are computed with
+// overflow detection — an overflow fails the precheck.
+fn CodeGen_lv_counter_iv(cg: *CodeGen, p: string, ci: i64, k0: string, el: string, eh: string, writes: string, lo_n: string, hi_n: string, tr: OvfIv)
+    const lo: string = CodeGen_lv_name(cg, p, lo_n, ci)
+    const hi: string = CodeGen_lv_name(cg, p, hi_n, ci)
+    const ma: string = lo.concat(cg.arena, "_m")
+    const mb: string = hi.concat(cg.arena, "_m")
+    CodeGen_emit4(cg, "i64 ", ma, ", ", mb)
+    CodeGen_emit4(cg, ", ", lo, ", ", hi)
+    CodeGen_emit4(cg, "; if (__builtin_mul_overflow(", writes, ", ", el)
+    CodeGen_emit4(cg, ", &", ma, ") || __builtin_mul_overflow(", writes)
+    CodeGen_emit4(cg, ", ", eh, ", &", mb)
+    CodeGen_emit(cg, ")) break; ")
+    // m writes add m increments, m from 0 to `writes`: the extremes are at the ends.
+    CodeGen_emit4(cg, "if (", ma, " > 0) ", ma)
+    CodeGen_emit4(cg, " = 0; if (", mb, " < 0) ", mb)
+    CodeGen_emit(cg, " = 0; ")
+    CodeGen_emit4(cg, "if (__builtin_add_overflow(", k0, ", ", ma)
+    CodeGen_emit4(cg, ", &", lo, ") || __builtin_add_overflow(", k0)
+    CodeGen_emit4(cg, ", ", mb, ", &", hi)
+    CodeGen_emit(cg, ")) break; ")
+    const tlo: string = CodeGen_lv_lit(cg, tr.lo)
+    const thi: string = CodeGen_lv_lit(cg, tr.hi)
+    CodeGen_emit4(cg, "if (", lo, " < ", tlo)
+    CodeGen_emit4(cg, ") ", lo, " = ", tlo)
+    CodeGen_emit4(cg, "; if (", hi, " > ", thi)
+    CodeGen_emit4(cg, ") ", hi, " = ", thi)
+    CodeGen_emit(cg, "; ")
+end
+
+// The nodes of receiver path @field(e), root first.
+fn CodeGen_lv_path(cg: *CodeGen, e: *ASTNode) -> Vec<*ASTNode>
+    mut rev: Vec<*ASTNode> = Vec.new(cg.arena, 4)
+    mut cur: *ASTNode = e
+    loop
+        if cur == null break end
+        Vec_push<*ASTNode>(&rev, cur)
+        if cur.type != NodeType.BinaryOp break end
+        cur = cur.left
+    end
+    mut out: Vec<*ASTNode> = Vec.new(cg.arena, rev.length)
+    mut i: i64 = rev.length - 1
+    loop
+        if i < 0 break end
+        Vec_push<*ASTNode>(&out, rev[i])
+        i = i - 1
+    end
+    return out
+end
+
+fn CodeGen_lv_is_ptr(cg: *CodeGen, n: *ASTNode) -> bool
+    const t: *Ty = CodeGen_recv_type(cg, n)
+    return t != null and t.ptrs > 0
+end
+
+@doc(
+    purpose: "In a `--checked` compile, emit the invariant receiver path @field(e) for the precheck: the root binding as it is read, and each field reached through a pointer reached through the address that pointer holds (`__BLZ_PA`), with no check."
+    why: "The precheck never stops, so it cannot read through a pointer as the body does: CodeGen_lv_recv_count tests each pointer on the path first, with the test that does not stop, and leaves to the checked copy when one fails. The plan a path node carries (ASTNode.lv_plan) is for its position in the body, after the checks the body makes; this position is before the loop. A path is a binding and fields of declared structs (LoopVer_path_ok), so a field step is the one form written here; anything else is emitted as every expression is, which reads no pointer's word either."
+)
+fn CodeGen_lv_path_addr(cg: *CodeGen, e: *ASTNode)
+    if e.type != NodeType.BinaryOp or e.lexeme.eq(".") == false or e.left == null or e.right == null or e.right.type != NodeType.Identifier
+        CodeGen_visit_expr(cg, e)
+        return
+    end
+    if CodeGen_lv_is_ptr(cg, e.left)
+        CodeGen_emit(cg, "__BLZ_PA(")
+        CodeGen_lv_path_addr(cg, e.left)
+        CodeGen_emit(cg, ")->")
+    else
+        CodeGen_emit(cg, "(")
+        CodeGen_lv_path_addr(cg, e.left)
+        CodeGen_emit(cg, ").")
+    end
+    // Field position: emit the field name verbatim, never as a value expression.
+    CodeGen_emit(cg, e.right.lexeme)
+end
+
+@doc(
+    purpose: "Emit, for receiver @field(r) of a versioned loop, the precheck's tests of the pointers on its path and the read of its count into @field(name)."
+    why: "A `--checked` compile and any other emit different C here, and the other is what a release build has always been given: with the tags, a pointer's word is not an address (lib/preamble.h, \"Pointer tags\"), so each pointer is tested for its generation as well as for null, and the count is read through its address."
+)
+fn CodeGen_lv_recv_count(cg: *CodeGen, r: *ASTNode, name: string)
+    const tags: bool = CodeGen_tags(cg)
+    const path: Vec<*ASTNode> = CodeGen_lv_path(cg, r)
+    for k in 0 .. path.length
+        if CodeGen_lv_is_ptr(cg, path[k])
+            CodeGen_emit(cg, "if (!(")
+            if tags CodeGen_lv_path_addr(cg, path[k]) else CodeGen_visit_expr(cg, path[k]) end
+            CodeGen_emit(cg, ")) break; ")
+            if tags
+                CodeGen_emit(cg, "if (!__BLZ_PT_OK(")
+                CodeGen_lv_path_addr(cg, path[k])
+                CodeGen_emit(cg, ")) break; ")
+            end
+        end
+    end
+    const by_ptr: bool = CodeGen_lv_is_ptr(cg, r)
+    if tags and by_ptr
+        CodeGen_emit3(cg, "i64 ", name, " = (i64)(__BLZ_PA(")
+        CodeGen_lv_path_addr(cg, r)
+    else
+        CodeGen_emit3(cg, "i64 ", name, " = (i64)((")
+        if tags CodeGen_lv_path_addr(cg, r) else CodeGen_visit_expr(cg, r) end
+    end
+    const rt: *Ty = CodeGen_recv_type(cg, r)
+    if rt != null and rt.base.eq("string") and rt.args.length == 0
+        // A string's count is the low 40 bits of its length word.
+        if by_ptr CodeGen_emit(cg, ")->tlen & __BLZ_LEN_MASK); ") else CodeGen_emit(cg, ").tlen & __BLZ_LEN_MASK); ") end
+    elif by_ptr
+        CodeGen_emit(cg, ")->length); ")
+    else
+        CodeGen_emit(cg, ").length); ")
+    end
+end
+
+@doc(
+    purpose: "Emit the precheck of @field(plan) as a C statement expression that is 1 when the loop's check-free copy may run."
+    why: "Every step reads, computes in 64 bits with overflow detection, or compares; a step that fails leaves the do-while with the flag at 0, so the precheck never stops the program. Receivers first — each pointer on a path tested for null before it is read through — then the loop variable, the counters, and the checks, in the order their intervals depend on one another."
+)
+fn CodeGen_lv_precheck(cg: *CodeGen, plan: *LvPlan, p: string)
+    const lv: *LvState = cg.site.lv
+    lv.epoch = lv.epoch + 1
+    lv.epoch_seq = 0
+    CodeGen_emit3(cg, "({ int ", p, "_ok = 0; do { ")
+    if plan.guarded == false
+        // First, whether the loop runs enough passes to be worth the rest
+        // (LV_MIN_TRIPS). Tested here rather than beside `a < b` in the
+        // `if`: measured, GCC reads a trip-count bound in the loop's own guard
+        // into how it vectorizes the check-free copy, and the f64 matmul went
+        // from 1.01x to 1.57x of unchecked with it there.
+        CodeGen_emit4(cg, "i64 ", p, "_T; if (__builtin_sub_overflow(", p)
+        CodeGen_emit4(cg, "_b, ", p, "_a, &", p)
+        CodeGen_emit(cg, "_T)) break; ")
+        CodeGen_lv_require(cg, p.concat(cg.arena, "_T >= ").concat(cg.arena, String.fromInt(cg.arena, plan.min_trips)))
+    end
+    for ri in 0 .. plan.recvs.length
+        CodeGen_lv_recv_count(cg, plan.recvs[ri].node, CodeGen_lv_name(cg, p, "_n", ri))
+    end
+    if plan.guarded
+        CodeGen_emit3(cg, "i64 ", p, "_i0 = (i64)(")
+        CodeGen_visit_expr(cg, plan.gread)
+        CodeGen_emit(cg, "); ")
+        const bi: i64 = CodeGen_lv_iv(cg, plan, p, plan.gbound)
+        const ei: i64 = CodeGen_lv_iv(cg, plan, p, plan.gstep)
+        const bl: string = CodeGen_lv_name(cg, p, "_l", bi)
+        const bh: string = CodeGen_lv_name(cg, p, "_h", bi)
+        const el: string = CodeGen_lv_name(cg, p, "_l", ei)
+        CodeGen_lv_require(cg, el.concat(cg.arena, " >= 1"))
+        if plan.rel.eq(">=")
+            CodeGen_lv_require(cg, p.concat(cg.arena, "_i0 < ").concat(cg.arena, bh))
+            CodeGen_emit4(cg, "i64 ", p, "_last = ", bh)
+            CodeGen_emit(cg, " - 1; ")
+        elif plan.rel.eq(">")
+            CodeGen_emit4(cg, "i64 ", p, "_last = ", bh)
+            CodeGen_emit(cg, "; ")
+            CodeGen_lv_require(cg, p.concat(cg.arena, "_i0 <= ").concat(cg.arena, p).concat(cg.arena, "_last"))
+        else
+            // `==` with a step of exactly 1 meets the bound from any start at
+            // or below it (and strictly below it for at least one body pass).
+            mut eqc: string = bl.concat(cg.arena, " == ").concat(cg.arena, bh)
+            eqc = eqc.concat(cg.arena, " && ").concat(cg.arena, p).concat(cg.arena, "_i0 < ").concat(cg.arena, bl)
+            CodeGen_lv_require(cg, eqc)
+            CodeGen_emit4(cg, "i64 ", p, "_last = ", bl)
+            CodeGen_emit(cg, " - 1; ")
+        end
+        CodeGen_emit4(cg, "u64 ", p, "_q = ((u64)", p)
+        CodeGen_emit4(cg, "_last - (u64)", p, "_i0) / (u64)", el)
+        CodeGen_emit(cg, "; ")
+        mut qc: string = p.concat(cg.arena, "_q >= ").concat(cg.arena, String.fromInt(cg.arena, plan.min_trips - 1))
+        qc = qc.concat(cg.arena, " && ").concat(cg.arena, p).concat(cg.arena, "_q < (u64)INT64_MAX")
+        CodeGen_lv_require(cg, qc)
+        CodeGen_emit4(cg, "i64 ", p, "_T = (i64)(", p)
+        CodeGen_emit(cg, "_q + 1); ")
+        CodeGen_emit4(cg, "i64 ", p, "_vl = ", p)
+        CodeGen_emit4(cg, "_i0, ", p, "_vh = ", p)
+        CodeGen_emit(cg, "_last; ")
+    else
+        CodeGen_emit4(cg, "i64 ", p, "_vl = ", p)
+        CodeGen_emit4(cg, "_a, ", p, "_vh = ", p)
+        CodeGen_emit(cg, "_b - 1; ")
+    end
+    for ci in 0 .. plan.counters.length
+        mut c: LvCounter = plan.counters[ci]
+        const si: i64 = CodeGen_lv_iv(cg, plan, p, c.step)
+        mut el: string = CodeGen_lv_name(cg, p, "_l", si)
+        mut eh: string = CodeGen_lv_name(cg, p, "_h", si)
+        if c.sub
+            const nl: string = CodeGen_lv_name(cg, p, "_nl", ci)
+            const nh: string = CodeGen_lv_name(cg, p, "_nh", ci)
+            CodeGen_emit4(cg, "i64 ", nl, ", ", nh)
+            CodeGen_emit4(cg, "; if (__builtin_sub_overflow(0, ", eh, ", &", nl)
+            CodeGen_emit4(cg, ") || __builtin_sub_overflow(0, ", el, ", &", nh)
+            CodeGen_emit(cg, ")) break; ")
+            el = nl
+            eh = nh
+        end
+        const k0: string = CodeGen_lv_name(cg, p, "_k", ci)
+        CodeGen_emit3(cg, "i64 ", k0, " = (i64)(")
+        CodeGen_visit_expr(cg, c.read)
+        CodeGen_emit(cg, "); ")
+        const tr: OvfIv = OvfRange_type(c.ty)
+        // Anywhere in the body k has had between 0 and T writes; where its own
+        // write reads it, between 0 and T - 1.
+        CodeGen_lv_counter_iv(cg, p, ci, k0, el, eh, p.concat(cg.arena, "_T"), "_cl", "_ch", tr)
+        CodeGen_lv_counter_iv(cg, p, ci, k0, el, eh, "(".concat(cg.arena, p).concat(cg.arena, "_T - 1)"), "_pl", "_ph", tr)
+    end
+    for i in 0 .. plan.checks.length
+        CodeGen_lv_iv(cg, plan, p, plan.checks[i])
+    end
+    for i in 0 .. plan.bounds.length
+        mut b: LvBound = plan.bounds[i]
+        const xi: i64 = CodeGen_lv_iv(cg, plan, p, b.iv)
+        mut c: string = CodeGen_lv_name(cg, p, "_l", xi).concat(cg.arena, " >= 0 && ")
+        c = c.concat(cg.arena, CodeGen_lv_name(cg, p, "_h", xi)).concat(cg.arena, " < ")
+        c = c.concat(cg.arena, CodeGen_lv_name(cg, p, "_n", b.recv))
+        CodeGen_lv_require(cg, c)
+    end
+    CodeGen_emit3(cg, p, "_ok = 1; } while (0); ", p)
+    CodeGen_emit(cg, "_ok; })")
+end
+
+@doc(
+    purpose: "Emit one copy of the loop @field(node): the `for` / `while (true)` header and its body, the check-free copy when @field(fast)."
+    why: "The header of a `for` reads the bounds evaluated once before the precheck — the rule for every `for` (SYNTAX.md \"For Loop (range)\") — so both copies run the passes the precheck reasoned about."
+)
+fn CodeGen_lv_copy(cg: *CodeGen, node: *ASTNode, p: string, fast: bool)
+    cg.indent_level = cg.indent_level + 1
+    // Each copy's header is the loop's own line, after a body that mapped
+    // its own statements' lines.
+    CodeGen_map_line(cg, node)
+    CodeGen_indent(cg)
+    const loop_vars: i64 = cg.vars.keys.length
+    if node.type == NodeType.ForStmt
+        const iv: string = ASTNode_c_name(node)
+        CodeGen_emit4(cg, "for (i64 ", iv, " = ", p)
+        CodeGen_emit4(cg, "_a; ", iv, " < ", p)
+        CodeGen_emit3(cg, "_b; ", iv, "++) {")
+        CodeGen_emit_line(cg, "")
+        CodeGen_register_binding(cg, node, "i64")
+    else
+        CodeGen_emit_line(cg, "while (true) {")
+    end
+    cg.indent_level = cg.indent_level + 1
+    const saved_loop_base: i64 = cg.defer_loop_base
+    cg.defer_loop_base = cg.defers.length
+    const prev_fast: bool = cg.site.lv_fast
+    cg.site.lv_fast = fast
+    if node.body != null CodeGen_visit_block(cg, node.body) end
+    // The loop variable and the body's bindings end with the loop.
+    VarRegistry_truncate(cg.vars, loop_vars)
+    cg.site.lv_fast = prev_fast
+    cg.defer_loop_base = saved_loop_base
+    cg.indent_level = cg.indent_level - 1
+    CodeGen_indent(cg)
+    CodeGen_emit_line(cg, "}")
+    cg.indent_level = cg.indent_level - 1
+end
+
+@doc(
+    purpose: "Emit the versioned loop @field(node) under @field(plan): the precheck, the check-free copy, and the loop as written."
+    why: "The counters that number temporaries, the variable registry and the source map's last line are saved before the check-free copy and restored after it, so the checked copy — and all that follows the loop — is emitted exactly as it would have been without versioning."
+)
+fn CodeGen_emit_versioned_loop(cg: *CodeGen, node: *ASTNode, plan: *LvPlan, live: *Vec<i64>)
+    cg.site.names.loops = cg.site.names.loops + 1
+    const p: string = "__lv".concat(cg.arena, String.fromInt(cg.arena, cg.site.names.loops))
+    CodeGen_indent(cg)
+    CodeGen_emit_line(cg, "{")
+    cg.indent_level = cg.indent_level + 1
+    if node.type == NodeType.ForStmt
+        CodeGen_indent(cg)
+        CodeGen_emit3(cg, "i64 ", p, "_a = ")
+        if node.left != null CodeGen_visit_expr(cg, node.left) end
+        CodeGen_emit_line(cg, ";")
+        CodeGen_indent(cg)
+        CodeGen_emit3(cg, "i64 ", p, "_b = ")
+        if node.right != null CodeGen_visit_expr(cg, node.right) end
+        CodeGen_emit_line(cg, ";")
+        CodeGen_indent(cg)
+        CodeGen_emit4(cg, "if (", p, "_a < ", p)
+        CodeGen_emit(cg, "_b && ")
+    else
+        CodeGen_indent(cg)
+        CodeGen_emit(cg, "if (")
+    end
+    CodeGen_lv_precheck(cg, plan, p)
+    // The string tests hoisted before the loop join the
+    // precheck: the check-free copy leaves their reads unchecked too.
+    if live.length > 0 CodeGen_emit2(cg, " && ", CodeGen_live_conj(cg, live)) end
+    CodeGen_emit_line(cg, ") {")
+    const names0: CgNames = cg.site.names
+    const vars0: i64 = cg.vars.keys.length
+    const live_base: i64 = cg.site.live_true.length
+    for i in 0 .. live.length
+        cg.site.live_true.push(live[i])
+    end
+    CodeGen_lv_copy(cg, node, p, true)
+    cg.site.live_true.truncate(live_base)
+    CodeGen_names_again(cg, names0)
+    VarRegistry_truncate(cg.vars, vars0)
+    CodeGen_indent(cg)
+    CodeGen_emit_line(cg, "} else {")
+    CodeGen_lv_copy(cg, node, p, false)
+    CodeGen_indent(cg)
+    CodeGen_emit_line(cg, "}")
+    cg.indent_level = cg.indent_level - 1
+    CodeGen_indent(cg)
+    CodeGen_emit_line(cg, "}")
+end

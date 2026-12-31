@@ -1,0 +1,250 @@
+// --- Standard Library: Structured Concurrency ---
+// Arena-scoped tasks + channels. Tasks live and die with their arena;
+// Memory_reset_arena cooperatively joins all tasks spawned in the arena.
+//
+// High-level syntax (spawn keyword, Channel<T> generic) is provided by the
+// compiler — see src/parser.blz, src/codegen.blz. This module exposes the
+// raw runtime FFI entry points so Blitz code and codegen can call them.
+
+// Why a send, a receive or a look at the arena came back with nothing done: the
+// arena of the task is being reset, or the channel's was, and the channel with it.
+pub enum TaskError
+    Cancelled
+    ChannelRetired
+end
+
+// Opaque runtime handles: tasks and channels are passed as i64 pointer values.
+// The compiler's generic Channel<T> wrapper provides typed access.
+
+// Spawn a task in the given arena. Returns NULL (as i64 0) on failure.
+// Normally called indirectly via the `spawn` keyword; direct callers must
+// pack their own args-struct pointer. `at` is the spawn site as a quoted JSON
+// string, printed by `--trace=concurrency` (NULL prints `null`).
+@doc(
+    purpose: "Start a task on the runtime's pool."
+    why: "The primitive under the `spawn` keyword; user code writes the keyword, which threads arguments the wrapper cannot — and the spawn site, which is how a trace says which spawn a task came from."
+)
+@frees(none)
+fn blitz_spawn(arena: *Arena, fn_ptr: i64, args: i64, at: ptr) -> i64 performs sync
+end
+
+// Make a channel whose lifetime is the arena's: a reset or destroy of the arena
+// retires it. Its memory is the runtime's channel registry's, not the arena's,
+// and the handle is a generational key into that registry — so a handle that
+// outlives the reset is R002 even once the arena's memory is reused, and
+// `Channel<T> { handle: h }` round-trips. capacity=0 → unbuffered (rendezvous);
+// capacity>0 → buffered FIFO. elem_size is the payload byte size. slab_bytes is
+// the initial size of a slot's slab, made by the first send into the slot;
+// 0 = scalar payload (no slabs).
+// What it keeps: the address of `arena`'s handle, in the channel's record (C's
+// own memory), which every later operation on the channel reads through. The
+// runtime drops the record at that arena's next reset or destroy.
+@doc(
+    purpose: "Create a channel endpoint, returning an i64 handle."
+    why: "A handle, not a pointer: it is what lets a worker reconstruct a typed view from an i64 the spawn boundary can carry."
+    why: "A generational registry key, not an address: a reset recycles the arena, and an address would then name whatever was allocated there next."
+)
+@keeps(arena) @until(arena) @frees(none)
+fn blitz_channel_new(arena: *Arena, capacity: i64, elem_size: i64, slab_bytes: i64) -> i64 performs sync
+end
+
+// Two-phase send/recv (see lib/preamble.h for the contract). `*_begin`
+// claims the slot under the channel lock and returns WITH THE LOCK HELD (Ok) or
+// releases it and returns Error; `*_commit` finishes the queue op and releases
+// the lock. The per-T deep clone runs in the Blitz wrapper between begin/commit.
+//   send_begin(ch, out_slab)  — out_slab: *Arena*  → the slab to clone INTO
+//   send_commit(ch, value)    — value: *T          → publish the cloned struct
+//   recv_begin(ch, out_struct)— out_struct: *T     → the queued (shallow) struct
+//   recv_commit(ch)           — reset the drained slot's slab, advance the queue
+// Why `@frees(none)`: `@frees` names an arena whose memory the program may still
+// reach. On its way out this call gives up its reference to the channel, and the
+// last reference out of a channel its arena's reset has retired frees that
+// channel's slabs (__blitz_chreg_release -> __blitz_chreg_free_slot ->
+// __blitz_channel_free, lib/preamble.h). No live reference
+// reaches that memory: a begin holds its reference until its commit, and a value
+// still pointing into a slab after blitz_channel_recv_commit is stale by that
+// call, which states nothing.
+@doc(
+    purpose: "Reserve a send slot."
+    why: "Split from commit so the deep copy happens between them — a partially-copied value must never become visible to a receiver."
+)
+@writes(out_slab) @keeps(none) @frees(none)
+fn blitz_channel_send_begin(ch: i64, out_slab: ptr) -> Result<void, TaskError> performs sync
+end
+
+// What it keeps: the bytes of `*value_ptr`, copied into the channel's queue
+// (C's own memory), pointers included. Channel_send has cloned the value into
+// the slot's slab first, so those pointers lead into the slab, and the receive
+// that takes the value resets it.
+// Why `@frees(none)`: `@frees` names an arena whose memory the program may still
+// reach. On its way out this call gives up its reference to the channel, and the
+// last reference out of a channel its arena's reset has retired frees that
+// channel's slabs (__blitz_chreg_release -> __blitz_chreg_free_slot ->
+// __blitz_channel_free, lib/preamble.h). No live reference
+// reaches that memory: a begin holds its reference until its commit, and a value
+// still pointing into a slab after blitz_channel_recv_commit is stale by that
+// call, which states nothing.
+@doc(
+    purpose: "Publish the reserved slot."
+    why: "The point the value becomes visible, after the copy is complete."
+)
+@writes(none) @keeps(value_ptr) @frees(none)
+fn blitz_channel_send_commit(ch: i64, value_ptr: ptr) -> Result<void, TaskError> performs sync
+end
+
+// Why `@frees(none)`: `@frees` names an arena whose memory the program may still
+// reach. On its way out this call gives up its reference to the channel, and the
+// last reference out of a channel its arena's reset has retired frees that
+// channel's slabs (__blitz_chreg_release -> __blitz_chreg_free_slot ->
+// __blitz_channel_free, lib/preamble.h). No live reference
+// reaches that memory: a begin holds its reference until its commit, and a value
+// still pointing into a slab after blitz_channel_recv_commit is stale by that
+// call, which states nothing.
+@doc(
+    purpose: "Claim a filled slot."
+    why: "Split from commit for the mirror reason: the receiver copies OUT before releasing the slab."
+)
+@writes(out_ptr) @keeps(none) @frees(none)
+fn blitz_channel_recv_begin(ch: i64, out_ptr: ptr) -> Result<void, TaskError> performs sync
+end
+
+// It states no `@frees`: it resets the slot's slab, the arena of the runtime's own
+// a received value points into, so what the program still holds of that value is
+// stale at this call.
+@doc(
+    purpose: "Release the claimed slot and reset its slab."
+    why: "The reset is what bounds channel memory to capacity x slab size no matter how many messages stream through over time."
+)
+fn blitz_channel_recv_commit(ch: i64) -> Result<void, TaskError> performs sync
+end
+
+// Introspection helper: total bytes allocated across a channel's slab pool.
+// 0 for scalar channels (no slabs) and for a slot no send has reached yet (its
+// slab is made on first use). Used by the bounded-memory test to prove recv
+// reclaims each drained slab — streaming N heap payloads through a
+// small-capacity channel keeps this constant once each slot has seen a message,
+// and at rest never past capacity × 64 KB.
+// Why `@frees(none)`: `@frees` names an arena whose memory the program may still
+// reach. On its way out this call gives up its reference to the channel, and the
+// last reference out of a channel its arena's reset has retired frees that
+// channel's slabs (__blitz_chreg_release -> __blitz_chreg_free_slot ->
+// __blitz_channel_free, lib/preamble.h). No live reference
+// reaches that memory: a begin holds its reference until its commit, and a value
+// still pointing into a slab after blitz_channel_recv_commit is stale by that
+// call, which states nothing.
+@doc(
+    purpose: "Total bytes held by a channel's slabs."
+    why: "Exposed so a test can assert the bound holds rather than trusting that it does."
+)
+@frees(none)
+fn blitz_channel_slab_footprint(ch: i64) -> i64 performs sync
+end
+
+// Explicit cancellation check point for CPU-bound loops without natural yields.
+@doc(
+    purpose: "Check whether the arena is being reset: Error(TaskError.Cancelled) when it is, Ok otherwise."
+    why: "A loop with no send or recv in it has no other place to see a reset, and runs past the grace period into R001."
+    why: "An Error, as from send and recv: propagated with `?`, the task body returns, its defers run and the task is joined."
+    why: "It looks at the arena under the arena's lock and allocates nothing, which `performs sync` with the two marks says to the lifetime model: a task may call it on the arena it is joined at while others allocate there. tools/lint_sync_ffi.py holds its C to that."
+)
+@keeps(none) @frees(none)
+pub fn Arena_checkCancelled(arena: *Arena) -> Result<void, TaskError.Cancelled> performs sync
+end
+
+// Millisecond sleep — Blitz's legacy `sleep` is POSIX seconds; use this for
+// sub-second delays in tests and demos.
+@doc(
+    purpose: "Sleep for n milliseconds."
+    why: "Blocks the calling TASK, holding its worker — not the process."
+)
+@frees(none)
+pub fn Time_sleepMillis(ms: i64) performs time
+end
+
+// Generic Channel<T>. Monomorphized per T:
+//   Channel<i64>  → Channel_i64
+//   Channel<bool> → Channel_bool
+// etc. The struct is a thin wrapper over an i64 handle, so the generics
+// machinery can substitute T without affecting the runtime layout.
+pub generic struct Channel<T>
+    handle: i64
+end
+
+@doc(
+    purpose: "A typed channel with a bounded buffer."
+    why: "T must be transit-safe (L007): a raw pointer would reference the sender's arena, which the sender may reset the instant send returns."
+    why: "The capacity is a real limit here, not a hint — it is what bounds the memory a producer can hold."
+    why: "Already normalized below Container_minCapacity's floor, not by this wrapper: blitz_channel_new"
+    why: "(lib/preamble.h) tests `cap > 0`, so 0 AND a negative capacity both fall to the same unbuffered"
+    why: "rendezvous mode a caller gets by passing 0 on purpose — one send/recv pairing in flight, no"
+    why: "arithmetic ever divides or allocates by the raw negative count."
+)
+pub generic fn Channel_new<T>(arena: *Arena, capacity: i64) -> Channel<T> performs sync
+    // __channel_slab_bytes() is a codegen intrinsic: 0 for scalar T (the clone is
+    // a plain copy, no slab needed), 256 bytes for struct/string T (whose clone
+    // allocates into the slot's slab, which grows to fit). It decides whether the
+    // channel has a per-slot slab pool at all — scalar channels keep their
+    // zero-overhead path.
+    return Channel<T> {
+        handle: blitz_channel_new(arena, capacity, sizeof(T), __channel_slab_bytes())
+    }
+end
+
+@doc(
+    purpose: "Total bytes held by the channel's slabs: 0 for a scalar payload, and for a slot no send has reached yet."
+    why: "So a test can assert that a receive gives a drained slot's memory back — streaming any number of heap payloads through a small channel keeps this constant — rather than trusting that it does."
+)
+pub generic fn Channel_slabFootprint<T>(ch: *Channel<T>) -> i64 performs sync
+    return blitz_channel_slab_footprint(ch.handle)
+end
+
+// Send deep-clones the payload INTO the slot's slab (a channel-owned mini-arena),
+// so the queued copy is independent of the SENDER's arena (which may reset right
+// after send returns) AND is reclaimed when the receiver drains it (bounding
+// channel memory). `send_begin` claims slabs[tail] under the channel lock and
+// returns with the lock held; the clone runs here; `send_commit` publishes the
+// shallow struct and releases the lock. `__deep_clone_into` is the codegen
+// intrinsic that lowers to `<T>__deep_clone` (struct), `String_new` (string), or
+// a plain copy (scalar — ignores the NULL slab safely).
+@doc(
+    purpose: "Send a value, deep-copying it into the channel."
+    why: "The copy is the whole safety argument: the receiver must not share storage with a sender that can reset its arena."
+    why: "Result<void> — a command with a failure channel, so a bare statement is its canonical form."
+)
+pub generic fn Channel_send<T>(ch: *Channel<T>, value: T) -> Result<void, TaskError> performs sync
+    mut slab: *Arena = null
+    mut br: Result<void> = blitz_channel_send_begin(ch.handle, &slab)
+    if br.ok == false
+        return br
+    end
+    mut copy: T = __deep_clone_into(value, slab)
+    return blitz_channel_send_commit(ch.handle, &copy)
+end
+
+// Recv is receiver-owned: `dst` is the arena the received value is deep-cloned
+// into, so the value (and everything it points to) outlives the channel — the
+// slot's slab is reset back to the pool the moment recv returns. Without this,
+// the returned struct's pointers would alias the channel's slab, dangling once
+// that slab is reused/reset (use-after-free). `recv_begin` copies the queued
+// (shallow) struct out under the lock; the clone reads through its slab-resident
+// pointers into `dst`; `recv_commit` resets the slab and advances the queue,
+// releasing the lock.
+//
+// The channel comes FIRST, like every other op that has a receiver
+// (`Channel_send`, `Vec_push`, `HashMap_insert`), so it is written `ch.recv(a)`
+// as `ch.send(x)` is. `ch.recv(arena)` says "from ch, into arena" plainly, and
+// it costs no special case anywhere.
+@doc(
+    purpose: "Receive a value, deep-copied into the arena YOU pass."
+    why: "Receiver-owned: the destination arena is the argument, so the value outlives the channel and the channel may reclaim its slab immediately."
+    why: "The channel is the receiver and the arena the argument, which is what lets the dot form reach it: every container op has its receiver in slot 0."
+)
+pub generic fn Channel_recv<T>(ch: *Channel<T>, dst: *Arena) -> Result<T, TaskError> performs sync
+    mut out: T = 0
+    blitz_channel_recv_begin(ch.handle, &out)?
+    mut copy: T = __deep_clone_into(out, dst)
+    blitz_channel_recv_commit(ch.handle)?
+    return Ok(copy)
+end
+
+// Memory_create_arena_ex(size, grace_ms) is exposed directly in preamble.h.

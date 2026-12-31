@@ -1,0 +1,1634 @@
+// codegen_reach.blz — reachable-only emission: the translation unit codegen
+// wrote, with every function definition no root of the program reaches taken
+// out before the C compiler sees it.
+//
+// A program pays gcc for every body in its unit, called or not, and the prelude
+// alone is dozens of bodies (#391): `fn main() println(1) end` emitted 66 and
+// called none of them. So the unit is held whole until CodeGen_close, and this
+// keeps a function definition only when a ROOT reaches it through the names
+// the kept C writes:
+//   * the C environment's entries — `main`, and a function whose attributes
+//     name it to the C runtime (`constructor`, `destructor`, `used`);
+//   * every name the unit's file-scope text uses outside a declarator — a
+//     function's address in a table, a macro body;
+//   * in a unit that defines no `main` (a library), every `pub` declaration.
+// An edge is a name a body uses: a call, a function's address, a spawn
+// trampoline, a closure instance, a derived helper. It is read off the C,
+// not off a list of emitters, so every lowering — today's and the next one —
+// is covered by construction, as the symbol probe reads its names
+// (src/codegen_symprobe.blz). A name used as a member (`.f`, `->f`) is not a
+// use; anything else that matches a definition's name keeps it, which can
+// only keep too much.
+//
+// The C is lexed, not parsed: comments and string/character literals are
+// skipped whole, so a name inside a stop's message is not a use. A definition
+// is a file-scope `{` that follows the `)` of `<name>(...)` with no `=` in its
+// item. One is removable only when it occupies whole lines; otherwise it is
+// kept, and kept means its names are read like any root's. A file-scope
+// prototype `<type> <name>(...);` goes with its definition: it is taken out
+// when every definition of its name is, so a function nothing reaches costs
+// the unit no line at all — not its body, not its declaration, not the
+// directive a removal would otherwise leave (#391).
+//
+// A type, a constant and a generic instance are definitions too (#421): a
+// typedef, an aggregate's definition by its tag (an enum's enumerators are
+// its names besides), and a `static` object, each removable when it occupies
+// whole lines. Their names, and the names a function's header writes, are the
+// definition's edges rather than roots, so a std/ struct, `const` or `Vec<f64>`
+// instance nothing kept names costs a program nothing; a line of the stop
+// chain's frame table goes with the function it names, as a prototype does. A
+// macro's body and a preprocessor condition stay roots: a header included
+// further down expands them and names the unit's types in text this pass
+// never reads.
+//
+// Taking lines out moves the lines after them, so the `#line` map is repaired
+// as the unit is written: every kept line keeps the .blz position the full
+// unit gave it — a directive is written where a removal broke the count — and
+// a `<generated>` directive is renumbered to name its own line of the written
+// file, as CodeGen_map_here numbered it in the full one.
+//
+// What is kept is named here too (#2109, #2118). C gives a function's identifier
+// a meaning of its own: a library that the program is linked with asks for a
+// `crc32` and gets the program's, a header's macro turns the program's `sum` into
+// the library's, and the C compiler puts its own `isdigit` in the place of the
+// author's. So a function that the program defines is written `__blitz_own_<name>`,
+// a name that no header and no library may write, wherever the C names it: at its
+// definition, its prototypes, and each use that the resolution finds. It is an
+// insertion where the name begins (@field(own) of ReachUnit), so no line moves.
+//   * The same word is something else after `.` and `->` and in an aggregate's
+//     definition, which are fields, and in the text of the bound headers and of
+//     what calls them (ReachNames), which is C's.
+//   * So is the word that names an attribute, and each word of a `#pragma`. The C
+//     compiler ignores an attribute that it doesn't know, and says so in a warning
+//     that no build shows: a grant that is left by `cleanup` was then never left.
+//   * `main` is the C runtime's, a `__blitz_` name is the compiler's already, and
+//     in a unit with no `main` a `pub` function is what others link.
+//   * A line of the frame table keeps the author's C name: the chain takes the
+//     prefix off what it reads from the binary (tools/stop_chain.sh).
+// A use that this missed would find whatever C has under the plain name, so
+// test/api_test_program_symbols.sh reads the written C again with a reader of its
+// own, and asks the C compiler which names the object still wants.
+//
+// Defines:
+//   Reach            — the unit's definitions (functions, types, constants), their uses, and the lexer state
+//   Reach_of         — the unit, scanned
+//   Reach_unit       — the unit with every unreachable definition taken out
+//   Reach_defines    — does the unit define a name at file scope, as it is written?
+//   ReachAdd         — lines to write into the middle of the unit
+//   ReachPiece       — one piece of the written unit: a span of it, or text
+//   ReachNames       — which functions keep the name the author wrote
+//   ReachUnit        — the written unit: its pieces, and where the prefix goes
+//   Reach_copy       — a span of the unit with the program's functions named
+import "src/chars.blz"
+import "std/iter.blz"
+
+const REACH_NONE: i64 = 0
+const REACH_IDENT: i64 = 1
+const REACH_CLOSE: i64 = 2
+const REACH_OTHER: i64 = 3
+
+// What the open file-scope brace group is.
+const REACH_GROUP_NONE: i64 = 0
+const REACH_GROUP_FN: i64 = 1
+const REACH_GROUP_AGG: i64 = 2
+const REACH_GROUP_INIT: i64 = 3
+
+// The three states of C's line numbering the writer tracks.
+const REACH_LINES_PHYS: i64 = 0
+const REACH_LINES_GEN: i64 = 1
+const REACH_LINES_MAP: i64 = 2
+
+@doc(
+    purpose: "The definitions of one translation unit (@field(src)) — its functions, types and `static` objects — with the names each uses, the roots, and the state of the lexer that finds them."
+    why: "One pass of the lexer records each definition (its name, the lines it occupies, whether the C runtime calls it) and each use, by where its name stands in @field(src); the uses are resolved once every definition is known (Reach_resolve) — a body may use a function defined after it, and a name that is no definition's may be one's further down. The definitions are numbered in the order they appear."
+)
+struct Reach
+    src: string
+    // One entry per definition, in order.
+    name_at: Vec<i64>
+    name_len: Vec<i64>
+    // The whole lines the definition occupies, its `#line` directives above
+    // it and one blank line after it included; -1 when it shares a line.
+    cut_from: Vec<i64>
+    cut_to: Vec<i64>
+    is_root: Vec<i64>
+    // The next definition of the same name (an `#if` alternative), -1 for none.
+    dup_next: Vec<i64>
+    // One entry per file-scope prototype `<type> <name>(...);`, in order: the
+    // name it declares and the whole lines it occupies (-1 when it shares one).
+    decl_at: Vec<i64>
+    decl_len: Vec<i64>
+    decl_from: Vec<i64>
+    decl_to: Vec<i64>
+    // A function's edges: its uses @field(uses) from @field(edge_begin) up
+    // to @field(edge_end) while the unit is lexed, the definitions they name
+    // in @field(edges) once resolved.
+    edge_begin: Vec<i64>
+    edge_end: Vec<i64>
+    edges: Vec<i64>
+    // Where each name a function body uses starts in @field(src), in order.
+    uses: Vec<i64>
+    // The uses made anywhere but inside a function body: where each name
+    // starts (@field(item_at)) and the definition that uses it
+    // (@field(item_user)) — -1 for none, a root; -2 - q for the definition
+    // named by prototype q's name (@field(proto_at)), which may come after it.
+    item_user: Vec<i64>
+    item_at: Vec<i64>
+    proto_at: Vec<i64>
+    proto_len: Vec<i64>
+    // Definitions named by file-scope text, once resolved, and where each
+    // is named.
+    roots: Vec<i64>
+    root_at: Vec<i64>
+    // Open-addressed table of the definitions' names: the index + 1, 0 empty.
+    slots: Vec<i64>
+    mask: i64
+    // Whether some definition's name has that (length, first byte, last byte)
+    // key (Reach_sieve_key): most identifiers a body uses are locals and
+    // keywords, and this turns them away before they are hashed.
+    sieve: Vec<bool>
+    // Reach_byte_classes.
+    cls: Vec<i64>
+    // Every name the unit writes from @field(words_from) on, a member's and a directive's too, by
+    // where it is met first; a few stand there again (Reach_note_word). @field(word_last) is
+    // where a name of each key was last met.
+    words_from: i64
+    words: Vec<i64>
+    word_last: Vec<i64>
+    // The names that the unit defines at file scope and that no definition above
+    // has to have: a macro, an object that is kept whole (Reach_note_named).
+    named_at: Vec<i64>
+    named_len: Vec<i64>
+    // Is an initializer of the open item read, up to the `,` behind it?
+    init: bool
+    // The declarator `(*name)` of the open item, -1 for none.
+    ptr_at: i64
+    ptr_len: i64
+    // Lexer state.
+    bd: i64
+    pd: i64
+    prev: i64
+    member: bool
+    item_from: i64
+    call_at: i64
+    call_len: i64
+    pend_at: i64
+    pend_len: i64
+    // A parenthesized declarator, `<type> (name)(<params>)` — the spelling a
+    // function with a same-name call-site macro is defined under, so the macro
+    // does not expand at its own definition: `pg_open` while a group opened at
+    // depth 0 is read, `pg_tokens` the tokens in it and `pg_at`/`pg_len` its
+    // identifier; when it closes holding that one identifier alone,
+    // `pg_name_at`/`pg_name_len` is the name a `(` right after it declares.
+    pg_open: bool
+    pg_tokens: i64
+    pg_at: i64
+    pg_len: i64
+    pg_name_at: i64
+    pg_name_len: i64
+    skip_pd: i64
+    attr_pd: i64
+    attr_root: bool
+    // In a body, how many parentheses of an `__attribute__` are open; -1 outside one.
+    body_attr: i64
+    has_eq: bool
+    has_agg: bool
+    group: i64
+    fn_hdr: i64
+    // Definitions numbered so far (-1 for none), and the function whose body
+    // is open.
+    fn_idx: i64
+    cur_fn: i64
+    // Edges made anywhere but inside a function body: a header's names, an
+    // item's, and a name an item also declares (an enumerator, a tag) to the
+    // item: definition @field(xedge_from) uses
+    // @field(xedge_to).
+    xedge_from: Vec<i64>
+    xedge_to: Vec<i64>
+    // The definitions that are functions, and those that are `static` objects.
+    fn_defs: Vec<i64>
+    obj_defs: Vec<i64>
+    // Where each name the open file-scope item uses starts, given its user
+    // where the item ends (Reach_flush_uses).
+    item_uses: Vec<i64>
+    // The open file-scope item, as far as it tells what it declares: the
+    // last name read at depth 0 (@field(last_at)), the declarator's name
+    // (@field(dname_at)), an aggregate's tag, an enum's enumerators.
+    last_at: i64
+    last_len: i64
+    dname_at: i64
+    dname_len: i64
+    tag_at: i64
+    tag_len: i64
+    want_tag: bool
+    has_typedef: bool
+    has_static: bool
+    had_paren: bool
+    agg_enum: bool
+    enum_ok: bool
+    enum_at: Vec<i64>
+    enum_len: Vec<i64>
+    // Each file-scope aggregate's definition, from its `{` to its `}`, in order.
+    agg_from: Vec<i64>
+    agg_to: Vec<i64>
+    // The second name of each call-site macro (Reach_self_macro).
+    macro_at: Vec<i64>
+    // The definition each of @field(decl_at) names (Reach_resolve), -1 for none.
+    decl_def: Vec<i64>
+    // Where each name of a function that the program defines stands, in order
+    // (Reach_resolve).
+    own: Vec<i64>
+end
+
+// The table of C names to source names codegen writes for a stop's chain
+// (CodeGen_emit_frame_names): one line per function, which goes with it.
+const REACH_FRAMES_TABLE: string = "__blitz_frames"
+
+@doc(
+    purpose: "Whole lines (@field(lines) of them, @field(text)) to write before the line of the unit that begins at @field(at)."
+    why: "What only the whole unit says is written into the middle of it without a second copy of the unit (codegen_extern_names.blz)."
+)
+struct ReachAdd
+    at: i64
+    text: string
+    lines: i64
+end
+
+@doc(
+    purpose: "One piece of the written unit: the unit's bytes @field(from) up to @field(to), or, when @field(from) is -1, @field(text) — a `#line` directive the writer made, or the whole unit when nothing was taken out."
+    why: "A span, not a copy: a kept run is most of the unit, and copying every one held the kept unit a second time beside the unit itself — 4 MB of the compiler's own self-compile (#408). The writer turns one span into bytes at a time (Reach_piece_text) and lets them go before the next."
+)
+struct ReachPiece
+    from: i64
+    to: i64
+    text: string
+end
+
+@doc(
+    purpose: "Which functions keep the name that the author wrote: @field(exported), the C names of the program's `pub` functions, in a unit that defines no `main`; and whatever @field(c_from) up to @field(c_to) names, the bound headers and the calls of what they declare (0 and 0 without them)."
+)
+struct ReachNames
+    exported: Vec<string>
+    c_from: i64 = 0
+    c_to: i64 = 0
+end
+
+// The written unit: its pieces in order, and where in the unit REACH_OWN goes in, in order.
+struct ReachUnit
+    pieces: Vec<ReachPiece>
+    own: Vec<i64>
+end
+
+// What a function that the program defines is called in C, before its name.
+const REACH_OWN: string = "__blitz_own_"
+
+@doc(
+    purpose: "Append the bytes @field(from) up to @field(to) of the unit @field(src), with REACH_OWN before each name that begins at one of @field(own)."
+)
+fn Reach_copy(sb: *StringBuilder, src: string, own: Vec<i64>, from: i64, to: i64)
+    mut lo: i64 = 0
+    mut hi: i64 = own.length
+    loop
+        if lo >= hi break end
+        const mid: i64 = (lo + hi) / 2
+        if own[mid] < from
+            lo = mid + 1
+        else
+            hi = mid
+        end
+    end
+    mut at: i64 = from
+    loop
+        if lo >= own.length or own[lo] >= to break end
+        if own[lo] > at sb.append(src.view(at, own[lo] - at)) end
+        sb.append(REACH_OWN)
+        at = own[lo]
+        lo = lo + 1
+    end
+    if at < to sb.append(src.view(at, to - at)) end
+end
+
+@doc(
+    purpose: "The bytes of @field(p): its text, or its span of the unit @field(src) copied into @field(arena), the program's functions named (Reach_copy)."
+    why: "The one place a span becomes a string, so the copy lives exactly as long as the caller's @field(arena) — a scratch arena reset after each write keeps at most one piece's bytes."
+)
+fn Reach_piece_text(arena: *Arena, src: string, p: ReachPiece, own: Vec<i64>) -> string
+    if p.from < 0 return p.text end
+    mut sb: StringBuilder = StringBuilder.new(arena, (p.to - p.from) * 9 / 8 + 64)
+    Reach_copy(&sb, src, own, p.from, p.to)
+    return sb.build()
+end
+
+@doc(
+    purpose: "The byte classes of C's identifiers, by byte: 1 for a byte that can start one (a letter, `_`), 2 for a digit, 0 for any other."
+    why: "Read inline for every byte of the unit: a table read where a predicate would be a call per byte."
+)
+fn Reach_byte_classes(arena: *Arena) -> Vec<i64>
+    mut cls: Vec<i64> = Vec.filled(arena, 256, 0)
+    for c in 0 .. 256
+        if Chars_isCIdentStart(c)
+            cls[c] = 1
+        elif Chars_isCIdentContinue(c)
+            cls[c] = 2
+        end
+    end
+    return cls
+end
+
+@doc(
+    purpose: "Is the identifier at @field(at) (@field(len) bytes) of the unit the word @field(w)?"
+    why: "Compared in place: the unit is megabytes, and a copy per identifier would be most of the pass's cost. Unchecked reads: every caller passes a span inside the unit."
+)
+fn Reach_word(r: *Reach, at: i64, len: i64, w: string) -> bool
+    const p: *u8 = r.src.data
+    if len != w.length return false end
+    for k in 0 .. len
+        if raw(p[at + k]) != w[k] return false end
+    end
+    return true
+end
+
+fn Reach_bytes_eq(r: *Reach, a: i64, b: i64, len: i64) -> bool
+    const p: *u8 = r.src.data
+    for k in 0 .. len
+        if raw(p[a + k]) != raw(p[b + k]) return false end
+    end
+    return true
+end
+
+fn Reach_sieve_key(r: *Reach, at: i64, len: i64) -> i64
+    const p: *u8 = r.src.data
+    const first: i64 = raw(p[at])
+    const last: i64 = raw(p[at + len - 1])
+    return (len * 977 + first * 31 + last) & 65535
+end
+
+@doc(
+    purpose: "Record the name at @field(at) (@field(len) bytes) of the unit in Reach.words, unless it is the one of its key that was met last."
+    why: "A unit writes a name some fifty times, so the last one of a key is nearly always the same name: comparing the two in place takes the repeats out without hashing one, and a name that two others of its key part is only there twice."
+)
+fn Reach_note_word(r: *Reach, at: i64, len: i64)
+    const p: *u8 = r.src.data
+    const first: i64 = raw(p[at])
+    const mid: i64 = raw(p[at + len / 2])
+    const last: i64 = raw(p[at + len - 1])
+    const key: i64 = (len * 977 + first * 31 + mid * 131 + last) & (r.word_last.length - 1)
+    const was: i64 = r.word_last[key]
+    // (@field(was) is before @field(at), so what is read behind it is in the unit.)
+    if was >= 0 and Reach_bytes_eq(r, was, at, len) and r.cls[raw(p[was + len])] == 0 return end
+    r.word_last[key] = at
+    r.words.push(at)
+end
+
+fn Reach_bucket(r: *Reach, at: i64, len: i64) -> i64
+    const p: *u8 = r.src.data
+    mut h: i64 = 5381
+    for k in 0 .. len
+        h = wrapping(h * 33 + raw(p[at + k]))
+    end
+    return h & r.mask
+end
+
+@doc(
+    purpose: "The first definition named by the identifier at @field(at), -1 when no definition has that name."
+)
+fn Reach_lookup(r: *Reach, at: i64, len: i64) -> i64
+    if r.name_at.length == 0 return -1 end
+    if r.sieve[Reach_sieve_key(r, at, len)] == false return -1 end
+    mut s: i64 = Reach_bucket(r, at, len)
+    loop
+        const e: i64 = r.slots[s]
+        if e == 0 return -1 end
+        const j: i64 = e - 1
+        if r.name_len[j] == len and Reach_bytes_eq(r, r.name_at[j], at, len) return j end
+        s = (s + 1) & r.mask
+    end
+end
+
+@doc(
+    purpose: "Enter every definition's name into the lookup table, sized from the number of definitions, chaining a repeated name to its earlier definition."
+)
+fn Reach_index(r: *Reach, arena: *Arena)
+    mut cap: i64 = 16
+    loop
+        if cap >= r.name_at.length * 2 + 1 break end
+        cap = cap * 2
+    end
+    r.mask = cap - 1
+    r.slots = Vec.filled(arena, cap, 0)
+    r.sieve = Vec.filled(arena, 65536, false)
+    for j in 0 .. r.name_at.length
+        r.sieve[Reach_sieve_key(r, r.name_at[j], r.name_len[j])] = true
+    end
+    for j in 0 .. r.name_at.length
+        const first: i64 = Reach_lookup(r, r.name_at[j], r.name_len[j])
+        if first >= 0
+            mut k: i64 = first
+            loop
+                if r.dup_next[k] < 0 break end
+                k = r.dup_next[k]
+            end
+            r.dup_next[k] = j
+            continue
+        end
+        mut s: i64 = Reach_bucket(r, r.name_at[j], r.name_len[j])
+        loop
+            if r.slots[s] == 0 break end
+            s = (s + 1) & r.mask
+        end
+        r.slots[s] = j + 1
+    end
+end
+
+@doc(
+    purpose: "Record a use of the identifier at @field(at): an edge out of the function whose body is open, else a use of the open file-scope item, given its user where the item ends (Reach_flush_uses). Which definition it names, if any, is resolved once every definition is known (Reach_resolve)."
+    why: "A name after `.` or `->` is a member's, never a use. Inside an aggregate's definition a name is a member's or a type's: a type is a use, and a member's name only keeps a definition of that name, which can only keep too much. Only where the name starts is kept: a use is a whole identifier, so its length is read back off the unit (Reach_name_len)."
+)
+fn Reach_use(r: *Reach, at: i64)
+    if r.bd > 0 and r.group == REACH_GROUP_FN
+        r.uses.push(at)
+    else
+        r.item_uses.push(at)
+    end
+end
+
+@doc(
+    purpose: "Give the open item's uses their user @field(from): the definition the item is, -1 for an item that declares nothing this pass can take out (its uses are roots), or -2 - q for the definition prototype q names."
+)
+fn Reach_flush_uses(r: *Reach, from: i64)
+    for k in 0 .. r.item_uses.length
+        r.item_user.push(from)
+        r.item_at.push(r.item_uses[k])
+    end
+    r.item_uses.truncate(0)
+end
+
+@doc(
+    purpose: "Record one definition: its name at @field(at), the lines @field(from) up to @field(to) it occupies (-1 when it shares one or is never taken out), and whether the C runtime calls it."
+)
+fn Reach_add_def(r: *Reach, at: i64, len: i64, from: i64, to: i64, root: bool)
+    r.name_at.push(at)
+    r.name_len.push(len)
+    mut rt: i64 = 0
+    if root rt = 1 end
+    r.is_root.push(rt)
+    r.dup_next.push(-1)
+    r.cut_from.push(from)
+    r.cut_to.push(to)
+    r.edge_begin.push(0)
+    r.edge_end.push(0)
+end
+
+@doc(
+    purpose: "Settle the file-scope identifier waiting on the token after it: a use unless that token is `(`, which makes it a declarator."
+)
+fn Reach_settle(r: *Reach)
+    if r.pend_at < 0 return end
+    Reach_use(r, r.pend_at)
+    r.pend_at = -1
+end
+
+fn Reach_end_item(r: *Reach)
+    r.item_from = -1
+    r.call_at = -1
+    r.pend_at = -1
+    r.pg_open = false
+    r.pg_name_at = -1
+    r.init = false
+    r.ptr_at = -1
+    r.skip_pd = -1
+    r.attr_pd = -1
+    r.attr_root = false
+    r.has_eq = false
+    r.has_agg = false
+    r.prev = REACH_NONE
+    r.last_at = -1
+    r.dname_at = -1
+    r.tag_at = -1
+    r.want_tag = false
+    r.has_typedef = false
+    r.has_static = false
+    r.had_paren = false
+    r.agg_enum = false
+    r.enum_ok = false
+    r.enum_at.truncate(0)
+    r.enum_len.truncate(0)
+    r.item_uses.truncate(0)
+end
+
+@doc(
+    purpose: "An identifier of the unit at @field(at): a use inside a body or an initializer, and at file scope the state that decides what the item is."
+)
+fn Reach_on_ident(r: *Reach, at: i64, len: i64)
+    if r.member
+        r.member = false
+        if r.bd > 0 return end
+        r.prev = REACH_IDENT
+        return
+    end
+    if r.bd > 0
+        // An enumerator is declared where it stands, the item's own name.
+        if r.group == REACH_GROUP_AGG and r.agg_enum and r.bd == 1 and r.enum_ok
+            r.enum_ok = false
+            r.enum_at.push(at)
+            r.enum_len.push(len)
+            return
+        end
+        r.enum_ok = false
+        // `__attribute__((cleanup(f)))`: `cleanup` is the attribute's word, `f` a use.
+        if r.body_attr == 2 return end
+        if Reach_word(r, at, len, "__attribute__") r.body_attr = 0 end
+        Reach_use(r, at)
+        return
+    end
+    Reach_settle(r)
+    if r.item_from < 0 r.item_from = at end
+    if r.pd == 1 and r.pg_open
+        // The one mark before it is a `*`: no other can open a declarator.
+        if r.pg_tokens == 2 and r.pg_at < 0 and r.ptr_at < 0
+            r.ptr_at = at
+            r.ptr_len = len
+        end
+        r.pg_tokens = r.pg_tokens + 1
+        r.pg_at = at
+        r.pg_len = len
+    end
+    if r.pd == 0 r.pg_name_at = -1 end
+    r.prev = REACH_IDENT
+    if r.want_tag
+        r.want_tag = false
+        r.tag_at = at
+        r.tag_len = len
+    end
+    if Reach_word(r, at, len, "struct") or Reach_word(r, at, len, "union") or Reach_word(r, at, len, "enum")
+        r.has_agg = true
+        r.want_tag = true
+        if Reach_word(r, at, len, "enum") r.agg_enum = true end
+    end
+    if Reach_word(r, at, len, "typedef") r.has_typedef = true end
+    if Reach_word(r, at, len, "static") r.has_static = true end
+    if r.pd == 0 and Reach_word(r, at, len, "__attribute__") == false
+        r.last_at = at
+        r.last_len = len
+    end
+    if r.attr_pd >= 0 and r.pd > r.attr_pd
+        // GCC's attribute words that hand a function to the C runtime.
+        if Reach_word(r, at, len, "constructor") or Reach_word(r, at, len, "destructor") or Reach_word(r, at, len, "used")
+            r.attr_root = true
+        end
+    end
+    if Reach_word(r, at, len, "__attribute__") and r.attr_pd < 0
+        r.attr_pd = r.pd
+    end
+    // A declarator's parameter list names its parameters and their types: a
+    // type is a use, and a parameter's name can only keep too much.
+    if r.skip_pd >= 0 and r.pd > r.skip_pd
+        // An attribute's own word is none, what it is given may be (`body_attr` in a body).
+        if r.attr_pd < 0 or r.pd != r.attr_pd + 2 Reach_use(r, at) end
+        return
+    end
+    r.pend_at = at
+    r.pend_len = len
+end
+
+@doc(
+    purpose: "A file-scope `{`: open a function body when it follows the `)` of `<name>(...)` in an item with no `=`, else an aggregate's definition or an initializer."
+)
+fn Reach_open_group(r: *Reach, at: i64)
+    const after_params: bool = r.prev == REACH_CLOSE and r.pd == 0 and r.has_eq == false and r.call_at >= 0
+    if after_params and Reach_word(r, r.call_at, r.call_len, "__attribute__") == false
+        r.group = REACH_GROUP_FN
+        r.fn_idx = r.fn_idx + 1
+        r.cur_fn = r.fn_idx
+        r.fn_defs.push(r.cur_fn)
+        Reach_add_def(r, r.call_at, r.call_len, -1, -1, r.attr_root or Reach_word(r, r.call_at, r.call_len, "main"))
+        r.fn_hdr = at
+        if r.item_from >= 0 r.fn_hdr = r.item_from end
+        r.edge_begin[r.cur_fn] = r.uses.length
+        // The header's names — its return and parameter types — are the
+        // function's uses, like its body's.
+        Reach_flush_uses(r, r.cur_fn)
+    elif r.has_agg and r.has_eq == false
+        r.group = REACH_GROUP_AGG
+        r.enum_ok = true
+        r.agg_from.push(at)
+    else
+        r.group = REACH_GROUP_INIT
+    end
+    r.bd = 1
+end
+
+@doc(
+    purpose: "The lines the definition whose body closes at @field(close) occupies, recorded as its cut — or none, when another item shares one of them."
+    why: "Lines, so the writer can keep the `#line` map exact by counting them. The `#line` directives right above the header go with it (they map only its lines), and so does the one blank line codegen writes after every body."
+)
+fn Reach_record_cut(r: *Reach, close: i64)
+    const ls: i64 = Reach_cut_start(r, r.fn_hdr)
+    if ls < 0 return end
+    mut te: i64 = Reach_line_end(r, close)
+    if te < 0 return end
+    if te < r.src.length and r.src[te] == 10 te = te + 1 end
+    r.cut_from[r.cur_fn] = ls
+    r.cut_to[r.cur_fn] = te
+end
+
+@doc(
+    purpose: "The first line a definition whose first token is at @field(hdr) occupies — the `#line` directives right above it included, which map only its lines — or -1 when another item shares the line."
+)
+fn Reach_cut_start(r: *Reach, hdr: i64) -> i64
+    mut ls: i64 = Reach_line_start(r, hdr)
+    if ls < 0 return -1 end
+    loop
+        if ls == 0 break end
+        mut ps: i64 = ls - 1
+        loop
+            if ps == 0 or r.src[ps - 1] == 10 break end
+            ps = ps - 1
+        end
+        if ls - 1 - ps < 6 or Reach_word(r, ps, 6, "#line ") == false break end
+        ls = ps
+    end
+    return ls
+end
+
+@doc(
+    purpose: "The start of the line holding @field(at) of the unit when only blanks come before it on that line, else -1."
+)
+fn Reach_line_start(r: *Reach, at: i64) -> i64
+    mut ls: i64 = at
+    loop
+        if ls == 0 break end
+        const c: i64 = r.src[ls - 1]
+        if c == 10 break end
+        if c != 32 and c != 9 return -1 end
+        ls = ls - 1
+    end
+    return ls
+end
+
+@doc(
+    purpose: "The offset just past the newline that ends the line holding @field(at) of the unit when only blanks come after it on that line (the unit's end when it has no newline), else -1."
+)
+fn Reach_line_end(r: *Reach, at: i64) -> i64
+    const n: i64 = r.src.length
+    mut te: i64 = at + 1
+    loop
+        if not (te < n and (r.src[te] == 32 or r.src[te] == 9)) break end
+        te = te + 1
+    end
+    if te < n and r.src[te] != 10 return -1 end
+    if te < n te = te + 1 end
+    return te
+end
+
+@doc(
+    purpose: "The file-scope item that the `;` at @field(at) ends, recorded when it is a prototype: `<name>(...)` closes it with no `=` in it."
+    why: "Its lines are recorded only when it occupies them whole, as a definition's are. Whose prototype it is, and whether it goes, is decided once every definition is known (Reach_decl_live): it may declare a function defined after it, or one the unit never defines — the runtime's, a library's."
+)
+fn Reach_record_decl(r: *Reach, at: i64)
+    if Reach_is_prototype(r) == false or r.item_from < 0 return end
+    if Reach_word(r, r.call_at, r.call_len, "__attribute__") return end
+    mut from: i64 = Reach_line_start(r, r.item_from)
+    mut to: i64 = Reach_line_end(r, at)
+    if from < 0 or to < 0
+        from = -1
+        to = -1
+    end
+    r.decl_at.push(r.call_at)
+    r.decl_len.push(r.call_len)
+    r.decl_from.push(from)
+    r.decl_to.push(to)
+end
+
+// Is the file-scope item the `;` ends a prototype: `<name>(...)` closes it,
+// with no `=` in it, and it is not a typedef of a function type?
+fn Reach_is_prototype(r: *Reach) -> bool
+    return r.prev == REACH_CLOSE and r.has_eq == false and r.call_at >= 0 and r.has_typedef == false
+end
+
+@doc(
+    purpose: "The file-scope item the `;` at @field(at) ends: a prototype (Reach_record_decl), a definition this pass can take out — a typedef, an aggregate's definition by its tag, a `static` object — or anything else, whose uses are roots."
+    why: "What an item declares is read off its own tokens: a typedef or a `static` object its declarator, an aggregate its tag, an enum each enumerator besides. Its uses are its definition's edges, so a type, a constant or an instance's struct is kept exactly when something kept names it (#421). Only what has no linkage, or internal linkage, can go — a type, a `static` object — since an external name may be read from outside the unit; and a declarator with a parenthesis in it (a function type) is kept whole, as a name this lexer does not take apart."
+)
+fn Reach_close_item(r: *Reach, at: i64)
+    // (`int n __attribute__((unused));` ends as a prototype does, with no parameters.)
+    if (r.init or r.prev != REACH_IDENT) and (Reach_is_prototype(r) == false or r.had_paren == false) Reach_note_named(r) end
+    if r.dname_at < 0 and r.last_at >= 0
+        r.dname_at = r.last_at
+        r.dname_len = r.last_len
+    end
+    if Reach_is_prototype(r)
+        Reach_record_decl(r, at)
+        // Its uses are its function's edges when that function can be taken
+        // out, else roots — known once every definition is (Reach_resolve).
+        if r.item_uses.length > 0
+            Reach_flush_uses(r, -2 - r.proto_at.length)
+            r.proto_at.push(r.call_at)
+            r.proto_len.push(r.call_len)
+        end
+        return
+    end
+    mut own_at: i64 = -1
+    mut own_len: i64 = 0
+    if r.has_typedef and r.had_paren == false and r.dname_at >= 0
+        own_at = r.dname_at
+        own_len = r.dname_len
+    elif r.has_typedef == false and r.has_agg and r.has_eq == false and r.tag_at >= 0 and r.dname_at == r.tag_at
+        own_at = r.tag_at
+        own_len = r.tag_len
+    elif r.has_typedef == false and r.has_agg == false and r.has_static and r.had_paren == false and r.dname_at >= 0
+        own_at = r.dname_at
+        own_len = r.dname_len
+    end
+    if own_at < 0
+        Reach_flush_uses(r, -1)
+        return
+    end
+    const owner: i64 = r.fn_idx + 1
+    if r.has_typedef == false and r.has_agg == false r.obj_defs.push(owner) end
+    mut names: i64 = 1
+    const tag_alias: bool = r.tag_at >= 0 and r.tag_at != own_at and (r.tag_len != own_len or Reach_bytes_eq(r, r.tag_at, own_at, own_len) == false)
+    if tag_alias names = names + 1 end
+    names = names + r.enum_at.length
+    r.fn_idx = r.fn_idx + names
+    Reach_flush_uses(r, owner)
+    mut from: i64 = Reach_cut_start(r, r.item_from)
+    mut to: i64 = Reach_line_end(r, at)
+    if from < 0 or to < 0
+        from = -1
+        to = -1
+    end
+    Reach_add_def(r, own_at, own_len, from, to, r.attr_root)
+    if tag_alias Reach_add_alias(r, r.tag_at, r.tag_len, owner) end
+    for k in 0 .. r.enum_at.length
+        Reach_add_alias(r, r.enum_at[k], r.enum_len[k], owner)
+    end
+end
+
+@doc(
+    purpose: "Note the names that the open file-scope item, no prototype, defines as far as it is read: its declarator's, and an enum's enumerators."
+    why: "An item that is kept whole is no definition of this pass (Reach_close_item), and is one to who asks which names the unit defines (Reach_defines). A name that is one here and there is noted twice, which costs less than to ask. `struct X;` and an `extern` define none."
+)
+fn Reach_note_named(r: *Reach)
+    if r.item_from < 0 or Reach_word(r, r.item_from, Reach_name_len(r, r.item_from), "extern") return end
+    for k in 0 .. r.enum_at.length
+        r.named_at.push(r.enum_at[k])
+        r.named_len.push(r.enum_len[k])
+    end
+    mut at: i64 = r.last_at
+    mut len: i64 = r.last_len
+    if (r.init or r.prev != REACH_IDENT) and r.dname_at >= 0
+        at = r.dname_at
+        len = r.dname_len
+    end
+    if r.ptr_at >= 0
+        at = r.ptr_at
+        len = r.ptr_len
+    end
+    if at < 0 or at == r.tag_at return end
+    r.named_at.push(at)
+    r.named_len.push(len)
+end
+
+@doc(
+    purpose: "Does the unit define the name @field(name) at file scope as it is written: a function that keeps its name (@field(names)), a type, an object, an enumerator or a macro, one that nothing reaches too?"
+    why: "A function that nothing else calls is reached by the call of a binding whose C name is its own. One that is written under REACH_OWN is not, nor is the macro that hands it its site: the binding's name is the library's there. Asked of a few names, the bindings' with a `symbol:`, so it looks at each definition of the scanned unit (Reach_scan) and builds no table."
+)
+fn Reach_defines(r: *Reach, arena: *Arena, name: string, names: ReachNames) -> bool
+    for k in 0 .. r.fn_defs.length
+        const f: i64 = r.fn_defs[k]
+        if r.name_len[f] != name.length or Reach_word(r, r.name_at[f], r.name_len[f], name) == false continue end
+        const exported: HashMap<string, bool> = Reach_exported(r, arena, names)
+        if Reach_is_own(r, f, names, &exported) return false end
+    end
+    for j in 0 .. r.name_at.length
+        if r.name_len[j] == name.length and Reach_word(r, r.name_at[j], r.name_len[j], name) return true end
+    end
+    for j in 0 .. r.named_at.length
+        if r.named_len[j] == name.length and Reach_word(r, r.named_at[j], r.named_len[j], name) return true end
+    end
+    return false
+end
+
+// A second name an item declares: no lines of its own, and a use of
+// it is a use of the item.
+fn Reach_add_alias(r: *Reach, at: i64, len: i64, owner: i64)
+    r.xedge_from.push(r.name_at.length)
+    r.xedge_to.push(owner)
+    Reach_add_def(r, at, len, -1, -1, false)
+end
+
+@doc(
+    purpose: "Punctuation at @field(at) of the unit: brace and paren depth, the item boundaries `;` and a body's closing `}`, and the declarator a `(` makes of the identifier before it."
+)
+fn Reach_on_punct(r: *Reach, at: i64, c: i64)
+    const n: i64 = r.src.length
+    r.member = c == 46 or (c == 45 and at + 1 < n and r.src[at + 1] == 62)
+    if r.bd > 0
+        r.enum_ok = c == 44 and r.bd == 1
+        if r.body_attr >= 0
+            if c == 40 r.body_attr = r.body_attr + 1 end
+            if c == 41 r.body_attr = r.body_attr - 1 end
+            if r.body_attr == 0 r.body_attr = -1 end
+        end
+        if c == 123 r.bd = r.bd + 1 end
+        if c == 125
+            r.bd = r.bd - 1
+            if r.bd == 0
+                if r.group == REACH_GROUP_FN
+                    Reach_record_cut(r, at)
+                    r.edge_end[r.cur_fn] = r.uses.length
+                    r.group = REACH_GROUP_NONE
+                    Reach_end_item(r)
+                    return
+                end
+                if r.group == REACH_GROUP_AGG r.agg_to.push(at) end
+                r.group = REACH_GROUP_NONE
+                r.prev = REACH_OTHER
+            end
+        end
+        return
+    end
+    if r.item_from < 0 r.item_from = at end
+    r.want_tag = false
+    if r.pd == 0 and (c == 61 or c == 91 or c == 44 or c == 59)
+        if r.prev == REACH_IDENT and r.init == false Reach_note_named(r) end
+        if c == 61 r.init = true end
+        if c == 44 r.init = false end
+    end
+    if r.pd == 0 and r.dname_at < 0 and r.last_at >= 0 and (c == 61 or c == 91)
+        r.dname_at = r.last_at
+        r.dname_len = r.last_len
+    end
+    if c == 40
+        if r.pd == 0 and r.has_eq == false and r.attr_pd < 0 and (r.pend_at < 0 or Reach_word(r, r.pend_at, r.pend_len, "__attribute__") == false) r.had_paren = true end
+        if r.pend_at >= 0
+            if r.pd == 0
+                r.call_at = r.pend_at
+                r.call_len = r.pend_len
+            end
+            if r.skip_pd < 0 r.skip_pd = r.pd end
+            r.pend_at = -1
+        elif r.pd == 0
+            if r.prev == REACH_CLOSE and r.pg_name_at >= 0
+                // `(name)(`: the parenthesized declarator names what this
+                // parameter list belongs to, so the name before the first `(`,
+                // taken for the declarator there, is its return type: a use.
+                if r.call_at >= 0 Reach_use(r, r.call_at) end
+                r.call_at = r.pg_name_at
+                r.call_len = r.pg_name_len
+                if r.skip_pd < 0 r.skip_pd = r.pd end
+            else
+                r.call_at = -1
+            end
+        end
+        if r.pd == 1 and r.pg_open r.pg_tokens = r.pg_tokens + 2 end
+        if r.pd == 0
+            r.pg_open = true
+            r.pg_tokens = 0
+            r.pg_at = -1
+            r.pg_name_at = -1
+        end
+        r.pd = r.pd + 1
+        r.prev = REACH_OTHER
+        return
+    end
+    Reach_settle(r)
+    if c != 41
+        if r.pd == 1 and r.pg_open r.pg_tokens = r.pg_tokens + 2 end
+        if r.pd == 0 r.pg_name_at = -1 end
+    end
+    if c == 41
+        if r.pd == 1 and r.pg_open
+            r.pg_open = false
+            if r.pg_tokens == 1
+                r.pg_name_at = r.pg_at
+                r.pg_name_len = r.pg_len
+            else
+                r.pg_name_at = -1
+            end
+        end
+        if r.pd > 0 r.pd = r.pd - 1 end
+        if r.skip_pd >= 0 and r.pd <= r.skip_pd r.skip_pd = -1 end
+        if r.attr_pd >= 0 and r.pd <= r.attr_pd r.attr_pd = -1 end
+        r.prev = REACH_CLOSE
+        return
+    end
+    if c == 61 r.has_eq = true end
+    if c == 123
+        Reach_open_group(r, at)
+        r.prev = REACH_OTHER
+        return
+    end
+    if c == 59 and r.pd == 0
+        Reach_close_item(r, at)
+        Reach_end_item(r)
+        return
+    end
+    r.prev = REACH_OTHER
+end
+
+@doc(
+    purpose: "When the `#define` whose directive word ends at @field(w) is a call-site macro — `NAME(<params>) NAME(<args>)`, a function-like macro whose body is a call of its own name — the offset of NAME, its second one kept (`macro_at`); -1 otherwise."
+    why: "Such a macro is the function's call-site form (a std/ body's, src/codegen_contract.blz CodeGen_emit_site_macro): it adds an argument and names nothing else, so it is no root, and its line is a declaration of the function, taken out with it as a prototype is. The function is used where a body writes the macro's name, which is a use like any call."
+)
+fn Reach_self_macro(r: *Reach, w: i64) -> i64
+    const n: i64 = r.src.length
+    mut k: i64 = w
+    loop
+        if not (k < n and (r.src[k] == 32 or r.src[k] == 9)) break end
+        k = k + 1
+    end
+    const a: i64 = k
+    loop
+        if not (k < n and r.cls[r.src[k]] > 0) break end
+        k = k + 1
+    end
+    const len: i64 = k - a
+    if len == 0 or k >= n or r.src[k] != 40 return -1 end
+    loop
+        if not (k < n and r.src[k] != 41 and r.src[k] != 10) break end
+        k = k + 1
+    end
+    if k >= n or r.src[k] != 41 return -1 end
+    k = k + 1
+    loop
+        if not (k < n and (r.src[k] == 32 or r.src[k] == 9)) break end
+        k = k + 1
+    end
+    if k + len >= n or Reach_bytes_eq(r, a, k, len) == false return -1 end
+    if r.src[k + len] != 40 return -1 end
+    r.macro_at.push(k)
+    return a
+end
+
+@doc(
+    purpose: "A preprocessor line starting at @field(at) (its `#`): the names a `#define` or a condition uses are roots; `#line` and `#include` name none. Returns the offset of the newline that ends it, continuations included."
+    why: "Roots, not a macro's edges: a header included further down (preamble_user_ffi.h) expands macros and names the unit's types in text this pass never reads, so whatever a macro's body or a condition names may be needed by it."
+)
+fn Reach_directive(r: *Reach, at: i64) -> i64
+    const n: i64 = r.src.length
+    mut i: i64 = at + 1
+    loop
+        if not (i < n and (r.src[i] == 32 or r.src[i] == 9)) break end
+        i = i + 1
+    end
+    mut w: i64 = i
+    loop
+        if not (w < n and r.cls[r.src[w]] > 0) break end
+        w = w + 1
+    end
+    const noted: bool = at >= r.words_from
+    if noted and w > i Reach_note_word(r, i, w - i) end
+    mut self_at: i64 = -1
+    if Reach_word(r, i, w - i, "define")
+        self_at = Reach_self_macro(r, w)
+        mut m: i64 = w
+        loop
+            if not (m < n and (r.src[m] == 32 or r.src[m] == 9)) break end
+            m = m + 1
+        end
+        r.named_at.push(m)
+        r.named_len.push(Reach_name_len(r, m))
+    end
+    // (The words of a `#pragma` are the C compiler's: `push`, `pack`, `diagnostic`.)
+    const quiet: bool = Reach_word(r, i, w - i, "line") or Reach_word(r, i, w - i, "include") or Reach_word(r, i, w - i, "pragma") or self_at >= 0
+
+    mut k: i64 = w
+    loop
+        if k >= n break end
+        const c: i64 = r.src[k]
+        if c == 10
+            if r.src[k - 1] == 92
+                k = k + 1
+                continue
+            end
+            break
+        end
+        if c == 34 or c == 39
+            k = k + 1
+            loop
+                if not (k < n and r.src[k] != c and r.src[k] != 10) break end
+                if r.src[k] == 92 k = k + 1 end
+                k = k + 1
+            end
+            k = k + 1
+            continue
+        end
+        if r.cls[c] == 1
+            mut e: i64 = k + 1
+            loop
+                if not (e < n and r.cls[r.src[e]] > 0) break end
+                e = e + 1
+            end
+            // A member's name is no use here either (Reach_on_ident).
+            const member: bool = r.src[k - 1] == 46 or (r.src[k - 1] == 62 and r.src[k - 2] == 45)
+            if quiet == false and member == false
+                r.item_user.push(-1)
+                r.item_at.push(k)
+            end
+            if noted Reach_note_word(r, k, e - k) end
+            k = e
+            continue
+        end
+        if r.cls[c] == 2
+            // A number's letters are no name (`0x1fULL`).
+            loop
+                if not (k < n and r.cls[r.src[k]] > 0) break end
+                k = k + 1
+            end
+            continue
+        end
+        k = k + 1
+    end
+    // A call-site macro's line declares its function: it goes when the
+    // function does (Reach_decl_live), as a prototype does.
+    if self_at >= 0 and k < n
+        const from: i64 = Reach_line_start(r, at)
+        if from >= 0
+            r.decl_at.push(self_at)
+            r.decl_len.push(Reach_name_len(r, self_at))
+            r.decl_from.push(from)
+            r.decl_to.push(k + 1)
+        end
+    end
+    return k
+end
+
+@doc(
+    purpose: "A string literal from @field(at) (its opening quote) to @field(close) (its closing one) at file scope: when it is a line of REACH_FRAMES_TABLE, `\"<C name>\\t…\"` alone on its line, it is recorded as a declaration of that C name, kept exactly as a prototype of it is."
+    why: "The table maps a function's C name to the name its source spells, one line per function — a line about a function, so it goes when the function's definition does, by the same rule (Reach_decl_live) that takes a prototype out with its body."
+)
+fn Reach_frame_entry(r: *Reach, at: i64, close: i64)
+    if r.dname_at < 0 return end
+    if Reach_word(r, r.dname_at, r.dname_len, REACH_FRAMES_TABLE) == false return end
+    mut e: i64 = at + 1
+    loop
+        if not (e < close and r.cls[r.src[e]] > 0) break end
+        e = e + 1
+    end
+    if e == at + 1 or e >= close or r.src[e] != 92 return end
+    const from: i64 = Reach_line_start(r, at)
+    const to: i64 = Reach_line_end(r, close)
+    if from < 0 or to < 0 return end
+    r.decl_at.push(at + 1)
+    r.decl_len.push(e - at - 1)
+    r.decl_from.push(from)
+    r.decl_to.push(to)
+end
+
+@doc(
+    purpose: "The lexer's one pass over the unit: it records the definitions and the uses."
+    why: "Comments and string/character literals are skipped whole, numbers are not names, and a `#` that starts a line is a directive — the C the emitter writes, lexed as C lexes it."
+)
+fn Reach_scan(r: *Reach)
+    const src: string = r.src
+    // Every read below is behind the `< n` test of its loop or its `if`.
+    const p: *u8 = src.data
+    const n: i64 = src.length
+    mut i: i64 = 0
+    mut bol: bool = true
+    loop
+        if not (i < n) break end
+        const c: i64 = raw(p[i])
+        if c == 10
+            bol = true
+            i = i + 1
+            continue
+        end
+        if c == 32 or c == 9 or c == 13 or c == 12 or c == 11
+            i = i + 1
+            continue
+        end
+        if c == 35 and bol
+            i = Reach_directive(r, i)
+            continue
+        end
+        bol = false
+        if c == 47 and i + 1 < n and raw(p[i + 1]) == 47
+            loop
+                if not (i < n and raw(p[i]) != 10) break end
+                i = i + 1
+            end
+            continue
+        end
+        if c == 47 and i + 1 < n and raw(p[i + 1]) == 42
+            i = i + 2
+            loop
+                if not (i + 1 < n and (raw(p[i]) != 42 or raw(p[i + 1]) != 47)) break end
+                i = i + 1
+            end
+            i = i + 2
+            continue
+        end
+        if c == 34 or c == 39
+            mut k: i64 = i + 1
+            loop
+                if not (k < n and raw(p[k]) != c) break end
+                if raw(p[k]) == 92 k = k + 1 end
+                k = k + 1
+            end
+            if r.bd == 0
+                Reach_settle(r)
+                if r.item_from < 0 r.item_from = i end
+                r.prev = REACH_OTHER
+                if c == 34 Reach_frame_entry(r, i, k) end
+            end
+            r.member = false
+            i = k + 1
+            continue
+        end
+        if c >= 48 and c <= 57
+            mut k: i64 = i + 1
+            loop
+                if not (k < n and (r.cls[raw(p[k])] > 0 or raw(p[k]) == 46)) break end
+                k = k + 1
+            end
+            if r.bd == 0
+                Reach_settle(r)
+                if r.item_from < 0 r.item_from = i end
+                r.prev = REACH_OTHER
+            end
+            r.member = false
+            i = k
+            continue
+        end
+        if r.cls[c] == 1
+            mut k: i64 = i + 1
+            loop
+                if not (k < n and r.cls[raw(p[k])] > 0) break end
+                k = k + 1
+            end
+            if i >= r.words_from Reach_note_word(r, i, k - i) end
+            Reach_on_ident(r, i, k - i)
+            i = k
+            continue
+        end
+        Reach_on_punct(r, i, c)
+        // `->` is one token: its `>` must not end the member it introduces.
+        if c == 45 and i + 1 < n and raw(p[i + 1]) == 62
+            i = i + 2
+        else
+            i = i + 1
+        end
+    end
+    Reach_settle(r)
+    Reach_flush_uses(r, -1)
+end
+
+@doc(
+    purpose: "The length of the identifier that starts at @field(at) of the unit."
+    why: "A use is recorded by where its name starts (Reach_use): every use is a whole identifier, which ends at the first byte that cannot continue one. Unchecked reads: each of the unit is behind the `< n` test, and a byte indexes the 256 classes."
+)
+fn Reach_name_len(r: *Reach, at: i64) -> i64
+    const p: *u8 = r.src.data
+    const cls: *i64 = r.cls.data
+    const n: i64 = r.src.length
+    mut e: i64 = at + 1
+    loop
+        if not (e < n and raw(cls[raw(p[e])]) > 0) break end
+        e = e + 1
+    end
+    return e - at
+end
+
+fn Reach_lookup_use(r: *Reach, at: i64) -> i64
+    return Reach_lookup(r, at, Reach_name_len(r, at))
+end
+
+@doc(
+    purpose: "Resolve every recorded use against the definitions (Reach_index): a body's into its function's edges, the rest into edges out of the definition that uses them or into roots; a use that names no definition goes."
+    why: "After the pass, not during it: a use may name a definition further down — a function another calls before its body, a prototype's function — so only now are the definition a name means, and whether a prototype's function can be taken out, known. A function's uses are resolved in order into its own run of edges, so each run follows the last; a body the unit never closes has none, as it never ended one."
+    why: "What names a function that the program defines is noted as it is resolved (`own`): it is the same question, and asking it twice would be a second lookup of every name in the unit."
+)
+fn Reach_resolve(r: *Reach, arena: *Arena, names: ReachNames)
+    const mine: Vec<bool> = Reach_own_defs(r, arena, names)
+    // Where a body names one, in order; where anything else does, in none.
+    mut in_body: Vec<i64> = Vec.new(arena, 1024)
+    mut others: Vec<i64> = Vec.new(arena, 1024)
+    for j in 0 .. r.name_at.length
+        const b: i64 = r.edge_begin[j]
+        const e: i64 = r.edge_end[j]
+        r.edge_begin[j] = r.edges.length
+        for k in b .. e
+            const d: i64 = Reach_lookup_use(r, r.uses[k])
+            if d < 0 continue end
+            r.edges.push(d)
+            if mine[d] in_body.push(r.uses[k]) end
+        end
+        r.edge_end[j] = r.edges.length
+        if mine[j] others.push(r.name_at[j]) end
+    end
+    for d in 0 .. r.decl_at.length
+        const j: i64 = Reach_lookup(r, r.decl_at[d], r.decl_len[d])
+        r.decl_def.push(j)
+        // One in a string is a line of the frame table's.
+        if j >= 0 and mine[j] and r.src[r.decl_at[d] - 1] != 34 others.push(r.decl_at[d]) end
+    end
+    for k in 0 .. r.macro_at.length
+        const j: i64 = Reach_lookup_use(r, r.macro_at[k])
+        if j >= 0 and mine[j] others.push(r.macro_at[k]) end
+    end
+    mut proto_fn: Vec<i64> = Vec.filled(arena, r.proto_at.length, -1)
+    for q in 0 .. r.proto_at.length
+        const j: i64 = Reach_lookup(r, r.proto_at[q], r.proto_len[q])
+        if j >= 0 and r.cut_from[j] >= 0 proto_fn[q] = j end
+    end
+    for k in 0 .. r.item_at.length
+        const d: i64 = Reach_lookup_use(r, r.item_at[k])
+        if d < 0 continue end
+        if mine[d] others.push(r.item_at[k]) end
+        mut from: i64 = r.item_user[k]
+        if from <= -2 from = proto_fn[-2 - from] end
+        if from >= 0
+            r.xedge_from.push(from)
+            r.xedge_to.push(d)
+        else
+            r.roots.push(d)
+            r.root_at.push(r.item_at[k])
+        end
+    end
+    Reach_note_own(r, in_body, others, names)
+end
+
+// Whether the name of `len` bytes at `at` begins with `__blitz_`. The word is asked
+// for without its last byte: a literal that ends in `_` is one codegen builds the
+// runtime's names from (tools/lint_string_site.py), and nothing is built here.
+fn Reach_is_runtime_name(r: *Reach, at: i64, len: i64) -> bool
+    return len > 8 and Reach_word(r, at, 7, "__blitz") and r.src[at + 7] == 95  // an underscore
+end
+
+@doc(
+    purpose: "Which definitions are functions that the program defines and C may not name: each by its first definition (Reach_lookup) and by its own index."
+)
+fn Reach_own_defs(r: *Reach, arena: *Arena, names: ReachNames) -> Vec<bool>
+    mut mine: Vec<bool> = Vec.filled(arena, r.name_at.length, false)
+    const exported: HashMap<string, bool> = Reach_exported(r, arena, names)
+    for k in 0 .. r.fn_defs.length
+        const j: i64 = r.fn_defs[k]
+        if Reach_is_own(r, j, names, &exported) == false continue end
+        const first: i64 = Reach_lookup(r, r.name_at[j], r.name_len[j])
+        if first >= 0 mine[first] = true end
+        mine[j] = true
+    end
+    return mine
+end
+
+// The functions that keep their names because others link them: none in a unit with a `main`.
+fn Reach_exported(r: *Reach, arena: *Arena, names: ReachNames) -> HashMap<string, bool>
+    mut exported: HashMap<string, bool> = HashMap.new(arena, 16)
+    for k in 0 .. r.fn_defs.length
+        const j: i64 = r.fn_defs[k]
+        if Reach_word(r, r.name_at[j], r.name_len[j], "main") return exported end
+    end
+    for k in 0 .. names.exported.length
+        exported.insert(names.exported[k], true)
+    end
+    return exported
+end
+
+// Whether the function that definition @j is, is written under REACH_OWN.
+fn Reach_is_own(r: *Reach, j: i64, names: ReachNames, exported: *HashMap<string, bool>) -> bool
+    const at: i64 = r.name_at[j]
+    const len: i64 = r.name_len[j]
+    if (at >= names.c_from and at < names.c_to) or Reach_is_runtime_name(r, at, len) or Reach_word(r, at, len, "main") return false end
+    return exported.has(r.src.view(at, len)) == false
+end
+
+@doc(
+    purpose: "Keep in `own`, in order and once each, the places @field(in_body) and @field(others) that are the function's name: not one in an aggregate's definition, a field's, nor one in what is C's (ReachNames)."
+)
+fn Reach_note_own(r: *Reach, in_body: Vec<i64>, others: Vec<i64>, names: ReachNames)
+    mut rest: Vec<i64> = others
+    rest.sort(fn(a: i64, b: i64) -> i64 return a - b end)
+    mut i: i64 = 0
+    mut k: i64 = 0
+    mut agg: i64 = 0
+    mut last: i64 = -1
+    loop
+        mut at: i64 = 0
+        if i < in_body.length and (k >= rest.length or in_body[i] <= rest[k])
+            at = in_body[i]
+            i = i + 1
+        elif k < rest.length
+            at = rest[k]
+            k = k + 1
+        else
+            break
+        end
+        if at == last or (at >= names.c_from and at < names.c_to) continue end
+        loop
+            if not (agg < r.agg_to.length and r.agg_to[agg] < at) break end
+            agg = agg + 1
+        end
+        if agg < r.agg_to.length and r.agg_from[agg] < at continue end
+        r.own.push(at)
+        last = at
+    end
+end
+
+@doc(
+    purpose: "Mark every definition reachable from the roots: the C runtime's, the names file-scope text uses, and — in a unit with no `main` — the definitions @field(lib_roots) names."
+)
+fn Reach_mark(r: *Reach, arena: *Arena, lib_roots: Vec<string>) -> Vec<i64>
+    const nf: i64 = r.name_at.length
+    mut live: Vec<i64> = Vec.filled(arena, nf, 0)
+    mut work: Vec<i64> = Vec.new(arena, nf + 1)
+    mut has_main: bool = false
+    for j in 0 .. nf
+        if Reach_word(r, r.name_at[j], r.name_len[j], "main") has_main = true end
+        if r.is_root[j] == 1 work.push(j) end
+    end
+    for k in 0 .. r.roots.length
+        work.push(r.roots[k])
+    end
+    if has_main == false
+        for k in 0 .. lib_roots.length
+            const name: string = lib_roots[k]
+            for j in 0 .. nf
+                if Reach_word(r, r.name_at[j], r.name_len[j], name)
+                    work.push(j)
+                    break
+                end
+            end
+        end
+    end
+    // The edges made outside function bodies, indexed by the definition
+    // that uses: x_to from x_start[j] to x_start[j + 1].
+    mut x_start: Vec<i64> = Vec.filled(arena, nf + 1, 0)
+    for e in 0 .. r.xedge_from.length
+        x_start[r.xedge_from[e] + 1] = x_start[r.xedge_from[e] + 1] + 1
+    end
+    for j in 0 .. nf
+        x_start[j + 1] = x_start[j + 1] + x_start[j]
+    end
+    mut x_fill: Vec<i64> = Vec.filled(arena, nf, 0)
+    mut x_to: Vec<i64> = Vec.filled(arena, r.xedge_from.length + 1, 0)
+    for e in 0 .. r.xedge_from.length
+        const f: i64 = r.xedge_from[e]
+        x_to[x_start[f] + x_fill[f]] = r.xedge_to[e]
+        x_fill[f] = x_fill[f] + 1
+    end
+    loop
+        if work.length == 0 break end
+        const j: i64 = work.pop() ?? -1
+        if j < 0 or live[j] == 1 continue end
+        live[j] = 1
+        if r.dup_next[j] >= 0 work.push(r.dup_next[j]) end
+        for e in r.edge_begin[j] .. r.edge_end[j]
+            if live[r.edges[e]] == 0 work.push(r.edges[e]) end
+        end
+        for e in x_start[j] .. x_start[j + 1]
+            if live[x_to[e]] == 0 work.push(x_to[e]) end
+        end
+    end
+    return live
+end
+
+@doc(
+    purpose: "1 for every prototype the written unit keeps: one that declares a name the unit defines nowhere, or a name some @field(live) definition has; 0 for one whose every definition is taken out."
+    why: "Read off the same lookup the uses resolve through, so a prototype goes exactly when its body does: nothing kept can name it, or that use would have kept the body."
+)
+fn Reach_decl_live(r: *Reach, arena: *Arena, live: Vec<i64>) -> Vec<i64>
+    const nd: i64 = r.decl_at.length
+    mut keep: Vec<i64> = Vec.filled(arena, nd, 1)
+    for d in 0 .. nd
+        mut j: i64 = r.decl_def[d]
+        if j < 0 continue end
+        mut any: i64 = 0
+        loop
+            if j < 0 break end
+            if live[j] == 1 or r.cut_from[j] < 0
+                any = 1
+                break
+            end
+            j = r.dup_next[j]
+        end
+        keep[d] = any
+    end
+    return keep
+end
+
+// The `#line` state the full unit gives a line, or the written file gives it.
+struct ReachLines
+    kind: i64
+    file_at: i64
+    file_len: i64
+    next: i64
+end
+
+@doc(
+    purpose: "Advance @field(st) over the `#line` directive at @field(ls)..@field(le) of the unit: the line after it is N of the quoted file, or the written file's own count for `<generated>`."
+)
+fn Reach_directive_state(r: *Reach, ls: i64, le: i64, st: *ReachLines)
+    mut k: i64 = ls + 6
+    mut num: i64 = 0
+    loop
+        if not (k < le and r.src[k] >= 48 and r.src[k] <= 57) break end
+        num = num * 10 + (r.src[k] - 48)
+        k = k + 1
+    end
+    loop
+        if not (k < le and r.src[k] != 34) break end
+        k = k + 1
+    end
+    st.file_at = k
+    st.file_len = le - k
+    st.next = num
+    st.kind = REACH_LINES_MAP
+    if Reach_word(r, k, le - k, "\"<generated>\"") st.kind = REACH_LINES_GEN end
+end
+
+fn Reach_lines_agree(r: *Reach, a: *ReachLines, b: *ReachLines) -> bool
+    if a.kind != b.kind return false end
+    if a.kind != REACH_LINES_MAP return true end
+    return a.next == b.next and a.file_len == b.file_len and Reach_bytes_eq(r, a.file_at, b.file_at, a.file_len)
+end
+
+@doc(
+    purpose: "The unit without the definitions @field(live) leaves out and the prototypes @field(keep_decl) leaves out, and with the lines of @field(adds), as the pieces to write in order, keeping every kept line's `#line` position (see the file header)."
+    why: "Pieces, not one string: the kept runs go to the file as they are cut, so the unit is never held twice. The full unit's numbering advances over removed lines as over kept ones, so a kept line's position is the one the full unit gives it however much went before it. A directive is written only before a kept line that holds something: a blank line has no position to keep, and a directive written for one would be a line the removed functions cost the unit."
+)
+fn Reach_write(r: *Reach, arena: *Arena, live: Vec<i64>, keep_decl: Vec<i64>, adds: Vec<ReachAdd>) -> Vec<ReachPiece>
+    const src: string = r.src
+    const n: i64 = src.length
+    const p: *u8 = src.data
+    mut out: Vec<ReachPiece> = Vec.new(arena, 64)
+    mut orig: ReachLines = ReachLines { kind: REACH_LINES_PHYS, file_at: 0, file_len: 0, next: 0 }
+    mut wrote: ReachLines = ReachLines { kind: REACH_LINES_PHYS, file_at: 0, file_len: 0, next: 0 }
+    mut lines: i64 = 0
+    mut cut: i64 = 0
+    mut dcut: i64 = 0
+    mut broken: bool = false
+    mut run: i64 = 0
+    mut ls: i64 = 0
+    mut add: i64 = 0
+    loop
+        if ls >= n break end
+        if add < adds.length and adds[add].at <= ls
+            if run < ls out.push(ReachPiece { from: run, to: ls, text: "" }) end
+            run = ls
+            out.push(ReachPiece { from: -1, to: 0, text: adds[add].text })
+            lines = lines + adds[add].lines
+            // They may number their own lines, so what follows says its position.
+            if wrote.kind == REACH_LINES_GEN
+                out.push(ReachPiece { from: -1, to: 0, text: f"#line {lines + 2} \"<generated>\"\n" })
+                lines = lines + 1
+            elif wrote.kind == REACH_LINES_MAP
+                wrote.next = -1
+                broken = true
+            end
+            add = add + 1
+            continue
+        end
+        mut le: i64 = ls
+        loop
+            if not (le < n and raw(p[le]) != 10) break end
+            le = le + 1
+        end
+        mut next_ls: i64 = n
+        if le < n next_ls = le + 1 end
+        loop
+            if not (cut < r.cut_to.length and (r.cut_to[cut] <= ls or r.cut_from[cut] < 0 or live[cut] == 1)) break end
+            cut = cut + 1
+        end
+        loop
+            if not (dcut < r.decl_to.length and (r.decl_to[dcut] <= ls or r.decl_from[dcut] < 0 or keep_decl[dcut] == 1)) break end
+            dcut = dcut + 1
+        end
+        const removed: bool = (cut < r.cut_to.length and r.cut_from[cut] <= ls) or (dcut < r.decl_to.length and r.decl_from[dcut] <= ls)
+        const is_dir: bool = le - ls >= 6 and Reach_word(r, ls, 6, "#line ")
+        if is_dir
+            Reach_directive_state(r, ls, le, &orig)
+        end
+        if removed
+            if run < ls out.push(ReachPiece { from: run, to: ls, text: "" }) end
+            run = next_ls
+            broken = true
+            if is_dir == false and orig.kind == REACH_LINES_MAP orig.next = orig.next + 1 end
+            ls = next_ls
+            continue
+        end
+        mut blank: bool = true
+        for k in ls .. le
+            const b: i64 = raw(p[k])
+            if b != 32 and b != 9 and b != 13
+                blank = false
+                break
+            end
+        end
+        if is_dir
+            Reach_directive_state(r, ls, le, &wrote)
+            broken = false
+            if orig.kind == REACH_LINES_GEN
+                if run < ls out.push(ReachPiece { from: run, to: ls, text: "" }) end
+                out.push(ReachPiece { from: -1, to: 0, text: f"#line {lines + 2} \"<generated>\"\n" })
+                run = next_ls
+            end
+            lines = lines + 1
+            ls = next_ls
+            continue
+        end
+        if broken and blank == false and Reach_lines_agree(r, &orig, &wrote) == false and orig.kind != REACH_LINES_PHYS
+            if run < ls out.push(ReachPiece { from: run, to: ls, text: "" }) end
+            run = ls
+            if orig.kind == REACH_LINES_GEN
+                out.push(ReachPiece { from: -1, to: 0, text: f"#line {lines + 2} \"<generated>\"\n" })
+            else
+                out.push(ReachPiece { from: -1, to: 0, text: f"#line {orig.next} " })
+                out.push(ReachPiece { from: orig.file_at, to: orig.file_at + orig.file_len, text: "" })
+                out.push(ReachPiece { from: -1, to: 0, text: "\n" })
+            end
+            wrote.kind = orig.kind
+            wrote.file_at = orig.file_at
+            wrote.file_len = orig.file_len
+            wrote.next = orig.next
+            lines = lines + 1
+        end
+        if blank == false broken = false end
+        if orig.kind == REACH_LINES_MAP orig.next = orig.next + 1 end
+        if wrote.kind == REACH_LINES_MAP wrote.next = wrote.next + 1 end
+        lines = lines + 1
+        ls = next_ls
+    end
+    if run < n out.push(ReachPiece { from: run, to: n, text: "" }) end
+    return out
+end
+
+@doc(
+    purpose: "The scanned unit (Reach_scan), as the pieces to write in order, with every definition no root reaches taken out; @field(names) says which functions keep their names, of which `exported` are the roots of a unit that defines no `main`, and @field(adds) are the lines put into it, in order."
+    why: "CodeGen_close hands it the whole unit and writes what it returns, so no emitter takes part — a body is kept or left out by what the kept C names, whoever wrote it. A unit with nothing to take out comes back as one piece, `<generated>` directives included."
+)
+fn Reach_unit(r: *Reach, arena: *Arena, names: ReachNames, adds: Vec<ReachAdd>) -> ReachUnit
+    return Reach_kept(r, arena, Reach_live(r, arena, names), adds)
+end
+
+@doc(
+    purpose: "Which definitions of the scanned unit (Reach_scan) are kept: 1 for each some root reaches, by definition."
+)
+fn Reach_live(r: *Reach, arena: *Arena, names: ReachNames) -> Vec<i64>
+    Reach_index(r, arena)
+    Reach_resolve(r, arena, names)
+    return Reach_mark(r, arena, names.exported)
+end
+
+@doc(
+    purpose: "The unit as the pieces to write in order, without the definitions @field(live) leaves out and with the lines @field(adds) puts in; the whole unit when there are neither."
+)
+fn Reach_kept(r: *Reach, arena: *Arena, live: Vec<i64>, adds: Vec<ReachAdd>) -> ReachUnit
+    mut dropped: bool = adds.length > 0
+    for j in 0 .. live.length
+        if live[j] == 0 and r.cut_from[j] >= 0 dropped = true end
+    end
+    if dropped == false
+        mut whole: Vec<ReachPiece> = Vec.new(arena, 1)
+        whole.push(ReachPiece { from: 0, to: r.src.length, text: "" })
+        return ReachUnit { pieces: whole, own: r.own }
+    end
+    return ReachUnit { pieces: Reach_write(r, arena, live, Reach_decl_live(r, arena, live), adds), own: r.own }
+end
+
+@doc(
+    purpose: "The unit @field(src), scanned (Reach_scan); from @field(words_from) on, each name that it writes is recorded (Reach.words), and none where that is -1."
+    why: "The one time the unit is read: what is kept, what the units are cut at, which names it defines and which a bound header must leave alone (codegen_extern_names.blz) are all asked of this."
+)
+fn Reach_of(arena: *Arena, src: string, words_from: i64) -> Reach
+    mut r: Reach = Reach_make(arena, src)
+    if words_from >= 0
+        r.words_from = words_from
+        r.word_last = Vec.filled(arena, 4096, -1)
+    end
+    Reach_scan(&r)
+    return r
+end
+
+// The scan's state before the first byte of @field(src).
+fn Reach_make(arena: *Arena, src: string) -> Reach
+    return Reach {
+        src: src,
+        name_at: Vec.new(arena, 256), name_len: Vec.new(arena, 256),
+        cut_from: Vec.new(arena, 256), cut_to: Vec.new(arena, 256),
+        is_root: Vec.new(arena, 256), dup_next: Vec.new(arena, 256),
+        decl_at: Vec.new(arena, 256), decl_len: Vec.new(arena, 256),
+        decl_from: Vec.new(arena, 256), decl_to: Vec.new(arena, 256),
+        edge_begin: Vec.new(arena, 256), edge_end: Vec.new(arena, 256),
+        edges: Vec.new(arena, 4096), uses: Vec.new(arena, 4096),
+        item_user: Vec.new(arena, 1024), item_at: Vec.new(arena, 1024),
+        proto_at: Vec.new(arena, 256), proto_len: Vec.new(arena, 256), roots: Vec.new(arena, 256), root_at: Vec.new(arena, 256),
+        slots: Vec.new(arena, 16), mask: 15, sieve: Vec.new(arena, 1), cls: Reach_byte_classes(arena),
+        words_from: src.length, words: Vec.new(arena, 1024), word_last: Vec.new(arena, 1),
+        named_at: Vec.new(arena, 256), named_len: Vec.new(arena, 256), init: false, ptr_at: -1, ptr_len: 0,
+        bd: 0, pd: 0, prev: REACH_NONE, member: false, item_from: -1,
+        call_at: -1, call_len: 0, pend_at: -1, pend_len: 0, skip_pd: -1,
+        pg_open: false, pg_tokens: 0, pg_at: -1, pg_len: 0, pg_name_at: -1, pg_name_len: 0,
+        attr_pd: -1, attr_root: false, body_attr: -1, has_eq: false, has_agg: false,
+        group: REACH_GROUP_NONE, fn_hdr: 0, fn_idx: -1, cur_fn: -1,
+        xedge_from: Vec.new(arena, 1024), xedge_to: Vec.new(arena, 1024),
+        fn_defs: Vec.new(arena, 256), obj_defs: Vec.new(arena, 64),
+        item_uses: Vec.new(arena, 64),
+        last_at: -1, last_len: 0, dname_at: -1, dname_len: 0, tag_at: -1, tag_len: 0,
+        want_tag: false, has_typedef: false, has_static: false, had_paren: false,
+        agg_enum: false, enum_ok: false, enum_at: Vec.new(arena, 16), enum_len: Vec.new(arena, 16),
+        agg_from: Vec.new(arena, 256), agg_to: Vec.new(arena, 256), macro_at: Vec.new(arena, 64), decl_def: Vec.new(arena, 256), own: Vec.new(arena, 1024)
+    }
+end

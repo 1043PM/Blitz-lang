@@ -1,0 +1,323 @@
+// =========================================================================
+// tc_overflow.blz — `checked(e)` / `wrapping(e)` in the typechecker
+// =========================================================================
+// The two expression forms that say what an integer operation does when its
+// exact result does not fit (R63 D3):
+//   checked(e)   — `Result<T>`: every governed operation inside yields
+//                  Error("overflow: <expr> at <file>:<line>") instead of a value.
+//   wrapping(e)  — `T`: every governed operation inside is reduced modulo
+//                  2^width of its type.
+// They govern what is WRITTEN between their parentheses — operators and
+// implicit conversions — never a callee's body, and a nested form governs its
+// own parentheses.
+//
+// Defines: TC_ovf_inner, TC_ovf_payload, TC_ovf_type, TC_ovf_adapt,
+//          TC_ovf_asks_member, TC_ovf_into_enum, TC_ovf_announced, TC_ovf_governed,
+//          TC_int_conv_preserves, TC_ovf_note, TC_ovf_flush
+
+import "src/contract_verifier.blz"
+import "src/parser.blz"
+import "src/tc_templates.blz"
+import "src/tc_typeresolve.blz"
+import "src/ty.blz"
+import "src/typechecker.blz"
+
+// The one expression a well-formed form governs; null when the argument count
+// is not one (E_OVF_ARITY reports it).
+fn TC_ovf_inner(node: *ASTNode) -> *ASTNode
+    if node == null or node.type != NodeType.OverflowForm return null end
+    if node.children.length != 1 return null end
+    return node.children[0]
+end
+
+@doc(
+    purpose: "The integer type a form's VALUE has: the conversion target its slot fixed (ASTNode_ovf_target), else its argument's own type."
+    why: "`const b: Result<u8> = checked(n)` asks for a conversion, and only the slot knows its target; TC_ovf_adapt records it on the form, and every reader asks here rather than re-deciding. Null when the argument does not resolve."
+)
+fn TC_ovf_payload(tc: *TypeChecker, node: *ASTNode) -> *Ty
+    if node == null return null end
+    const target: *Ty = TC_inst_ty(tc, ASTNode_ovf_target(node))
+    // A template's target is a conversion only in an instance where both sides
+    // are integers, the condition TC_ovf_set_target asks of types it knows.
+    if target != null and tc.inst == null return target end
+    mut inner: *ASTNode = TC_ovf_inner(node)
+    if inner == null return null end
+    const own: *Ty = TC_resolve_expr_type(tc, inner)
+    if TC_ovf_asks_member(tc, node, target) and Ty_int_bits(own) > 0 return target end
+    if Ty_int_bits(target) > 0 and Ty_int_bits(TC_enum_as_int_tree(tc, own)) > 0 return target end
+    return own
+end
+
+// The type of the form itself: `Result<P>` for `checked`, `P` for `wrapping`.
+fn TC_ovf_type(tc: *TypeChecker, node: *ASTNode) -> *Ty
+    const p: *Ty = TC_ovf_payload(tc, node)
+    if node.lexeme.eq("wrapping") return p end
+    if p == null return null end
+    return Ty_applied(tc.arena, "Result", p)
+end
+
+@doc(
+    purpose: "Is an implicit conversion from integer type @field(from) to integer type @field(to) value-preserving — every value of the one a value of the other?"
+    why: "The line R63 D4 draws: narrower→wider of one signedness, and unsigned→STRICTLY wider signed (a u32 fits an i64; a u64 does not). Anything else can change the value — a narrowing truncates, a sign change reinterprets — so it is the conversion `checked` and `wrapping` govern. An equal type is trivially preserving."
+)
+fn TC_int_conv_preserves(from: string, to: string) -> bool
+    if from.eq(to) return true end
+    const wf: i64 = Ty_int_width(from)
+    const wt: i64 = Ty_int_width(to)
+    if wf == 0 or wt == 0 return true end
+    const uf: bool = Ty_is_unsigned(from)
+    const ut: bool = Ty_is_unsigned(to)
+    if uf == ut return wt >= wf end
+    if uf and ut == false return wt > wf end
+    return false
+end
+
+@doc(
+    purpose: "Set the target of the `checked` form on the left of a `??` @field(node) from the slot just announced for the `??`, so that its default is checked in the payload's own type."
+    why: "The default stands in for the payload, so a generic call there is performed in the payload's type (TC_check_coalesce_default announces it), and the payload's type is the form's target. Set after both sides were checked, it found the call performed in the argument's type (#2167). TC_ovf_adapt records the rest when the slot itself is."
+)
+fn TC_ovf_announced(tc: *TypeChecker, node: *ASTNode)
+    if node.type != NodeType.BinaryOp or node.lexeme.eq("??") == false or node.left == null return end
+    const f: *ASTNode = node.left
+    if f.type == NodeType.OverflowForm and f.lexeme.eq("checked") TC_ovf_set_target(tc, f, node.slot_ty) end
+end
+
+@doc(
+    purpose: "Fix a form's conversion TARGET from the slot it flows into: `Result<U>` for `checked`, `U` for `wrapping`, when both U and the argument are integers of different types."
+    why: "The target of `checked(n)` is not in the expression — it is the type its value is consumed as. That is the declared slot for a bare form, and it is the slot of the enclosing `?` or `??` when the form is consumed through one (`const b: u8 = checked(n)?`), because that is where the conversion error's fix is written. Recorded as the ARGUMENT's slot type, so the conversion is an ordinary implicit conversion the codegen hook governs — the same shape as a conversion written anywhere else inside the parentheses."
+)
+fn TC_ovf_adapt(tc: *TypeChecker, node: *ASTNode, slot: *Ty)
+    if node == null or slot == null return end
+    // Consumed through `?` / `??`: the slot names the PAYLOAD type.
+    if node.type == NodeType.UnaryOp and node.lexeme.eq("?")
+        mut f: *ASTNode = node.right
+        if f != null and f.type == NodeType.OverflowForm and f.lexeme.eq("checked")
+            if TC_ovf_set_target(tc, f, slot)
+                TC_take_type_back(tc, node, "overflow")
+                const t: *Ty = TC_resolve_expr_type(tc, node)
+                TC_keep_type(node, t)
+                TC_canon_ty(tc, "ovf.adapt", t, node.line)
+            end
+        end
+        return
+    end
+    if node.type == NodeType.BinaryOp and node.lexeme.eq("??")
+        mut f: *ASTNode = node.left
+        if f != null and f.type == NodeType.OverflowForm and f.lexeme.eq("checked")
+            const announced: bool = Ty_eq(ASTNode_ovf_target(f), slot)
+            if TC_ovf_set_target(tc, f, slot)
+                TC_take_type_back(tc, node, "overflow")
+                const t: *Ty = TC_resolve_expr_type(tc, node)
+                TC_keep_type(node, t)
+                TC_canon_ty(tc, "ovf.adapt", t, node.line)
+                // The default is the other value of the `??`, and meets the same slot. Where that was
+                // announced (TC_ovf_announced), the default is checked in it already, or will be.
+                if announced == false TC_note_slot_ty(tc, node.right, slot) end
+            end
+        end
+        return
+    end
+    if node.type != NodeType.OverflowForm return end
+    if node.lexeme.eq("checked")
+        // A `Result<U>` slot: the target is its one argument.
+        if slot.ptrs > 0 or slot.base.eq("Result") == false or slot.args.length != 1 return end
+        TC_ovf_set_target(tc, node, slot.args[0])
+        return
+    end
+    TC_ovf_set_target(tc, node, slot)
+end
+
+// Is @field(t) an integer, or — in a template walk — a type parameter some
+// instance may bind to one?
+fn TC_ovf_may_be_int(tc: *TypeChecker, t: *Ty) -> bool
+    return Ty_int_bits(t) > 0 or TC_ty_is_param(tc, t)
+end
+
+// Is @field(target) the slot that the argument of the form @field(form) is judged in, because its values are
+// members? Of `checked`, an enum's is, which it asks the members of, and a machine's state's, which no integer
+// goes into (TC_d4_state_slot). `wrapping` makes no member: what it gives is judged itself.
+fn TC_ovf_asks_member(tc: *TypeChecker, form: *ASTNode, target: *Ty) -> bool
+    return form.lexeme.eq("checked") and target != null and target.ptrs == 0 and target.args.length == 0 and TC_is_enumerated(tc, target.base)
+end
+
+// Record `target` as @field(form)'s conversion target when it is an integer type
+// different from the argument's, or has members. True when it was recorded.
+fn TC_ovf_set_target(tc: *TypeChecker, form: *ASTNode, target: *Ty) -> bool
+    if TC_ovf_may_be_int(tc, target) == false and TC_ovf_asks_member(tc, form, target) == false return false end
+    mut inner: *ASTNode = TC_ovf_inner(form)
+    if inner == null return false end
+    // An enum's value in the parentheses is the i64 that E_INT_CONVERT asks it as, but for a slot that takes a member.
+    mut t: *Ty = TC_resolve_expr_type(tc, inner)
+    if TC_ovf_asks_member(tc, form, target) == false t = TC_enum_as_int_tree(tc, t) end
+    if TC_ovf_may_be_int(tc, t) == false return false end
+    if Ty_eq(t, target) return false end
+    ASTNode_annex(tc.arena, form).ovf_target = target
+    // The argument was checked with no slot, or is about to be: the target ends a conversion and names no
+    // type argument of a call there (slot_fixed), which its own arguments gave.
+    inner.slot_ty = target
+    inner.slot_fixed = true
+    const ft: *Ty = TC_ovf_type(tc, form)
+    form.value_ty = ft
+    TC_canon_ty(tc, "ovf.target", target, form.line)
+    TC_canon_ty(tc, "ovf.form", ft, form.line)
+    return true
+end
+
+@doc(
+    purpose: "The first operation in @field(n) that the form @field(form) around it governs, or null — an integer `+ - * / % << >>`, unary `-`, the additions of a chain's `sum()`, or a conversion that can change the value."
+    why: "A form with nothing to govern is a no-op the reader has to rule out, which is exactly what E_OVF_NOOP spares them. The walk stops at a nested form (it governs its own parentheses) and at a closure literal (its body runs as a callee), and a compile-time constant is not governed: it is folded, and an overflow in it is a compile error, not a runtime event."
+)
+fn TC_ovf_governed(tc: *TypeChecker, form: string, n: *ASTNode) -> *ASTNode
+    if n == null return null end
+    if n.type == NodeType.FunctionLiteral or n.type == NodeType.OverflowForm return null end
+    if TC_is_untyped_const(n) return null end
+    // The types the template recorded, in the instance's terms (TC_d4_ty).
+    const own: *Ty = TC_inst_ty(tc, n.value_ty)
+    const vt: *Ty = TC_enum_as_int_tree(tc, own)
+    const st: *Ty = TC_inst_ty(tc, n.slot_ty)
+    if Ty_int_bits(st) > 0 and Ty_int_bits(vt) > 0
+        if TC_int_conv_preserves(vt.base, st.base) == false return n end
+    end
+    // (`wrapping` makes no member of an integer: TC_d4_enum_slot.)
+    if form.eq("checked") and TC_ovf_into_enum(tc, n) return n end
+    if Ty_int_bits(vt) > 0
+        if n.type == NodeType.BinaryOp and TC_ovf_is_governed_op(n.lexeme) return n end
+        if n.type == NodeType.UnaryOp and n.lexeme.eq("-") return n end
+        if Iter_sums(n) return n end
+    end
+    mut op: *ASTNode = TC_ovf_governed(tc, form, n.left)
+    if op == null op = TC_ovf_governed(tc, form, n.right) end
+    if op == null op = TC_ovf_governed(tc, form, n.condition) end
+    for i in 0 .. n.children.length
+        if op != null break end
+        op = TC_ovf_governed(tc, form, n.children[i])
+    end
+    return op
+end
+
+// The first operation that a form would govern in the body of a closure literal written in @field(n), or null.
+// @field(inside) says that @field(n) is in such a body already.
+fn TC_ovf_closure_op(tc: *TypeChecker, form: string, n: *ASTNode, inside: bool) -> *ASTNode
+    if n == null or n.type == NodeType.OverflowForm return null end
+    if n.type == NodeType.FunctionLiteral return TC_ovf_closure_op(tc, form, n.body, true) end
+    mut op: *ASTNode = null
+    if inside op = TC_ovf_governed(tc, form, n) end
+    if op == null op = TC_ovf_closure_op(tc, form, n.left, inside) end
+    if op == null op = TC_ovf_closure_op(tc, form, n.right, inside) end
+    if op == null op = TC_ovf_closure_op(tc, form, n.condition, inside) end
+    if op == null op = TC_ovf_closure_op(tc, form, n.body, inside) end
+    if op == null op = TC_ovf_closure_op(tc, form, n.alt_body, inside) end
+    for i in 0 .. n.children.length
+        if op != null break end
+        op = TC_ovf_closure_op(tc, form, n.children[i], inside)
+    end
+    return op
+end
+
+// The binary operators whose exact result can fail to fit their type. Bitwise
+// `& | ^` cannot: they never produce a bit their operands did not have.
+fn TC_ovf_is_governed_op(op: string) -> bool
+    if op.eq("+") or op.eq("-") or op.eq("*") return true end
+    if op.eq("/") or op.eq("%") return true end
+    return op.eq("<<") or op.eq(">>")
+end
+
+// Does any node of @field(n) carry a recorded type — its value's, its slot's — that
+// is a function of a type parameter of the template being walked? Stops at a
+// closure literal (its body is its own context).
+fn TC_ovf_by_instance(tc: *TypeChecker, n: *ASTNode) -> bool
+    if n == null or n.type == NodeType.FunctionLiteral return false end
+    if TC_type_is_param(tc, n.value_ty) or TC_type_is_param(tc, n.slot_ty) return true end
+    if TC_ovf_by_instance(tc, n.left) or TC_ovf_by_instance(tc, n.right) return true end
+    for i in 0 .. n.children.length
+        if TC_ovf_by_instance(tc, n.children[i]) return true end
+    end
+    return false
+end
+
+// Queue a form for its diagnostics. Deferred to the end of the walk it is in —
+// the enclosing top-level declaration, a template's walk, an instance's — because
+// the conversion a form governs is decided by the slot it flows into, which is
+// judged AFTER the form's own expression is walked.
+//
+// In a `generic fn` body the TEMPLATE walk judges a form whose verdict cannot
+// depend on how its type parameters are bound — a miscounted form, or one whose
+// expression's recorded types name no type parameter (`wrapping(KNOWN)`,
+// `wrapping(2.5 * 2.0)`): those are wrong for every instantiation, and are
+// reported once, naming the template. Every INSTANCE walk judges every form over
+// the same records in its own bindings; what the template reported is not
+// reported again (TC_report_template_instances).
+fn TC_ovf_note(tc: *TypeChecker, node: *ASTNode)
+    tc.ovf_forms.push(node)
+end
+
+@doc(
+    purpose: "Report every queued form's diagnostics — E_OVF_ARITY, E_OVF_FLOAT, E_OVF_NOOP — and clear the queue."
+    why: "Run once per top-level declaration, and inside each template and instance walk, so the file the diagnostic names is still the one being visited and what it reports is held and named like the walk's others."
+)
+fn TC_ovf_flush(tc: *TypeChecker)
+    for i in 0 .. tc.ovf_forms.length
+        TC_ovf_check(tc, tc.ovf_forms[i])
+    end
+    tc.ovf_forms.clear()
+end
+
+fn TC_ovf_check(tc: *TypeChecker, node: *ASTNode)
+    const form: string = node.lexeme
+    if node.children.length != 1
+        mut m: string = "E_OVF_ARITY: `".concat(tc.arena, form)
+        m = m.concat(tc.arena, "(...)` takes exactly one expression, and this one has ")
+        m = m.concat(tc.arena, String.fromInt(tc.arena, node.children.length))
+        m = m.concat(tc.arena, ". It governs the operators and conversions written inside its parentheses, so write it around the one expression it is meant to govern: `")
+        m = m.concat(tc.arena, form)
+        m = m.concat(tc.arena, "(a * b)`.")
+        TypeChecker_error(tc, m, node.line)
+        return
+    end
+    mut inner: *ASTNode = node.children[0]
+    if TC_ovf_by_instance(tc, inner) return end
+    const src: string = ContractVerifier_expr_str(tc.arena, inner)
+    // The RECORDED type: this runs after the declaration's scopes have closed,
+    // so re-resolving a name here would find nothing.
+    const t: *Ty = TC_inst_ty(tc, inner.value_ty)
+    if Ty_is_float(Ty_plain_name(t))
+        mut m: string = "E_OVF_FLOAT: `".concat(tc.arena, form)
+        m = m.concat(tc.arena, "(")
+        m = m.concat(tc.arena, src)
+        m = m.concat(tc.arena, ")` has type ")
+        m = m.concat(tc.arena, Ty_source(tc.arena, t))
+        m = m.concat(tc.arena, ". `checked` and `wrapping` govern INTEGER operations only: a floating-point operation rounds and saturates to infinity, it never produces a wrong integer. Remove the form; to turn a float into an integer use `x.toInt()`, which returns Result<i64>.")
+        TypeChecker_error(tc, m, node.line)
+        return
+    end
+    // An integer that flows into an enum is TC_d4_enum_slot's to refuse: a constant
+    // under `checked`, and `wrapping(n)` itself. Into a machine's state, TC_d4_state_slot's.
+    if TC_ovf_into_enum(tc, inner) or TC_ovf_into_enum(tc, node) return end
+    if TC_ovf_governed(tc, form, inner) == null
+        mut m: string = "E_OVF_NOOP: `".concat(tc.arena, form)
+        m = m.concat(tc.arena, "(")
+        m = m.concat(tc.arena, src)
+        m = m.concat(tc.arena, ")` governs nothing. It applies to the integer `+ - * / % << >>`, unary `-`, a chain's `.sum()` and value-changing conversions written INSIDE its parentheses")
+        if TC_is_untyped_const(inner)
+            m = m.concat(tc.arena, " — and this is a compile-time constant, which is folded before the program runs")
+        else
+            m = m.concat(tc.arena, " — not to a callee's body, and not to a conversion that cannot change the value")
+        end
+        const op: *ASTNode = TC_ovf_closure_op(tc, form, inner, false)
+        if op != null
+            m = m.concat(tc.arena, ". `").concat(tc.arena, ContractVerifier_expr_str(tc.arena, op))
+            m = m.concat(tc.arena, "` is the closure's own, and stops the program where it doesn't fit: write the form in there, `")
+            m = m.concat(tc.arena, form).concat(tc.arena, "(").concat(tc.arena, ContractVerifier_expr_str(tc.arena, op))
+            m = m.concat(tc.arena, ")`.")
+        else
+            m = m.concat(tc.arena, ". Remove the form, or move it onto the arithmetic it is meant to govern.")
+        end
+        TypeChecker_error(tc, m, node.line)
+    end
+end
+
+// Is @field(n) an integer that flows into the slot of an enum or of a machine's state?
+fn TC_ovf_into_enum(tc: *TypeChecker, n: *ASTNode) -> bool
+    const st: *Ty = TC_inst_ty(tc, n.slot_ty)
+    return Ty_int_bits(TC_inst_ty(tc, n.value_ty)) > 0 and st != null and st.ptrs == 0 and st.args.length == 0 and TC_is_enumerated(tc, st.base)
+end

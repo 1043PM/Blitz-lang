@@ -1,0 +1,344 @@
+// Generic HashMap<K, V> — the canonical map test suite.
+//
+// Covers the three key kinds the __key_hash/__key_eq intrinsics dispatch on
+// (string / integer scalar / @derive(Equal, Hash) struct), tombstone deletion
+// (the probe-chain regression), update-in-place, has/keys/size, and the
+// full-map require contract.
+
+test "string keys — insert, get, update, miss"
+    mut m: HashMap<string, i64> = HashMap.new(ambient, 16)
+    m.insert("player_score", 42)?
+    m.insert("enemy_score", 100)?
+
+    const r1: Result<i64> = m.get("player_score")
+    assertOk(r1)?
+    assertEq(r1.value, 42)?
+
+    // Update in place: size stays put, value changes.
+    m.insert("player_score", 43)?
+    const r2: Result<i64> = m.get("player_score")
+    assertEq(r2.value, 43)?
+    assertEq(m.length, 2)?
+
+    const miss: Result<i64> = m.get("missing_key")
+    assertErr(miss)?
+end
+
+test "set — updates a present key, never adds an absent one"
+    mut m: HashMap<string, i64> = HashMap.new(ambient, 4)
+    m.insert("a", 1)?
+    m.set("a", 2)?
+    assertEq(m.get("a")?, 2)?
+    assertEq(m.length, 1)?
+
+    // Absent: an Error, and the map is unchanged — `set` never adopts a key.
+    const miss: Result<void> = m.set("b", 9)
+    assertFalse(miss.ok)?
+    assertEq(miss.error, "key not found")?
+    assertFalse(m.has("b"))?
+    assertEq(m.length, 1)?
+
+    // Past a tombstone on the probe chain, the live key is still found.
+    m.insert("c", 3)?
+    m.remove("a")?
+    m.set("c", 30)?
+    assertEq(m.get("c")?, 30)?
+end
+
+test "i64 keys — splitmix64 path, negative keys included"
+    mut m: HashMap<i64, i64> = HashMap.new(ambient, 64)
+    for i in 0 .. 40
+        m.insert(i * 1000003, i * 7)?
+    end
+    assertEq(m.length, 40)?
+    for i in 0 .. 40
+        const r: Result<i64> = m.get(i * 1000003)
+        assertOk(r)?
+        assertEq(r.value, i * 7)?
+    end
+    m.insert(-99, 1)?
+    const neg: Result<i64> = m.get(-99)
+    assertOk(neg)?
+    const miss: Result<i64> = m.get(-5)
+    assertErr(miss)?
+end
+
+@derive(Equal, Hash)
+struct ConnId
+    host: string
+    port: i64
+end
+
+test "struct keys — @derive(Equal, Hash), value semantics"
+    mut m: HashMap<ConnId, string> = HashMap.new(ambient, 8)
+    m.insert(ConnId { host: "db", port: 5432 }, "primary")?
+
+    // A RECONSTRUCTED key (fresh struct, equal content) must hit — lookup
+    // goes through ConnId_equal/ConnId_hash, not identity.
+    const got: Result<string> = m.get(ConnId { host: "db", port: 5432 })
+    assertOk(got)?
+    assertEq(got.value, "primary")?
+
+    const other: Result<string> = m.get(ConnId { host: "db", port: 5433 })
+    assertErr(other)?
+end
+
+// djb2 hashes for "a"/"e"/"i" all land on the same slot mod 4, so this probe chain is DETERMINISTIC:
+// "a" takes its home slot, "e" probes past it. Removing "a" must leave "e"
+// reachable (tombstone, NOT empty), and the next colliding insert must reuse
+// the tombstone.
+test "remove is tombstone — probe chains survive, slots get reused"
+    mut m: HashMap<string, i64> = HashMap.new(ambient, 4)
+    m.insert("a", 1)?
+    m.insert("e", 2)?
+
+    assertOk(m.remove("a"))?
+    assertEq(m.length, 1)?
+
+    // The regression: "e" probed THROUGH "a"'s slot. A chain-breaking remove
+    // would lose it.
+    const e1: Result<i64> = m.get("e")
+    assertOk(e1)?
+    assertEq(e1.value, 2)?
+
+    // A missing colliding key terminates (visited guard) instead of spinning.
+    const gone: Result<i64> = m.get("a")
+    assertErr(gone)?
+
+    // Removing a missing key is an Error on the command's failure channel.
+    assertErr(m.remove("a"))?
+
+    // The colliding "i" reuses the tombstone; everything stays reachable.
+    m.insert("i", 3)?
+    assertEq(m.length, 2)?
+    const e2: Result<i64> = m.get("e")
+    assertEq(e2.value, 2)?
+    const i2: Result<i64> = m.get("i")
+    assertEq(i2.value, 3)?
+end
+
+// A sliding window keeps `length` at 3 while driving hundreds of tombstones
+// and several rehashes through a map that starts at capacity 4 — the shape the
+// single-remove test above never reaches.
+//
+// It is a CORRECTNESS test, not a guard on the tombstone counter: deleting the
+// counter's increment was measured against this file and every assertion still
+// passed, because a wrong occupancy count only moves the rehash point, and
+// rehashing early or late is slow, never wrong. What the counter actually
+// protects is the cost of `insert`, and cost is measured in
+// test/api_test_verify_scale.sh, which fails inside 30s when the count goes
+// back to being derived by a scan.
+test "insert/remove churn — length and lookups survive many rehashes"
+    mut m: HashMap<string, i64> = HashMap.new(ambient, 4)
+    for i in 0 .. 300
+        const key: string = "k".concat(ambient, String.fromInt(ambient, i))
+        m.insert(key, i)?
+        if i >= 3
+            const stale: string = "k".concat(ambient, String.fromInt(ambient, i - 3))
+            assertOk(m.remove(stale))?
+        end
+    end
+
+    // Only the trailing window is live, and `length` agrees with it.
+    assertEq(m.length, 3)?
+    for i in 297 .. 300
+        const key: string = "k".concat(ambient, String.fromInt(ambient, i))
+        const r: Result<i64> = m.get(key)
+        assertOk(r)?
+        assertEq(r.value, i)?
+    end
+    assertFalse(m.has("k0"))?
+    assertFalse(m.has("k296"))?
+
+    // Re-inserting a removed key reuses its tombstone: the count must come back
+    // down, or the table drifts toward a permanent full-load state.
+    m.insert("k0", -1)?
+    assertEq(m.length, 4)?
+    const back: Result<i64> = m.get("k0")
+    assertOk(back)?
+    assertEq(back.value, -1)?
+end
+
+test "has + keys"
+    mut m: HashMap<string, i64> = HashMap.new(ambient, 8)
+    m.insert("x", 1)?
+    m.insert("y", 2)?
+    assertTrue(m.has("x"))?
+    assertFalse(m.has("z"))?
+
+    mut ks: Vec<string> = m.keys(ambient)
+    assertEq(ks.length, 2)?
+
+    m.remove("x")?
+    mut ks2: Vec<string> = m.keys(ambient)
+    assertEq(ks2.length, 1)?
+    assertEq(ks2[0], "y")?
+end
+
+// A full map GROWS rather than refusing: the initial capacity is a sizing
+// hint, not a limit. There is no second "insert but grow" spelling to reach
+// for, and no Error to handle on a path that cannot fail.
+test "insert past the initial capacity grows instead of failing"
+    mut m: HashMap<string, i64> = HashMap.new(ambient, 2)
+    m.insert("one", 1)?
+    m.insert("two", 2)?
+    m.insert("three", 3)?
+    assertEq(m.length, 3)?
+    assertEq(m.get("one")?, 1)?
+    assertEq(m.get("three")?, 3)?
+end
+
+// A capacity hint of 0 used to reach `hash % capacity` with capacity still 0
+// (SIGFPE, divide by zero) on the very first insert. HashMap_new now floors
+// the hint to Container_minCapacity (1), so this just works.
+test "capacity 0 is floored, not a crash"
+    mut m: HashMap<string, i64> = HashMap.new(ambient, 0)
+    assertEq(m.capacity, 1)?
+    m.insert("a", 1)?
+    assertEq(m.get("a")?, 1)?
+    assertEq(m.length, 1)?
+end
+
+// A negative capacity used to reach the arena allocator as a negative byte
+// count and abort with an allocation-size overflow. Same floor, same fix.
+test "capacity -1 is floored, not a crash"
+    mut m: HashMap<string, i64> = HashMap.new(ambient, -1)
+    assertEq(m.capacity, 1)?
+    m.insert("a", 1)?
+    assertEq(m.get("a")?, 1)?
+    assertEq(m.length, 1)?
+end
+
+// Control: a normal capacity is unchanged by the floor.
+test "a normal capacity is unchanged"
+    mut m: HashMap<string, i64> = HashMap.new(ambient, 16)
+    assertEq(m.capacity, 16)?
+end
+
+// A slot is the hash masked by capacity - 1, which reaches every slot only when
+// the capacity is a power of two: a hint that is not one rounds up, and every
+// rehash doubles it, so it stays one.
+test "a capacity hint rounds up to a power of two, and every key stays reachable"
+    mut m: HashMap<i64, i64> = HashMap.new(ambient, 10)
+    assertEq(m.capacity, 16)?
+    for i in 0 .. 1000
+        m.insert(i * 7919, i)?
+    end
+    assertEq(m.capacity, 2048)?
+    for i in 0 .. 1000
+        assertEq(m.get(i * 7919)?, i)?
+    end
+    mut s: HashMap<string, i64> = HashMap.new(ambient, 3)
+    assertEq(s.capacity, 4)?
+    for i in 0 .. 300
+        s.insert(String.fromInt(ambient, i), i)?
+    end
+    for i in 0 .. 300
+        assertEq(s.get(String.fromInt(ambient, i))?, i)?
+    end
+end
+
+// Linear probes to place every key of `keys` in a table of 2^bits slots,
+// indexed by the key hash masked as HashMap masks it.
+fn keyhash_probes(keys: *Vec<string>, bits: i64) -> i64 allocs
+    const cap: i64 = 1 << bits
+    mut used: Vec<bool> = Vec.filled(ambient, cap, false)
+    mut total: i64 = 0
+    for i in 0 .. keys.length
+        mut idx: i64 = keys[i].keyHash() & (cap - 1)
+        total = total + 1
+        loop
+            if used[idx] == false break end
+            idx = (idx + 1) & (cap - 1)
+            total = total + 1
+        end
+        used[idx] = true
+    end
+    return total
+end
+
+test "a string key hash spreads names that differ in a few bytes across a masked table"
+    // 4,800 names shaped like a compiler's (`Lexer_get0`, `Lexer_get1`, ...)
+    // at 59% load. djb2's low bits cluster on them: 12.5 probes a key.
+    mut keys: Vec<string> = Vec.new(ambient, 4800)
+    const parts: Vec<string> = "Lexer Parser TC CodeGen Ty Scope Arena Vec HashMap String".split(ambient, " ")
+    const verbs: Vec<string> = "get set new push check emit visit resolve lookup walk is has".split(ambient, " ")
+    for a in 0 .. parts.length
+        for b in 0 .. verbs.length
+            for c in 0 .. 40
+                keys.push(f"{parts[a]}_{verbs[b]}{c}")
+            end
+        end
+    end
+    assertEq(keys.length, 4800)?
+    assertTrue(keyhash_probes(&keys, 13) < 2 * keys.length)?
+end
+
+test "equal strings hash equal at every length the key hash branches on"
+    const text: string = "abcdefghijklmnopqrstuvwx"
+    for n in 0 .. text.length + 1
+        const a: string = text.slice(ambient, 0, n)
+        const b: string = String.concat(ambient, "", a)
+        assertEq(a.keyHash(), b.keyHash())?
+        assertTrue(a.keyHash() >= 0)?
+        if n > 0
+            assertNe(a.keyHash(), text.slice(ambient, 1, n + 1).keyHash())?
+        end
+    end
+end
+
+// The churn above sized its map from 4, so it also grew. This one starts big
+// enough for its live set and then cycles DISTINCT keys through it — a cache,
+// a visited set, a session table — which is the shape that used to double the
+// table on every 70% of churn, forever: 524 288 slots for one live key after a
+// million insert+remove pairs. Growth now follows the live count: the
+// capacity never moves, and the in-place rebuild keeps every lookup right.
+test "insert+remove of ever-new keys keeps the capacity, and every lookup, right"
+    mut m: HashMap<i64, i64> = HashMap.new(ambient, 1024)
+    const cap0: i64 = m.capacity
+    // 300 live keys is 29% of 1024: under the 35% growth bar, so each 70%
+    // occupancy is churn and must rebuild in place.
+    for i in 0 .. 300
+        m.insert(i, i * 10)?
+    end
+    for i in 300 .. 20300
+        m.insert(i, i * 10)?
+        assertOk(m.remove(i - 300))?
+        // Lookups stay right across every rebuild: the oldest and newest live
+        // key are found, the key just removed is gone.
+        assertEq(m.get(i - 299) ?? -1, (i - 299) * 10)?
+        assertEq(m.get(i) ?? -1, i * 10)?
+        assertFalse(m.has(i - 300))?
+    end
+    assertEq(m.length, 300)?
+    assertEq(m.capacity, cap0)?
+    for i in 20000 .. 20300
+        assertEq(m.get(i) ?? -1, i * 10)?
+    end
+    for i in 19000 .. 20000
+        assertFalse(m.has(i))?
+    end
+end
+
+test "a one-key map churning a million distinct keys stays one table"
+    mut m: HashMap<i64, i64> = HashMap.new(ambient, 16)
+    for i in 0 .. 1000000
+        m.insert(i, i)?
+        m.remove(i)?
+    end
+    assertEq(m.length, 0)?
+    assertEq(m.capacity, 16)?
+    // Dead slots are bounded by the rebuild point, never by the churn.
+    assertTrue(m.tombstones * HASHMAP_LOAD_NUM < m.capacity * HASHMAP_LOAD_DEN)?
+end
+
+test "a table that fills with LIVE keys still doubles"
+    mut m: HashMap<i64, i64> = HashMap.new(ambient, 16)
+    for i in 0 .. 13                 // the 13th insert finds 12 of 16 live (75%): live-driven, so it grows
+        m.insert(i, i)?
+    end
+    assertEq(m.capacity, 32)?
+    for i in 0 .. 13
+        assertEq(m.get(i) ?? -1, i)?
+    end
+end

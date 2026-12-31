@@ -1,0 +1,242 @@
+// May this type cross a channel? L007, the rule on `Channel<T>`'s payload.
+//
+// A channel's transit copy reaches every cell of its payload that is a value,
+// and a raw pointer is not one: the sender's arena can be reset the moment the
+// send returns, and the lifetime checker takes what a `recv` hands back to be a
+// fresh copy. So no instantiation of `Channel` may have a payload that holds a
+// raw pointer — `*T`, or the untyped `ptr` — a function or a resource, at any
+// depth.
+//
+// The rule is a property of the INSTANTIATION, so it is asked of the type the
+// program makes — a `*Ty`, with a generic's parameters bound where an instance
+// walk is reading its template — and it is asked wherever one is made:
+//   - of every instantiation of `Channel` the typechecker records
+//     (TC_note_struct_instance), once, where the program first makes it: a
+//     field, an argument of another type, a call's type argument, an inferred
+//     binding, a generic's body or a generic struct's field once bound;
+//   - and at the root of each parameter, return and annotation that writes
+//     one as the program spells it, so each of those places is named and not
+//     only the first.
+//
+// Its second half is the same question of the two other places a value is copied
+// deep, a `@derive(Clone)` and a `spawn`: neither copies a value that has no copy
+// (tc_copy.blz). A pointer may cross there, so they do not ask L007.
+//
+// Defines: TypeChecker_is_stdlib_container, TC_transit_fault, TC_channel_judge,
+//   TypeChecker_check_type_args, TC_released_once, TC_check_spawn_resources,
+//   TC_check_spawn_form
+//
+// Inbound: TypeChecker_check_type_args from visit_FunctionDef (2) and
+// visit_VariableDecl (1); TC_channel_judge from TC_note_struct_instance.
+
+import "src/arena_hint.blz"
+import "src/contract_verifier.blz"
+import "src/decl_index.blz"
+import "src/parser.blz"
+import "src/tc_bounds.blz"
+import "src/tc_call.blz"
+import "src/tc_copy.blz"
+import "src/tc_hints.blz"
+import "src/tc_members.blz"
+import "src/tc_templates.blz"
+import "src/tc_typeresolve.blz"
+import "src/tc_visibility.blz"
+import "src/typechecker.blz"
+import "src/ty.blz"
+
+// Stdlib containers whose internal `*T`/`*u8` layout is safe to send because the
+// channel deep-clone synthesis re-allocates it on transit. Applied to
+// arguments, their own layout must NOT be walked by L007 (that would reject
+// Channel<Vec<i64>>): what they carry is decided by their arguments. A USER
+// generic struct is NOT in this set, so L007 does walk its layout.
+fn TypeChecker_is_stdlib_container(name: string) -> bool
+    match name
+        case "Vec" | "Deque" | "HashMap" | "Pool" | "PoolKey" | "Result"
+             | "Option" | "Channel" | "StringBuilder" | "Buffer" => return true
+        case _ => return false
+    end
+end
+
+// `Channel<T> rejected — '<name>' <what> <path>::<name>. <then>`: what L007
+// says after its code.
+fn TC_transit_msg(tc: *TypeChecker, name: string, what: string, path: string, then: string) -> string
+    mut m: string = "Channel<T> rejected — '".concat(tc.arena, name)
+    m = m.concat(tc.arena, what).concat(tc.arena, path).concat(tc.arena, "::").concat(tc.arena, name)
+    return m.concat(tc.arena, then)
+end
+
+// DEBT(walks-on-the-stack): as deep as the types a type holds, as the walks of a
+// `spawn`'s copy and of what C is handed are.
+@doc(
+    purpose: "L007: the first cell of a value of the type @field(t) that may not cross a channel, as what the diagnostic says of it after the code, naming it by its path from the channel (@field(path)) — or \"\" when every cell may."
+    why: "Read off the type the program makes, not off a spelling: in an instance walk a template's `Channel<T>` is the instance's `Channel<*S>`, and a generic struct's field `v: T` is the instance's (ArenaHint_members_in binds them), so a payload is judged the same however its type was arrived at."
+    why: "Transit-safe: a scalar, a string, an enum, a machine; a stdlib container applied to transit-safe arguments (its own `*T` layout is deep-cloned on transit, not walked); a user struct or union whose every field and payload is. Refused at any depth: a raw pointer, typed or untyped (`ptr`), a function, a resource (its cleanup is registered with the arena that tracks it, so a copy would be a second owner of what the cleanup releases)."
+    why: "@field(visiting) holds the instances the walk is inside: a by-value cycle (`struct A { b: B }`, `struct B { a: A }` — invalid C, reported elsewhere) must not hang it, and an instance met again is already being judged."
+)
+fn TC_transit_fault(tc: *TypeChecker, t: *Ty, path: string, visiting: *Vec<string>) -> string
+    if t == null or t.base.length == 0 return "" end
+    if Ty_is_pointer(t)
+        return TC_transit_msg(tc, Ty_source(tc.arena, t), "' is not transit-safe at path ", path, ". Raw pointers cannot cross channel boundaries — use a value-type wrapper, or use Channel<i64> with handle indirection for performance.")
+    end
+    if Ty_is_fn_phantom(t.base)
+        return TC_transit_msg(tc, Ty_source(tc.arena, t), "' is a function pointer / closure at path ", path, ". Function pointers cannot cross channel boundaries.")
+    end
+    const here: string = path.concat(tc.arena, "::").concat(tc.arena, t.base)
+    for i in 0 .. t.args.length
+        const in_arg: string = TC_transit_fault(tc, t.args[i], here, visiting)
+        if in_arg.length > 0 return in_arg end
+    end
+    if t.args.length > 0 and TypeChecker_is_stdlib_container(t.base) return "" end
+    const decls: *DeclIndex = DeclIndex_for(tc)
+    if decls.resources.has(t.base)
+        return TC_transit_msg(tc, t.base, "' is a resource at path ", path, ". A resource's cleanup belongs to the arena that tracks it, so the channel cannot copy one. Send the values it carries in a struct, or keep the resource in one task and send an i64 handle to it.")
+    end
+    // A std/ type with a copy of its own holds its text behind a pointer; what crosses
+    // is the text.
+    if DeclIndex_clones_itself(decls, tc.arena, t)
+        mut instead: string = "the values it holds"
+        if t.base.eq("StringBuilder") instead = "its text, `sb.build()`" end
+        return TC_transit_msg(tc, t.base, "' owns its storage behind a pointer, at path ", path, ". Send ".concat(tc.arena, instead).concat(tc.arena, ", and build it again in the receiver."))
+    end
+    const def: *ASTNode = ArenaHint_value_decl(decls, t)
+    if def == null or ArenaHint_has_value_members(def) == false return "" end
+    const key: string = ArenaHint_instance_key(decls, tc.arena, t)
+    if ArenaHint_name_in(visiting, key) return "" end
+    visiting.push(key)
+    const members: Vec<*Ty> = ArenaHint_members_in(decls, t, key, def)
+    for i in 0 .. members.length
+        const in_member: string = TC_transit_fault(tc, members[i], here, visiting)
+        if in_member.length > 0 return in_member end
+    end
+    return ""
+end
+
+@doc(
+    purpose: "Ask L007 of the instantiation @field(app) of `Channel`, made at @field(line) of the file being checked: report the first cell of its payload that may not cross, once per place."
+    why: "Two callers reach one place — the record of the instantiation, and the root of the declared type that writes it — and a place is told once (TemplateInstances.transit_told, by file, line and instance)."
+)
+fn TC_channel_judge(tc: *TypeChecker, app: *Ty, line: i64)
+    if app == null or app.args.length == 0 return end
+    mut visiting: Vec<string> = Vec.new(tc.arena, 4)
+    const fault: string = TC_transit_fault(tc, app.args[0], "Channel", &visiting)
+    if fault.length == 0 return end
+    mut place: string = tc.current_file.concat(tc.arena, ":").concat(tc.arena, String.fromInt(tc.arena, line))
+    place = place.concat(tc.arena, ":").concat(tc.arena, Ty_source(tc.arena, app.args[0]))
+    if ArenaHint_name_in(&tc.instances.transit_told, place) return end
+    tc.instances.transit_told.push(place)
+    mut msg: string = "L007: ".concat(tc.arena, fault)
+    TypeChecker_error(tc, msg, line)
+end
+
+// Is a value of the type named @field(base) released once: a resource, or a
+// handle some declaration releases (`@release`), as std's File, Process and Dir?
+fn TC_released_once(tc: *TypeChecker, base: string) -> bool
+    return DeclIndex_for(tc).resources.has(base) or TC_release_fn_of(tc, base).length > 0
+end
+
+// The copy of the value at @field(path), of the type @field(t), that the `spawn`
+// @field(node) hands its task: its callees, and E_SPAWN_RESOURCE at @field(line)
+// where it holds a value released once, E_NO_COPY where it holds another that has
+// no copy. A handle handed over itself is not judged here: L016 follows who
+// releases it.
+fn TC_check_spawn_value(tc: *TypeChecker, node: *ASTNode, t: *Ty, path: string, line: i64)
+    if t == null or (Ty_is_pointer(t) == false and TC_release_fn_of(tc, t.base).length > 0) return end
+    mut s: CopyScan = TC_copy_scan(tc, t, path)
+    TC_copy_calls(tc, &s, node)
+    if s.why == CopyFault.None return end
+    mut m: string = "E_NO_COPY: this `spawn` would copy "
+    if s.why == CopyFault.Once m = "E_SPAWN_RESOURCE: this `spawn` would copy " end
+    m = m.concat(tc.arena, TC_copy_why(tc.arena, &s, "copy")).concat(tc.arena, " — what a task takes by value is copied.")
+    TypeChecker_error_with_fix(tc, m, line, TCHintAction_hint(), line, "", "",
+        "Take a pointer: declare the parameter `*T` and pass `&x`. The spawn's arena joins the task, so keep the value alive until that arena is reset or destroyed.")
+end
+
+@doc(
+    purpose: "E_SPAWN_RESOURCE for each value the `spawn` @field(node) hands its task by value that holds a value released once: an argument of the function it calls, or a parameter that its literal reads, of the enclosing function or of a closure around it."
+    why: "Those are the two things a spawn copies (CodeGen_emit_spawn_copy). An argument is judged by the parameter it fills, so a resource passed where the function takes `*R` is a pointer; what a literal reads is codegen's own question (AST_task_params)."
+)
+fn TC_check_spawn_resources(tc: *TypeChecker, node: *ASTNode)
+    if node.right.type == NodeType.FunctionLiteral
+        const f: *ASTNode = tc.current_fn_node
+        if f == null return end
+        const ps: Vec<*ASTNode> = AST_task_params(tc.arena, f, node.right)
+        for i in 0 .. ps.length
+            const p: *ASTNode = ps[i]
+            if p.condition == null continue end
+            TC_check_spawn_value(tc, node, TC_inst_ty(tc, TC_denotes(tc, p.condition)), p.lexeme, node.line)
+        end
+        return
+    end
+    for i in 0 .. node.right.children.length
+        const a: *ASTNode = node.right.children[i]
+        if a == null continue end
+        mut t: *Ty = TC_inst_ty(tc, a.slot_ty)
+        if t == null t = TC_resolve_expr_type(tc, a) end
+        TC_check_spawn_value(tc, node, t, ContractVerifier_expr_str(tc.arena, a), a.line)
+    end
+end
+
+@doc(
+    purpose: "E_SPAWN_FORM: what the `spawn` @field(node) starts is neither a call of a function by its name nor a function literal. A dotted call is answered with the call that is. True when it reported."
+    why: "A spawn makes a trampoline for the function it names, and a call through a value or a type (`q.show()`, `Res.show(q)`) names none, so codegen refused it whatever `self` was — after a check of its arguments had already given advice about a form that cannot be spawned."
+)
+fn TC_check_spawn_form(tc: *TypeChecker, node: *ASTNode) -> bool
+    const call: *ASTNode = node.right
+    if call.type == NodeType.FunctionLiteral or call.type == NodeType.FunctionCall return false end
+    mut fix: string = "Name the function and pass the receiver: `spawn(arena) T_method(&x)` for `x.method()`."
+    // Named only where the call names one declaration: in a generic's body each
+    // instance may name its own, and the advice is given once for all of them.
+    mut name: string = ""
+    if tc.inst == null and ASTNode_callees_n(call) == 1 name = ASTNode_callees_at(call, 0) end
+    if call.type == NodeType.MethodCall and name.length > 0
+        fix = "Name the function: `spawn(".concat(tc.arena, ContractVerifier_expr_str(tc.arena, node.left)).concat(tc.arena, ") ").concat(tc.arena, name).concat(tc.arena, "(")
+        for i in 0 .. ASTNode_call_slots(call)
+            const a: *ASTNode = ASTNode_call_operand(call, i)
+            if a == null continue end
+            if i > 0 fix = fix.concat(tc.arena, ", ") end
+            const at: *Ty = TC_resolve_expr_type(tc, a)
+            if a == call.left and TC_slot_takes_pointer(tc, name, i) and at != null and Ty_is_pointer(at) == false
+                fix = fix.concat(tc.arena, "&").concat(tc.arena, TC_whole_text(tc, a))
+            else
+                fix = fix.concat(tc.arena, ContractVerifier_expr_str(tc.arena, a))
+            end
+        end
+        fix = fix.concat(tc.arena, ")`.")
+    end
+    TypeChecker_error_with_fix(tc, "E_SPAWN_FORM: `spawn` takes a named call (`spawn(arena) worker(x)`) or a function literal (`spawn(arena) fn() ... end`).", node.line, TCHintAction_hint(), node.line, "", "", fix)
+    return true
+end
+
+// Does parameter @field(slot) of the function @field(name) take a pointer? A
+// receiver is passed by address there, whatever its own type.
+fn TC_slot_takes_pointer(tc: *TypeChecker, name: string, slot: i64) -> bool
+    mut d: *ASTNode = DeclIndex_for(tc).fns_or_methods.get(name) ?? null
+    if d == null
+        const g: *ASTNode = TypeChecker_generic_fn_template(tc, name)
+        if g != null d = g.body end
+    end
+    if d == null or slot >= d.children.length return false end
+    const t: *Ty = TC_denotes(tc, d.children[slot].condition)
+    return t != null and Ty_is_pointer(t)
+end
+
+// Validate type arguments on a type expression node.
+@doc(
+    purpose: "Check a declared type where it is written at the root of a parameter, a return or an annotation: that the file may name it (visibility), and, when it is a `Channel`, L007 of the instantiation it writes."
+    why: "L007 is asked of every instantiation of `Channel` where the program first makes it (TC_note_struct_instance); asking again here names each signature and annotation that writes one. The type is read as it is written (TC_denotes), a template's parameter unbound: what an instance binds `Channel<T>` to is an instantiation its walk records, told once and at the place that made it — judged here as well, every signature of std's that takes a `Channel<T>` would repeat it."
+)
+fn TypeChecker_check_type_args(tc: *TypeChecker, type_node: *ASTNode, line: i64)
+    if type_node == null return end
+    // The TYPE half of visibility rides here rather than at each syntactic site:
+    // this function is already what every parameter, return and local type
+    // annotation flows through, so hooking it covers them all — and covers the
+    // nesting (generic arguments, container element types, closure phantom
+    // signatures) that a per-site check would each have to re-walk.
+    TC_check_type_ref_visibility(tc, type_node, line)
+    // Type-argument COUNT (T043 / E_TARG_COUNT) is checked where every type
+    // name is checked — TC_check_type_names (tc_typenames.blz) — so it holds at
+    // every position a type is written, a struct field included, not only here.
+    if type_node.left == null return end  // no type args → nothing to check
+    const written: *Ty = TC_denotes(tc, type_node)
+    if Ty_base_name(written).eq("Channel") TC_channel_judge(tc, written, line) end
+end

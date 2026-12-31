@@ -1,0 +1,279 @@
+// =========================================================================
+// codegen_compose.blz — a composition's guarded events, and where one starts
+// =========================================================================
+// V004 proves a `compose` invariant of the model in which each guarded event
+// fires only where its `when` holds, starting from every member in its first
+// declared state. The program runs that model through the composition's struct
+// (Parser_composeStruct):
+//
+//   - an event fired on a member of a composition value, `dl.door.open()`,
+//     is emitted as `DoorLock__door_open(&dl)`: each guard on that event whose
+//     source is the member's current state is evaluated over the joint state
+//     first, and a false one returns an Error and moves nothing — the way the
+//     member's own event refuses a state its arm does not list. Only then does
+//     the member's event fire. An event no `on` line guards is unguarded in
+//     the model too, and fires as the member's own event;
+//   - a literal of the composition is checked to hold the joint state V004
+//     explores from, and stops the program where it does not, like a struct
+//     literal that breaks an `invariant`. Its zero value is that state already
+//     (a machine's zero is its first state), so a zeroing allocator passes.
+//
+// The typechecker makes the members read-only (tc_compose.blz), so these two
+// are the only ways a composition's joint state changes.
+//
+// Defines: CodeGen_compose_named, CodeGen_compose_route,
+//          CodeGen_emit_compose_prototypes, CodeGen_emit_compose_bodies,
+//          CodeGen_emit_compose_call, CodeGen_emit_compose_start_check
+// Inbound: CodeGen_emit_method_call (codegen_function.blz), the prototype and
+//          body passes (codegen.blz), CodeGen_inv_check_constructed
+//          (codegen_invariant.blz)
+// =========================================================================
+
+import "src/cg_registries.blz"
+import "src/codegen.blz"
+import "src/codegen_contract.blz"
+import "src/codegen_generics.blz"
+import "src/codegen_typeresolve.blz"
+import "src/compose.blz"
+import "src/contract_verifier.blz"
+import "src/decl_index.blz"
+import "src/parser.blz"
+import "src/trace_mode.blz"
+import "src/ty.blz"
+
+// The composition whose struct is the C type @field(name), or null.
+fn CodeGen_compose_named(cg: *CodeGen, name: string) -> *ASTNode
+    if name.length == 0 return null end
+    cg.decls = DeclIndex_of(cg.arena, cg.decls, cg.program)
+    return cg.decls.composes.get(name) ?? null
+end
+
+// The composition the method call @field(node) fires a guarded event through (Compose_route), or null.
+fn CodeGen_compose_route(cg: *CodeGen, node: *ASTNode) -> *ASTNode
+    const x: *ASTNode = Compose_fired_on(node)
+    if x == null return null end
+    cg.decls = DeclIndex_of(cg.arena, cg.decls, cg.program)
+    if cg.decls.composes.length == 0 return null end
+    return Compose_route(cg.arena, cg.decls, node, CodeGen_expr_ty(cg, x))
+end
+
+// The C name of the guarded event @field(event) of member @field(member).
+fn CodeGen_compose_event_c(cg: *CodeGen, cdef: *ASTNode, member: string, event: string) -> string
+    return Compose_event_unit(cg.arena, cdef, member, event)
+end
+
+// `Result_void <Compose>__<member>_<event>(<Compose>* self[, params][, site])`:
+// the member's event signature with the composition as its receiver.
+fn CodeGen_emit_compose_signature(cg: *CodeGen, cdef: *ASTNode, member: string, arm: *ASTNode)
+    CodeGen_emit2(cg, "Result_void ", CodeGen_compose_event_c(cg, cdef, member, arm.lexeme))
+    CodeGen_emit3(cg, "(", cdef.lexeme, "* self")
+    if arm.type == NodeType.TransitionDef
+        for pi in 0 .. arm.children.length
+            CodeGen_emit(cg, ", ")
+            if arm.children[pi].condition != null
+                CodeGen_emit_type_node(cg, arm.children[pi].condition)
+            else
+                CodeGen_emit(cg, "i64")
+            end
+            CodeGen_emit2(cg, " ", ASTNode_c_name(arm.children[pi]))
+        end
+        CodeGen_emit_site_param(cg, arm, false)
+    end
+    CodeGen_emit(cg, ")")
+end
+
+@doc(
+    purpose: "Visit each (member, event) pair composition @field(cdef) guards, once, with its arm: emit its signature, then a prototype (@field(body) false) or its body."
+    why: "Several `on` lines may guard one event — one per source state — and they share one function, so the pairs are deduplicated here rather than by each caller."
+)
+fn CodeGen_emit_compose_events(cg: *CodeGen, cdef: *ASTNode, body: bool)
+    mut seen: NameSet = NameSet.new(cg.arena, 8)
+    mut g: *ASTNode = cdef.body
+    loop
+        if g == null break end
+        const sym: string = CodeGen_compose_event_c(cg, cdef, g.scope, g.lexeme)
+        const mdef: *ASTNode = Compose_member_machine(cg.arena, cg.decls, cdef, g.scope)
+        const arm: *ASTNode = Compose_event_arm(mdef, g.lexeme)
+        if NameSet_has(&seen, sym) == false and arm != null
+            NameSet_add(&seen, sym)
+            CodeGen_emit_compose_signature(cg, cdef, g.scope, arm)
+            if body
+                CodeGen_emit_line(cg, " {")
+                CodeGen_emit_compose_event_body(cg, cdef, g.scope, mdef, arm)
+                CodeGen_emit_line(cg, "}")
+            else
+                CodeGen_emit_line(cg, ";")
+            end
+        end
+        g = g.left
+    end
+end
+
+// The prototype of every guarded event of composition @field(cdef), and of
+// its construction check, ahead of every body that may call one.
+fn CodeGen_emit_compose_prototypes(cg: *CodeGen, cdef: *ASTNode)
+    cg.decls = DeclIndex_of(cg.arena, cg.decls, cg.program)
+    CodeGen_emit_compose_events(cg, cdef, false)
+    CodeGen_emit3(cg, "void ", cdef.lexeme, "__check_start(")
+    CodeGen_emit2(cg, cdef.lexeme, "* self, const char* __blitz_site);")
+    CodeGen_emit_line(cg, "")
+end
+
+// The bodies of what CodeGen_emit_compose_prototypes declared.
+fn CodeGen_emit_compose_bodies(cg: *CodeGen, cdef: *ASTNode)
+    cg.decls = DeclIndex_of(cg.arena, cg.decls, cg.program)
+    CodeGen_emit_compose_events(cg, cdef, true)
+    CodeGen_emit_compose_start_body(cg, cdef)
+end
+
+@doc(
+    purpose: "The body of one guarded event: a refusal for each guard on it, then the member's own event."
+    why: "A guard restricts the edge from its source state, so it is tested only while the member is in that state; in any other state the member's event decides, exactly as the model has it. The refusal is an Error, the same kind of value the member's event returns from a state its arm does not list: both say the event cannot fire now, and in both nothing moves."
+)
+fn CodeGen_emit_compose_event_body(cg: *CodeGen, cdef: *ASTNode, member: string, mdef: *ASTNode, arm: *ASTNode)
+    const guards: Vec<*ASTNode> = Compose_guards(cg.arena, cdef, member, arm.lexeme)
+    for k in 0 .. guards.length
+        const g: *ASTNode = guards[k]
+        CodeGen_emit4(cg, "    if (self->", member, ".state == ", mdef.lexeme)
+        CodeGen_emit3(cg, "_", g.right.lexeme, " && !(")
+        CodeGen_emit_compose_guard_expr(cg, cdef, g.body, g.line)
+        CodeGen_emit_line(cg, ")) {")
+        // A refusal is traced like the member's own (CodeGen_emit_trace_refused).
+        // EVIDENCE(machines-guard-traced): a false guard writes the `refused` event of the member under --trace=machines
+        if CodeGen_traces_decl(cg, TRACE_MACHINES, mdef.lexeme)
+            CodeGen_emit3(cg, "        _blitz_trace_refused(\"", CodeGen_trace_json(cg, mdef.lexeme), "\", \"")
+            CodeGen_emit4(cg, CodeGen_trace_json(cg, arm.lexeme), "\", __blitz_enum_json_", mdef.lexeme, "__State(self->")
+            CodeGen_emit2(cg, member, ".state));")
+            CodeGen_emit_line(cg, "")
+        end
+        CodeGen_emit(cg, "        return __blitz_fail_as(Result_void, MachineError_Refused, \"")
+        mut why: string = cdef.lexeme.concat(cg.arena, ".").concat(cg.arena, member).concat(cg.arena, ".").concat(cg.arena, arm.lexeme)
+        why = why.concat(cg.arena, ": guard ").concat(cg.arena, ContractVerifier_expr_str(cg.arena, g.body)).concat(cg.arena, " is false")
+        CodeGen_emit2(cg, CodeGen_c_str_body(cg, why), "\");")
+        CodeGen_emit_line(cg, "")
+        CodeGen_emit_line(cg, "    }")
+    end
+    CodeGen_emit4(cg, "    return ", mdef.lexeme, "_", arm.lexeme)
+    CodeGen_emit3(cg, "(&self->", member, "")
+    if arm.type == NodeType.TransitionDef
+        for pi in 0 .. arm.children.length
+            CodeGen_emit2(cg, ", ", ASTNode_c_name(arm.children[pi]))
+        end
+        if CodeGen_fn_takes_site(arm) CodeGen_emit(cg, ", __blitz_site") end
+    end
+    CodeGen_emit_line(cg, ");")
+end
+
+@doc(
+    purpose: "Emit the C of the guard or invariant expression @field(e) of composition @field(cdef) over `self`: `member.State` is that member's state test, `not`/`and`/`or` their C operators."
+    why: "The grammar is exactly the one V004 evaluates (Verifier_eval_invariant), which rejects anything else before codegen runs, so the program tests what the verifier explored. An expression outside it is still reported here, with V004's own message, rather than emitted as a guess."
+)
+fn CodeGen_emit_compose_guard_expr(cg: *CodeGen, cdef: *ASTNode, e: *ASTNode, line: i64)
+    if e != null and e.type == NodeType.UnaryOp and (e.lexeme.eq("not") or e.lexeme.eq("!"))
+        CodeGen_emit(cg, "!(")
+        CodeGen_emit_compose_guard_expr(cg, cdef, e.right, line)
+        CodeGen_emit(cg, ")")
+        return
+    end
+    if e != null and e.type == NodeType.BinaryOp and (e.lexeme.eq("and") or e.lexeme.eq("or"))
+        CodeGen_emit(cg, "(")
+        CodeGen_emit_compose_guard_expr(cg, cdef, e.left, line)
+        if e.lexeme.eq("and")
+            CodeGen_emit(cg, " && ")
+        else
+            CodeGen_emit(cg, " || ")
+        end
+        CodeGen_emit_compose_guard_expr(cg, cdef, e.right, line)
+        CodeGen_emit(cg, ")")
+        return
+    end
+    if e != null and e.type == NodeType.BinaryOp and e.lexeme.eq(".") and e.left != null and e.right != null and e.left.type == NodeType.Identifier and e.right.type == NodeType.Identifier
+        const mdef: *ASTNode = Compose_member_machine(cg.arena, cg.decls, cdef, e.left.lexeme)
+        if mdef != null
+            CodeGen_emit4(cg, "(self->", e.left.lexeme, ".state == ", mdef.lexeme)
+            CodeGen_emit3(cg, "_", e.right.lexeme, ")")
+            return
+        end
+    end
+    CodeGen_error(cg, line, "V004: compose '".concat(cg.arena, cdef.lexeme).concat(cg.arena, "': unsupported expression in compose guard (only `not`/`and`/`or`/member-access are supported)"), "")
+    CodeGen_emit(cg, "0")
+end
+
+@doc(
+    purpose: "The body of `<Compose>__check_start`: stop, naming the construction, unless every member is in its machine's first declared state."
+    why: "That joint state is the one V004 explores from, so it is the only one the proof says anything about: a composition built in any other — (Open, Locked) itself, or a state the guards never reach — would carry the invariant's name without its guarantee. Building one is a defect of the program, like a literal that breaks a struct `invariant`, so it stops rather than returning a value."
+)
+fn CodeGen_emit_compose_start_body(cg: *CodeGen, cdef: *ASTNode)
+    CodeGen_emit3(cg, "void ", cdef.lexeme, "__check_start(")
+    CodeGen_emit2(cg, cdef.lexeme, "* self, const char* __blitz_site) {")
+    CodeGen_emit_line(cg, "")
+    mut cond: string = ""
+    mut want: string = ""
+    for i in 0 .. cdef.children.length
+        const param: *ASTNode = cdef.children[i]
+        if param == null continue end
+        const mdef: *ASTNode = Compose_member_machine(cg.arena, cg.decls, cdef, param.lexeme)
+        mut first: string = ""
+        if mdef != null
+            for k in 0 .. mdef.children.length
+                if mdef.children[k] != null and mdef.children[k].type == NodeType.Identifier
+                    first = mdef.children[k].lexeme
+                    break
+                end
+            end
+        end
+        if first.length == 0 continue end
+        if cond.length > 0
+            cond = cond.concat(cg.arena, " && ")
+            want = want.concat(cg.arena, ", ")
+        end
+        cond = cond.concat(cg.arena, "self->").concat(cg.arena, param.lexeme).concat(cg.arena, ".state == ").concat(cg.arena, mdef.lexeme).concat(cg.arena, "_").concat(cg.arena, first)
+        want = want.concat(cg.arena, param.lexeme).concat(cg.arena, ".").concat(cg.arena, first)
+    end
+    if cond.length > 0
+        mut head: string = "compose: a ".concat(cg.arena, cdef.lexeme).concat(cg.arena, " starts in (").concat(cg.arena, want)
+        head = head.concat(cg.arena, "), the joint state its invariant is proven from; fire the members' events through it to reach another")
+        CodeGen_emit3(cg, "    if (__builtin_expect(!(", cond, "), 0)) __blitz_contract_stop(\"")
+        CodeGen_emit2(cg, CodeGen_c_str_body(cg, head), "\", __blitz_site);")
+        CodeGen_emit_line(cg, "")
+    end
+    CodeGen_emit_line(cg, "}")
+end
+
+// The construction check of a value of composition @field(cdef) just built at
+// the C pointer expression @field(at), naming the C string literal @field(site).
+fn CodeGen_emit_compose_start_check(cg: *CodeGen, cdef: *ASTNode, at: string, site: string)
+    CodeGen_emit4(cg, cdef.lexeme, "__check_start(", at, ", ")
+    CodeGen_emit2(cg, site, "); ")
+end
+
+@doc(
+    purpose: "Emit the guarded call @field(node) — `X.m.e(args)` routed through composition @field(cdef) — as `<Compose>__<m>_<e>(&X, args[, site])`."
+    why: "The receiver passed is the composition, not the member: the guard reads the other members' states, so it needs all of them. A composition that is not stored anywhere (a call's result) is bound to a temporary first, as any struct receiver is, so the event moves the temporary rather than taking the address of a value."
+)
+fn CodeGen_emit_compose_call(cg: *CodeGen, node: *ASTNode, cdef: *ASTNode)
+    const member: string = node.left.right.lexeme
+    const x: *ASTNode = node.left.left
+    const xt: *Ty = CodeGen_expr_ty(cg, x)
+    const mdef: *ASTNode = Compose_member_machine(cg.arena, cg.decls, cdef, member)
+    const wrapped: bool = xt.ptrs == 0 and CodeGen_expr_is_lvalue(cg, x) == false
+    if wrapped
+        CodeGen_emit3(cg, "({ ", cdef.lexeme, " __blitz_recv_tmp = ")
+        CodeGen_visit_expr(cg, x)
+        CodeGen_emit(cg, "; ")
+    end
+    CodeGen_emit2(cg, CodeGen_compose_event_c(cg, cdef, member, node.lexeme), "(")
+    if wrapped
+        CodeGen_emit(cg, "&__blitz_recv_tmp")
+    else
+        if xt.ptrs == 0 CodeGen_emit(cg, "&") end
+        CodeGen_visit_expr(cg, x)
+    end
+    for i in 0 .. node.children.length
+        CodeGen_emit(cg, ", ")
+        CodeGen_visit_expr(cg, node.children[i])
+    end
+    CodeGen_emit_site_arg(cg, CodeGen_callee_site_kind(cg, mdef.lexeme.concat(cg.arena, "_").concat(cg.arena, node.lexeme)), node, false)
+    CodeGen_emit(cg, ")")
+    if wrapped CodeGen_emit(cg, "; })") end
+end

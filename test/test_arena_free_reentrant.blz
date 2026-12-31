@@ -1,0 +1,146 @@
+// An arena's reset or destroy runs every cleanup registered on it — a
+// `@derive(Destroy)` struct's `T_destroy`, a resource's `close` (#662). The
+// rule (lib/preamble.h, "A free inside a free"):
+//
+//   - a free of an arena whose free is already running on this thread returns
+//     at once: the running free is already freeing it, and finishes as the
+//     kind it began as (a reset leaves the arena empty and usable, a destroy
+//     destroyed);
+//   - each registration's cleanup runs exactly once: the free takes an entry
+//     off the arena's list before it runs it;
+//   - what a cleanup allocates in the arena being freed belongs to the unit of
+//     work that free ends: it is freed with it, and a cleanup it registers runs
+//     in that same free.
+//
+// A cleanup frees no arena and starts no task (L019, #924): the cases of the
+// rule that need a cleanup to free one — its own arena, another, two that
+// reset each other — are compiled with the lifetime checks off, in
+// test/free_reentrant/checker_off.blz (test/api_test_arena_free_reentrant.sh
+// runs them against lib/ and against the runtime without the rule), and the
+// programs themselves are test_l019_cleanup_rejects.blz's. Here, what a
+// cleanup that frees nothing does inside a free.
+//
+// Against the runtime before the rule, the cleanup's registration is lost,
+// and the cleanup's crossing of the cap outlives the reset. Taking entries off
+// as they run fails the second block, the cleanups before the budget the
+// third.
+
+struct Log
+    runs: i64      // how many cleanups ran, of every kind
+    order: i64     // each cleanup appends its id as a decimal digit
+end
+
+fn Log_note(log: *Log, id: i64)
+    log.runs = log.runs + 1
+    log.order = log.order * 10 + id
+end
+
+// A cleanup that frees nothing, and reads its own object's memory — a string
+// in the arena being freed among it — while it runs.
+@derive(Destroy)
+struct Plain
+    id: i64
+    name: string
+    log: *Log
+end
+
+fn Plain_destroy(self: *Plain)
+    if self.name.eq("plain") Log_note(self.log, self.id) end
+end
+
+fn Plain_on(a: *Arena, id: i64, log: *Log) -> *Plain
+    mut p: *Plain = Plain_allocTracked(a)
+    p.id = id
+    p.name = "pla".concat(a, "in")
+    p.log = log
+    return p
+end
+
+// A cleanup that allocates in the arena being freed, and registers a cleanup
+// there.
+@derive(Destroy)
+struct Spawner
+    id: i64
+    a: *Arena
+    log: *Log
+end
+
+fn Spawner_destroy(self: *Spawner)
+    Log_note(self.log, self.id)
+    mut scratch: Vec<i64> = Vec.new(self.a, 2500)
+    scratch.push(7)
+    Plain_on(self.a, self.id + 1, self.log)
+end
+
+// A cleanup that allocates past its arena's growth cap, through the
+// non-fallible path, which marks the arena and keeps going.
+@derive(Destroy)
+struct Burner
+    a: *Arena
+end
+
+fn burn(a: *Arena, rounds: i64) -> i64
+    mut total: i64 = 0
+    for i in 0 .. rounds
+        const s: string = String.fromInt(a, i)
+        const j: string = s.concat(a, "-padding-to-force-a-grow")
+        total = total + j.length
+    end
+    return total
+end
+
+fn Burner_destroy(self: *Burner)
+    burn(self.a, 400)
+end
+
+test "an ordinary cleanup runs exactly once per registration"
+    mut log_v: Log = Log { runs: 0, order: 0 }
+    mut tmp = Arena.new(4096)
+    defer tmp.destroy()
+    Plain_on(&tmp, 1, &log_v)
+    Plain_on(&tmp, 2, &log_v)
+    tmp.reset()
+    assertEq(log_v.order, 21)?
+    tmp.reset()
+    assertEq(log_v.runs, 2)?
+    Plain_on(&tmp, 3, &log_v)
+    tmp.reset()
+    tmp.reset()
+    assertEq(log_v.runs, 3)?
+    assertEq(log_v.order, 213)?
+end
+
+test "what a cleanup allocates in the arena being freed is freed with it, and what it registers runs in the same free"
+    mut log_v: Log = Log { runs: 0, order: 0 }
+    mut tmp = Arena.new(4096)
+    defer tmp.destroy()
+    mut s: *Spawner = Spawner_allocTracked(&tmp)
+    s.id = 1
+    s.a = &tmp
+    s.log = &log_v
+    tmp.reset()
+    // The spawner (1), then the plain object it registered (2), in this free.
+    assertEq(log_v.runs, 2)?
+    assertEq(log_v.order, 12)?
+    // Its 20000 bytes were in use in the unit of work the reset ended, and
+    // none is in use after it.
+    assertTrue(tmp.peak() >= 20000)?
+    assertEq(tmp.footprint(), 0)?
+    tmp.reset()
+    assertEq(log_v.runs, 2)?
+end
+
+test "a growth-cap crossing a cleanup makes belongs to the unit of work its free ends" stops "crossed its growth cap of 4096 bytes"
+    mut tmp = Arena.new(1024)
+    defer tmp.destroy()
+    tmp.setGrowthCap(4096)
+    tmp.setOomPolicy(1)
+    mut b: *Burner = Burner_allocTracked(&tmp)
+    b.a = &tmp
+    // Stops here: the cleanup crossed the cap, and nothing read it.
+    tmp.reset()
+    // Without the rule the reset ended with the crossing still on the arena,
+    // and the next unit of work's read observed it in its place.
+    burn(&tmp, 400)
+    assertTrue(tmp.overflowed())?
+end

@@ -1,0 +1,689 @@
+// =========================================================================
+// tc_bounds.blz — element access and its bounds, in the typechecker
+// =========================================================================
+// R64: `v[i]` on a `Vec<T>` and `s[i]` on a `string` produce the
+// element or stop the program at that line, checked against the container's
+// `length`. A check against a length anyone can write checks nothing, so the
+// fields a check reads are written only by std/, the module that declares
+// them (D5) — as the fields of every struct std/ declares are (TC_std_struct):
+// read outside std/, never set by an assignment, a literal or a pointer.
+//
+// Defines: TC_checked_container, TC_index_class, TC_index_class_of, TC_index_recv,
+//          TC_index_elem_type, TC_note_index, TC_is_data_buffer, TC_is_data_buffer_of, TC_report_raw_subscript,
+//          TC_index_type_rejected, TC_check_indexable, TC_check_raw_form, TC_raw_governs,
+//          TC_check_readonly_field (and, through tc_compose.blz, a composition's members, through
+//          tc_machine.blz, a machine's state),
+//          TC_check_container_literal, TC_check_std_field_receiver, TC_std_struct, TC_std_owned_here,
+//          TC_std_fn_list (the std functions a refused write names), TC_report_string_literal,
+//          TC_opaque_here (and the E_OPAQUE_FIELD reports: TC_report_opaque_field,
+//          TC_check_opaque_literal, TC_check_opaque_pattern)
+
+import "src/contract_verifier.blz"
+import "src/decl_index.blz"
+import "src/parser.blz"
+import "src/preamble_fields.blz"
+import "src/std_unread.blz"
+import "src/tc_call.blz"
+import "src/tc_compose.blz"
+import "src/tc_imports.blz"
+import "src/tc_machine.blz"
+import "src/tc_named.blz"
+import "src/tc_operators.blz"
+import "src/tc_registries.blz"
+import "src/tc_result_fields.blz"
+import "src/tc_typeresolve.blz"
+import "src/ty.blz"
+import "src/typechecker.blz"
+
+@doc(
+    purpose: "The container whose `[]` is checked that a value of type @field(t) designates: \"Vec\" for a `Vec<T>` or a pointer to one, \"string\" for a `string` or a pointer to one, \"\" for anything else."
+    why: "The predicate R64 D1 reads: a `[]` is checked on exactly these. Their fields are read-only outside std/ like every other std struct's (TC_std_struct), a string's inside std/ too. A pointer is seen through once, the way `.` sees through one for a field."
+)
+fn TC_checked_container(tc: *TypeChecker, t: *Ty) -> string
+    if t == null or t.ptrs > 1 return "" end
+    if t.base.eq("string") and t.args.length == 0 return "string" end
+    if t.base.eq("Vec") return "Vec" end
+    return ""
+end
+
+@doc(
+    purpose: "What the subscript @field(node) indexes: IndexClass.Vec or .Str for an element of a checked container (seen through one pointer, as `.` sees through one), .Raw for a raw pointer subscript (of a pointer to a type that has values, Ty_points_at_value), .None when the receiver's type is none of those."
+    why: "The one classification every consumer of `[]` reads — its type, its lowering, whether it needs `raw(...)`. A container's `data` field is its raw BUFFER, so a subscript of it is raw whatever the element type: `vv.data[i]` on a `Vec<Vec<T>>` is the i-th Vec, never an element of the first. Inside `raw(...)` every pointer subscript is raw — that is what the form says. Anywhere else a pointer to a Vec or a string designates that container, the way a `*Vec<T>` parameter is how a Vec is passed."
+    why: "The typechecker records the answer on the node (TC_note_index) in the walk that sees the program as written, so a `generic fn` body keeps its template's meaning: a `*T` subscript is raw in every instantiation, even one that binds T to a Vec."
+)
+fn TC_index_class(tc: *TypeChecker, node: *ASTNode) -> IndexClass
+    if node == null or node.left == null return IndexClass.None end
+    return TC_index_class_of(tc, node, TC_index_recv(tc, node))
+end
+
+// What subscript @field(node) indexes, given its subscripted expression @field(r)
+// as TC_index_recv resolved it.
+// A pointer subscript reads the element a pointer points at, so it needs what
+// `*e` needs (Ty_points_at_value): a `*void` points at no value, buffer or not,
+// and is left unclassified for E_INDEX_TYPE (TC_check_indexable).
+fn TC_index_class_of(tc: *TypeChecker, node: *ASTNode, r: IndexRecv) -> IndexClass
+    const t: *Ty = r.ty
+    const is_ptr: bool = Ty_points_at_value(t)
+    if r.buffer and (t == null or is_ptr) return IndexClass.Raw end
+    if node.in_raw and is_ptr return IndexClass.Raw end
+    const k: string = TC_checked_container(tc, t)
+    if k.eq("Vec") return IndexClass.Vec end
+    if k.eq("string") return IndexClass.Str end
+    if is_ptr return IndexClass.Raw end
+    return IndexClass.None
+end
+
+// Is @field(e) the `data` field of a checked container — `v.data`, `s.data`,
+// `pv.data` — the raw buffer behind its elements?
+fn TC_is_data_buffer(tc: *TypeChecker, e: *ASTNode) -> bool
+    if e == null or e.type != NodeType.BinaryOp return false end
+    return TC_is_data_buffer_of(tc, e, TC_resolve_expr_type(tc, e.left))
+end
+
+// TC_is_data_buffer of a field access whose receiver its caller resolved as @field(owner).
+fn TC_is_data_buffer_of(tc: *TypeChecker, e: *ASTNode, owner: *Ty) -> bool
+    if e.lexeme.eq(".") == false and e.lexeme.eq("?.") == false return false end
+    if e.right == null or e.right.lexeme.eq("data") == false return false end
+    return TC_checked_container(tc, owner).length > 0
+end
+
+// The expression a subscript subscripts, resolved once: its type, and whether it
+// is a checked container's raw `data` buffer (TC_is_data_buffer).
+struct IndexRecv
+    ty: *Ty
+    buffer: bool
+end
+
+@doc(
+    purpose: "Resolve the expression subscript @field(node) subscripts — once — into what every reading of the subscript needs: its type, and whether it is a container's `data` buffer."
+    why: "Whether `x.data[i]` is a buffer access is a question about `x`'s type, and the subscripted `x.data`'s own type is read off `x`'s too (TC_field_access_type). Asked separately, each resolved `x` again, and the element type asked a third time — so `v.data[0].data[0]…` typed each link below it about four times per level. Read off one resolution of `x`, a subscript chain types each link once."
+)
+fn TC_index_recv(tc: *TypeChecker, node: *ASTNode) -> IndexRecv
+    const l: *ASTNode = node.left
+    if l != null and l.type == NodeType.BinaryOp and (l.lexeme.eq(".") or l.lexeme.eq("->") or l.lexeme.eq("?.")) and l.right != null
+        const owner: *Ty = TC_resolve_expr_type(tc, l.left)
+        return IndexRecv { ty: TC_field_access_type(tc, l, owner), buffer: TC_is_data_buffer_of(tc, l, owner) }
+    end
+    return IndexRecv { ty: TC_resolve_expr_type(tc, l), buffer: false }
+end
+
+@doc(
+    purpose: "The element type @field(node) yields: `u8` for a string, the Vec's element type for a Vec, the pointee for a raw pointer subscript, a dependent type for a type parameter's value (TC_part_type) — null when the receiver does not resolve."
+    why: "A Vec's element type is read off its `data` field through the same resolver `v.data` uses (TC_field_type_of), so a binding whose recorded type carries no arguments resolves exactly as `v.data[i]` did."
+)
+fn TC_index_elem_type(tc: *TypeChecker, node: *ASTNode) -> *Ty
+    if node == null or node.left == null return null end
+    // The subscripted expression is resolved once, for its class and its
+    // element alike.
+    const r: IndexRecv = TC_index_recv(tc, node)
+    const k: IndexClass = TC_index_class_of(tc, node, r)
+    if k == IndexClass.Str return TC_ty(tc, "u8") end
+    if k == IndexClass.Vec
+        // A spelled type (`Vec<i64>`, `Vec<i64>*` from a call's declared
+        // return) names its element outright; one with no arguments has
+        // the `data` field's template spelling, which TC_field_type_of
+        // answers null for outside the template's own walk.
+        const args: string = Ty_args_canonical(tc.ty_print, tc.arena, r.ty)
+        if args.length > 0 return TC_ty(tc, args) end
+        const dt: *Ty = TC_field_type_of(tc, r.ty, "Vec", "data")
+        if dt == null or dt.ptrs == 0 return null end
+        return TC_ty(tc, Ty_canonical(tc.ty_print, tc.arena, Ty_pointee(tc.arena, dt)))
+    end
+    if k == IndexClass.Raw
+        // The whole type, so a pointer to a generic instance keeps its
+        // arguments: `raw(pv[1])` on a `*Vec<i64>` is a `Vec<i64>`.
+        const t: *Ty = r.ty
+        if t == null or t.ptrs == 0 return null end
+        return TC_ty(tc, Ty_canonical(tc.ty_print, tc.arena, Ty_pointee(tc.arena, t)))
+    end
+    // An element of a type parameter's value: each instance's.
+    return TC_part_type(tc, node, null, r.ty)
+end
+
+@doc(
+    purpose: "Record what the subscript @field(node) indexes on the node (ASTNode.index_class), for codegen — and report a raw pointer subscript written outside `raw(...)` (E_RAW_SUBSCRIPT) or a subscript of something with no elements (E_INDEX_TYPE). True when it reported OR when the receiver already has its own error, so the index is not judged as well either way."
+    why: "Only the walk over the program as written records it — an instance walk of a `generic fn` records nothing (it sees T bound, and a `*T` must not turn into a Vec access in one instantiation). An instance walk still judges a subscript its template could not classify (one over a bare type parameter), since only the bound type says what it indexes."
+    why: "An unclassified receiver splits into two shapes TC_check_indexable does not: one it reports (a KNOWN type with no elements — E_INDEX_TYPE), and one it stays silent on by design (a type name nothing declares, deferring to that name's own report). The caller read both as \"go ahead and also check the index\", so `counts[word]` on a `mut counts: Map<...>` — Map unknown, already reported — still ran the index-against-i64 check on `word` and answered T055 naming a fix for a container that does not exist. TC_mentions_unknown_name is the same predicate every other cascade guard reads; asking it here closes this one without a second rule."
+)
+fn TC_note_index(tc: *TypeChecker, node: *ASTNode) -> bool
+    if tc.inst != null and node.index_class != IndexClass.None return false end
+    const k: IndexClass = TC_index_class(tc, node)
+    if tc.inst == null and k != IndexClass.None node.index_class = k end
+    if k == IndexClass.Raw and node.in_raw == false
+        TC_report_raw_subscript(tc, node)
+        return true
+    end
+    if k == IndexClass.None
+        if TC_check_indexable(tc, node) return true end
+        return TC_mentions_unknown_name(tc, node.left)
+    end
+    return false
+end
+
+
+@doc(
+    purpose: "Report @field(target) — the storage a write reaches — when it is a field of a struct std/ declares, written outside std/, or a field or byte of a string (E_READONLY_FIELD). @field(how) says what the write is: an \"assignment\" or an \"address\" taken."
+    why: "`v.length = 100000` compiled and made every later `v[i]` check against a number nothing backs, so the check would have been theater (R64 §1.1); `ch.handle = n` named another channel, of whatever payload type. The fields are read, never written, by code outside the module that maintains their invariant — the same shape as `pub`, applied to a field write and scoped to std/. Taking the field's address is a write capability, so it is the same write. True when it reported."
+)
+fn TC_check_readonly_field(tc: *TypeChecker, target: *ASTNode, how: string) -> bool
+    if target == null or target.type != NodeType.BinaryOp return false end
+    // A composition's members are read-only too, to every file (tc_compose.blz).
+    if TC_check_compose_readonly(tc, target, how) return true end
+    // A string's byte, `s[i]`, is a value: a string is immutable everywhere,
+    // std/ included — std builds strings in `*u8` buffers it owns.
+    if target.lexeme.eq("[]") and TC_index_class(tc, target) == IndexClass.Str
+        const bsrc: string = ContractVerifier_expr_str(tc.arena, target)
+        mut bm: string = "E_READONLY_FIELD: `".concat(tc.arena, bsrc)
+        bm = bm.concat(tc.arena, "` is a byte of a string, and a string is immutable — its bytes are read, never written, since a string value may share its memory with a literal or another string. Build a new string with a StringBuilder (`sb.appendChar(c)`, then `sb.build()`), or hold bytes you mean to change in a `Vec<u8>`.")
+        TypeChecker_error(tc, bm, target.line)
+        return true
+    end
+    if target.lexeme.eq(".") == false and target.lexeme.eq("?.") == false return false end
+    if target.right == null return false end
+    // A machine's state, to every file as well (tc_machine.blz).
+    if TC_check_machine_state_write(tc, target, how) return true end
+    const lt: *Ty = TC_resolve_expr_type(tc, target.left)
+    // A string's fields are read-only to std/ too: a string is built only by
+    // its constructors, which give it its tag (TC_report_string_literal).
+    const is_string: bool = TC_checked_container(tc, lt).eq("string")
+    mut owner: string = ""
+    if is_string == false
+        owner = TC_std_owned_here(tc, lt)
+        if owner.length == 0 return false end
+    end
+    const src: string = ContractVerifier_expr_str(tc.arena, target)
+    mut m: string = "E_READONLY_FIELD: "
+    if how.eq("address")
+        m = m.concat(tc.arena, "`&").concat(tc.arena, src).concat(tc.arena, "` hands out a pointer a write could go through, and ")
+    else
+        m = m.concat(tc.arena, "`").concat(tc.arena, src).concat(tc.arena, "` is written here, and ")
+    end
+    if is_string
+        m = m.concat(tc.arena, TC_string_field_reason(tc, target.right.lexeme))
+    else
+        m = m.concat(tc.arena, TC_std_field_reason(tc, owner, target.right.lexeme))
+    end
+    TypeChecker_error(tc, m, target.line)
+    return true
+end
+
+@doc(
+    purpose: "Report the receiver call @field(call) to @field(name) when its receiver is a field of a struct std/ declares, written outside std/, and the callee takes it by address (E_READONLY_FIELD)."
+    why: "`req.headers.insert(k, v)` passes `&req.headers`: the address of a std struct's field, taken without a `&` in the source. It is the write capability `&req.headers` is refused for, so it is refused the same — a struct std/ declares changes through std's functions on the struct itself. A receiver the callee takes by VALUE (`req.path.eq(x)`) reads the field and is untouched."
+)
+fn TC_check_std_field_receiver(tc: *TypeChecker, call: *ASTNode, name: string)
+    if call == null or call.left == null or name.length == 0 return end
+    const recv: *ASTNode = call.left
+    if recv.type != NodeType.BinaryOp or recv.right == null return end
+    if recv.lexeme.eq(".") == false and recv.lexeme.eq("?.") == false return end
+    const owner: string = TC_std_owned_here(tc, TC_resolve_expr_type(tc, recv.left))
+    if owner.length == 0 return end
+    const slot: i64 = TC_ufcs_receiver_slot(tc, call, name)
+    if TC_receiver_takes_address(tc, recv, TC_callee_param_ty(tc, name, slot)) == false return end
+    const src: string = ContractVerifier_expr_str(tc.arena, recv)
+    mut m: string = "E_READONLY_FIELD: `".concat(tc.arena, src).concat(tc.arena, ".")
+    m = m.concat(tc.arena, call.lexeme).concat(tc.arena, "(…)` passes the address of `").concat(tc.arena, src)
+    m = m.concat(tc.arena, "` to `").concat(tc.arena, TC_fn_shown(tc, name)).concat(tc.arena, "`, a pointer a write could go through, and ")
+    m = m.concat(tc.arena, TC_std_field_reason(tc, owner, recv.right.lexeme))
+    TypeChecker_error(tc, m, call.line)
+end
+
+@doc(
+    purpose: "The declared type of parameter @field(slot) of the function @field(name), a `generic fn` included (in its template's terms); null when the function or the parameter is not declared."
+    why: "The signature registry keeps a generic's return only (its parameters are per instance), and whether a parameter is a pointer is the same in every instance, so it is read off the template."
+)
+fn TC_callee_param_ty(tc: *TypeChecker, name: string, slot: i64) -> *Ty
+    const declared: *Ty = FnSigRegistry_param_type(tc.fn_sigs, name, slot)
+    if declared != null return declared end
+    const g: *ASTNode = DeclIndex_for(tc).generic_fns.get(name) ?? null
+    if g == null or g.body == null or slot < 0 or slot >= g.body.children.length return null end
+    const p: *ASTNode = g.body.children[slot]
+    if p == null return null end
+    return TC_denotes(tc, p.condition)
+end
+
+@doc(
+    purpose: "The struct std/ declares that a value of type @field(t) is — seen through one pointer, as `.` sees through one — by name; \"\" for any other type."
+    why: "A struct declared in std/ is std's to build and to write: its functions keep what they promise about its fields (a length that matches the memory behind it, a handle a constructor issued, a key a pool gave out) only while nothing else sets them. The property is the DECLARATION's — the module that declares the struct is std/ — never a list of type names: a list covered `Vec` and `string` and left `Channel<T> { handle: h }` to rebuild a channel at any payload type (#1161), and a struct std/ gains is covered the day it is declared."
+)
+fn TC_std_struct(tc: *TypeChecker, t: *Ty) -> string
+    if t == null or t.ptrs > 1 or t.base.length == 0 return "" end
+    if tc.imports == null or tc.imports.std_dir.length == 0 return "" end
+    if VisibilityRegistry_module(tc.visibility, t.base).eq(tc.imports.std_dir) == false return "" end
+    if TC_find_struct(tc, t.base) == null return "" end
+    return t.base
+end
+
+@doc(
+    purpose: "TC_std_struct for the file being checked: the std struct whose fields this file may read and not set, or \"\" — the type is no std struct, the file is part of std/, or the struct is a handle."
+    why: "std/ writes its own structs. A handle's fields are refused where they are NAMED, read or written, with the handle's own reason (E_OPAQUE_FIELD, TC_opaque_here), so it is left to that check."
+)
+fn TC_std_owned_here(tc: *TypeChecker, t: *Ty) -> string
+    const owner: string = TC_std_struct(tc, t)
+    if owner.length == 0 return "" end
+    if TC_imports_cur_is_std(tc) return "" end
+    if TC_opaque_here(tc, owner) return "" end
+    return owner
+end
+
+@doc(
+    purpose: "Report a struct literal that builds a value std/ owns: `string { data: p, length: n }` anywhere, std/ included (E_STRING_LITERAL), and a literal of a struct std/ declares — `Vec<i64> { … }`, `Channel<T> { handle: h }` — outside std/ (E_READONLY_FIELD). True when it reported."
+    why: "A literal writes every field at once, with whatever the author chose — the same forged representation an assignment makes, spelled as a construction; a spread and an `alloc` literal are this node too. The type is the one the literal WRITES (TC_struct_literal_ty): a generic literal's node carries its instance's C name (`Vec_i64`), which names no declaration, so a check keyed on it never ran for a generic struct."
+)
+fn TC_check_container_literal(tc: *TypeChecker, node: *ASTNode) -> bool
+    if node == null return false end
+    const lit: *Ty = TC_struct_literal_ty(tc, node)
+    if TC_checked_container(tc, lit).eq("string")
+        TC_report_string_literal(tc, node)
+        return true
+    end
+    if TC_check_result_literal(tc, node, lit) return true end
+    if lit == null or lit.ptrs > 0 return false end
+    const owner: string = TC_std_owned_here(tc, lit)
+    if owner.length == 0 return false end
+    const shown: string = Ty_source(tc.arena, lit)
+    mut m: string = "E_READONLY_FIELD: `".concat(tc.arena, shown)
+    m = m.concat(tc.arena, " { … }` builds a `").concat(tc.arena, owner)
+    m = m.concat(tc.arena, "` by writing its fields, and ").concat(tc.arena, TC_std_struct_reason(tc, owner))
+    const origins: string = TC_std_fn_list(tc, owner, "")
+    if origins.length > 0
+        m = m.concat(tc.arena, " Take one from the function of std/ that makes it: ").concat(tc.arena, origins).concat(tc.arena, ".")
+    else
+        m = m.concat(tc.arena, " No function of std/ hands one out by value: use the functions that take it.")
+    end
+    m = m.concat(tc.arena, " A value that already exists is passed as it is — a parameter is declared `name: ").concat(tc.arena, shown).concat(tc.arena, "` and the call passes the value.")
+    TypeChecker_error(tc, m, node.line)
+    return true
+end
+
+@doc(
+    purpose: "E_STRING_LITERAL: a `string { … }` struct literal, in any file, std/ included."
+    why: "A string's length word carries the generation of the arena memory its bytes are in, and every read of the bytes is checked against it, so a read after the arena's reset or destroy stops. A literal writes the word by hand: leave the tag out and the string is never checked, and nothing would notice. So a string over bytes is made only by the two constructors that cannot leave it out — `String.placed(p, n)` for bytes newly placed in an arena, `s.view(start, n)` for bytes of an existing string — and the empty string is `\"\"`."
+)
+fn TC_report_string_literal(tc: *TypeChecker, node: *ASTNode)
+    mut m: string = "E_STRING_LITERAL: `string { … }` builds a string by writing its fields, which leaves out the tag that makes a read of it after its arena's reset or destroy stop. A string is made by a constructor: `String.placed(p, n)` for `n` bytes newly placed at `p` in an arena, `s.view(start, n)` for the bytes `[start, start + n)` of an existing string, and `\"\"` for the empty string — or, building text, a StringBuilder (`sb.append(x)`, then `sb.build()`), `s.slice(arena, i, j)`, `String.fromChar(arena, c)` or an f-string."
+    TypeChecker_error(tc, m, node.line)
+end
+
+// Why a string's @field(field) is not the author's to write, and what to write
+// instead.
+fn TC_string_field_reason(tc: *TypeChecker, field: string) -> string
+    mut m: string = "a string's `".concat(tc.arena, field)
+    m = m.concat(tc.arena, "` is read-only, std/ included: `s[i]` checks every index against `length`, `data` is the memory that length promises, and the length word carries the tag a read after its arena's reset is stopped by. Build a string with a StringBuilder (`sb.appendChar(c)`, then `sb.build()`), `String.fromChar(arena, c)`, `s.slice(arena, i, j)` or an f-string; over bytes, `String.placed(p, n)` or `s.view(start, n)`.")
+    return m
+end
+
+// Why the struct @field(owner), which std/ declares, is not built or written
+// field by field outside std/ — the sentence every E_READONLY_FIELD on one shares.
+fn TC_std_struct_reason(tc: *TypeChecker, owner: string) -> string
+    mut m: string = "`".concat(tc.arena, owner)
+    m = m.concat(tc.arena, "` is a struct std/ declares: outside std/ its fields are read, never set — by an assignment, a literal (a spread and `alloc` included) or a pointer to one — because what std's functions promise about them (a length the memory behind it backs, a handle or a key std issued, a state its functions agree on) holds only while std alone sets them.")
+    return m
+end
+
+// TC_std_struct_reason for a write of @field(owner)'s @field(field), and what
+// to write instead: the std functions that work on that field, read off their
+// bodies, else the ones that build the value.
+fn TC_std_field_reason(tc: *TypeChecker, owner: string, field: string) -> string
+    mut m: string = TC_std_struct_reason(tc, owner)
+    const writers: string = TC_std_fn_list(tc, owner, field)
+    if writers.length > 0
+        m = m.concat(tc.arena, " Use the function of std/ that works on `").concat(tc.arena, field).concat(tc.arena, "`: ").concat(tc.arena, writers).concat(tc.arena, ".")
+        return m
+    end
+    m = m.concat(tc.arena, " No function of std/ changes `").concat(tc.arena, field).concat(tc.arena, "` once the value is made")
+    const origins: string = TC_std_fn_list(tc, owner, "")
+    if origins.length > 0
+        m = m.concat(tc.arena, ": make the value you want with ").concat(tc.arena, origins).concat(tc.arena, ".")
+    else
+        m = m.concat(tc.arena, ".")
+    end
+    return m
+end
+
+@doc(
+    purpose: "The `pub` functions of std/ a program uses in place of setting the std struct @field(owner)'s fields, as a diagnostic names them (`Vec.push`), comma-separated: with @field(field) \"\", the ones that hand a @field(owner) out — a return of it or of a `Result` of it, by a function that takes none — else the ones whose body works on that field of a @field(owner) parameter: assigns it or a part of it, takes its address, or calls a function on it that takes it by address."
+    why: "The fix for a refused write is the function that makes the same change, and which functions those are is read off std's declarations — the return type, the parameter types, the assignments in the body — so a function std/ gains is named the day it is declared, and the message cannot name one that is gone. Asked only on an error path: it walks every declaration once."
+)
+fn TC_std_fn_list(tc: *TypeChecker, owner: string, field: string) -> string
+    StdReach_list(tc.named.reach, "TC_std_fn_list")
+    mut out: string = ""
+    if tc.program == null or tc.imports == null return out end
+    if field.length > 0 TC_read_left(tc, tc.program) end
+    for i in 0 .. tc.program.children.length
+        mut d: *ASTNode = tc.program.children[i]
+        if d != null and d.type == NodeType.GenericDef d = d.body end
+        if d == null or d.type != NodeType.FunctionDef continue end
+        if VisibilityRegistry_is_pub(tc.visibility, d.lexeme) == false continue end
+        if VisibilityRegistry_module(tc.visibility, d.lexeme).eq(tc.imports.std_dir) == false continue end
+        mut hit: bool = false
+        if field.length == 0
+            hit = TC_std_fn_makes(tc, d, owner)
+        else
+            hit = TC_std_fn_works_on(tc, d, owner, field)
+        end
+        if hit == false continue end
+        if out.length > 0 out = out.concat(tc.arena, ", ") end
+        out = out.concat(tc.arena, "`").concat(tc.arena, TC_fn_shown(tc, d.lexeme)).concat(tc.arena, "`")
+    end
+    return out
+end
+
+// Does the function @field(fnode) hand out a @field(owner) it was not given —
+// a return of one, or of a `Result` of one, with no parameter of that type?
+fn TC_std_fn_makes(tc: *TypeChecker, fnode: *ASTNode, owner: string) -> bool
+    mut r: *Ty = TypeChecker_declared_ret(tc, fnode)
+    if r != null and Ty_is_result(r) and r.args.length == 1 r = r.args[0] end
+    if r == null or r.ptrs > 0 or r.base.eq(owner) == false return false end
+    for i in 0 .. fnode.children.length
+        const p: *ASTNode = fnode.children[i]
+        if p == null continue end
+        const pt: *Ty = TC_denotes(tc, p.condition)
+        if pt != null and pt.base.eq(owner) return false end
+    end
+    return true
+end
+
+// Does the body of @field(fnode) work on `<p>.<field>` for a parameter `p` it
+// declares a @field(owner), by value or by pointer (TC_works_on_field)?
+fn TC_std_fn_works_on(tc: *TypeChecker, fnode: *ASTNode, owner: string, field: string) -> bool
+    const ft: *Ty = TC_struct_field_ty(tc, owner, field)
+    mut fbase: string = ""
+    if ft != null and ft.ptrs == 0 fbase = ft.base end
+    for i in 0 .. fnode.children.length
+        const p: *ASTNode = fnode.children[i]
+        if p == null continue end
+        const pt: *Ty = TC_denotes(tc, p.condition)
+        if pt == null or pt.ptrs > 1 or pt.base.eq(owner) == false continue end
+        if TC_works_on_field(tc, fnode.body, p.lexeme, field, fbase) return true end
+    end
+    return false
+end
+
+// Is @field(n) `<name>.<field>`, or a field or an element of it?
+fn TC_is_field_of(n: *ASTNode, name: string, field: string) -> bool
+    mut at: *ASTNode = n
+    loop
+        if at == null or at.type != NodeType.BinaryOp return false end
+        if at.lexeme.eq(".") and at.left != null and at.left.type == NodeType.Identifier and at.left.lexeme.eq(name)
+            return at.right != null and at.right.lexeme.eq(field)
+        end
+        if at.lexeme.eq(".") == false and at.lexeme.eq("[]") == false return false end
+        at = at.left
+    end
+end
+
+// Does the function a receiver call names — @field(method) on a value of the
+// type named @field(base) — take that receiver by address?
+fn TC_method_takes_address(tc: *TypeChecker, base: string, method: string) -> bool
+    if base.length == 0 return false end
+    const flat: string = base.concat(tc.arena, "_").concat(tc.arena, method)
+    for slot in 0 .. 2
+        const pt: *Ty = TC_callee_param_ty(tc, flat, slot)
+        if pt != null and pt.base.eq(base) return pt.ptrs > 0 end
+    end
+    return false
+end
+
+// Does @field(n) hold a write of `<name>.<field>` — an assignment to it or to a
+// part of it, its address taken, or a receiver call on it that takes it by
+// address (@field(fbase) is the field's own type, "" when it is no struct)?
+fn TC_works_on_field(tc: *TypeChecker, n: *ASTNode, name: string, field: string, fbase: string) -> bool
+    if n == null return false end
+    if n.type == NodeType.Assignment and TC_is_field_of(n.left, name, field) return true end
+    if n.type == NodeType.UnaryOp and n.lexeme.eq("&") and TC_is_field_of(n.right, name, field) return true end
+    if n.type == NodeType.MethodCall and n.left != null and n.left.type == NodeType.BinaryOp and n.left.lexeme.eq(".") and TC_is_field_of(n.left, name, field)
+        if n.left.left != null and n.left.left.type == NodeType.Identifier and TC_method_takes_address(tc, fbase, n.lexeme) return true end
+    end
+    if TC_works_on_field(tc, n.left, name, field, fbase) return true end
+    if TC_works_on_field(tc, n.right, name, field, fbase) return true end
+    if TC_works_on_field(tc, n.condition, name, field, fbase) return true end
+    if TC_works_on_field(tc, n.body, name, field, fbase) return true end
+    if TC_works_on_field(tc, n.alt_body, name, field, fbase) return true end
+    for i in 0 .. n.children.length
+        if TC_works_on_field(tc, n.children[i], name, field, fbase) return true end
+    end
+    return false
+end
+
+@doc(
+    purpose: "E_RAW_SUBSCRIPT: a raw pointer subscript written outside `raw(...)`."
+    why: "A subscript of a pointer checks nothing — out of range it reads or writes whatever memory is there — so it is written inside the one form that says so, where a reviewer can find it (R64 D3). The message names both ways out: the checked access on a Vec or a string, or the explicit form. A container's `data` field gets the first spelled out, because `v.data[i]` was the element access before `v[i]` was."
+)
+fn TC_report_raw_subscript(tc: *TypeChecker, node: *ASTNode)
+    const src: string = ContractVerifier_expr_str(tc.arena, node)
+    mut m: string = "E_RAW_SUBSCRIPT: `".concat(tc.arena, src)
+    if TC_is_data_buffer(tc, node.left)
+        const owner: string = ContractVerifier_expr_str(tc.arena, node.left.left)
+        const idx: string = ContractVerifier_expr_str(tc.arena, node.right)
+        m = m.concat(tc.arena, "` subscripts the raw buffer behind `").concat(tc.arena, owner)
+        m = m.concat(tc.arena, "`, which checks nothing. Index the container itself — `").concat(tc.arena, owner)
+        m = m.concat(tc.arena, "[").concat(tc.arena, idx).concat(tc.arena, "]` is checked against its length — or, where an unchecked access is meant, say so: `raw(").concat(tc.arena, src).concat(tc.arena, ")`.")
+    else
+        m = m.concat(tc.arena, "` subscripts a raw pointer (`").concat(tc.arena, Ty_source(tc.arena, TC_resolve_expr_type(tc, node.left)))
+        m = m.concat(tc.arena, "`), which checks nothing: out of range it reads or writes whatever memory is there. Hold the elements in a `Vec` and index it — `v[i]` is checked against its length — or, where an unchecked access is meant, say so: `raw(").concat(tc.arena, src).concat(tc.arena, ")`.")
+    end
+    TypeChecker_error(tc, m, node.line)
+end
+
+@doc(
+    purpose: "Is @field(node) a subscript E_INDEX_TYPE rejects — of a value whose type resolves to something that is neither a Vec, a string nor a pointer to a type that has values?"
+    why: "One predicate for the two questions asked of such a subscript: whether to report it (TC_check_indexable) and whether an expression built on it already has its error (TC_mentions_unknown_name). An unannotated `const q = n[1]` would otherwise bind an untyped value, and every use of `q` reported E_TYPE_UNRESOLVED — the one rejected subscript restated at each line that reads it."
+)
+fn TC_index_type_rejected(tc: *TypeChecker, node: *ASTNode) -> bool
+    if node == null or node.type != NodeType.BinaryOp or node.lexeme.eq("[]") == false return false end
+    if node.left == null return false end
+    if TC_index_class(tc, node) != IndexClass.None return false end
+    const t: *Ty = TC_resolve_expr_type(tc, node.left)
+    if t == null return false end
+    // A name the compiler can say what it denotes: a scalar, a declared type,
+    // or a generic one (`HashMap<K, V>`) — anything else reports itself. A
+    // pointer left unclassified points at no value (`ptr`, `*void`: every other
+    // pointer is a raw subscript, TC_index_class_of), which is known too.
+    const b: string = t.base
+    if Ty_is_pointer(t) == false and TC_type_is_known(tc, b) == false and TC_generic_struct_def(tc, b) == null return false end
+    if TC_type_is_param(tc, t) return false end
+    return true
+end
+
+@doc(
+    purpose: "E_INDEX_TYPE: a subscript of a value that is neither a Vec, a string nor a pointer to a type that has values (Ty_points_at_value — what `*e` follows)."
+    why: "`[]` means an element of a Vec or a string, or a raw pointer subscript — nothing else has elements to index, and the C it would lower to is a GCC error naming generated code. A HashMap's lookup is a call that can fail (`m.get(k)`), so it is named. Silent while the receiver's type is unresolved (the unresolved name reports itself) or a type parameter (only an instantiation says what it indexes)."
+)
+fn TC_check_indexable(tc: *TypeChecker, node: *ASTNode) -> bool
+    if TC_index_type_rejected(tc, node) == false return false end
+    const tt: *Ty = TC_resolve_expr_type(tc, node.left)
+    const t: string = TC_ty_display(tc, tt)
+    const b: string = Ty_base_name(tt)
+    const src: string = ContractVerifier_expr_str(tc.arena, node.left)
+    mut m: string = "E_INDEX_TYPE: `".concat(tc.arena, src)
+    m = m.concat(tc.arena, "` has type `").concat(tc.arena, t)
+    m = m.concat(tc.arena, "`, which has no elements to index: `[]` reads an element of a `Vec` or a `string`, or subscripts a pointer inside `raw(...)`.")
+    if b.eq("HashMap") or b.eq("HashSet") or b.eq("Pool")
+        m = m.concat(tc.arena, " A lookup that can miss is a call that returns a Result: `").concat(tc.arena, ContractVerifier_postfix_operand(tc.arena, node.left)).concat(tc.arena, ".get(key)`.")
+    end
+    // A pointer reaches here only when it points at no value (`ptr`, `*void`:
+    // TC_index_class_of), so the subscript has no element type to read or write.
+    if TC_operand_kind_ty(tc, tt).eq("pointer")
+        m = m.concat(tc.arena, " A `").concat(tc.arena, t)
+        m = m.concat(tc.arena, "` says no type of value is there: declare the pointer with the type of its elements, `*T`.")
+    end
+    TypeChecker_error(tc, m, node.line)
+    return true
+end
+
+@doc(
+    purpose: "E_RAW_NOOP: an expression written as `raw(...)` (ASTNode.raw_form) with no raw pointer subscript inside for the form to govern."
+    why: "A form with nothing to govern is a claim the reader has to rule out — `raw(v[i])` on a Vec reads as unchecked and is not — which is what E_OVF_NOOP spares the reader of `checked`/`wrapping`; this is the same rule for the third form. The argument count is the parser's to judge (E_RAW_ARITY), since the form leaves no node to count on."
+)
+fn TC_check_raw_form(tc: *TypeChecker, node: *ASTNode)
+    if TC_raw_governs(tc, node, true) return end
+    const src: string = ContractVerifier_expr_str(tc.arena, node)
+    mut m: string = "E_RAW_NOOP: `".concat(tc.arena, src)
+    m = m.concat(tc.arena, "` governs nothing. It applies to a POINTER subscript written inside its parentheses — `raw(p[i])` for `p: *T`, `raw(v.data[i])` — not to a callee's body, and not to `v[i]` on a Vec or a string, which is always checked. Remove the form, or move it onto the pointer subscript it is meant to govern.")
+    TypeChecker_error(tc, m, node.line)
+end
+
+// Does @field(n) contain a raw pointer subscript a `raw(...)` around it governs?
+// Stops at a closure literal (a callee's body) and at a nested form (it governs
+// its own parentheses); @field(root) is the form's own argument, which is not
+// nested in itself.
+fn TC_raw_governs(tc: *TypeChecker, n: *ASTNode, root: bool) -> bool
+    if n == null return false end
+    if n.type == NodeType.FunctionLiteral return false end
+    if n.raw_form and root == false return false end
+    if n.type == NodeType.BinaryOp and n.lexeme.eq("[]") and n.in_raw
+        // What the template classified holds in every instance (a `*T` is a
+        // pointer whatever `T` is); what it could not, the instance says.
+        if n.index_class == IndexClass.Raw return true end
+        if n.index_class == IndexClass.None
+            if TC_index_class(tc, n) == IndexClass.Raw return true end
+            if TC_type_is_param(tc, TC_resolve_expr_type(tc, n.left)) return true end
+            // A subscript E_INDEX_TYPE reports already has its error: the
+            // form around it is not judged as well (`raw(p[0])` on a `*void`).
+            if TC_index_type_rejected(tc, n) return true end
+        end
+    end
+    if TC_raw_governs(tc, n.left, false) return true end
+    if TC_raw_governs(tc, n.right, false) return true end
+    if TC_raw_governs(tc, n.condition, false) return true end
+    if TC_raw_governs(tc, n.body, false) return true end
+    if TC_raw_governs(tc, n.alt_body, false) return true end
+    for i in 0 .. n.children.length
+        if TC_raw_governs(tc, n.children[i], false) return true end
+    end
+    return false
+end
+
+@doc(
+    purpose: "The function a declaration marks as releasing a value of the type named @field(base) (`@release`), or \"\" when none does — the type is then no handle."
+    why: "A release mark is the declaration that says a type's values are handles (L016 reads the same mark): the first such function names the handle in a diagnostic, and the empty answer is every other type."
+)
+fn TC_release_fn_of(tc: *TypeChecker, base: string) -> string
+    return tc.capabilities.release_decls.get(base) ?? ""
+end
+
+@doc(
+    purpose: "Is a value of the type named @field(base) a handle whose fields the file being checked may not reach — a runtime handle (`// blitz:opaque` in the preamble) outside std/, or a type some declaration releases (`@release`) outside the directory that declares it?"
+    why: "A handle's fields are the state its module keeps behind it: an Arena's are the allocator's, a File's, Dir's or Process's the address of the C object its open returned, which differs on every run and which a write dereferences. Readable, a program observes an address; buildable, it forges one (`File { fd: 12345 }`), and the next write goes through it — and a forged handle is an origin L016 cannot see, a release of something no open made. Read off the declarations, never off a name: the preamble's marker for a runtime handle, the release mark for a declared one, so a handle added tomorrow is opaque the moment its close is marked, and a program's own handle type is its own module's in the same way std/'s are std/'s."
+    why: "The module is the directory, as for `pub` (tc.current_module, the declaration's VisibilityRegistry module): the files that implement a handle share its fields, every other file holds, passes, stores and releases it. An instance walk runs in its template's module, so a generic body that reads `x.fd` with T bound to File is judged where it was written."
+)
+fn TC_opaque_here(tc: *TypeChecker, base: string) -> bool
+    if base.length == 0 return false end
+    if PreambleFields_is_opaque(base) return TC_imports_cur_is_std(tc) == false end
+    if TC_release_fn_of(tc, base).length == 0 return false end
+    const there: string = VisibilityRegistry_module(tc.visibility, base)
+    return there.length > 0 and tc.current_module.eq(there) == false
+end
+
+// The last component of the module directory @field(module) — how a diagnostic
+// names a module (TCHint_private's rule: the canonical path would put the build
+// machine's home directory into the message).
+fn TC_module_shown(tc: *TypeChecker, module: string) -> string
+    mut cut: i64 = -1
+    for i in 0 .. module.length
+        const c: i64 = module[i]
+        if c == 47 or c == 92 cut = i end
+    end
+    if cut < 0 return module end
+    return module.slice(tc.arena, cut + 1, module.length)
+end
+
+// How a diagnostic names the function @field(flat): `File.openWrite` for a
+// function its type or namespace prefixes (`File_openWrite`), as it is called.
+fn TC_fn_shown(tc: *TypeChecker, flat: string) -> string
+    const us: i64 = flat.indexOf("_")
+    if us <= 0 or flat[0] < 65 or flat[0] > 90 return flat end
+    return flat.slice(tc.arena, 0, us).concat(tc.arena, ".").concat(tc.arena, flat.slice(tc.arena, us + 1, flat.length))
+end
+
+@doc(
+    purpose: "The `pub` functions of the handle @field(base)'s own module that hand one out — a return of @field(base) or of a `Result` of it — as a diagnostic names them (`File.openWrite`), comma-separated; \"\" when there is none."
+    why: "The fix for building a handle is the module's constructor, and which functions those are is read off their declarations (the signature registry), so a new open is named the day it is declared. Asked only on an error path."
+)
+fn TC_handle_origins(tc: *TypeChecker, base: string) -> string
+    StdReach_list(tc.named.reach, "TC_handle_origins")
+    const there: string = VisibilityRegistry_module(tc.visibility, base)
+    mut out: string = ""
+    for i in 0 .. tc.fn_sigs.names.length
+        const r: *Ty = tc.fn_sigs.rets[i]
+        if r == null or r.ptrs > 0 continue end
+        mut gives: bool = r.base.eq(base) and r.args.length == 0
+        if Ty_is_result(r) and r.args.length == 1 and r.args[0] != null and r.args[0].ptrs == 0 and r.args[0].base.eq(base) gives = true end
+        if gives == false continue end
+        const n: string = tc.fn_sigs.names[i]
+        if VisibilityRegistry_is_pub(tc.visibility, n) == false continue end
+        if VisibilityRegistry_module(tc.visibility, n).eq(there) == false continue end
+        if out.length > 0 out = out.concat(tc.arena, ", ") end
+        out = out.concat(tc.arena, "`").concat(tc.arena, TC_fn_shown(tc, n)).concat(tc.arena, "`")
+    end
+    return out
+end
+
+@doc(
+    purpose: "Why the handle @field(t) is not the author's to reach into, and what to use instead — the tail every E_OPAQUE_FIELD shares."
+    why: "A runtime handle and a released one are opaque for one reason, stated once; the release function and the constructors are read off the declarations (TC_release_fn_of, TC_handle_origins), so the fix names the real API of whatever handle it is."
+)
+fn TC_opaque_reason(tc: *TypeChecker, t: string) -> string
+    if PreambleFields_is_opaque(t)
+        return "its fields are the allocator's, not the language's, and are not readable or writable outside std/. Use its methods — `arena.overflowed()`, `arena.setGrowthCap(n)`, `arena.setHardCap(n)`, `arena.reset()`, `arena.destroy()` — see docs/ai/STDLIB.md."
+    end
+    const there: string = TC_module_shown(tc, VisibilityRegistry_module(tc.visibility, t))
+    mut m: string = "a `".concat(tc.arena, t)
+    m = m.concat(tc.arena, "` is a handle (`").concat(tc.arena, TC_fn_shown(tc, TC_release_fn_of(tc, t)))
+    m = m.concat(tc.arena, "` releases it), and its fields belong to the module that declares it ('").concat(tc.arena, there)
+    m = m.concat(tc.arena, "'): outside it a program holds a handle, passes it, stores it and releases it, but never reads, writes or builds its fields — they hold the state the module keeps behind it (a std/ handle's is the address of the C object it opened, which differs on every run). ")
+    const origins: string = TC_handle_origins(tc, t)
+    if origins.length > 0
+        m = m.concat(tc.arena, "A `").concat(tc.arena, t).concat(tc.arena, "` comes from ").concat(tc.arena, origins)
+        m = m.concat(tc.arena, "; ask what it may tell you through the functions its module declares for it.")
+    else
+        m = m.concat(tc.arena, "Ask what it may tell you through the functions its module declares for it.")
+    end
+    return m
+end
+
+@doc(
+    purpose: "E_OPAQUE_FIELD: a field of a handle read or written where TC_opaque_here says it is not the file's to reach. @field(t) is the handle's type, @field(node) the member access."
+    why: "An Arena's fields are the allocator's state — chunk list, offsets, counters, the mutex — not the language's surface. They were readable only because the read was never typechecked (#133): `arena.offset` and `arena.total_capacity` compiled, so a program could come to depend on a layout the runtime is free to change, and a write (`arena.offset = 0`) corrupted the allocator. A File's `fd` was the FILE* its open returned, readable (`println(f.fd)` printed a different number every run) and writable (#772). Every position that names a field reads it through a member access — a destructure lowers to one — so one report covers a read, a write and an `&`."
+)
+fn TC_report_opaque_field(tc: *TypeChecker, t: string, node: *ASTNode)
+    mut m: string = "E_OPAQUE_FIELD: `".concat(tc.arena, ContractVerifier_expr_str(tc.arena, node))
+    if PreambleFields_is_opaque(t)
+        m = m.concat(tc.arena, "` reaches into the runtime state of an `").concat(tc.arena, t).concat(tc.arena, "`: ")
+    else
+        m = m.concat(tc.arena, "` reaches into a `").concat(tc.arena, t).concat(tc.arena, "`: ")
+    end
+    m = m.concat(tc.arena, TC_opaque_reason(tc, t))
+    TypeChecker_error(tc, m, node.line)
+end
+
+@doc(
+    purpose: "E_OPAQUE_FIELD for a struct literal of a handle written where its fields are not the file's (TC_opaque_here) — `File { fd: n }`, a spread `File { ...f }` or `alloc File { … }` alike. True when it reported."
+    why: "A literal writes every field at once: it is the forge (#772), a handle no open made, which the next write dereferences and which no release obligation follows."
+)
+fn TC_check_opaque_literal(tc: *TypeChecker, node: *ASTNode) -> bool
+    if node == null return false end
+    const t: *Ty = TC_ty(tc, node.lexeme)
+    if t == null or t.ptrs > 0 return false end
+    if TC_opaque_here(tc, t.base) == false return false end
+    mut m: string = "E_OPAQUE_FIELD: `".concat(tc.arena, t.base)
+    m = m.concat(tc.arena, " { … }` builds a `").concat(tc.arena, t.base).concat(tc.arena, "` by writing its fields: ")
+    m = m.concat(tc.arena, TC_opaque_reason(tc, t.base))
+    TypeChecker_error(tc, m, node.line)
+    return true
+end
+
+@doc(
+    purpose: "E_OPAQUE_FIELD for a struct pattern of a handle (`case File { fd: 0 } =>`) written where its fields are not the file's. True when it reported."
+    why: "A struct pattern lowers to field reads on the scrutinee, so it reads the fields a member access may not."
+)
+fn TC_check_opaque_pattern(tc: *TypeChecker, pat: *ASTNode, line: i64) -> bool
+    const t: *Ty = TC_ty(tc, pat.lexeme)
+    if t == null or TC_opaque_here(tc, t.base) == false return false end
+    mut m: string = "E_OPAQUE_FIELD: the pattern `".concat(tc.arena, t.base)
+    m = m.concat(tc.arena, " { … }` reads the fields of a `").concat(tc.arena, t.base).concat(tc.arena, "`: ")
+    m = m.concat(tc.arena, TC_opaque_reason(tc, t.base))
+    TypeChecker_error(tc, m, line)
+    return true
+end

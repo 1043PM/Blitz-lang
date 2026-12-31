@@ -1,0 +1,1001 @@
+// Match-statement code generation.
+//
+// The match cluster is one cohesive unit whose only external caller is
+// CodeGen_visit_stmt.
+//
+// Defines:
+//   CodeGen_emit_payload_value      — payload VALUE expression for an arm
+//                                     binding (plain accessor, or a
+//                                     tag-dispatched ternary when or-pattern
+//                                     alternatives carry bindings)
+//   CodeGen_emit_match_pattern_test — boolean test for ONE pattern against
+//                                     the scrutinee (or-pattern alternatives
+//                                     compose via this)
+//   CodeGen_visit_MatchStmt         — emit the full match as an if/elif chain
+//                                     with payload binding + guard support
+//
+
+import "src/error_kinds.blz"
+import "src/ast_flow.blz"
+import "src/arena_hint.blz"
+import "src/codegen.blz"
+import "src/codegen_contract.blz"
+import "src/codegen_order.blz"
+import "src/codegen_typeresolve.blz"
+import "src/ovf_range.blz"
+import "src/operand_place.blz"
+import "src/parser.blz"
+import "src/tc_mutparams.blz"
+import "src/tc_registries.blz"
+import "src/ty.blz"
+import "src/cg_registries.blz"
+
+// Emit the payload VALUE expression for an arm binding. When or-pattern
+// alternatives carry bindings (`case A(x) | B(x) =>`), the value comes from
+// whichever variant matched — a tag-dispatched ternary chain (C's ternary
+// right-associates, so `c0 ? v0 : c1 ? v1 : vlast` nests correctly; the last
+// alternative is the unconditional else since the arm test already passed).
+// Without bound alternatives it is the plain `(s).payload.<Variant>` accessor.
+// The typechecker guarantees every alternative's payload type equals the
+// primary's, so the ternary's arms share the one type the binding is declared
+// with (the binding's recorded type — CodeGen_binding_c_type).
+fn CodeGen_emit_payload_value(cg: *CodeGen, scrutinee: *ASTNode, case_node: *ASTNode, pattern_str: string, underscore_idx: i64)
+    mut has_bound_alts: bool = false
+    if case_node.children.length > 0
+        if case_node.children[0] != null and case_node.children[0].left != null
+            has_bound_alts = true
+        end
+    end
+    const primary_variant: string = pattern_str.slice(cg.arena, underscore_idx + 1, pattern_str.length)
+    if has_bound_alts == false
+        CodeGen_emit(cg, "(")
+        CodeGen_visit_expr(cg, scrutinee)
+        CodeGen_emit2(cg, ").payload.", primary_variant)
+        return
+    end
+    CodeGen_emit(cg, "((")
+    CodeGen_visit_expr(cg, scrutinee)
+    CodeGen_emit3(cg, ").tag == ", pattern_str, " ? (")
+    CodeGen_visit_expr(cg, scrutinee)
+    CodeGen_emit3(cg, ").payload.", primary_variant, " : ")
+    for ai in 0 .. case_node.children.length
+        mut alt: *ASTNode = case_node.children[ai]
+        const a_us: i64 = CodeGen_pattern_underscore_idx(cg, alt.lexeme)
+        const alt_variant: string = alt.lexeme.slice(cg.arena, a_us + 1, alt.lexeme.length)
+        if ai < (case_node.children.length - 1)
+            CodeGen_emit(cg, "(")
+            CodeGen_visit_expr(cg, scrutinee)
+            CodeGen_emit3(cg, ").tag == ", alt.lexeme, " ? (")
+            CodeGen_visit_expr(cg, scrutinee)
+            CodeGen_emit3(cg, ").payload.", alt_variant, " : ")
+        else
+            CodeGen_emit(cg, "(")
+            CodeGen_visit_expr(cg, scrutinee)
+            CodeGen_emit2(cg, ").payload.", alt_variant)
+        end
+    end
+    CodeGen_emit(cg, ")")
+end
+
+// Does the Identifier @field(node) read a binding that is a payload in its place
+// (EmitSite.arm_places)?
+fn CodeGen_reads_arm_place(cg: *CodeGen, node: *ASTNode) -> bool
+    for i in 0 .. cg.site.arm_places.length
+        const b: *ASTNode = cg.site.arm_places[i]
+        if b.binding_id > 0 and b.binding_id == node.binding_id and b.lexeme.eq(node.lexeme) return true end
+    end
+    return false
+end
+
+@doc(
+    purpose: "Is what the arm @field(arm) binds as @field(name) the payload in its place, and no copy of it: does it hold an `Arena`, and does nothing in the arm write the scrutinee @field(scrut)?"
+    why: "A copy of an arena's handle is a second one: what each allocates lies over what the other did, and no run sees it (#1810). In its place there is one, so what an arm allocates is there after it, an arm that only reads takes nothing, and one that moves the arena on leaves the scrutinee without it."
+    why: "A binding is the value the scrutinee had when the arm was entered, and an arm that writes the scrutinee would see it change under the name. Such an arm takes a copy, which moves the arena into it (CodeGen_emit_left); so does `if mut`, whose binding is the arm's to write. A closure in the arm captures by the binding's own C type, and is given one."
+)
+fn CodeGen_arm_in_place(cg: *CodeGen, scrut: *ASTNode, arm: *ASTNode, name: *ASTNode) -> bool
+    if name.is_store or name.lexeme.eq("_") or name.binding_id == 0 return false end
+    if ArenaHint_holds_arena_value(cg.arena, CodeGen_decls(cg), CodeGen_expr_ty(cg, name)) == false return false end
+    const root: *ASTNode = MutParams_arg_root(scrut)
+    if root == null or root.binding_id == 0 return false end
+    const alone: bool = Operand_fixed_place(cg.arena, scrut, &cg.substitution.bound) and ASTNode_ord_exposed(root) == false
+    return CodeGen_arm_writes(cg, arm.right, root, name, alone) == false and CodeGen_arm_writes(cg, arm.body, root, name, alone) == false
+end
+
+// Is the place or value @field(e) rooted in the binding @field(b)?
+fn CodeGen_rooted_in(e: *ASTNode, b: *ASTNode) -> bool
+    const root: *ASTNode = MutParams_arg_root(e)
+    return root != null and root.binding_id == b.binding_id
+end
+
+// Does the call @field(n) reach more than its operands show: a closure parameter's, whose
+// body captures what its author chose, or one of an `allocs` function, which is handed the
+// `ambient` arena and may reset it?
+fn CodeGen_runs_unseen(cg: *CodeGen, n: *ASTNode) -> bool
+    if OvfRange_calls_binding(n) return true end
+    if n.type != NodeType.FunctionCall and n.type != NodeType.MethodCall return false end
+    const d: *ASTNode = CodeGen_decls(cg).callables.get(ASTNode_callee_in(n, cg.substitution.inst_key)) ?? null
+    return d != null and d.is_allocs
+end
+
+@doc(
+    purpose: "May what is under @field(n), a part of an arm that binds @field(name), write the storage the scrutinee's binding @field(root) names? With @field(alone), that storage is reached by its own name only."
+    why: "Read as more, never less: an address of the scrutinee taken in the arm may be written through, a closure or a task runs code of its own, and where the scrutinee is reached another way (a pointer, an element, an address taken elsewhere) so may a store past any address, a call handed one the arm did not bind, or one that no operand shows (CodeGen_runs_unseen)."
+)
+fn CodeGen_arm_writes(cg: *CodeGen, n: *ASTNode, root: *ASTNode, name: *ASTNode, alone: bool) -> bool
+    if n == null return false end
+    const t: NodeType = n.type
+    if t == NodeType.FunctionLiteral or t == NodeType.SpawnExpr return true end
+    if alone == false and CodeGen_runs_unseen(cg, n) return true end
+    if t == NodeType.Assignment and n.left != null
+        if CodeGen_rooted_in(n.left, root) return true end
+        if alone == false and n.left.type != NodeType.Identifier and CodeGen_rooted_in(n.left, name) == false return true end
+    elif t == NodeType.UnaryOp and n.lexeme.eq("&")
+        if CodeGen_rooted_in(n.right, root) return true end
+    elif t == NodeType.MethodCall and n.left != null
+        if CodeGen_rooted_in(n.left, root) and CodeGen_order_storage_root(cg, n.left) != null return true end
+    elif CodeGen_slot_autoref(cg, n) and CodeGen_rooted_in(n, root)
+        return true
+    end
+    if alone == false and (t == NodeType.FunctionCall or t == NodeType.MethodCall) and CodeGen_order_is_value_ctor(cg, n) == false
+        mut visiting: Vec<string> = Vec.new(cg.arena, 4)
+        for i in 0 .. ASTNode_call_slots(n)
+            const e: *ASTNode = ASTNode_call_operand(n, i)
+            if e == null or CodeGen_rooted_in(e, name) continue end
+            if MutParams_reaches(cg.arena, CodeGen_decls(cg), e.value_ty, &cg.substitution.bound, &visiting) return true end
+        end
+    end
+    if CodeGen_arm_writes(cg, n.left, root, name, alone) or CodeGen_arm_writes(cg, n.right, root, name, alone) return true end
+    if CodeGen_arm_writes(cg, n.condition, root, name, alone) return true end
+    if CodeGen_arm_writes(cg, n.body, root, name, alone) or CodeGen_arm_writes(cg, n.alt_body, root, name, alone) return true end
+    for i in 0 .. n.children.length
+        if CodeGen_arm_writes(cg, n.children[i], root, name, alone) return true end
+    end
+    return false
+end
+
+// The C name of the address that the arm's binding @field(name) is read through
+// (tools/vir_addr.py reads it by its ending).
+fn CodeGen_arm_place_name(cg: *CodeGen, name: *ASTNode) -> string
+    return ASTNode_c_name(name).concat(cg.arena, "__in")
+end
+
+// Declare the arm's binding @field(name), of C type @field(c_type), as the
+// address of the payload it is (CodeGen_arm_in_place): of @field(from)'s part
+// @field(part), or, for an arm with alternatives, of the one that matched
+// (@field(arm)'s, the first being @field(pattern)).
+fn CodeGen_emit_arm_place(cg: *CodeGen, name: *ASTNode, c_type: string, from: string, part: string, arm: *ASTNode, pattern: string)
+    CodeGen_emit4(cg, c_type, "* const ", CodeGen_arm_place_name(cg, name), " = ")
+    if arm == null
+        CodeGen_emit3(cg, "&", from, part)
+    else
+        const n: i64 = arm.children.length
+        for i in 0 - 1 .. n
+            mut tag: string = pattern
+            if i >= 0 tag = arm.children[i].lexeme end
+            const at: i64 = CodeGen_pattern_underscore_idx(cg, tag)
+            if i < n - 1 CodeGen_emit4(cg, from, ".tag == ", tag, " ? ") end
+            CodeGen_emit4(cg, "&", from, ".payload.", tag.view(at + 1, tag.length - at - 1))
+            if i < n - 1 CodeGen_emit(cg, " : ") end
+        end
+    end
+    cg.site.arm_places.push(name)
+end
+
+@doc(
+    purpose: "After an arm's binding @field(name) took its value from @field(part) of the place whose C is @field(from): leave a dead handle there for every `Arena` that value holds, where the C test @field(under) says it was taken from this part (CodeGen_emit_gone). Nothing for an empty @field(from)."
+    why: "An arm that binds a copy (CodeGen_arm_in_place) moves the arena into it, as `mut d = u` does."
+)
+fn CodeGen_emit_left(cg: *CodeGen, name: *ASTNode, from: string, part: string, under: string)
+    if from.length == 0 or name.lexeme.eq("_") return end
+    const t: *Ty = CodeGen_expr_ty(cg, name)
+    if ArenaHint_holds_arena_value(cg.arena, CodeGen_decls(cg), t) == false return end
+    CodeGen_indent(cg)
+    CodeGen_emit_gone(cg, t, from.concat(cg.arena, part), under, CodeGen_c_str_body(cg, CodeGen_site_text(cg, name.line)), null, 0)
+    CodeGen_emit_line(cg, "")
+end
+
+// CodeGen_emit_left for the payload the arm @field(arm) binds: of the variant
+// @field(pattern), or of whichever of the arm's alternatives matched.
+fn CodeGen_emit_payload_left(cg: *CodeGen, arm: *ASTNode, pattern: string, from: string)
+    if from.length == 0 return end
+    for i in 0 - 1 .. arm.children.length
+        mut tag: string = pattern
+        if i >= 0 tag = arm.children[i].lexeme end
+        const at: i64 = CodeGen_pattern_underscore_idx(cg, tag)
+        const part: string = ".payload.".concat(cg.arena, tag.view(at + 1, tag.length - at - 1))
+        CodeGen_emit_left(cg, arm.left, from, part, from.concat(cg.arena, ".tag == ").concat(cg.arena, tag))
+    end
+end
+
+// Recursive struct-pattern field TESTS. Emits the AND-joined literal compares
+// for `pat` matched against `scrutinee<path>`, recursing into nested struct
+// patterns with the extended path (e.g. ".inner.x"). Identifier-valued fields
+// are pure bindings (no test). `emitted_before` threads the " && " separator
+// across recursion levels; returns whether anything has been emitted so far.
+fn CodeGen_emit_struct_pattern_tests(cg: *CodeGen, scrutinee: *ASTNode, path: string, pat: *ASTNode, emitted_before: bool) -> bool
+    mut emitted_any: bool = emitted_before
+    for fi in 0 .. pat.children.length
+        mut field: *ASTNode = pat.children[fi]
+        if field == null or field.type != NodeType.FieldInit continue end
+        mut fv: *ASTNode = field.left
+        if fv == null continue end
+        if fv.type == NodeType.Identifier continue end
+        const fpath: string = String.concat(cg.arena, path.concat(cg.arena, "."), field.lexeme)
+        if ASTNode_is_struct_pattern(fv)
+            emitted_any = CodeGen_emit_struct_pattern_tests(cg, scrutinee, fpath, fv, emitted_any)
+            continue
+        end
+        if emitted_any
+            CodeGen_emit(cg, " && ")
+        end
+        if fv.type == NodeType.StringLiteral
+            CodeGen_emit(cg, "__blitz_streq(")
+            CodeGen_visit_expr(cg, scrutinee)
+            CodeGen_emit2(cg, fpath, ", ")
+            CodeGen_visit_expr(cg, fv)
+            CodeGen_emit(cg, ")")
+        else
+            CodeGen_visit_expr(cg, scrutinee)
+            CodeGen_emit2(cg, fpath, " == ")
+            CodeGen_visit_expr(cg, fv)
+        end
+        emitted_any = true
+    end
+    return emitted_any
+end
+
+// Recursive struct-pattern BINDINGS. Identifier-valued fields bind
+// `<field type> <name> = (scrutinee)<path>.<field>;`; nested struct patterns
+// recurse with the extended path. Each level's `pat->lexeme` is that level's
+// struct-type name, so field-type registration (f-string dispatch inside the
+// arm body) resolves per level.
+fn CodeGen_emit_struct_pattern_bindings(cg: *CodeGen, scrutinee: *ASTNode, from: string, path: string, pat: *ASTNode, whole: *ASTNode, arm: *ASTNode, written: bool)
+    for fi in 0 .. pat.children.length
+        mut field: *ASTNode = pat.children[fi]
+        if field == null or field.type != NodeType.FieldInit continue end
+        mut fv: *ASTNode = field.left
+        if fv == null continue end
+        const fpath: string = String.concat(cg.arena, path.concat(cg.arena, "."), field.lexeme)
+        if ASTNode_is_struct_pattern(fv)
+            CodeGen_emit_struct_pattern_bindings(cg, scrutinee, from, fpath, fv, whole, arm, written)
+            continue
+        end
+        if fv.type != NodeType.Identifier or fv.lexeme.eq("_") continue end
+        CodeGen_indent(cg)
+        const ct: string = CodeGen_node_binding_c_type(cg, fv, fv.lexeme, fv.line, "the pattern binding")
+        if from.length > 0 and written == false and CodeGen_arm_in_place(cg, whole, arm, fv)
+            CodeGen_emit_arm_place(cg, fv, ct, from, fpath, null, "")
+            CodeGen_emit_line(cg, ";")
+        else
+            CodeGen_emit3(cg, ct, " ", ASTNode_c_name(fv))
+            CodeGen_emit(cg, " = ")
+            CodeGen_visit_expr(cg, scrutinee)
+            CodeGen_emit(cg, fpath)
+            CodeGen_emit_line(cg, ";")
+            CodeGen_emit_left(cg, fv, from, fpath, "1")
+        end
+        const field_ct: string = CodeGen_ty_c(cg, fv.value_ty)
+        if field_ct.length > 0
+            CodeGen_register_binding(cg, fv, field_ct)
+        end
+    end
+end
+
+// The index of the '_' that separates a qualified variant's union name from its
+// variant name (`Shape_Circle` → 5), or -1 for a pattern that names no union
+// variant. Read off the variant registry — the union that DECLARES the variant
+// — not off the first underscore: a union may have one in its own name
+// (`My_Shape_Circle` is `My_Shape` + `Circle`), and splitting there named a
+// payload member (`Shape_Circle`) the union does not have.
+fn CodeGen_pattern_underscore_idx(cg: *CodeGen, pattern_str: string) -> i64
+    const parent: string = UnionVariantRegistry_parent(cg.tc.union_variants_reg, pattern_str)
+    if parent.length == 0 or parent.length >= pattern_str.length return -1 end
+    return parent.length
+end
+
+// Emit the boolean test for ONE pattern against the match scrutinee. Used by
+// CodeGen_visit_MatchStmt to compose or-pattern alternatives — each alternative
+// produces its own test string, then they're joined with ||.
+// The comparison of a string scrutinee with a pattern that is a literal (or a
+// top-level `const` string, which is one): only the scrutinee's bytes can be in
+// an arena, so only its generation is checked — under the match's hoisted
+// test when it has one.
+fn CodeGen_emit_streq_open(cg: *CodeGen)
+    if cg.site.live_match_flag.length > 0
+        CodeGen_emit3(cg, "__blitz_streq_lit_if(", cg.site.live_match_flag, ", ")
+    elif cg.site.lv == null or cg.site.lv.live_every_read
+        // Every read checked (the grid's reference): the literal's too.
+        CodeGen_emit(cg, "__blitz_streq(")
+    else
+        CodeGen_emit(cg, "__blitz_streq_lit(")
+    end
+end
+
+// The test that a failure is of a kind the `Error` pattern @field(pat) names, as
+// ` && (…)`: equal to a member's number, or within an enum's. Nothing for one
+// that names none.
+fn CodeGen_emit_kind_tests(cg: *CodeGen, scrutinee: *ASTNode, pat: *ASTNode)
+    if pat.children.length == 0 return end
+    CodeGen_emit(cg, " && (")
+    for i in 0 .. pat.children.length
+        const k: *ASTNode = pat.children[i]
+        const owner: string = Ty_plain_name(k.value_ty)
+        const first: i64 = CodeGen_kind_first(cg, owner, k.line)
+        if i > 0 CodeGen_emit(cg, " || ") end
+        CodeGen_emit(cg, "((")
+        CodeGen_visit_expr(cg, scrutinee)
+        if k.lexeme.eq(owner) == false
+            CodeGen_emit4(cg, ").kind == ", String.fromInt(cg.arena, first), " + ", k.lexeme)
+        else
+            const def: *ASTNode = CodeGen_decls(cg).enums.get(owner) ?? null
+            CodeGen_emit3(cg, ").kind >= ", String.fromInt(cg.arena, first), " && (")
+            CodeGen_visit_expr(cg, scrutinee)
+            CodeGen_emit2(cg, ").kind < ", String.fromInt(cg.arena, first + def.children.length))
+        end
+        CodeGen_emit(cg, ")")
+    end
+    CodeGen_emit(cg, ")")
+end
+
+fn CodeGen_emit_match_pattern_test(cg: *CodeGen, scrutinee: *ASTNode, pattern_node: *ASTNode)
+    mut pattern_str: string = ""
+    mut pattern_kind: i64 = 0   // 0=union-variant, 2=string-literal, 3=value-literal, 4=range (..=), 5=struct destructure
+    if pattern_node != null and pattern_node.type == NodeType.Identifier
+        pattern_str = pattern_node.lexeme
+    end
+    if pattern_node != null and pattern_node.type == NodeType.FunctionCall
+        // Struct destructuring pattern (FunctionCall-shaped with FieldInit
+        // children — same shape struct literals use).
+        pattern_kind = 5
+    else
+        if pattern_node != null and pattern_node.type == NodeType.BinaryOp and pattern_node.lexeme.eq("..=")
+            pattern_kind = 4
+        else
+            if pattern_node != null and pattern_node.type == NodeType.StringLiteral
+                pattern_kind = 2
+            else
+                if pattern_node != null and pattern_node.type != NodeType.Identifier
+                    pattern_kind = 3
+                end
+            end
+        end
+    end
+    if pattern_kind == 5
+        // Struct destructuring: emit ONLY the literal-bound field tests,
+        // recursing into nested struct patterns. Identifier-bound fields are
+        // pure bindings (no test). Always wrap in parens; emit `true` if
+        // every field is a binding (no compares).
+        CodeGen_emit(cg, "(")
+        mut emitted_any: bool = CodeGen_emit_struct_pattern_tests(cg, scrutinee, "", pattern_node, false)
+        if emitted_any == false
+            CodeGen_emit(cg, "true")
+        end
+        CodeGen_emit(cg, ")")
+    else
+    if pattern_kind == 4
+        // Range pattern (..=): (scrutinee >= lo && scrutinee <= hi)
+        CodeGen_emit(cg, "(")
+        CodeGen_visit_expr(cg, scrutinee)
+        CodeGen_emit(cg, " >= ")
+        CodeGen_visit_expr(cg, pattern_node.left)
+        CodeGen_emit(cg, " && ")
+        CodeGen_visit_expr(cg, scrutinee)
+        CodeGen_emit(cg, " <= ")
+        CodeGen_visit_expr(cg, pattern_node.right)
+        CodeGen_emit(cg, ")")
+    else
+        if pattern_kind == 2
+            CodeGen_emit_streq_open(cg)
+            CodeGen_visit_expr(cg, scrutinee)
+            CodeGen_emit(cg, ", ")
+            CodeGen_visit_expr(cg, pattern_node)
+            CodeGen_emit(cg, ")")
+        else
+            if pattern_kind == 3
+                CodeGen_visit_expr(cg, scrutinee)
+                CodeGen_emit(cg, " == ")
+                CodeGen_visit_expr(cg, pattern_node)
+            else
+                // Result<T> match: `Ok`/`Error` are not union tags — they map to
+                // the `.ok` boolean of the Result struct. Ok → (s).ok,
+                // Error → (!(s).ok). Dispatched only when the scrutinee is a Result.
+                if (pattern_str.eq("Ok") or pattern_str.eq("Error")) and CodeGen_expr_is_result(cg, scrutinee)
+                    if pattern_str.eq("Ok")
+                        CodeGen_emit(cg, "(")
+                        CodeGen_visit_expr(cg, scrutinee)
+                        CodeGen_emit(cg, ").ok")
+                    else
+                        CodeGen_emit(cg, "(!(")
+                        CodeGen_visit_expr(cg, scrutinee)
+                        CodeGen_emit(cg, ").ok")
+                        CodeGen_emit_kind_tests(cg, scrutinee, pattern_node)
+                        CodeGen_emit(cg, ")")
+                    end
+                else
+                    // A local or a parameter is compared by its own C name, and before
+                    // the consts are asked: one that shadows a const is the local.
+                    const gck: string = GlobalConstRegistry_kind(cg.tc.global_consts, pattern_str)
+                    if pattern_node.binding_id != 0
+                        CodeGen_visit_expr(cg, scrutinee)
+                        CodeGen_emit(cg, " == ")
+                        CodeGen_visit_expr(cg, pattern_node)
+                    // Check global const next — a const name may contain underscores
+                    // (e.g. MAX_DEPTH) and must NOT be treated as a union-variant tag.
+                    elif gck.length > 0
+                        if gck.eq("string")
+                            CodeGen_emit_streq_open(cg)
+                            CodeGen_visit_expr(cg, scrutinee)
+                            CodeGen_emit3(cg, ", ", pattern_str, ")")
+                        else
+                            CodeGen_visit_expr(cg, scrutinee)
+                            CodeGen_emit2(cg, " == ", pattern_str)
+                        end
+                    else
+                    // An identifier with an underscore is a union TAG only when
+                    // it is a REGISTERED variant of some union — not whenever it
+                    // merely contains "_". An enum constant (`Grade_High`, from
+                    // the dot form flattened at parse time) and a machine state
+                    // constant (`Door_Open`) both contain "_" too, but neither
+                    // has a `.tag`/`.payload` — they are the scrutinee's OWN
+                    // value, compared with plain `==` exactly like `Ok`/`Error`
+                    // above. Emitting `.tag ==` for either reached GCC as
+                    // "request for member 'tag' in something not a structure".
+                    if CodeGen_pattern_underscore_idx(cg, pattern_str) > 0
+                        CodeGen_emit(cg, "(")
+                        CodeGen_visit_expr(cg, scrutinee)
+                        CodeGen_emit2(cg, ").tag == ", pattern_str)
+                    else
+                        CodeGen_visit_expr(cg, scrutinee)
+                        CodeGen_emit2(cg, " == ", pattern_str)
+                    end
+                    end
+                end
+            end
+        end
+    end
+    end
+end
+
+// Does the arm @field(arm) bind a name: a payload, or a field of its struct
+// pattern at any depth?
+fn CodeGen_arm_binds(arm: *ASTNode) -> bool
+    if arm.left != null and arm.left.type == NodeType.Identifier return true end
+    return CodeGen_pattern_binds(arm.condition)
+end
+
+fn CodeGen_pattern_binds(pat: *ASTNode) -> bool
+    if pat == null or pat.type != NodeType.FunctionCall return false end
+    for i in 0 .. pat.children.length
+        const f: *ASTNode = pat.children[i]
+        if f == null or f.type != NodeType.FieldInit or f.left == null continue end
+        if f.left.type == NodeType.Identifier or CodeGen_pattern_binds(f.left) return true end
+    end
+    return false
+end
+
+// Is the guard of the arm @field(arm) asked after the test of its pattern, by an
+// `if` of its own? It is where the arm binds a name for it to read.
+fn CodeGen_arm_guard_apart(arm: *ASTNode) -> bool
+    return arm.right != null and CodeGen_arm_binds(arm)
+end
+
+// Does the body of the arm at @field(i) of the `match` @field(node) end with a jump
+// past the arms after it, or past the stop of a match that isn't complete?
+fn CodeGen_arm_leaves(node: *ASTNode, i: i64) -> bool
+    const arm: *ASTNode = node.children[i]
+    if CodeGen_arm_guard_apart(arm) == false or AST_always_exits(arm.body) return false end
+    return i < node.children.length - 1 or ASTNode_match_complete(node) == false
+end
+
+@doc(
+    purpose: "May a guard of the `match` @field(node) write what the match is on?"
+    why: "The question that the operands of one construct ask of each other (CodeGen_order_class): the scrutinee is one that is read, and a guard one that runs after it. A binding whose address nothing takes is written by no expression."
+)
+fn CodeGen_guard_may_write(cg: *CodeGen, node: *ASTNode) -> bool
+    if node.condition == null return false end
+    mut guards: bool = false
+    for i in 0 .. node.children.length
+        if node.children[i].right != null guards = true end
+    end
+    if guards == false return false end
+    const c: i64 = CodeGen_order_class(cg, node.condition)
+    if c != ORD_R and c != ORD_T return false end
+    for i in 0 .. node.children.length
+        if CodeGen_order_class(cg, node.children[i].right) == ORD_W return true end
+    end
+    return false
+end
+
+@doc(
+    purpose: "Declare what the arm @field(arm) of the `match` @field(node) binds, read from the scrutinee @field(scrut): a payload, a Result's value or its failure, each field a struct pattern names. @field(from) is the place of a scrutinee that holds an `Arena`, and @field(written) says that a guard may write it."
+    why: "A name is bound once: its declaration comes before the arm's guard, and the guard and the body read that one. Bound again for the body, it was another value where the guard had written what the match is on, and a pointer the guard kept to it was to memory that was gone (#2202)."
+)
+fn CodeGen_emit_arm_bindings(cg: *CodeGen, node: *ASTNode, arm: *ASTNode, scrut: *ASTNode, from: string, written: bool)
+    const pattern: *ASTNode = arm.condition
+    if arm.left != null and arm.left.type == NodeType.Identifier
+        const tag: string = pattern.lexeme
+        const is_result: bool = (tag.eq("Ok") or tag.eq("Error")) and CodeGen_expr_is_result(cg, scrut)
+        const c_type: string = CodeGen_node_binding_c_type(cg, arm.left, arm.left.lexeme, arm.line, "the match binding")
+        CodeGen_indent(cg)
+        if from.length > 0 and written == false and CodeGen_arm_in_place(cg, node.condition, arm, arm.left)
+            if is_result
+                CodeGen_emit_arm_place(cg, arm.left, c_type, from, ".value", null, "")
+            else
+                CodeGen_emit_arm_place(cg, arm.left, c_type, from, "", arm, tag)
+            end
+            CodeGen_emit_line(cg, ";")
+            VarRegistry_register(cg.arena, cg.vars, arm.left.lexeme, CodeGen_arm_place_name(cg, arm.left), c_type.concat(cg.arena, "*"))
+        elif is_result
+            // Result<T>: Ok binds (s).value, Error binds (s).error.
+            CodeGen_emit4(cg, c_type, " ", ASTNode_c_name(arm.left), " = (")
+            CodeGen_visit_expr(cg, scrut)
+            // Register the binding for the arena scans: Ok's T is the
+            // scrutinee's payload; Error is always string.
+            if tag.eq("Ok")
+                CodeGen_emit_line(cg, ").value;")
+                CodeGen_emit_left(cg, arm.left, from, ".value", "1")
+                CodeGen_register_payload_var(cg, arm.left, scrut)
+            else
+                CodeGen_emit_line(cg, ").error;")
+                CodeGen_register_binding(cg, arm.left, "string")
+            end
+        else
+            CodeGen_emit4(cg, c_type, " ", ASTNode_c_name(arm.left), " = ")
+            // Plain accessor, or a tag-dispatched ternary when the arm
+            // has bound or-alternatives (`case A(x) | B(x) =>`).
+            CodeGen_emit_payload_value(cg, scrut, arm, tag, CodeGen_pattern_underscore_idx(cg, tag))
+            CodeGen_emit_line(cg, ";")
+            CodeGen_emit_payload_left(cg, arm, tag, from)
+
+            // Register the pattern binding for the arena scans, with its
+            // payload's C type recomputed from the variant's own type
+            // node by the mangler that emitted the member.
+            const payload_ty: string = CodeGen_union_payload_c_type(cg, tag)
+            if payload_ty.length > 0 CodeGen_register_binding(cg, arm.left, payload_ty) end
+        end
+    end
+
+    // Struct destructuring bindings: for each FieldInit whose value
+    // is an Identifier (binding form, including shorthand), emit
+    // `<field type> <name> = scrutinee<path>.<field>;`; nested struct patterns
+    // recurse with the extended path. Literal-bound fields are pure tests.
+    if pattern != null and pattern.type == NodeType.FunctionCall
+        CodeGen_emit_struct_pattern_bindings(cg, scrut, from, "", pattern, node.condition, arm, written)
+    end
+end
+
+fn CodeGen_visit_MatchStmt(cg: *CodeGen, node: *ASTNode)
+    mut has_emitted_first: bool = false
+
+    // Evaluate the scrutinee ONCE. Every pattern test and every payload
+    // extraction below re-emits this expression, so a scrutinee with side effects
+    // ran once per tag test AND once more per binding — and worse, the payload
+    // came from a DIFFERENT invocation than the tag test validated, so a binding
+    // could be the payload slot of a value whose tag was never checked. That is
+    // not theoretical: `if const` / `while const` / `while mut` desugar to a
+    // MatchStmt whose scrutinee is typically a CALL, and a counting iterator
+    // showed 2 iterations / 5 calls where 3 / 4 were correct, with values
+    // silently skipped.
+    //
+    // A bare Identifier is left alone: re-emitting it is free, and hoisting it
+    // would churn the emitted C for every ordinary `match x` for no gain. Unless
+    // a guard may write it: the arms after that guard are tested on the value
+    // the match was given, like those of any other scrutinee, and the last one,
+    // which has no test, is right only for that value.
+    // The temporary is declared with the scrutinee's type as the TYPECHECKER
+    // resolved it (the MatchStmt's value_ty). Letting C deduce it instead
+    // typed `match n * 1000` or `match 7` as an `int` where Blitz has an i64.
+    mut scrut: *ASTNode = node.condition
+    // A place whose value holds an `Arena` is read through its address: what an
+    // arm binds is moved out of there (CodeGen_emit_left), and @field(from) is
+    // the C that names it. "" for a value that holds none, and for one with no
+    // place, which nothing reads after the arm.
+    mut from: string = ""
+    const stays: bool = CodeGen_place_holds_arena(cg, scrut)
+    const written: bool = CodeGen_guard_may_write(cg, node)
+    if scrut != null and (stays or written or scrut.type != NodeType.Identifier)
+        const sname: string = "__blitz_scrut_".concat(cg.arena, String.fromInt(cg.arena, cg.site.names.scrut))
+        cg.site.names.scrut = cg.site.names.scrut + 1
+        // The temporary is a binding of the scrutinee's recorded type, and the
+        // identifier that replaces the scrutinee carries that same record.
+        // Downstream logic asks the scrutinee what it IS — CodeGen_expr_is_result
+        // picks the `.ok` lowering for a match on Result, the Ok-payload binding
+        // reads its type — and a synthesized identifier with no record answered
+        // "nothing", which silently demoted `case Ok(v) =>` to the bare-enum
+        // path and emitted an undeclared `Ok`. The temp's type is read off the
+        // MatchStmt's record, never re-inferred from the initializer's shape.
+        const ct: string = CodeGen_node_binding_c_type(cg, node, sname, node.line, "the match scrutinee")
+        CodeGen_indent(cg)
+        if stays
+            CodeGen_emit4(cg, ct, "* const ", sname, "_at = &(")
+            CodeGen_visit_expr(cg, scrut)
+            CodeGen_emit_line(cg, ");")
+            CodeGen_indent(cg)
+            CodeGen_emit4(cg, ct, " ", sname, " = *")
+            CodeGen_emit2(cg, sname, "_at")
+            from = "(*".concat(cg.arena, sname).concat(cg.arena, "_at)")
+        else
+            CodeGen_emit3(cg, ct, " ", sname)
+            CodeGen_emit(cg, " = ")
+            CodeGen_visit_expr(cg, scrut)
+        end
+        CodeGen_emit_line(cg, ";")
+        CodeGen_register_var(cg, sname, ct)
+        scrut = ASTNode.new(cg.arena, NodeType.Identifier, sname, node.line)
+        scrut.value_ty = node.value_ty
+    end
+    // A string scrutinee whose arm tests nothing between them can free an
+    // arena (live_elide.blz) has its arena generation tested once, here, and
+    // each arm comparing it takes the check only when that test failed.
+    const saved_live_flag: string = cg.site.live_match_flag
+    cg.site.live_match_flag = ""
+    if node.lv_plan <= 0 - 2 and scrut != null
+        const flag: string = "__gm".concat(cg.arena, String.fromInt(cg.arena, 0 - node.lv_plan - 2))
+        CodeGen_indent(cg)
+        CodeGen_emit3(cg, "const bool ", flag, " = __blitz_gen_ok_pre((")
+        CodeGen_visit_expr(cg, scrut)
+        CodeGen_emit3(cg, "), ", CodeGen_live_site(cg, node), ");")
+        CodeGen_emit_line(cg, "")
+        cg.site.live_match_flag = flag
+    end
+
+    if CodeGen_match_table(cg, node, scrut)
+        cg.site.live_match_flag = saved_live_flag
+        return
+    end
+
+    const arm_places: i64 = cg.site.arm_places.length
+    // Which arm is the last to be asked is the typechecker's answer. Where its
+    // types don't cover the match, the inferred set of kinds does
+    // (TC_judge_error_match): each arm is tested then, and what none takes stops
+    // the program.
+    const complete: bool = ASTNode_match_complete(node)
+    // An arm whose guard may read what it binds ends the chain of `else if`: it
+    // binds, asks its guard, and leaves by a label once its body has run. The
+    // label is the block's own (`__label__`): a macro of the runtime may write
+    // the C of an operand, and of the closure in it, twice.
+    mut nested: i64 = 0
+    mut leaves: bool = false
+    for i in 0 .. node.children.length
+        if CodeGen_arm_leaves(node, i) leaves = true end
+    end
+    if leaves
+        CodeGen_indent(cg)
+        CodeGen_emit_line(cg, "{ __label__ __blitz_matched;")
+    end
+    // An arm's bindings — its payload, a guard's, a pattern's, its body's —
+    // end with the arm (CodeGen_visit_scope).
+    const arm_vars: i64 = cg.vars.keys.length
+    for i in 0 .. node.children.length
+        VarRegistry_truncate(cg.vars, arm_vars)
+        cg.site.arm_places.truncate(arm_places)
+        mut case_node: *ASTNode = node.children[i]
+        if case_node.type == NodeType.Block and case_node.lexeme.eq("case")
+            mut pattern_str: string = ""
+            mut is_wildcard: bool = false
+            // Dispatch by pattern AST shape, not by lexeme alone.
+            // case_node->children holds or-pattern alternatives (empty when
+            // there are none). Lower as (test_primary || test_alt1 || ...).
+            // Alternatives may carry payload bindings (same name everywhere,
+            // parser-enforced; same payload type, typechecker-enforced) — the
+            // binding emission below dispatches on tag via
+            // CodeGen_emit_payload_value.
+            mut pattern_node: *ASTNode = case_node.condition
+            const guarded: bool = CodeGen_arm_guard_apart(case_node)
+
+            if pattern_node != null and pattern_node.type == NodeType.Identifier
+                pattern_str = pattern_node.lexeme
+                if pattern_str.eq("_")
+                    is_wildcard = true
+                end
+            end
+
+            if is_wildcard
+                // A guarded wildcard becomes `} else if (guard) {` because
+                // emitting the bare `} else {` would shadow any later arm and
+                // lose the guard's semantic meaning.
+                if case_node.right != null
+                    if has_emitted_first
+                        CodeGen_indent(cg)
+                        CodeGen_emit(cg, "} else if (")
+                    else
+                        CodeGen_indent(cg)
+                        CodeGen_emit(cg, "if (")
+                        has_emitted_first = true
+                    end
+                    CodeGen_visit_expr(cg, case_node.right)
+                    CodeGen_emit_line(cg, ") {")
+                elif has_emitted_first
+                    CodeGen_indent(cg)
+                    CodeGen_emit_line(cg, "} else {")
+                else
+                    // An unguarded wildcard that is the FIRST arm tests
+                    // nothing, so there is no `if` for an `else` to follow:
+                    // its body is simply a block. The closing `}` below is
+                    // shared with every other shape.
+                    CodeGen_indent(cg)
+                    CodeGen_emit_line(cg, "{")
+                    has_emitted_first = true
+                end
+            else
+                // The LAST arm, when unguarded, is the one control reaches only
+                // after every other pattern has failed. Where every value has an
+                // arm (ASTAnnex.complete, the typechecker's answer) its
+                // test is redundant, and emitting it is what hid the totality
+                // from C: the chain ended in `else if (...)` with no `else`, so
+                // every exhaustive match in tail position was a function that
+                // could "reach end of non-void" — undefined behaviour, 84 times
+                // across the corpus, invisible because the build compiles with
+                // `-w`. A GUARDED last arm keeps its test: the guard can fail,
+                // and then the arm genuinely must not run.
+                const is_last_arm: bool = i == (node.children.length - 1)
+                mut omit_test: bool = false
+                if complete and is_last_arm and case_node.right == null and i > 0 and pattern_node != null and pattern_node.type == NodeType.Identifier
+                    omit_test = true
+                end
+                if omit_test
+                    CodeGen_indent(cg)
+                    if has_emitted_first CodeGen_emit_line(cg, "} else {") else CodeGen_emit_line(cg, "{") end
+                    has_emitted_first = true
+                elif has_emitted_first and guarded == false
+                    CodeGen_indent(cg)
+                    CodeGen_emit(cg, "} else if (")
+                else
+                    if has_emitted_first
+                        CodeGen_indent(cg)
+                        CodeGen_emit_line(cg, "} else {")
+                        cg.indent_level = cg.indent_level + 1
+                        nested = nested + 1
+                    end
+                    CodeGen_indent(cg)
+                    CodeGen_emit(cg, "if (")
+                    has_emitted_first = true
+                end
+                if omit_test == false
+
+                // Primary pattern test. With or-alternatives the whole group is
+                // parenthesized — C's `&&` binds tighter than `||`, so an
+                // unparenthesized `t0 || t1 && guard` would attach the guard
+                // only to the LAST alternative.
+                if case_node.children.length > 0
+                    CodeGen_emit(cg, "(")
+                end
+                CodeGen_emit_match_pattern_test(cg, scrut, pattern_node)
+                // Or-pattern alternatives: each as ` || (<test>)`
+                for ai in 0 .. case_node.children.length
+                    CodeGen_emit(cg, " || ")
+                    mut alt: *ASTNode = case_node.children[ai]
+                    CodeGen_emit_match_pattern_test(cg, scrut, alt)
+                end
+                if case_node.children.length > 0
+                    CodeGen_emit(cg, ")")
+                end
+
+                // A guard whose arm binds nothing is one more test. One whose arm
+                // binds is asked below, after the bindings are made.
+                if case_node.right != null and guarded == false
+                    cg.site.failed = scrut
+                    CodeGen_emit(cg, " && (")
+                    CodeGen_visit_expr(cg, case_node.right)
+                    CodeGen_emit(cg, ")")
+                end
+
+                CodeGen_emit_line(cg, ") {")
+                end
+            end
+
+            cg.indent_level = (cg.indent_level + 1)
+            CodeGen_emit_arm_bindings(cg, node, case_node, scrut, from, written)
+            const outer_failed: *ASTNode = cg.site.failed
+            cg.site.failed = scrut
+            if guarded
+                CodeGen_indent(cg)
+                CodeGen_emit(cg, "if (")
+                CodeGen_visit_expr(cg, case_node.right)
+                CodeGen_emit_line(cg, ") {")
+                cg.indent_level = cg.indent_level + 1
+            end
+            if case_node.body != null CodeGen_visit_block(cg, case_node.body) end
+            cg.site.failed = outer_failed
+            if guarded
+                if CodeGen_arm_leaves(node, i)
+                    CodeGen_indent(cg)
+                    CodeGen_emit_line(cg, "goto __blitz_matched;")
+                end
+                cg.indent_level = cg.indent_level - 1
+                CodeGen_indent(cg)
+                CodeGen_emit_line(cg, "}")
+            end
+            cg.indent_level = (cg.indent_level - 1)
+            if guarded
+                CodeGen_indent(cg)
+                CodeGen_emit_line(cg, "}")
+                has_emitted_first = false
+            end
+        end
+    end
+    VarRegistry_truncate(cg.vars, arm_vars)
+    cg.site.arm_places.truncate(arm_places)
+    if complete == false
+        CodeGen_indent(cg)
+        if has_emitted_first CodeGen_emit(cg, "} else ") end
+        CodeGen_emit(cg, "{ __blitz_unmatched_abort((")
+        CodeGen_visit_expr(cg, scrut)
+        CodeGen_emit3(cg, ").kind, \"", CodeGen_c_str_body(cg, CodeGen_site_text(cg, node.line)), "\"); ")
+        CodeGen_emit_line(cg, "}")
+    elif has_emitted_first
+        CodeGen_indent(cg)
+        CodeGen_emit_line(cg, "}")
+    end
+    for i in 0 .. nested
+        cg.indent_level = cg.indent_level - 1
+        CodeGen_indent(cg)
+        CodeGen_emit_line(cg, "}")
+    end
+    if leaves
+        CodeGen_indent(cg)
+        CodeGen_emit_line(cg, "__blitz_matched:; }")
+    end
+    cg.site.live_match_flag = saved_live_flag
+end
+
+// ── A constant table written as a match ──────────────────────────────────
+
+@doc(
+    purpose: "Is @field(e) a value a C static initializer can hold as it is emitted: a number, a negated number, `true` or `false`, the name of a top-level number or bool const, or a struct literal of such values that names no other value and calls nothing?"
+    why: "The values are emitted by the same visitor a `return` of them uses, so the table holds exactly what each `return` would have handed back; this predicate only asks that the emitted text be constant. A const's name is emitted there as the const's folded value (EmitSite.fold_consts), the one spelling of its value its own definition reads (CodeGen_emit_global_const_value); it is taken only where the typechecker resolved the name to the top-level binding (ASTNode_names_top_const), never to a local or parameter that shadows it. A string const is no scalar a table of numbers holds. A struct literal's omitted fields take their declared defaults, which are literals or a const's folded value (CodeGen_emit_field_default). A literal of a struct with an invariant runs its checker when it is built (ASTNode_emits), so it is no constant."
+)
+fn CodeGen_table_const(cg: *CodeGen, e: *ASTNode) -> bool
+    if e == null return false end
+    if e.type == NodeType.NumberLiteral return true end
+    if e.type == NodeType.UnaryOp and e.lexeme.eq("-") return e.right != null and e.right.type == NodeType.NumberLiteral end
+    if e.type == NodeType.Identifier
+        if e.lexeme.eq("true") or e.lexeme.eq("false") return true end
+        if ASTNode_names_top_const(e) == false return false end
+        const kind: string = GlobalConstRegistry_kind(cg.tc.global_consts, e.lexeme)
+        return kind.length > 0 and kind.eq("string") == false
+    end
+    if e.type != NodeType.FunctionCall or e.condition == null or ASTNode_emits_count(e) > 0 return false end
+    for i in 0 .. e.children.length
+        const f: *ASTNode = e.children[i]
+        if f == null or f.type != NodeType.FieldInit or CodeGen_table_const(cg, f.left) == false return false end
+    end
+    return true
+end
+
+// The integer a table key pattern @field(p) is, or an Error for any pattern
+// that is no integer literal.
+fn CodeGen_table_key(p: *ASTNode) -> Result<i64>
+    if p == null or p.type != NodeType.NumberLiteral return Error(ConstError.NotKnown, "not a number") end
+    const iv: OvfIv = OvfRange_decimal(p.lexeme)
+    if iv.ok == false return Error(ConstError.NotKnown, "not an integer") end
+    return Ok(iv.lo)
+end
+
+@doc(
+    purpose: "Emit the match @field(node) on the integer @field(scrut) as a constant table when it is one — every arm but its last, unguarded `case _` maps keys that fill a range lo..hi, one each, to a `return` of a constant (CodeGen_table_const), and there are two keys or more — and answer true; false, emitting nothing, for any other match."
+    why: "Blitz has no constant array, so a constant table indexed by an integer is written as a match whose arms return literals. As a chain of tests that is a function GCC will not inline at more than one call site, so the loop folding over the table keeps a call per element; as a `static const` array read by index it is constant data GCC folds through (#786: 316 ms against 218 ms). The program is the same: an index in lo..hi reads the value its arm returns — emitted by the visitor that arm's `return` uses — and returns it through a `return` the same statement visitor emits, so an `ensure`, a `defer` and a post-exit block apply to it as to the arm's own; any other index runs the `case _` arm, which is what the chain did. A schemata build keeps the chain: its mutants switch arm by arm."
+)
+fn CodeGen_match_table(cg: *CodeGen, node: *ASTNode, scrut: *ASTNode) -> bool
+    if cg.site.schema != null or scrut == null or node.children.length < 2 return false end
+    const rt: *Ty = cg.current_result_ty
+    if rt == null or Ty_is_result(rt) or rt.base.eq("void") return false end
+    if Ty_int_width(Ty_int_name(scrut.value_ty)) == 0 return false end
+    mut keys: Vec<i64> = Vec.new(cg.arena, node.children.length)
+    mut values: Vec<*ASTNode> = Vec.new(cg.arena, node.children.length)
+    mut wild: *ASTNode = null
+    for i in 0 .. node.children.length
+        const arm: *ASTNode = node.children[i]
+        if arm == null or arm.type != NodeType.Block or arm.lexeme.eq("case") == false or arm.right != null or arm.left != null return false end
+        const p: *ASTNode = arm.condition
+        if p != null and p.type == NodeType.Identifier and p.lexeme.eq("_")
+            if i != node.children.length - 1 return false end
+            wild = arm
+        else
+            if arm.body == null or arm.body.children.length != 1 return false end
+            const r: *ASTNode = arm.body.children[0]
+            if r == null or r.type != NodeType.ReturnStmt or CodeGen_table_const(cg, r.right) == false return false end
+            const k0: Result<i64> = CodeGen_table_key(p)
+            if k0.ok == false return false end
+            keys.push(k0.value)
+            Vec_push<*ASTNode>(&values, r.right)
+            for a in 0 .. arm.children.length
+                const k: Result<i64> = CodeGen_table_key(arm.children[a])
+                if k.ok == false return false end
+                keys.push(k.value)
+                Vec_push<*ASTNode>(&values, r.right)
+            end
+        end
+    end
+    // An integer match is exhaustive only through its `case _`
+    // (E_MATCH_EXHAUSTIVE), which takes every index outside the keys.
+    if keys.length < 2 or wild == null return false end
+    mut lo: i64 = keys[0]
+    mut hi: i64 = keys[0]
+    for i in 1 .. keys.length
+        if keys[i] < lo lo = keys[i] end
+        if keys[i] > hi hi = keys[i] end
+    end
+    // The keys fill lo..hi, each once.
+    const span: Result<i64> = checked(hi - lo + 1)
+    if span.ok == false or span.value != keys.length return false end
+    mut at: Vec<*ASTNode> = Vec.filled(cg.arena, keys.length, null)
+    for i in 0 .. keys.length
+        const slot: i64 = keys[i] - lo
+        if at[slot] != null return false end
+        at[slot] = values[i]
+    end
+    const rc: string = CodeGen_result_c(cg)
+    const n: string = String.fromInt(cg.arena, cg.site.names.scrut)
+    cg.site.names.scrut = cg.site.names.scrut + 1
+    const table: string = "__blitz_tab_".concat(cg.arena, n)
+    const value: string = "__blitz_tabv_".concat(cg.arena, n)
+    CodeGen_indent(cg)
+    CodeGen_emit4(cg, "static const ", rc, " ", table)
+    CodeGen_emit3(cg, "[", String.fromInt(cg.arena, keys.length), "] = {")
+    CodeGen_emit_line(cg, "")
+    const saved_fold: bool = cg.site.fold_consts
+    cg.site.fold_consts = true
+    for i in 0 .. at.length
+        CodeGen_indent(cg)
+        CodeGen_emit(cg, "    ")
+        CodeGen_visit_expr(cg, at[i])
+        CodeGen_emit_line(cg, ",")
+    end
+    cg.site.fold_consts = saved_fold
+    CodeGen_indent(cg)
+    CodeGen_emit_line(cg, "};")
+    // The index, read as the key's offset from lo.
+    mut index: string = ""
+    const unsigned_from_0: bool = lo == 0 and Ty_is_unsigned(Ty_int_name(scrut.value_ty))
+    CodeGen_indent(cg)
+    CodeGen_emit(cg, "if (")
+    if unsigned_from_0 == false
+        CodeGen_emit(cg, "(")
+        CodeGen_visit_expr(cg, scrut)
+        CodeGen_emit3(cg, ") >= ", CodeGen_int_value_literal(cg, String.fromInt(cg.arena, lo)), " && ")
+    end
+    CodeGen_emit(cg, "(")
+    CodeGen_visit_expr(cg, scrut)
+    CodeGen_emit3(cg, ") <= ", CodeGen_int_value_literal(cg, String.fromInt(cg.arena, hi)), ") {")
+    CodeGen_emit_line(cg, "")
+    cg.indent_level = cg.indent_level + 1
+    CodeGen_indent(cg)
+    CodeGen_emit4(cg, "const ", rc, " ", value)
+    CodeGen_emit3(cg, " = ", table, "[")
+    if unsigned_from_0
+        CodeGen_visit_expr(cg, scrut)
+    else
+        CodeGen_emit(cg, "(int64_t)(")
+        CodeGen_visit_expr(cg, scrut)
+        CodeGen_emit3(cg, ") - ", CodeGen_int_value_literal(cg, String.fromInt(cg.arena, lo)), "")
+    end
+    CodeGen_emit_line(cg, "];")
+    const table_vars: i64 = cg.vars.keys.length
+    CodeGen_register_var(cg, value, rc)
+    mut read: *ASTNode = ASTNode.new(cg.arena, NodeType.Identifier, value, node.line)
+    read.value_ty = rt
+    mut ret: *ASTNode = ASTNode.new(cg.arena, NodeType.ReturnStmt, "return", node.line)
+    ret.right = read
+    CodeGen_visit_stmt(cg, ret)
+    VarRegistry_truncate(cg.vars, table_vars)
+    cg.indent_level = cg.indent_level - 1
+    CodeGen_indent(cg)
+    CodeGen_emit_line(cg, "} else {")
+    cg.indent_level = cg.indent_level + 1
+    CodeGen_visit_scope(cg, wild.body)
+    cg.indent_level = cg.indent_level - 1
+    CodeGen_indent(cg)
+    CodeGen_emit_line(cg, "}")
+    return true
+end
+
+// Register the binding @field(decl) an `Ok` arm gives the payload of the
+// Result @field(scrut) evaluates to, for the arena scans.
+fn CodeGen_register_payload_var(cg: *CodeGen, decl: *ASTNode, scrut: *ASTNode)
+    const st: *Ty = CodeGen_expr_ty(cg, scrut)
+    if Ty_is_result(st) == false return end
+    mut payload: *Ty = null
+    if st.args.length == 1 payload = st.args[0] end
+    VarRegistry_register_ty(cg.vars, decl.lexeme, ASTNode_c_name(decl), payload)
+end

@@ -1,0 +1,334 @@
+// F-string emission.
+//
+// Lowers `f"...{expr}..."` (NodeType.InterpolatedString) to a StringBuilder
+// statement-expression, converting each interpolated child by its type and
+// applying the optional `:spec` numeric format. The two halves belong together:
+// the arm decides the format, the child emitter decides the conversion, and a
+// spec is only meaningful against the type the child resolves to.
+//
+// Defines: CodeGen_emit_fstring_child_as_string,
+//          CodeGen_emit_interpolated_string
+//
+// Callers: CodeGen_visit_expr's InterpolatedString arm.
+
+import "src/arena_hint.blz"
+import "src/cg_registries.blz"
+import "src/codegen.blz"
+import "src/codegen_contract.blz"
+import "src/codegen_function.blz"
+import "src/codegen_typeresolve.blz"
+import "src/codegen_types.blz"
+import "src/contract_verifier.blz"
+import "src/fstring_spec.blz"
+import "src/lexer.blz"
+import "src/parser.blz"
+import "src/tc_typeresolve.blz"
+import "src/ty.blz"
+
+// ── The interpolation conversion decision ──────────────────────────────────
+// A raw i64/double/struct handed straight to StringBuilder_append is a GCC type
+// error, so every interpolated child needs a converter chosen from its type.
+// Deciding WHICH converter and emitting it are separate jobs: the decision reads
+// three sources in a fixed order (the AST shape, the identifier's registered
+// type, then the resolved expression type) and the emission is nine fixed C
+// shapes. Keeping them apart is what stops the two halves from being written
+// twice — the Identifier and resolved-expression paths recognise almost the same
+// set of types, and used to carry two near-identical copies of every emitter.
+
+enum FsKind
+    Pass          // already a `string` — emit the expression as-is
+    Wrap          // String_from(<value>)
+    Int           // String_fromInt(<arena>, <value>)
+    Float         // __blitz_fmt_float(<arena>, <value>)
+    Bool          // ((<value>) ? String_from("true") : String_from("false"))
+    Enum          // __blitz_enum_str_<T>(<value>, <arena>)   — the variant NAME
+    Show          // <T>_toString(&<value>, <arena>)          — struct lvalue
+    ShowTmp       // ({ T __blitz_fs_tmp = <value>; ... })  — struct rvalue (a call)
+    ShowPtr       // <T>_toString(<value>, <arena>)           — pointer-to-struct
+    Auto          // __blitz_fmt_auto(<arena>, <value>)     — the _Generic net
+end
+
+struct FsConv
+    kind: FsKind
+    // The struct type name for the three Show kinds; "" otherwise.
+    tname: string
+    // True when the value is the child's own lexeme (a literal) rather than the
+    // result of visiting it as an expression.
+    literal: bool
+end
+
+@doc(
+    purpose: "DECIDE how ONE interpolated f-string child must be converted to a `string`, from its AST shape and its type."
+    why: "Three sources in a fixed order: the literal shape (a quoted string / a `.`-carrying number), then an Identifier's recorded type, then the recorded type of anything else — a field access, an index, a call. The order is the contract; a `string` identifier passes through untouched, while an EXPRESSION that resolves to string does not, and goes to the _Generic net that handles it correctly anyway. @field(cg)"
+    why: "A type with no dedicated converter (u8, u64, char, ...) lands on FsKind.Auto, whose C11 _Generic dispatches on the C type the declaration gave the value. An expression codegen's own resolver does not type (a `??`, a struct literal, a spread) takes the type the TYPECHECKER recorded, so a struct-valued one reaches its Show conversion instead of `_Generic`'s missing aggregate arm; one with no type at all is E_FSTRING_UNTYPED. @field(cg)"
+)
+fn CodeGen_fstring_conv(cg: *CodeGen, child: *ASTNode) -> FsConv
+    // A StringLiteral child is the f-string's own text, quoted by
+    // Parser_parseFString with its escapes as written: CodeGen_string_literal
+    // writes its bytes, as for any other literal.
+    if child.type == NodeType.StringLiteral
+        return FsConv { kind: FsKind.Wrap, literal: true }
+    end
+    if child.type == NodeType.NumberLiteral
+        if Lexer_lexemeIsFloat(child.lexeme) return FsConv { kind: FsKind.Float, literal: true } end
+        return FsConv { kind: FsKind.Int, literal: true }
+    end
+    if child.type == NodeType.Identifier
+        const t: *Ty = CodeGen_expr_ty(cg, child)
+        if Ty_is_named(t, "string") return FsConv { kind: FsKind.Pass } end
+        mut byreg: FsConv = CodeGen_fs_classify(cg, t, child)
+        if byreg.kind != FsKind.Auto return byreg end
+    end
+    // Every other expression — a `??`, a struct literal, a spread — has the
+    // type the TYPECHECKER recorded for it.
+    const et: *Ty = CodeGen_expr_ty(cg, child)
+    if et == null
+        // Measured: no f-string in the corpus reaches here. The `_Generic`
+        // net below is for a type Blitz KNOWS and has no dedicated converter
+        // for (u8, u64, char, ...); a value with no type at all is not one.
+        CodeGen_error(cg, child.line, "E_FSTRING_UNTYPED: this interpolated expression has no resolved type, so its conversion to text cannot be chosen.", "  hint: bind the expression to an annotated local first (`const v: T = ...`) and interpolate `{v}`.")
+    end
+    return CodeGen_fs_classify(cg, et, child)
+end
+
+@doc(
+    purpose: "The enum-like type name to render @field(child) through `__blitz_enum_str_<T>`, for a `print`/`println`/`eprint`/`eprintln` argument — \"\" when it is not enum-like."
+    why: "print/println dispatch purely through C's `_Generic` on the argument's C type, which has no enum case: an enum's underlying representation is compatible with an unsigned integer type in the implementations this compiler targets, so `_Generic` silently picks the integer branch and prints the ordinal — exactly the FsKind.Auto gap CodeGen_fs_classify closes for f-strings, reached by a different call shape. Both read the argument's recorded type, so `println`/`f\"...\"` agree on every enumeration — an enum and a machine's state alike (TC_machine_state_type), whatever expression produced it. @field(cg)"
+)
+fn CodeGen_print_arg_enum_type_name(cg: *CodeGen, child: *ASTNode) -> string
+    return CodeGen_enumeration_c_name(cg, CodeGen_expr_ty(cg, child))
+end
+
+@doc(
+    purpose: "The C name of the enumeration a value of type @field(t) renders through (`__blitz_enum_str_<T>`, by member name) — a declared enum's, or a machine's state type's (TC_machine_state_type) — or \"\" when @field(t) is no enumeration."
+    why: "Every place a value is turned into text for its reader — an f-string, `println`, an assert's failure report — asks this one question of the recorded type, so a value renders by name in all of them or in none."
+)
+fn CodeGen_enumeration_c_name(cg: *CodeGen, t: *Ty) -> string
+    if t == null or t.ptrs > 0 return "" end
+    const cname: string = Ty_c(cg.ty_print, cg.arena, t)
+    if CodeGen_enum_lookup(cg, cname) != null or TC_state_type_machine(cg.tc, cname).length > 0 return cname end
+    return ""
+end
+
+@doc(
+    purpose: "Classify ONE type name into the conversion kind it needs; FsKind.Auto when the name is unresolved or names nothing convertible."
+    why: "Shared by both type sources in CodeGen_fstring_conv so a scalar spelling is recognised identically whether it came from the var registry or from expression resolution — they used to be two hand-kept-in-sync copies. @field(cg)"
+    why: "A struct value is converted through its address, so whether it is an OBJECT (CodeGen_expr_is_lvalue) decides between `&value` and a bound temporary — a call, a field of a call result, a `?`/`??` result and a struct literal have no address. @field(cg)"
+)
+fn CodeGen_fs_classify(cg: *CodeGen, t: *Ty, child: *ASTNode) -> FsConv
+    if Ty_is_named(t, "i64") or Ty_is_named(t, "int") return FsConv { kind: FsKind.Int } end
+    // f64/f32 interpolate via the float formatter ("%g"); without this they fall
+    // through to the raw-expression fallback, which emits a bare `double` into
+    // StringBuilder_append and fails to compile.
+    if Ty_is_named(t, "f64") or Ty_is_named(t, "f32") return FsConv { kind: FsKind.Float } end
+    if Ty_is_named(t, "bool") return FsConv { kind: FsKind.Bool } end
+    if t == null return FsConv { kind: FsKind.Auto } end
+    // A pointer to a struct renders through the struct's Show. Its C name,
+    // and a value's, is the one its enum or struct is registered under.
+    if t.ptrs == 1
+        const base_t: string = Ty_c(cg.ty_print, cg.arena, Ty_pointee(cg.arena, t))
+        if StructRegistry_lookup(cg.structs, base_t) != null
+            return FsConv { kind: FsKind.ShowPtr, tname: base_t }
+        end
+    end
+    if t.ptrs > 0 return FsConv { kind: FsKind.Auto } end
+    const cname: string = Ty_c(cg.ty_print, cg.arena, t)
+    // An enumeration renders its member NAME, through the same
+    // __blitz_enum_str_<T> switch @derive(Show) emits beside the typedef — an
+    // enum's, and a machine's state's (TC_machine_state_type). Routing both
+    // consumers at the one helper is what makes them agree: while this fell
+    // through to FsKind.Auto, _Generic saw a C int and `f"{g}"` printed `1`
+    // where `@derive(Show)` on a field of the same type printed `High`.
+    if CodeGen_enumeration_c_name(cg, t).length > 0
+        return FsConv { kind: FsKind.Enum, tname: cname }
+    end
+    // A registered struct dispatches to <StructName>_toString, which is how
+    // f-strings compose with @derive(Show). A struct that derives neither Show
+    // nor a hand-written _toString is rejected earlier by
+    // TypeChecker_check_fstring_show (E_SHOW_REQUIRED), not at the linker.
+    if StructRegistry_lookup(cg.structs, cname) != null
+        if CodeGen_expr_is_lvalue(cg, child) == false
+            return FsConv { kind: FsKind.ShowTmp, tname: cname }
+        end
+        return FsConv { kind: FsKind.Show, tname: cname }
+    end
+    return FsConv { kind: FsKind.Auto }
+end
+
+// Emit the child's VALUE: a literal contributes its own lexeme, anything else is
+// visited as an expression.
+fn CodeGen_emit_fs_value(cg: *CodeGen, conv: FsConv, child: *ASTNode)
+    if conv.literal
+        CodeGen_emit(cg, child.lexeme)
+        return
+    end
+    CodeGen_visit_expr(cg, child)
+end
+
+// `uint` when the interpolated value's recorded type is an unsigned integer,
+// `int` otherwise — the family of `__blitz_fmt_*` helper a numeric spec calls.
+fn CodeGen_fmt_int_family(cg: *CodeGen, e: *ASTNode) -> string
+    if Ty_is_unsigned(Ty_int_name(CodeGen_recorded_ty(cg, e))) return "uint" end
+    return "int"
+end
+
+// The site argument an interpolation passes a hand-written `<T>_toString` that
+// declares a `require`: the interpolation is the construct that calls it.
+@doc(
+    purpose: "Emit ONE interpolated f-string child as a `string` argument to StringBuilder_append."
+    why: "Pure emission: one C shape per FsKind, with the choice already made by CodeGen_fstring_conv. @field(cg)"
+)
+fn CodeGen_fs_show_site(cg: *CodeGen, tname: string, child: *ASTNode) -> string
+    const what: string = "the f-string interpolation {".concat(cg.arena, ContractVerifier_expr_str(cg.arena, child)).concat(cg.arena, "}")
+    return CodeGen_hook_site_arg(cg, tname.concat(cg.arena, "_toString"), what, child.line)
+end
+
+fn CodeGen_emit_fstring_child_as_string(cg: *CodeGen, child: *ASTNode, arena_expr: string)
+    if child == null return end
+    const conv: FsConv = CodeGen_fstring_conv(cg, child)
+
+    if conv.kind == FsKind.Pass
+        CodeGen_visit_expr(cg, child)
+        return
+    end
+    if conv.kind == FsKind.Wrap
+        CodeGen_emit3(cg, "String_lit(", CodeGen_string_literal(cg, child.lexeme), ")")
+        return
+    end
+    if conv.kind == FsKind.Int
+        CodeGen_emit3(cg, "String_fromInt(", arena_expr, ", ")
+        CodeGen_emit_fs_value(cg, conv, child)
+        CodeGen_emit(cg, ")")
+        return
+    end
+    if conv.kind == FsKind.Float
+        CodeGen_emit3(cg, "__blitz_fmt_float(", arena_expr, ", ")
+        CodeGen_emit_fs_value(cg, conv, child)
+        CodeGen_emit(cg, ")")
+        return
+    end
+    if conv.kind == FsKind.Bool
+        CodeGen_emit(cg, "((")
+        CodeGen_emit_fs_value(cg, conv, child)
+        CodeGen_emit(cg, ") ? String_from(\"true\") : String_from(\"false\"))")
+        return
+    end
+    if conv.kind == FsKind.Enum
+        CodeGen_emit3(cg, "__blitz_enum_str_", conv.tname, "(")
+        CodeGen_emit_fs_value(cg, conv, child)
+        CodeGen_emit3(cg, ", ", arena_expr, ")")
+        return
+    end
+    if conv.kind == FsKind.Show
+        CodeGen_emit2(cg, conv.tname, "_toString(")
+        CodeGen_emit_place_address(cg, child)
+        CodeGen_emit4(cg, ", ", arena_expr, CodeGen_fs_show_site(cg, conv.tname, child), ")")
+        return
+    end
+    if conv.kind == FsKind.ShowTmp
+        // A call yields an rvalue and `&make()` is not valid C ("lvalue required
+        // as unary '&' operand"), so bind the struct to a temp inside a statement
+        // expression and pass ITS address.
+        CodeGen_emit3(cg, "({ ", conv.tname, " __blitz_fs_tmp = ")
+        CodeGen_emit_fs_value(cg, conv, child)
+        CodeGen_emit3(cg, "; ", conv.tname, "_toString(&__blitz_fs_tmp, ")
+        CodeGen_emit3(cg, arena_expr, CodeGen_fs_show_site(cg, conv.tname, child), "); })")
+        return
+    end
+    if conv.kind == FsKind.ShowPtr
+        CodeGen_emit2(cg, conv.tname, "_toString(")
+        CodeGen_emit_fs_value(cg, conv, child)
+        CodeGen_emit4(cg, ", ", arena_expr, CodeGen_fs_show_site(cg, conv.tname, child), ")")
+        return
+    end
+    CodeGen_emit3(cg, "__blitz_fmt_auto(", arena_expr, ", ")
+    CodeGen_emit_fs_value(cg, conv, child)
+    CodeGen_emit(cg, ")")
+end
+
+// F-string: lower `f"...{expr:spec}..."` to a statement-expression that builds
+// the string through a StringBuilder. The arena is the function's ambient
+// *Arena (or the address of an `Arena` local), located deterministically by
+// CodeGen_find_ambient_arena — no heuristics, no magic identifiers. Each
+// interpolation carries an optional numeric format spec, parsed here and
+// lowered to one of the __blitz_fmt_* helpers in lib/preamble.h.
+fn CodeGen_emit_interpolated_string(cg: *CodeGen, node: *ASTNode)
+    // F-string: lower to a statement-expression that builds a string via
+    // StringBuilder. Arena is the function's ambient *Arena (or address of
+    // an `Arena` local), located deterministically by
+    // CodeGen_find_ambient_arena — no heuristics, no magic identifiers.
+    // CodeGen_resolve_ambient, not CodeGen_find_ambient_arena alone: inside a
+    // `with arena(...) as w` block the text is built in `w`, the innermost
+    // ambient, where the scan answers the first arena of the function still in
+    // scope. `ambient` and `allocs` threading read the same resolver, so the
+    // three agree on one arena.
+    mut arena_expr: string = CodeGen_resolve_ambient(cg)
+    if arena_expr.length == 0
+        // Report through the same channel as parser/typechecker errors
+        // BEFORE emitting the placeholder, so the suggestion is the first
+        // thing the user sees. Keep the broken identifier so the C compile
+        // still fails hard — preventing a silently-buggy binary if someone
+        // ignores the diagnostic.
+        // The other half of an f-string's needs — StringBuilder, declared in
+        // std/string.blz — is the typechecker's (TC_require_lowered): the
+        // prelude answers it in every non-std file.
+        // Which arena is right is read off the enclosing declaration
+        // (ArenaHint_take_one): one this function creates dies at its
+        // return, so it is offered only when nothing it returns can carry
+        // the text — otherwise the fix is the caller's arena, and how each
+        // kind of caller (a `test` block, an `allocs` fn, `main`) passes it.
+        const how: string = ArenaHint_take_one(cg.arena, cg.current_fn_decl_name, cg.current_fn_ret)
+        CodeGen_error(cg, node.line, "E_FSTRING_ARENA: f-string used but no Arena is in scope.", "  hint: an f-string allocates its text (via StringBuilder), so it needs an arena: ".concat(cg.arena, how).concat(cg.arena, "."))
+        CodeGen_emit(cg, "__blitz_fstring_requires_arena_in_scope")
+        return
+    end
+    CodeGen_emit3(cg, "({ StringBuilder __sb = StringBuilder_new(", arena_expr, ", 64); ")
+    for i in 0 .. node.children.length
+        mut child: *ASTNode = node.children[i]
+        if child == null continue end
+        if child.type == NodeType.FormatSpec
+            // The spec's text decides the rendering (FmtSpec_parse, which the
+            // typechecker reads too): a pad spec pads the value's own text, and
+            // each numeric one lowers to a `__blitz_fmt_*` helper
+            // (lib/preamble.h) whose parameter the value was checked against.
+            const spec: FmtSpec = FmtSpec_parse(child.lexeme)
+            if spec.kind == FmtSpecKind.FloatPrec
+                CodeGen_emit3(cg, "StringBuilder_append(&__sb, __blitz_fmt_float_prec(", arena_expr, ", ")
+                CodeGen_visit_expr(cg, child.left)
+                CodeGen_emit3(cg, ", ", String.fromInt(cg.arena, spec.width), ")); ")
+            elif spec.kind == FmtSpecKind.Radix
+                // An UNSIGNED value takes the unsigned entry point: through the
+                // signed one a u64 at or above 2^63 printed as a negative number
+                // (`{h:#x}` on u64::MAX gave `-0x1`).
+                CodeGen_emit3(cg, "StringBuilder_append(&__sb, __blitz_fmt_", CodeGen_fmt_int_family(cg, child.left), "_radix(")
+                CodeGen_emit2(cg, arena_expr, ", ")
+                CodeGen_visit_expr(cg, child.left)
+                CodeGen_emit3(cg, ", ", String.fromInt(cg.arena, spec.radix), ", ")
+                if spec.prefix CodeGen_emit(cg, "true") else CodeGen_emit(cg, "false") end
+                CodeGen_emit(cg, ")); ")
+            elif spec.kind == FmtSpecKind.ZeroPad
+                CodeGen_emit3(cg, "StringBuilder_append(&__sb, __blitz_fmt_", CodeGen_fmt_int_family(cg, child.left), "_zeropad(")
+                CodeGen_emit2(cg, arena_expr, ", ")
+                CodeGen_visit_expr(cg, child.left)
+                CodeGen_emit3(cg, ", ", String.fromInt(cg.arena, spec.width), ")); ")
+            else
+                // Space-pad: `<N` (left), `>N` / plain `N` (right), the width
+                // re-emitted as a decimal literal.
+                CodeGen_emit(cg, "StringBuilder_appendPadded(&__sb, ")
+                CodeGen_emit_fstring_child_as_string(cg, child.left, arena_expr)
+                CodeGen_emit3(cg, ", ", String.fromInt(cg.arena, spec.width), ", ")
+                if spec.left
+                    CodeGen_emit(cg, "true")
+                else
+                    CodeGen_emit(cg, "false")
+                end
+                CodeGen_emit(cg, "); ")
+            end
+        else
+            CodeGen_emit(cg, "StringBuilder_append(&__sb, ")
+            CodeGen_emit_fstring_child_as_string(cg, child, arena_expr)
+            CodeGen_emit(cg, "); ")
+        end
+    end
+    CodeGen_emit(cg, "StringBuilder_build(&__sb); })")
+end

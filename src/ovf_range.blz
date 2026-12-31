@@ -1,0 +1,1565 @@
+// =========================================================================
+// ovf_range.blz — which overflow checks cannot fire (a pass before codegen)
+// =========================================================================
+// R63 D1 makes every integer `+ - *` and unary `-` produce its exact
+// result or stop the program at that line, and codegen emits a check for each.
+// This pass finds the operations whose exact result PROVABLY fits their type in
+// every execution, and marks them (ASTNode.ovf_proven) so codegen emits them
+// without the check. An elided check that was needed is a silent wrong answer —
+// the one outcome D1 exists to prevent — so every fact below is derived from
+// something the language guarantees, and anything the pass cannot establish is
+// left checked. Declining is always sound; the only error is a wrong fact.
+//
+// THE DOMAIN. An interval [lo, hi] of i64 per integer expression, computed with
+// `checked` arithmetic: a bound the compiler cannot itself compute exactly is
+// no bound at all, so the proof declines instead of wrapping. Every integer
+// expression lies in its type's range — D1 is what makes that true of an
+// operation's result — so the type range is the fact of last resort.
+//
+// THE FACTS, and what each rests on:
+//   - a literal is its value; an unshadowed global integer const is its folded
+//     value (the typechecker folds and range-checks both);
+//   - a local never written, never address-taken, never named from another
+//     closure body, is its initializer's interval from its declaration on.
+//     A fact is about a BINDING (ASTNode.binding_id), not a name: two `for i`
+//     loops, or an inner block's `x` over an outer one, are two variables with
+//     facts of their own;
+//   - such a local that IS written holds, everywhere after its declaration,
+//     its initializer's value (with none, nothing L006 lets a read see) or the
+//     value of one of its writes: the hull of those intervals (OvfRange_join), each write's
+//     read with the facts that hold wherever their name is in scope;
+//   - the variable of `for i in a .. b` lies in [lo(a), hi(b) - 1] in the body:
+//     it is immutable, starts at `a`, and the body runs only while `i < b`;
+//   - a guarded `loop` — first statement `if i == E break end` (or `>=`, `>`,
+//     or `<=`, `<` for a variable counting down; a `not` of a comparison is its
+//     complement), `i` a local whose ONE write is `i = i + e` (`i = i - e`),
+//     e >= 1, as a later top-level statement of the body — has `i` between its
+//     start and the guard's limit from the guard to that write, and runs a
+//     bounded number of times (OvfRange_guard_span);
+//   - a counter: a local whose ONE write is `k = k + e` / `k = e + k` /
+//     `k = k - e`. Between two executions of its declaration the write runs at
+//     most M times, M the product of the iteration bounds of the loops between
+//     the declaration and the write, so k's value after the write lies in
+//     k0 + [min(elo, M*elo), max(ehi, M*ehi)];
+//   - a call's result, a parameter, and a self-recursive function's
+//     parameters: the facts across a call (ovf_calls.blz).
+//
+// NAMES. A fact is keyed by name, which is sound only for a name bound ONCE in
+// the whole top-level declaration — every binding form counts (declarations,
+// parameters, `for`/`with` names, and every identifier in a match pattern, an
+// over-count that only ever withdraws facts). A closure body, a `spawn`ed
+// literal and a `defer`red expression run somewhere other than where they are
+// written, so each is analysed on its own, with no facts from around it.
+//
+// Defines: OvfRange_mark_program (which also runs loop versioning's planner,
+//   loop_version.blz, over each declaration with the same collect walk)
+
+import "src/lexer.blz"
+import "src/loop_version.blz"
+import "src/loop_version_ir.blz"
+import "src/live_elide.blz"
+import "src/ovf_calls.blz"
+import "src/parser.blz"
+import "src/tc_registries.blz"
+import "src/ty.blz"
+import "src/typechecker.blz"
+
+const OVF_RANGE_I64_MAX: i64 = 9223372036854775807
+const OVF_RANGE_I64_MIN: i64 = -9223372036854775807 - 1
+
+@doc(purpose: "A closed interval of integers; `ok` false means no bound is known.")
+struct OvfIv
+    ok: bool
+    lo: i64
+    hi: i64
+end
+
+@doc(
+    purpose: "What the collect walk learned about one binding of a top-level declaration — @field(id), its identity (ASTNode.binding_id), and @field(name), how a message names it — plus the analysis walk's state for it."
+    why: "Keyed by the binding, not by its name: two bindings that share a name — two `for i` loops, an inner block's `x` over an outer one — are two variables, each with facts of its own. @field(at) is the node the binding is made by — its declaration, the match arm whose pattern binds it, the loop it iterates, the function or closure it is a parameter of — so a later pass can tell where the name comes into existence without knowing every binding form itself. @field(escapes) is set by an address-of, a method-call receiver, or a mention from a different closure body than the first mention — any of which can write or observe the variable where the proof does not look. @field(write) is its last write and @field(more) every write once there are two; @field(w1) / @field(more_iv) is the interval of each one's value read where the walk met it (@field(w1_done) / @field(more_done)). @field(join) is 2 once @field(join_iv), the hull of every value it can hold (OvfRange_join), is computed, and 1 while it is being computed. Of a local written more than once, @field(lo_n) and @field(hi_n) count the values whose interval reaches each end of that hull, @field(more_read) says which writes have an interval in it, and @field(at_write) is the write the walk is likely to meet next (OvfRange_wrote)."
+)
+struct OvfVar
+    id: i64
+    name: string
+    decl: *ASTNode
+    at: *ASTNode
+    writes: i64
+    write: *ASTNode
+    cid: i64
+    escapes: bool
+    more: Vec<*ASTNode>
+    w1: OvfIv
+    w1_done: bool
+    more_iv: Vec<OvfIv>
+    more_done: Vec<bool>
+    more_read: Vec<bool>
+    at_write: i64
+    lo_n: i64
+    hi_n: i64
+    seen: bool
+    depth: i64
+    init: OvfIv
+    join: i64
+    join_iv: OvfIv
+end
+
+// A fact about the binding @field(id). @field(stable): it holds wherever the
+// binding is in scope, not only from where it was pushed (a loop's or a
+// recursion's guard bounds its variable over one stretch of the body).
+struct OvfFact
+    id: i64
+    iv: OvfIv
+    stable: bool
+end
+
+// The increment of a guarded loop's variable, and the interval its result is
+// proven to lie in.
+struct OvfGuardWrite
+    write: *ASTNode
+    iv: OvfIv
+end
+
+@doc(
+    purpose: "The analysis of one top-level declaration: the collect walk's bindings by id (@field(index), @field(vars)), the facts, loops and guards in scope while the walk is at a node, and what the walk shares with the whole program (@field(prog), ovf_calls.blz)."
+    why: "@field(fnx) is the declaration's function in @field(prog) (-1 when it is none), so a call the walk meets can be told apart as a call of the function being walked. @field(stable_only) is set while a write's value is read for OvfRange_join: only the facts that hold at every write count. @field(early) is set when OvfRange_join read a write the walk had not met yet, which a second walk reads as the first walk read it at the write (OvfRange_rewind). @field(hull) is true only on the walk that marks the program in callers-first order: that walk, and no other, adds each call's arguments to its callee's parameter facts, so every call node is counted once. @field(update) is true on a later walk of a root (at position @field(pos) of the order): it narrows the arguments each call site kept (OvfCalls_site_again). @field(apart) counts the closure bodies, deferred expressions and spawned literals the walk is inside: a `return` there is not the declaration's. @field(rets) is the hull of the declaration's `return` values when @field(rets_on), the summary walk's answer (@field(rets_any): one was seen). @field(rec) is the self-recursion plan the walk fills in, or null."
+)
+struct OvfCtx
+    tc: *TypeChecker
+    arena: *Arena
+    index: HashMap<i64, i64>
+    vars: Vec<*OvfVar>
+    facts: Vec<OvfFact>
+    loops: Vec<i64>
+    guards: Vec<OvfGuardWrite>
+    cid_next: i64
+    prog: *OvfProg
+    fnx: i64
+    hull: bool
+    update: bool
+    pos: i64
+    apart: i64
+    rets_on: bool
+    rets_any: bool
+    rets: OvfIv
+    rec: *OvfRec
+    stable_only: bool
+    early: bool
+    // Records of names that no walk reads any more (OvfRange_ctx_again).
+    spare: Vec<*OvfVar>
+end
+
+@doc(purpose: "A fresh analysis state for one declaration, its tables in @field(arena), sharing nothing with the program.")
+fn OvfRange_ctx_new(tc: *TypeChecker, arena: *Arena) -> OvfCtx
+    return OvfRange_ctx_over(tc, arena, Vec.new(arena, 16), Vec.new(arena, 8), Vec.new(arena, 4), Vec.new(arena, 2), Vec.new(arena, 2))
+end
+
+// The context of a walk that starts, over the lists handed to it, which are empty but for @field(spare).
+fn OvfRange_ctx_over(tc: *TypeChecker, arena: *Arena, vars: Vec<*OvfVar>, facts: Vec<OvfFact>, loops: Vec<i64>, guards: Vec<OvfGuardWrite>, spare: Vec<*OvfVar>) -> OvfCtx
+    return OvfCtx {
+        tc: tc,
+        arena: arena,
+        index: HashMap.new(arena, 16),
+        vars: vars,
+        facts: facts,
+        loops: loops,
+        guards: guards,
+        cid_next: 0,
+        prog: null,
+        fnx: -1,
+        hull: false,
+        update: false,
+        pos: -1,
+        apart: 0,
+        rets_on: false,
+        rets_any: false,
+        rets: OvfRange_none(),
+        rec: null,
+        stable_only: false,
+        early: false,
+        spare: spare
+    }
+end
+
+@doc(
+    purpose: "Ready @field(ctx) for the walk of another declaration: a context as new, over the lists and the records of names the last walk leaves."
+    why: "So the walks of one program take the memory of the largest of them and a table each, in an arena none of them owns."
+)
+fn OvfRange_ctx_again(ctx: *OvfCtx)
+    for i in 0 .. ctx.vars.length
+        ctx.spare.push(ctx.vars[i])
+    end
+    ctx.vars.clear()
+    ctx.facts.clear()
+    ctx.loops.clear()
+    ctx.guards.clear()
+    raw(ctx[0]) = OvfRange_ctx_over(ctx.tc, ctx.arena, ctx.vars, ctx.facts, ctx.loops, ctx.guards, ctx.spare)
+end
+
+// ── Interval arithmetic, every bound computed exactly or not at all ────────
+
+fn OvfRange_none() -> OvfIv
+    return OvfIv { ok: false, lo: 0, hi: 0 }
+end
+
+fn OvfRange_iv(lo: i64, hi: i64) -> OvfIv
+    return OvfIv { ok: true, lo: lo, hi: hi }
+end
+
+fn OvfRange_pick(lo: Result<i64>, hi: Result<i64>) -> OvfIv
+    if lo.ok == false or hi.ok == false return OvfRange_none() end
+    return OvfRange_iv(lo.value, hi.value)
+end
+
+@doc(
+    purpose: "The smallest interval holding every value of @field(a) and of @field(b), or no bound when either has none."
+)
+fn OvfRange_hull(a: OvfIv, b: OvfIv) -> OvfIv
+    if a.ok == false or b.ok == false return OvfRange_none() end
+    mut lo: i64 = a.lo
+    mut hi: i64 = a.hi
+    if b.lo < lo lo = b.lo end
+    if b.hi > hi hi = b.hi end
+    return OvfRange_iv(lo, hi)
+end
+
+@doc(
+    purpose: "The interval of a value known to lie in @field(a) and in @field(b): their intersection, or whichever one has a bound."
+    why: "Both are facts about the same value, so each alone is sound and so is what they share. Two bounds that share nothing can only describe a value that is never there; either one is still a sound answer, and @field(a) is returned."
+)
+fn OvfRange_meet(a: OvfIv, b: OvfIv) -> OvfIv
+    if a.ok == false return b end
+    if b.ok == false return a end
+    mut lo: i64 = a.lo
+    mut hi: i64 = a.hi
+    if b.lo > lo lo = b.lo end
+    if b.hi < hi hi = b.hi end
+    if lo > hi return a end
+    return OvfRange_iv(lo, hi)
+end
+
+fn OvfRange_add(a: OvfIv, b: OvfIv) -> OvfIv
+    if a.ok == false or b.ok == false return OvfRange_none() end
+    return OvfRange_pick(checked(a.lo + b.lo), checked(a.hi + b.hi))
+end
+
+fn OvfRange_sub(a: OvfIv, b: OvfIv) -> OvfIv
+    if a.ok == false or b.ok == false return OvfRange_none() end
+    return OvfRange_pick(checked(a.lo - b.hi), checked(a.hi - b.lo))
+end
+
+fn OvfRange_neg(a: OvfIv) -> OvfIv
+    if a.ok == false return OvfRange_none() end
+    return OvfRange_pick(checked(0 - a.hi), checked(0 - a.lo))
+end
+
+fn OvfRange_mul(a: OvfIv, b: OvfIv) -> OvfIv
+    if a.ok == false or b.ok == false return OvfRange_none() end
+    const p1: Result<i64> = checked(a.lo * b.lo)
+    const p2: Result<i64> = checked(a.lo * b.hi)
+    const p3: Result<i64> = checked(a.hi * b.lo)
+    const p4: Result<i64> = checked(a.hi * b.hi)
+    if p1.ok == false or p2.ok == false or p3.ok == false or p4.ok == false return OvfRange_none() end
+    mut lo: i64 = p1.value
+    mut hi: i64 = p1.value
+    if p2.value < lo lo = p2.value end
+    if p3.value < lo lo = p3.value end
+    if p4.value < lo lo = p4.value end
+    if p2.value > hi hi = p2.value end
+    if p3.value > hi hi = p3.value end
+    if p4.value > hi hi = p4.value end
+    return OvfRange_iv(lo, hi)
+end
+
+// Does @field(iv) bound a value that is never @field(v)?
+fn OvfRange_excludes(iv: OvfIv, v: i64) -> bool
+    return iv.ok and (iv.lo > v or iv.hi < v)
+end
+
+@doc(
+    purpose: "The exact interval of `a / b` for a dividend in @field(a) and a divisor in @field(b), or no bound when the divisor can be 0 or a quotient has no exact i64 value."
+    why: "The quotient truncates toward zero, and while the divisor keeps one sign it is monotone in each operand, so its extremes are among the four corner quotients. A corner that is `MIN / -1` has no i64 value: no bound, and the division keeps the test that stops it."
+)
+fn OvfRange_div(a: OvfIv, b: OvfIv) -> OvfIv
+    if a.ok == false or OvfRange_excludes(b, 0) == false return OvfRange_none() end
+    const q1: Result<i64> = checked(a.lo / b.lo)
+    const q2: Result<i64> = checked(a.lo / b.hi)
+    const q3: Result<i64> = checked(a.hi / b.lo)
+    const q4: Result<i64> = checked(a.hi / b.hi)
+    if q1.ok == false or q2.ok == false or q3.ok == false or q4.ok == false return OvfRange_none() end
+    mut lo: i64 = q1.value
+    mut hi: i64 = q1.value
+    if q2.value < lo lo = q2.value end
+    if q3.value < lo lo = q3.value end
+    if q4.value < lo lo = q4.value end
+    if q2.value > hi hi = q2.value end
+    if q3.value > hi hi = q3.value end
+    if q4.value > hi hi = q4.value end
+    return OvfRange_iv(lo, hi)
+end
+
+@doc(
+    purpose: "The interval of `a % b` for a dividend in @field(a) and a divisor in @field(b) that excludes 0, or no bound."
+    why: "The remainder takes the dividend's sign and is smaller in magnitude than the divisor and than the dividend, which bounds it on both sides without dividing. A divisor that excludes 0 has one sign, so its largest magnitude is one of its ends; -1 - MIN is MAX, so that magnitude less one always has an i64 value."
+)
+fn OvfRange_rem(a: OvfIv, b: OvfIv) -> OvfIv
+    if a.ok == false or OvfRange_excludes(b, 0) == false return OvfRange_none() end
+    mut m: i64 = 0
+    if b.lo > 0
+        m = b.hi - 1
+    else
+        m = -1 - b.lo
+    end
+    mut lo: i64 = 0
+    mut hi: i64 = 0
+    if a.lo < 0
+        lo = a.lo
+        if lo < 0 - m lo = 0 - m end
+    end
+    if a.hi > 0
+        hi = a.hi
+        if hi > m hi = m end
+    end
+    return OvfRange_iv(lo, hi)
+end
+
+@doc(
+    purpose: "The interval of `a >> c`, or no bound."
+    why: "An arithmetic right shift moves a value toward 0 or -1 and never past it — and a count of at least the width yields exactly 0 or -1 — so the result lies between the dividend's bounds and 0. A negative count stops the program, so no value flows from one."
+)
+fn OvfRange_shr(a: OvfIv) -> OvfIv
+    if a.ok == false return OvfRange_none() end
+    mut lo: i64 = a.lo
+    mut hi: i64 = a.hi
+    if lo > 0 lo = 0 end
+    if hi < 0 hi = 0 end
+    return OvfRange_iv(lo, hi)
+end
+
+@doc(
+    purpose: "The exact interval of `a << c` — `a * 2^c` — for a count in @field(c), or no bound when the count can be negative or past 62."
+    why: "A shift's exact value is the product by a power of two (R63 D1), so it is the product interval with the powers the count can take; a count that is not known small enough has no power with an i64 value."
+)
+fn OvfRange_shl(a: OvfIv, c: OvfIv) -> OvfIv
+    if c.ok == false or c.lo < 0 or c.hi > 62 return OvfRange_none() end
+    return OvfRange_mul(a, OvfRange_iv(1 << c.lo, 1 << c.hi))
+end
+
+// Is every value in @field(iv) at least 0?
+fn OvfRange_nonneg(iv: OvfIv) -> bool
+    return iv.ok and iv.lo >= 0
+end
+
+// The smallest 2^k - 1 that is at least @field(hi), for @field(hi) >= 0: every
+// bit a value in [0, hi] can have set lies under it.
+fn OvfRange_ones_above(hi: i64) -> i64
+    mut m: i64 = 0
+    loop
+        if m >= hi break end
+        m = m * 2 + 1
+    end
+    return m
+end
+
+@doc(
+    purpose: "The interval of `a & b`, or no bound."
+    why: "In two's complement a non-negative operand has a clear sign bit and every result bit is set only where that operand's is, so the result lies in [0, its high bound] whatever the other operand is — even one with no bound, as a u64 or a loaded value has. Two non-negative operands bound it by the smaller high bound. A result the sign bit can reach (both operands negative or unknown) has no bound here."
+)
+fn OvfRange_and(a: OvfIv, b: OvfIv) -> OvfIv
+    if OvfRange_nonneg(a) and OvfRange_nonneg(b)
+        if a.hi < b.hi return OvfRange_iv(0, a.hi) end
+        return OvfRange_iv(0, b.hi)
+    end
+    if OvfRange_nonneg(a) return OvfRange_iv(0, a.hi) end
+    if OvfRange_nonneg(b) return OvfRange_iv(0, b.hi) end
+    return OvfRange_none()
+end
+
+@doc(
+    purpose: "The interval of `a | b` (@field(xor) false) or `a ^ b` (true) for two non-negative operands, or no bound."
+    why: "Neither operation sets a bit above the highest one either operand can have, so the result lies under 2^k - 1 for the smallest such mask above both high bounds. `|` never clears a bit, so it is at least each operand; `^` can reach 0. An operand that can be negative has the sign bit set and no bound here."
+)
+fn OvfRange_or(a: OvfIv, b: OvfIv, xor: bool) -> OvfIv
+    if OvfRange_nonneg(a) == false or OvfRange_nonneg(b) == false return OvfRange_none() end
+    mut top: i64 = a.hi
+    if b.hi > top top = b.hi end
+    const m: i64 = OvfRange_ones_above(top)
+    if xor return OvfRange_iv(0, m) end
+    mut lo: i64 = a.lo
+    if b.lo > lo lo = b.lo end
+    return OvfRange_iv(lo, m)
+end
+
+@doc(
+    purpose: "The range of the integer type @field(t), or no bound for u64 (whose top does not fit an i64) and for anything that is not an integer type."
+    why: "A type parameter (`T` in a generic body) has no width and so no range: a proof in a generic body rests only on the concrete types it names, which is what makes one proof valid for every instantiation."
+)
+fn OvfRange_type(t: string) -> OvfIv
+    const w: i64 = Ty_int_width(t)
+    // `char` is C's `char`, whose signedness is the platform's: no one range
+    // is its range everywhere, so it has none here.
+    if w == 0 or t.eq("u64") or t.eq("char") return OvfRange_none() end
+    if t.eq("i64") return OvfRange_iv(OVF_RANGE_I64_MIN, OVF_RANGE_I64_MAX) end
+    if Ty_is_unsigned(t) return OvfRange_iv(0, (1 << w) - 1) end
+    const half: i64 = 1 << (w - 1)
+    return OvfRange_iv(0 - half, half - 1)
+end
+
+// Does every value of @field(iv) fit the integer type @field(t)?
+fn OvfRange_fits(iv: OvfIv, t: string) -> bool
+    if iv.ok == false or Ty_int_width(t) == 0 return false end
+    if t.eq("u64") return iv.lo >= 0 end
+    const tr: OvfIv = OvfRange_type(t)
+    if tr.ok == false return false end
+    return iv.lo >= tr.lo and iv.hi <= tr.hi
+end
+
+@doc(
+    purpose: "The interval of a value of type @field(t) known to lie in @field(iv): their intersection, or the type range when @field(iv) says nothing the type does not."
+    why: "Sound because an integer operation that COMPLETES produced its exact result, which is a value of its type (D1): the value of an expression is in its type's range whether or not its own check was elided."
+)
+fn OvfRange_clamp(iv: OvfIv, t: string) -> OvfIv
+    if Ty_int_width(t) == 0 return OvfRange_none() end
+    if t.eq("u64")
+        if iv.ok == false or iv.hi < 0 return OvfRange_none() end
+        mut ulo: i64 = iv.lo
+        if ulo < 0 ulo = 0 end
+        return OvfRange_iv(ulo, iv.hi)
+    end
+    const tr: OvfIv = OvfRange_type(t)
+    if iv.ok == false or tr.ok == false return tr end
+    mut lo: i64 = iv.lo
+    mut hi: i64 = iv.hi
+    if tr.lo > lo lo = tr.lo end
+    if tr.hi < hi hi = tr.hi end
+    if lo > hi return tr end
+    return OvfRange_iv(lo, hi)
+end
+
+// The value of a decimal literal lexeme (the lexer normalizes every radix to
+// decimal), or no bound when it is not an integer that fits an i64.
+fn OvfRange_decimal(text: string) -> OvfIv
+    if text.length == 0 or Lexer_lexemeIsFloat(text) return OvfRange_none() end
+    mut start: i64 = 0
+    const neg: bool = text[0] == 45
+    if neg start = 1 end
+    if start >= text.length return OvfRange_none() end
+    mut v: i64 = 0
+    for i in start .. text.length
+        const c: i64 = text[i]
+        if c != 95
+            if c < 48 or c > 57 return OvfRange_none() end
+            const next: Result<i64> = checked(v * 10 + (c - 48))
+            if next.ok == false return OvfRange_none() end
+            v = next.value
+        end
+    end
+    if neg v = 0 - v end
+    return OvfRange_iv(v, v)
+end
+
+// ── Bindings ──────────────────────────────────────────────────────────────
+
+// The binding @field(id) names (ASTNode.binding_id), null when the walk met
+// none or @field(id) is 0: a top-level name, or a node that names no binding.
+fn OvfRange_var(ctx: *OvfCtx, id: i64) -> *OvfVar
+    if id == 0 return null end
+    const r: Result<i64> = ctx.index.get(id)
+    if r.ok return ctx.vars[r.value] end
+    return null
+end
+
+// The binding the node @field(n) declares or names, made on first sight;
+// null for a node that names none.
+fn OvfRange_var_make(ctx: *OvfCtx, n: *ASTNode) -> *OvfVar
+    if n == null or n.binding_id == 0 return null end
+    mut v: *OvfVar = OvfRange_var(ctx, n.binding_id)
+    if v != null return v end
+    if ctx.spare.length > 0
+        v = ctx.spare[ctx.spare.length - 1]
+        ctx.spare.truncate(ctx.spare.length - 1)
+        raw(v[0]) = OvfVar { id: 0 }
+    else
+        v = OvfVar.alloc(ctx.arena)
+    end
+    v.id = n.binding_id
+    v.name = n.lexeme
+    v.cid = -1
+    v.init = OvfRange_none()
+    v.join_iv = OvfRange_none()
+    v.w1 = OvfRange_none()
+    ctx.index.insert(v.id, ctx.vars.length)
+    Vec_push<*OvfVar>(&ctx.vars, v)
+    return v
+end
+
+// A mention, by the node @field(n), of a binding from the body of closure
+// @field(cid). A binding mentioned from two different bodies is shared between
+// them.
+fn OvfRange_occur(ctx: *OvfCtx, n: *ASTNode, cid: i64)
+    mut v: *OvfVar = OvfRange_var_make(ctx, n)
+    if v == null return end
+    if v.cid < 0
+        v.cid = cid
+    elif v.cid != cid
+        v.escapes = true
+    end
+end
+
+// The binding the node @field(n) declares, made by @field(at); @field(decl) is
+// that node when it is a declaration, else null. A binding several nodes
+// declare — the alternatives of an or-pattern — is made by the first.
+fn OvfRange_bind(ctx: *OvfCtx, n: *ASTNode, decl: *ASTNode, at: *ASTNode, cid: i64)
+    mut v: *OvfVar = OvfRange_var_make(ctx, n)
+    if v == null return end
+    if v.at == null
+        v.decl = decl
+        v.at = at
+    end
+    OvfRange_occur(ctx, n, cid)
+end
+
+// Every node of a match pattern that declares a binding (ASTNode.binding_id):
+// an identifier, a struct pattern's field.
+fn OvfRange_bind_pattern(ctx: *OvfCtx, n: *ASTNode, arm: *ASTNode, cid: i64)
+    if n == null return end
+    if n.binding_id != 0 and (n.type == NodeType.Identifier or n.type == NodeType.FieldInit)
+        OvfRange_bind(ctx, n, null, arm, cid)
+    end
+    OvfRange_bind_pattern(ctx, n.left, arm, cid)
+    OvfRange_bind_pattern(ctx, n.right, arm, cid)
+    OvfRange_bind_pattern(ctx, n.condition, arm, cid)
+    for i in 0 .. n.children.length
+        OvfRange_bind_pattern(ctx, n.children[i], arm, cid)
+    end
+end
+
+// The pattern @field(p) of the arm @field(arm), or an alternative of it: a
+// struct pattern's fields and a payload bind, and every other name is a use.
+fn OvfRange_pattern(ctx: *OvfCtx, p: *ASTNode, arm: *ASTNode, cid: i64)
+    if p == null return end
+    if p.type == NodeType.FunctionCall
+        for i in 0 .. p.children.length
+            const f: *ASTNode = p.children[i]
+            if f == null continue end
+            if f.type == NodeType.FieldInit and f.left != null and f.left.type == NodeType.Identifier
+                OvfRange_bind_pattern(ctx, f, arm, cid)
+            else
+                OvfRange_pattern(ctx, f.left, arm, cid)
+            end
+        end
+        return
+    end
+    if p.type == NodeType.Identifier
+        OvfRange_occur(ctx, p, cid)
+        OvfRange_bind_pattern(ctx, p.left, arm, cid)
+        return
+    end
+    OvfRange_collect(ctx, p, cid)
+end
+
+fn OvfRange_bind_params(ctx: *OvfCtx, n: *ASTNode, cid: i64)
+    for i in 0 .. n.children.length
+        mut p: *ASTNode = n.children[i]
+        if p != null and p.type == NodeType.Identifier OvfRange_bind(ctx, p, null, n, cid) end
+    end
+end
+
+@doc(
+    purpose: "Make every binding the root @field(root) declares with no node of its own — a transition's `self`, an `ensure`'s `result`, a test's `case` row — a binding @field(root) makes: one the collect walk met only in its uses (OvfVar.at still null)."
+    why: "The typechecker gives each of them an id (TC_identify_binding with no declaring node), and every use carries it, but no node declares it, so the walk reads only uses. They are the three names a declaration binds for itself; any other binding the walk met no declaring node for keeps none, which counts as bound anywhere (LoopVer_bound_inside) — never as bound outside a loop."
+)
+fn OvfRange_bind_implicit(ctx: *OvfCtx, root: *ASTNode)
+    for i in 0 .. ctx.vars.length
+        mut v: *OvfVar = ctx.vars[i]
+        if v.at != null continue end
+        if v.name.eq("self") or v.name.eq("result") or v.name.eq(CASE_BINDING) v.at = root end
+    end
+end
+
+@doc(
+    purpose: "The collect walk over one top-level declaration: every binding, write, address-of and cross-closure mention of every name, recorded in @field(ctx)."
+    why: "It runs before any fact is used, so the analysis never reasons about a variable whose writes it has not all seen. A closure literal gets its own id (@field(cid)): a name mentioned from two bodies escapes."
+)
+fn OvfRange_collect(ctx: *OvfCtx, n: *ASTNode, cid: i64)
+    if n == null return end
+    const t: NodeType = n.type
+    if t == NodeType.FunctionLiteral
+        ctx.cid_next = ctx.cid_next + 1
+        const inner: i64 = ctx.cid_next
+        OvfRange_bind_params(ctx, n, inner)
+        OvfRange_collect(ctx, n.body, inner)
+        return
+    end
+    if t == NodeType.FunctionDef or t == NodeType.TransitionDef or t == NodeType.TestDef
+        OvfRange_bind_params(ctx, n, cid)
+        OvfRange_collect(ctx, n.body, cid)
+        OvfRange_bind_implicit(ctx, n)
+        return
+    end
+    if t == NodeType.VariableDecl
+        OvfRange_collect(ctx, n.right, cid)
+        OvfRange_bind(ctx, n, n, n, cid)
+        return
+    end
+    if t == NodeType.ForStmt or t == NodeType.WithArenaStmt
+        OvfRange_collect(ctx, n.left, cid)
+        OvfRange_collect(ctx, n.right, cid)
+        OvfRange_bind(ctx, n, null, n, cid)
+        OvfRange_collect(ctx, n.body, cid)
+        return
+    end
+    if t == NodeType.MatchStmt
+        OvfRange_collect(ctx, n.condition, cid)
+        for i in 0 .. n.children.length
+            mut arm: *ASTNode = n.children[i]
+            if arm == null continue end
+            OvfRange_pattern(ctx, arm.condition, arm, cid)
+            OvfRange_bind_pattern(ctx, arm.left, arm, cid)
+            for a in 0 .. arm.children.length
+                OvfRange_pattern(ctx, arm.children[a], arm, cid)
+            end
+            OvfRange_collect(ctx, arm.right, cid)
+            OvfRange_collect(ctx, arm.body, cid)
+        end
+        return
+    end
+    if t == NodeType.Assignment
+        if n.left != null and n.left.type == NodeType.Identifier and n.left.binding_id != 0
+            mut v: *OvfVar = OvfRange_var_make(ctx, n.left)
+            v.writes = v.writes + 1
+            if v.writes == 2
+                v.more = Vec.new(ctx.arena, 4)
+                v.more_iv = Vec.new(ctx.arena, 4)
+                v.more_done = Vec.new(ctx.arena, 4)
+                v.more_read = Vec.new(ctx.arena, 4)
+                v.more.push(v.write)
+                v.more_iv.push(OvfRange_none())
+                v.more_done.push(false)
+                v.more_read.push(false)
+            end
+            if v.writes >= 2
+                v.more.push(n)
+                v.more_iv.push(OvfRange_none())
+                v.more_done.push(false)
+                v.more_read.push(false)
+            end
+            v.write = n
+            OvfRange_occur(ctx, n.left, cid)
+        elif n.left == null or n.left.type != NodeType.Identifier
+            OvfRange_collect(ctx, n.left, cid)
+        end
+        OvfRange_collect(ctx, n.right, cid)
+        return
+    end
+    if t == NodeType.UnaryOp and n.lexeme.eq("&") and n.right != null and n.right.type == NodeType.Identifier
+        mut addressed: *OvfVar = OvfRange_var_make(ctx, n.right)
+        if addressed != null addressed.escapes = true end
+    end
+    if t == NodeType.MethodCall and n.left != null and n.left.type == NodeType.Identifier
+        mut receiver: *OvfVar = OvfRange_var_make(ctx, n.left)
+        if receiver != null receiver.escapes = true end
+    end
+    if t == NodeType.BinaryOp and (n.lexeme.eq(".") or n.lexeme.eq("?."))
+        // The right side is a field name, not a variable.
+        OvfRange_collect(ctx, n.left, cid)
+        return
+    end
+    if t == NodeType.Identifier
+        OvfRange_occur(ctx, n, cid)
+        return
+    end
+    // Only into the children there are: a call per empty slot was half the
+    // walk's calls.
+    if n.left != null OvfRange_collect(ctx, n.left, cid) end
+    if n.right != null OvfRange_collect(ctx, n.right, cid) end
+    if n.condition != null OvfRange_collect(ctx, n.condition, cid) end
+    if n.body != null OvfRange_collect(ctx, n.body, cid) end
+    if n.alt_body != null OvfRange_collect(ctx, n.alt_body, cid) end
+    for i in 0 .. n.children.length
+        const c: *ASTNode = n.children[i]
+        if c != null OvfRange_collect(ctx, c, cid) end
+    end
+end
+
+// Is @field(v) a local bound by a declaration, that nothing reaches around the
+// proof?
+fn OvfRange_tracked(v: *OvfVar) -> bool
+    if v == null or v.escapes return false end
+    return v.decl != null and v.decl.type == NodeType.VariableDecl
+end
+
+// ── The interval of an expression ─────────────────────────────────────────
+
+fn OvfRange_fact_at(ctx: *OvfCtx, id: i64) -> i64
+    if id == 0 return -1 end
+    mut i: i64 = ctx.facts.length - 1
+    loop
+        if i < 0 break end
+        if ctx.facts[i].id == id and (ctx.facts[i].stable or ctx.stable_only == false) return i end
+        i = i - 1
+    end
+    return -1
+end
+
+@doc(
+    purpose: "The interval @field(e) lies in at the point being walked, from the facts in scope and the types the typechecker recorded."
+    why: "A binding with no fact is the range of its type; a name the typechecker resolved to a top-level `const` (ASTNode_names_top_const) is its folded value when it is an integer — never a name it did not resolve, which would be a guess by spelling. An operation's interval is the exact interval of its operands' results, clamped to its type."
+)
+fn OvfRange_eval(ctx: *OvfCtx, e: *ASTNode) -> OvfIv
+    if e == null return OvfRange_none() end
+    const t: string = Ty_int_name(e.value_ty)
+    // A literal is its value whatever slot it met (the typechecker rejects
+    // one that does not fit its slot), recorded type or not.
+    if e.type == NodeType.NumberLiteral return OvfRange_decimal(e.lexeme) end
+    if Ty_int_width(t) == 0 return OvfRange_none() end
+    if e.type == NodeType.Identifier
+        const fi: i64 = OvfRange_fact_at(ctx, e.binding_id)
+        if fi >= 0 return OvfRange_clamp(ctx.facts[fi].iv, t) end
+        const bound_here: *OvfVar = OvfRange_var(ctx, e.binding_id)
+        if bound_here != null and bound_here.writes > 0 and bound_here.seen and OvfRange_tracked(bound_here)
+            return OvfRange_clamp(OvfRange_join(ctx, bound_here), t)
+        end
+        if e.binding_id == 0 and ASTNode_names_top_const(e)
+            const gi: i64 = GlobalConstRegistry_find(ctx.tc.global_consts, e.lexeme)
+            if gi >= 0 and ctx.tc.global_consts.fold_kind[gi].eq("i64")
+                return OvfRange_clamp(OvfRange_decimal(ctx.tc.global_consts.value_strs[gi]), t)
+            end
+        end
+        return OvfRange_type(t)
+    end
+    return OvfRange_clamp(OvfRange_op(ctx, e), t)
+end
+
+@doc(
+    purpose: "The interval every value of the written local @field(v) lies in: the hull of its initializer's interval and of every write's value."
+    why: "A tracked local is written only by the assignments the collect walk counted, so wherever it is in scope it holds its initial value or one of theirs; with no initializer, only one of theirs, since L006 rejects a read on any path that has not written it. A write the walk has met was read there, with every fact that holds there (OvfRange_wrote); one it has not is read here with only the stable facts in scope — a stable fact's name, named by the write, is in scope there and the fact holds there — and the walk is marked (OvfCtx.early) to be walked again, when every write has been read where it is (OvfRange_rewind). So the hull holds at every point, and is kept until the walk meets another write. A write that reads the local itself meets it while it is being computed: its type range, which every value lies in."
+)
+fn OvfRange_join(ctx: *OvfCtx, v: *OvfVar) -> OvfIv
+    if v.join == 2 return v.join_iv end
+    if v.join == 1 return OvfRange_none() end
+    v.join = 1
+    const saved: bool = ctx.stable_only
+    ctx.stable_only = true
+    mut iv: OvfIv = v.init
+    const unset: bool = v.decl.right == null
+    if v.writes == 1
+        mut w: OvfIv = v.w1
+        if v.w1_done == false
+            w = OvfRange_eval(ctx, v.write.right)
+            ctx.early = true
+        end
+        if unset
+            iv = w
+        else
+            iv = OvfRange_hull(iv, w)
+        end
+    else
+        for k in 0 .. v.more.length
+            mut w: OvfIv = v.more_iv[k]
+            if v.more_done[k] == false
+                w = OvfRange_eval(ctx, v.more[k].right)
+                ctx.early = true
+                v.more_iv[k] = w
+            end
+            v.more_read[k] = true
+            if unset and k == 0
+                iv = w
+            else
+                iv = OvfRange_hull(iv, w)
+            end
+            if iv.ok == false break end
+        end
+        if iv.ok OvfRange_ends(v, iv, unset) end
+    end
+    ctx.stable_only = saved
+    v.join = 2
+    v.join_iv = iv
+    return iv
+end
+
+@doc(
+    purpose: "Ready @field(ctx), whose walk read a write of a local before meeting it (OvfCtx.early), to walk its declaration again: the facts back to the first @field(keep), no loop, guard, recursion plan or result hull, and every local's hull to be computed afresh."
+    why: "The first walk met every write of every tracked local and kept its value as read there (OvfRange_wrote), so on the second walk a use above a write reads that value — read with every fact that holds at the write — instead of reading the write with only the stable facts at the use. The collect walk's record and the kept values stay; nothing the first walk proved is withdrawn, and the second walk adds no call's arguments (its caller turns OvfCtx.hull off)."
+)
+fn OvfRange_rewind(ctx: *OvfCtx, keep: i64)
+    ctx.facts.truncate(keep)
+    ctx.loops.truncate(0)
+    ctx.guards.truncate(0)
+    ctx.rec = null
+    ctx.apart = 0
+    ctx.rets_any = false
+    ctx.rets = OvfRange_none()
+    ctx.early = false
+    for i in 0 .. ctx.vars.length
+        mut v: *OvfVar = ctx.vars[i]
+        v.join = 0
+    end
+end
+
+// Count the values of the local @field(v) whose interval reaches each end of
+// @field(iv), the hull of all of them; its initializer's is one unless @field(unset).
+fn OvfRange_ends(v: *OvfVar, iv: OvfIv, unset: bool)
+    v.lo_n = 0
+    v.hi_n = 0
+    if unset == false
+        if v.init.lo == iv.lo v.lo_n = 1 end
+        if v.init.hi == iv.hi v.hi_n = 1 end
+    end
+    for k in 0 .. v.more.length
+        if v.more_iv[k].lo == iv.lo v.lo_n = v.lo_n + 1 end
+        if v.more_iv[k].hi == iv.hi v.hi_n = v.hi_n + 1 end
+    end
+end
+
+@doc(
+    purpose: "The value of write @field(k) of the local @field(v), one of several, is now known to lie in @field(iv): put it in the place of the interval it had in the local's hull (OvfVar.join_iv), and ask for the hull to be taken again only where that leaves one of its ends with no value reaching it."
+    why: "Taking the hull of every write at each write made a function of n writes to one local n squared (#1833). The hull of the values is the same whichever way it is kept: an end moves out when a value passes it, and in only when the last value that reached it has gone."
+)
+fn OvfRange_replace(v: *OvfVar, k: i64, iv: OvfIv)
+    const was: OvfIv = v.more_iv[k]
+    const counted: bool = v.join == 2 and v.join_iv.ok and v.more_read[k]
+    v.more_iv[k] = iv
+    v.more_done[k] = true
+    if counted == false
+        v.join = 0
+        return
+    end
+    if iv.ok == false
+        v.join_iv = iv
+        return
+    end
+    mut lo: i64 = v.join_iv.lo
+    mut hi: i64 = v.join_iv.hi
+    if was.lo == lo v.lo_n = v.lo_n - 1 end
+    if was.hi == hi v.hi_n = v.hi_n - 1 end
+    if iv.lo < lo
+        lo = iv.lo
+        v.lo_n = 0
+    end
+    if iv.hi > hi
+        hi = iv.hi
+        v.hi_n = 0
+    end
+    if iv.lo == lo v.lo_n = v.lo_n + 1 end
+    if iv.hi == hi v.hi_n = v.hi_n + 1 end
+    v.join_iv = OvfRange_iv(lo, hi)
+    if v.lo_n == 0 or v.hi_n == 0 v.join = 0 end
+end
+
+// The walk meets write @field(w) of a local OvfRange_join may be asked about:
+// keep its value's interval, read with every fact that holds here.
+fn OvfRange_wrote(ctx: *OvfCtx, w: *ASTNode)
+    if w.left == null or w.left.type != NodeType.Identifier return end
+    mut v: *OvfVar = OvfRange_var(ctx, w.left.binding_id)
+    if v == null or v.writes == 0 or v.seen == false or OvfRange_tracked(v) == false return end
+    const iv: OvfIv = OvfRange_eval(ctx, w.right)
+    if v.writes == 1
+        v.w1 = iv
+        v.w1_done = true
+        v.join = 0
+        return
+    end
+    // The walk meets the writes in the order the collect walk did, twice at
+    // most, so the next one is nearly always the one after the last.
+    for i in 0 .. v.more.length
+        const k: i64 = (v.at_write + i) % v.more.length
+        if v.more[k] == w
+            v.at_write = k + 1
+            OvfRange_replace(v, k, iv)
+            return
+        end
+    end
+end
+
+// The exact interval of an arithmetic node's result, before it meets its type,
+// or of a call's (its callee's summary, ovf_calls.blz); no bound for any other
+// node.
+fn OvfRange_op(ctx: *OvfCtx, e: *ASTNode) -> OvfIv
+    if e.type == NodeType.FunctionCall or e.type == NodeType.MethodCall return OvfCalls_result(ctx, e) end
+    if e.type == NodeType.UnaryOp and e.lexeme.eq("-") return OvfRange_neg(OvfRange_eval(ctx, e.right)) end
+    if e.type != NodeType.BinaryOp return OvfRange_none() end
+    if e.lexeme.eq("+") return OvfRange_add(OvfRange_eval(ctx, e.left), OvfRange_eval(ctx, e.right)) end
+    if e.lexeme.eq("-") return OvfRange_sub(OvfRange_eval(ctx, e.left), OvfRange_eval(ctx, e.right)) end
+    if e.lexeme.eq("*") return OvfRange_mul(OvfRange_eval(ctx, e.left), OvfRange_eval(ctx, e.right)) end
+    if e.lexeme.eq("/") return OvfRange_div(OvfRange_eval(ctx, e.left), OvfRange_eval(ctx, e.right)) end
+    if e.lexeme.eq("%") return OvfRange_rem(OvfRange_eval(ctx, e.left), OvfRange_eval(ctx, e.right)) end
+    if e.lexeme.eq(">>") return OvfRange_shr(OvfRange_eval(ctx, e.left)) end
+    if e.lexeme.eq("<<") return OvfRange_shl(OvfRange_eval(ctx, e.left), OvfRange_eval(ctx, e.right)) end
+    if e.lexeme.eq("&") return OvfRange_and(OvfRange_eval(ctx, e.left), OvfRange_eval(ctx, e.right)) end
+    if e.lexeme.eq("|") return OvfRange_or(OvfRange_eval(ctx, e.left), OvfRange_eval(ctx, e.right), false) end
+    if e.lexeme.eq("^") return OvfRange_or(OvfRange_eval(ctx, e.left), OvfRange_eval(ctx, e.right), true) end
+    return OvfRange_none()
+end
+
+@doc(
+    purpose: "Record which run-time tests of the governed `/ % << >>` @field(n), of the recorded integer type @field(t), can never fire (ASTNode_ovf_decided), and mark it proven when none can; false when @field(n) is none of those operators."
+    why: "Each test is a condition on the divisor or the count, so it is decided by that operand's interval: no test is left out that its interval does not rule out. `/` is proven when its exact result fits (OvfRange_div bounds it only when the divisor excludes 0 and no quotient is `MIN / -1`). `%` is proven only when the divisor excludes -1 too: its result always fits, but C's `MIN % -1` traps, which the guard the test keeps exists for. A shift is never proven — C's own `<<` and `>>` are not Blitz's at every count and sign — and is emitted without the count tests its interval decides."
+)
+fn OvfRange_decide(ctx: *OvfCtx, n: *ASTNode, t: string) -> bool
+    const op: string = n.lexeme
+    const is_div: bool = op.eq("/") or op.eq("%")
+    if is_div == false and op.eq("<<") == false and op.eq(">>") == false return false end
+    const r: OvfIv = OvfRange_eval(ctx, n.right)
+    mut bits: i64 = 0
+    if is_div
+        if OvfRange_excludes(r, 0) bits = bits | OVF_DECIDED_NONZERO end
+        if OvfRange_excludes(r, -1) or Ty_is_unsigned(t) bits = bits | OVF_DECIDED_NOT_MINUS1 end
+        if op.eq("/")
+            OvfRange_prove(n, OvfRange_op(ctx, n))
+        elif bits == (OVF_DECIDED_NONZERO | OVF_DECIDED_NOT_MINUS1)
+            n.ovf_proven = true
+        end
+    elif r.ok and r.lo >= 0 and r.hi < Ty_int_width(t)
+        bits = OVF_DECIDED_COUNT
+    end
+    // A later walk with more facts decides more; what an earlier one decided
+    // stays decided.
+    if bits != 0
+        mut annex: *ASTAnnex = ASTNode_annex(ctx.tc.arena, n)
+        annex.ovf_decided = annex.ovf_decided | bits
+    end
+    return true
+end
+
+fn OvfRange_prove(n: *ASTNode, iv: OvfIv)
+    if OvfRange_fits(iv, Ty_int_name(n.value_ty)) n.ovf_proven = true end
+end
+
+// ── Counters ──────────────────────────────────────────────────────────────
+
+// Is @field(e) a call through a binding of its frame — a closure parameter —
+// whose callee the typechecker resolved to that binding (ASTNode.binding_id)?
+// It calls whatever it is handed, so no declaration of the same name answers
+// for it.
+fn OvfRange_calls_binding(e: *ASTNode) -> bool
+    return e != null and e.type == NodeType.FunctionCall and e.left != null and e.left.type == NodeType.Identifier and e.left.binding_id != 0
+end
+
+// Does @field(n) name the binding @field(k) (ASTNode.binding_id, never 0)?
+fn OvfRange_names(n: *ASTNode, k: i64) -> bool
+    return n != null and n.type == NodeType.Identifier and k != 0 and n.binding_id == k
+end
+
+// The increment of a write `k = k + e` / `k = e + k` / `k = k - e` of the
+// counter binding @field(k): the node `e` (null when @field(w) is not one),
+// and whether it is subtracted.
+fn OvfRange_step(w: *ASTNode, k: i64, sub: *bool) -> *ASTNode
+    raw(sub[0]) = false
+    if w == null or OvfRange_names(w.left, k) == false return null end
+    const r: *ASTNode = w.right
+    if r == null or r.type != NodeType.BinaryOp return null end
+    const l_is_k: bool = OvfRange_names(r.left, k)
+    if r.lexeme.eq("+")
+        if l_is_k return r.right end
+        if OvfRange_names(r.right, k) return r.left end
+        return null
+    end
+    if r.lexeme.eq("-") and l_is_k
+        raw(sub[0]) = true
+        return r.right
+    end
+    return null
+end
+
+@doc(
+    purpose: "Prove the arithmetic of an assignment @field(w) — the increment of a guarded loop's variable, or a counter's one write."
+    why: "A counter's declaration is the only other write, so between two executions of it the write has run at most M times — M the product of the iteration bounds of the loops opened since the declaration, since nothing else in the language repeats a statement — and each run added a value in [elo, ehi]. After m runs k is k0 plus a sum of m such values, so over every m in 1..M it lies in k0 + [min(elo, M*elo), max(ehi, M*ehi)]."
+)
+fn OvfRange_write(ctx: *OvfCtx, w: *ASTNode)
+    for gi in 0 .. ctx.guards.length
+        if ctx.guards[gi].write == w
+            OvfRange_prove(w.right, ctx.guards[gi].iv)
+            return
+        end
+    end
+    if w.left == null or w.left.type != NodeType.Identifier return end
+    const v: *OvfVar = OvfRange_var(ctx, w.left.binding_id)
+    if OvfRange_tracked(v) == false or v.writes != 1 or v.write != w return end
+    if v.seen == false or v.init.ok == false or v.depth > ctx.loops.length return end
+    mut sub_slot: bool = false
+    const step_node: *ASTNode = OvfRange_step(w, v.id, &sub_slot)
+    if step_node == null return end
+    mut e: OvfIv = OvfRange_eval(ctx, step_node)
+    if sub_slot e = OvfRange_neg(e) end
+    if e.ok == false return end
+    mut m: i64 = 1
+    for li in v.depth .. ctx.loops.length
+        const bound: i64 = ctx.loops[li]
+        if bound < 0 return end
+        const next: Result<i64> = checked(m * bound)
+        if next.ok == false return end
+        m = next.value
+    end
+    if m < 1 m = 1 end
+    const lo_m: Result<i64> = checked(m * e.lo)
+    const hi_m: Result<i64> = checked(m * e.hi)
+    if lo_m.ok == false or hi_m.ok == false return end
+    mut lo_step: i64 = e.lo
+    if lo_m.value < lo_step lo_step = lo_m.value end
+    mut hi_step: i64 = e.hi
+    if hi_m.value > hi_step hi_step = hi_m.value end
+    OvfRange_prove(w.right, OvfRange_add(v.init, OvfRange_iv(lo_step, hi_step)))
+end
+
+// ── Loops ─────────────────────────────────────────────────────────────────
+
+// Does @field(n) hold a `continue` that belongs to the loop being examined —
+// one not inside a nested loop or a closure body?
+fn OvfRange_has_continue(n: *ASTNode) -> bool
+    if n == null return false end
+    if n.type == NodeType.Identifier return n.lexeme.eq("continue") end
+    if n.type == NodeType.ForStmt or n.type == NodeType.LoopStmt or n.type == NodeType.FunctionLiteral return false end
+    if OvfRange_has_continue(n.left) or OvfRange_has_continue(n.right) return true end
+    if OvfRange_has_continue(n.condition) or OvfRange_has_continue(n.body) return true end
+    if OvfRange_has_continue(n.alt_body) return true end
+    for i in 0 .. n.children.length
+        if OvfRange_has_continue(n.children[i]) return true end
+    end
+    return false
+end
+
+fn OvfRange_walk_for(ctx: *OvfCtx, n: *ASTNode)
+    OvfRange_walk(ctx, n.left)
+    OvfRange_walk(ctx, n.right)
+    const a: OvfIv = OvfRange_eval(ctx, n.left)
+    const b: OvfIv = OvfRange_eval(ctx, n.right)
+    // `for i in a .. b`: a and b are evaluated once, before the first pass
+    // (SYNTAX.md "For Loop (range)"), and their intervals hold at that read
+    // (they rest on no fact that can change), so every pass has
+    // lo(a) ≤ a ≤ i < b ≤ hi(b), and at most hi(b) - lo(a) passes run.
+    mut iters: i64 = -1
+    mut fact: OvfIv = OvfRange_none()
+    if a.ok and b.ok
+        const span: Result<i64> = checked(b.hi - a.lo)
+        if span.ok
+            iters = span.value
+            if iters < 0 iters = 0 end
+        end
+        const last: Result<i64> = checked(b.hi - 1)
+        if last.ok and last.value >= a.lo fact = OvfRange_iv(a.lo, last.value) end
+    end
+    const mark: i64 = ctx.facts.length
+    const v: *OvfVar = OvfRange_var(ctx, n.binding_id)
+    if v != null and v.escapes == false and fact.ok
+        ctx.facts.push(OvfFact { id: v.id, iv: fact, stable: true })
+    end
+    ctx.loops.push(iters)
+    OvfRange_walk(ctx, n.body)
+    ctx.loops.truncate(ctx.loops.length - 1)
+    ctx.facts.truncate(mark)
+end
+
+// A comparison, as a bit, so a reader can name the set of relations it accepts.
+const OVF_REL_EQ: i64 = 1
+const OVF_REL_LT: i64 = 2
+const OVF_REL_LE: i64 = 4
+const OVF_REL_GT: i64 = 8
+const OVF_REL_GE: i64 = 16
+const OVF_REL_NE: i64 = 32
+
+@doc(purpose: "A comparison read as `var <rel> bound`: @field(rel) one OVF_REL_* bit, 0 when the condition is not one.")
+struct OvfRel
+    rel: i64
+    var: *ASTNode
+    bound: *ASTNode
+end
+
+fn OvfRange_rel_of(op: string) -> i64
+    if op.eq("==") return OVF_REL_EQ end
+    if op.eq("<") return OVF_REL_LT end
+    if op.eq("<=") return OVF_REL_LE end
+    if op.eq(">") return OVF_REL_GT end
+    if op.eq(">=") return OVF_REL_GE end
+    if op.eq("!=") return OVF_REL_NE end
+    return 0
+end
+
+fn OvfRange_rel_text(rel: i64) -> string
+    if rel == OVF_REL_EQ return "==" end
+    if rel == OVF_REL_LT return "<" end
+    if rel == OVF_REL_LE return "<=" end
+    if rel == OVF_REL_GT return ">" end
+    if rel == OVF_REL_GE return ">=" end
+    if rel == OVF_REL_NE return "!=" end
+    return ""
+end
+
+// `b <rel> a` for `a <rel> b`.
+fn OvfRange_rel_mirror(rel: i64) -> i64
+    if rel == OVF_REL_LT return OVF_REL_GT end
+    if rel == OVF_REL_LE return OVF_REL_GE end
+    if rel == OVF_REL_GT return OVF_REL_LT end
+    if rel == OVF_REL_GE return OVF_REL_LE end
+    return rel
+end
+
+// The relation that holds exactly when @field(rel) does not.
+fn OvfRange_rel_not(rel: i64) -> i64
+    if rel == OVF_REL_EQ return OVF_REL_NE end
+    if rel == OVF_REL_NE return OVF_REL_EQ end
+    if rel == OVF_REL_LT return OVF_REL_GE end
+    if rel == OVF_REL_LE return OVF_REL_GT end
+    if rel == OVF_REL_GT return OVF_REL_LE end
+    if rel == OVF_REL_GE return OVF_REL_LT end
+    return 0
+end
+
+@doc(
+    purpose: "Read the condition @field(c) as `var <rel> bound`, `var` a name — the binding @field(id) when it is not 0 — with `rel` one of the relations in @field(accept): the comparison as written, or mirrored when its name is on the right; 0 in `rel` when it is neither."
+    why: "One reading of a comparison for every rule that bounds a name by one, so `i >= n`, `n <= i` and `not (i < n)` are the same guard wherever a guard is recognized, and `not (i != n)` is `i == n`. A `not` is read as the complement of what it negates — exact for integers."
+)
+fn OvfRange_relation(c: *ASTNode, accept: i64, id: i64) -> OvfRel
+    const none: OvfRel = OvfRel { rel: 0, var: null, bound: null }
+    mut cond: *ASTNode = c
+    mut negated: bool = false
+    loop
+        if cond == null return none end
+        if cond.type != NodeType.UnaryOp or cond.lexeme.eq("not") == false break end
+        negated = negated == false
+        cond = cond.right
+    end
+    if cond.type != NodeType.BinaryOp or cond.left == null or cond.right == null return none end
+    mut rel: i64 = OvfRange_rel_of(cond.lexeme)
+    if negated rel = OvfRange_rel_not(rel) end
+    if rel == 0 return none end
+    if OvfRange_rel_side(cond.left, id) and (rel & accept) != 0
+        return OvfRel { rel: rel, var: cond.left, bound: cond.right }
+    end
+    const m: i64 = OvfRange_rel_mirror(rel)
+    if OvfRange_rel_side(cond.right, id) and (m & accept) != 0
+        return OvfRel { rel: m, var: cond.right, bound: cond.left }
+    end
+    return none
+end
+
+// Can @field(side) be the name a relation bounds: a name, the binding @field(id)
+// when that is not 0?
+fn OvfRange_rel_side(side: *ASTNode, id: i64) -> bool
+    if side.type != NodeType.Identifier return false end
+    return id == 0 or side.binding_id == id
+end
+
+// The relations whose truth makes a variable that moves up (or, @field(down),
+// down) leave: it has reached or passed its bound.
+fn OvfRange_exit_rels(down: bool) -> i64
+    if down return OVF_REL_EQ | OVF_REL_LE | OVF_REL_LT end
+    return OVF_REL_EQ | OVF_REL_GE | OVF_REL_GT
+end
+
+@doc(purpose: "What a guard says of the variable it tests: the interval it lies in past the guard (@field(region)) and how many times at most it gets past (@field(passes), -1 for no bound an i64 can hold); @field(ok) false when it says nothing.")
+struct OvfSpan
+    ok: bool
+    region: OvfIv
+    passes: i64
+end
+
+@doc(
+    purpose: "The span of a variable that starts in @field(start), moves by a step in @field(e) up (or, @field(down), down) each time it gets past a guard `var <rel> E` (E in @field(b)) that exits, `rel` one of OvfRange_exit_rels(@field(down))."
+    why: "Past the guard the variable has not reached E: below it counting up (`>=`, `==`: at most E - 1; `>`: at most E), above it counting down. It never passes the start on the other side, since it only moves away from it, so the region runs from the start to that limit, and each pass is at least e.lo further along: (limit - start) / e.lo + 1 passes at most. `==` exits only on reaching E exactly, so it needs a step of exactly 1, a single E, and a start on the near side of it. No value past the guard (the limit before the start) says nothing: the code past it never runs."
+)
+fn OvfRange_guard_span(rel: i64, b: OvfIv, start: OvfIv, e: OvfIv, down: bool) -> OvfSpan
+    mut out: OvfSpan = OvfSpan { ok: false, region: OvfRange_none(), passes: -1 }
+    if b.ok == false or start.ok == false or e.ok == false or e.lo < 1 return out end
+    if rel == OVF_REL_EQ and (b.lo != b.hi or e.lo != 1 or e.hi != 1) return out end
+    mut lo: i64 = 0
+    mut hi: i64 = 0
+    if down
+        if rel == OVF_REL_EQ and start.lo < b.lo return out end
+        lo = b.lo
+        if rel != OVF_REL_LT
+            const above: Result<i64> = checked(b.lo + 1)
+            if above.ok == false return out end
+            lo = above.value
+        end
+        hi = start.hi
+    else
+        if rel == OVF_REL_EQ and start.hi > b.hi return out end
+        hi = b.hi
+        if rel != OVF_REL_GT
+            const below: Result<i64> = checked(b.hi - 1)
+            if below.ok == false return out end
+            hi = below.value
+        end
+        lo = start.lo
+    end
+    if hi < lo return out end
+    out.ok = true
+    out.region = OvfRange_iv(lo, hi)
+    const width: Result<i64> = checked(hi - lo)
+    if width.ok
+        const passes: Result<i64> = checked(width.value / e.lo + 1)
+        if passes.ok out.passes = passes.value end
+    end
+    return out
+end
+
+@doc(
+    purpose: "Recognize a guarded `loop` over @field(ctx) — `if i <rel> E break end` first, then the one write `i = i + e` (or `i = i - e`) of `i` as a later top-level statement — and return that write's index in the body, filling the iteration bound, the interval of `i` between guard and write, and the proven interval of the write's result. -1 when the loop is not one."
+    why: "Every pass that reaches the write passes the guard first with the same `i`: the write is the only one, sits at the body's top level, and no `continue` of this loop can skip it — so each pass past the guard either leaves the loop or moves `i` by e >= 1 toward E. The loop is entered once per execution of `i`'s declaration (no loop lies between them), so `i` starts in its initializer's interval every time; OvfRange_guard_span bounds it from there."
+)
+fn OvfRange_guard(ctx: *OvfCtx, n: *ASTNode, iters_out: *i64, region: *OvfIv, result: *OvfIv, id_out: *i64) -> i64
+    const body: *ASTNode = n.body
+    if body == null or body.children.length < 2 return -1 end
+    const g: *ASTNode = body.children[0]
+    if g == null or g.type != NodeType.IfStmt or g.alt_body != null or g.body == null return -1 end
+    if g.body.children.length != 1 return -1 end
+    const brk: *ASTNode = g.body.children[0]
+    if brk == null or brk.type != NodeType.Identifier or brk.lexeme.eq("break") == false return -1 end
+    // Read the guard as the exit of a variable that counts up (`i >= E`) or
+    // down (`i <= E`), and keep the reading its one write agrees with.
+    for pass in 0 .. 2
+        const down: bool = pass == 1
+        const relation: OvfRel = OvfRange_relation(g.condition, OvfRange_exit_rels(down), 0)
+        if relation.rel == 0 continue end
+        const v: *OvfVar = OvfRange_var(ctx, relation.var.binding_id)
+        if OvfRange_tracked(v) == false or v.decl.scope.eq("mut") == false or v.writes != 1 continue end
+        if v.seen == false or v.depth != ctx.loops.length or v.init.ok == false continue end
+        mut w_idx: i64 = -1
+        for i in 1 .. body.children.length
+            if body.children[i] == v.write w_idx = i end
+        end
+        if w_idx < 0 or OvfRange_has_continue(body) continue end
+        mut sub_slot: bool = false
+        const step_node: *ASTNode = OvfRange_step(v.write, v.id, &sub_slot)
+        if step_node == null or sub_slot != down continue end
+        const e: OvfIv = OvfRange_eval(ctx, step_node)
+        const span: OvfSpan = OvfRange_guard_span(relation.rel, OvfRange_eval(ctx, relation.bound), v.init, e, down)
+        if span.ok == false continue end
+        // Every pass past the guard but the last runs the write (nothing can
+        // skip it but leaving the loop), so each pass's `i` is at least e.lo
+        // further from the start than the one before, and none is outside the
+        // region: the passes are the bound.
+        raw(iters_out[0]) = span.passes
+        raw(region[0]) = span.region
+        if down
+            raw(result[0]) = OvfRange_sub(span.region, e)
+        else
+            raw(result[0]) = OvfRange_add(span.region, e)
+        end
+        raw(id_out[0]) = v.id
+        return w_idx
+    end
+    return -1
+end
+
+fn OvfRange_walk_loop(ctx: *OvfCtx, n: *ASTNode)
+    if n.body == null return end
+    mut iters: i64 = -1
+    mut region: OvfIv = OvfRange_none()
+    mut result: OvfIv = OvfRange_none()
+    mut id: i64 = 0
+    const w_idx: i64 = OvfRange_guard(ctx, n, &iters, &region, &result, &id)
+    const mark: i64 = ctx.facts.length
+    const gmark: i64 = ctx.guards.length
+    if w_idx >= 0
+        ctx.guards.push(OvfGuardWrite { write: n.body.children[w_idx], iv: result })
+    end
+    ctx.loops.push(iters)
+    for i in 0 .. n.body.children.length
+        if w_idx >= 0
+            // `i` holds its guarded interval from after the guard up to the
+            // write; the write changes it, so from there on it has no fact.
+            if i == 1 ctx.facts.push(OvfFact { id: id, iv: region, stable: false }) end
+            if i == w_idx ctx.facts.push(OvfFact { id: id, iv: OvfRange_none(), stable: false }) end
+        end
+        OvfRange_walk(ctx, n.body.children[i])
+    end
+    ctx.loops.truncate(ctx.loops.length - 1)
+    ctx.guards.truncate(gmark)
+    ctx.facts.truncate(mark)
+end
+
+// ── The analysis walk ─────────────────────────────────────────────────────
+
+fn OvfRange_decl(ctx: *OvfCtx, d: *ASTNode)
+    mut v: *OvfVar = OvfRange_var(ctx, d.binding_id)
+    if OvfRange_tracked(v) == false or v.decl != d return end
+    mut init: OvfIv = OvfRange_none()
+    if d.right != null init = OvfRange_eval(ctx, d.right) end
+    v.seen = true
+    v.depth = ctx.loops.length
+    v.init = init
+    if v.writes == 0 and init.ok
+        ctx.facts.push(OvfFact { id: v.id, iv: init, stable: true })
+    end
+end
+
+@doc(
+    purpose: "Walk @field(n) — code that runs somewhere other than where it is written (a closure body, a spawned literal, a deferred expression) — with no facts, loops or guards from around it."
+    why: "A deferred expression runs at its scope's exit, after writes the surrounding facts do not describe; a closure runs whenever its caller calls it. Starting from nothing is the sound choice for all three."
+)
+fn OvfRange_walk_apart(ctx: *OvfCtx, n: *ASTNode)
+    const saved_facts: Vec<OvfFact> = ctx.facts
+    const saved_loops: Vec<i64> = ctx.loops
+    const saved_guards: Vec<OvfGuardWrite> = ctx.guards
+    ctx.facts = Vec_new<OvfFact>(ctx.arena, 8)
+    ctx.loops = Vec_new<i64>(ctx.arena, 4)
+    ctx.guards = Vec_new<OvfGuardWrite>(ctx.arena, 2)
+    ctx.apart = ctx.apart + 1
+    OvfRange_walk(ctx, n)
+    ctx.apart = ctx.apart - 1
+    ctx.facts = saved_facts
+    ctx.loops = saved_loops
+    ctx.guards = saved_guards
+end
+
+fn OvfRange_walk(ctx: *OvfCtx, n: *ASTNode)
+    if n == null return end
+    const t: NodeType = n.type
+    if t == NodeType.Identifier return end
+    if t == NodeType.FunctionLiteral
+        OvfRange_walk_apart(ctx, n.body)
+        return
+    end
+    if t == NodeType.DeferStmt
+        OvfRange_walk_apart(ctx, n.right)
+        return
+    end
+    if t == NodeType.SpawnExpr
+        OvfRange_walk(ctx, n.left)
+        OvfRange_walk_apart(ctx, n.right)
+        return
+    end
+    if t == NodeType.Block
+        const mark: i64 = ctx.facts.length
+        for i in 0 .. n.children.length
+            OvfRange_walk(ctx, n.children[i])
+        end
+        ctx.facts.truncate(mark)
+        return
+    end
+    if t == NodeType.VariableDecl
+        OvfRange_walk(ctx, n.right)
+        OvfRange_decl(ctx, n)
+        return
+    end
+    if t == NodeType.ForStmt
+        OvfRange_walk_for(ctx, n)
+        return
+    end
+    if t == NodeType.LoopStmt
+        OvfRange_walk_loop(ctx, n)
+        return
+    end
+    if t == NodeType.Assignment
+        OvfRange_walk(ctx, n.left)
+        OvfRange_walk(ctx, n.right)
+        OvfRange_write(ctx, n)
+        OvfRange_wrote(ctx, n)
+        return
+    end
+    if t == NodeType.MatchStmt
+        OvfRange_walk(ctx, n.condition)
+        for i in 0 .. n.children.length
+            mut arm: *ASTNode = n.children[i]
+            if arm == null continue end
+            OvfRange_walk(ctx, arm.right)
+            OvfRange_walk(ctx, arm.body)
+        end
+        return
+    end
+    if t == NodeType.BinaryOp and (n.lexeme.eq(".") or n.lexeme.eq("?."))
+        OvfRange_walk(ctx, n.left)
+        return
+    end
+    if t == NodeType.ReturnStmt
+        OvfRange_walk(ctx, n.right)
+        // The summary walk's answer: the value every `return` of the
+        // declaration itself hands back (one inside a closure body is the
+        // closure's).
+        if ctx.rets_on and ctx.apart == 0 and OvfCalls_is_self_call(ctx, n.right) == false
+            mut iv: OvfIv = OvfRange_none()
+            if n.right != null iv = OvfRange_eval(ctx, n.right) end
+            if ctx.rets_any
+                ctx.rets = OvfRange_hull(ctx.rets, iv)
+            else
+                ctx.rets = iv
+                ctx.rets_any = true
+            end
+        end
+        return
+    end
+    if n.left != null OvfRange_walk(ctx, n.left) end
+    if n.right != null OvfRange_walk(ctx, n.right) end
+    if n.condition != null OvfRange_walk(ctx, n.condition) end
+    if n.body != null OvfRange_walk(ctx, n.body) end
+    if n.alt_body != null OvfRange_walk(ctx, n.alt_body) end
+    for i in 0 .. n.children.length
+        const c: *ASTNode = n.children[i]
+        if c != null OvfRange_walk(ctx, c) end
+    end
+    if t == NodeType.BinaryOp or t == NodeType.UnaryOp
+        const vt: string = Ty_int_name(n.value_ty)
+        if Ty_int_width(vt) > 0
+            if t == NodeType.UnaryOp or OvfRange_decide(ctx, n, vt) == false
+                OvfRange_prove(n, OvfRange_op(ctx, n))
+            end
+        end
+    end
+    if t == NodeType.FunctionCall or t == NodeType.MethodCall OvfCalls_site(ctx, n) end
+end
+
+@doc(
+    purpose: "The range proof of one top-level declaration @field(decl): collect every name, take the facts its parameters carry in from the program (@field(prog), ovf_calls.blz), then walk the body marking what is proven and adding each call's arguments to its callee's parameter facts."
+    why: "Its working state lives in an arena of its own. The program's declarations are walked in callers-first order (OvfCalls_order), so every call of this function that can be counted has added its arguments before its parameters are read."
+)
+fn OvfRange_prove_root(tc: *TypeChecker, decl: *ASTNode, prog: *OvfProg, fnx: i64, pos: i64, first: bool)
+    if decl.body == null return end
+    mut scratch = Arena.new(256 * 1024)
+    defer unkept(scratch.destroy())
+    OvfRange_prove_in(tc, decl, &scratch, prog, fnx, pos, first)
+end
+
+// The proof of OvfRange_prove_root, its working state in @field(scratch).
+fn OvfRange_prove_in(tc: *TypeChecker, decl: *ASTNode, scratch: *Arena, prog: *OvfProg, fnx: i64, pos: i64, first: bool)
+    mut ctx: OvfCtx = OvfRange_ctx_new(tc, scratch)
+    ctx.prog = prog
+    ctx.fnx = fnx
+    ctx.pos = pos
+    ctx.hull = first
+    ctx.update = first == false
+    ctx.rets_on = fnx >= 0
+    OvfRange_collect(&ctx, decl, 0)
+    OvfCalls_walk_root(&ctx, decl)
+    if ctx.early
+        OvfRange_rewind(&ctx, 0)
+        ctx.hull = false
+        ctx.update = true
+        OvfCalls_walk_root(&ctx, decl)
+    end
+    if fnx >= 0 OvfCalls_record_ctx(prog, fnx, &ctx, decl) end
+end
+
+@doc(
+    purpose: "Plan loop versioning and live elision over one top-level declaration @field(decl), from a collect walk of its own, in an arena of its own."
+    why: "Both read only what the collect walk records — who binds, writes and points at each name — and the marks the range proof already left on the tree, so they run after every declaration is proven, in the program's own order: the order their plans are numbered in, which the emitted names carry."
+)
+fn OvfRange_plan_root(tc: *TypeChecker, decl: *ASTNode, lv: *LvState)
+    if decl.body == null return end
+    mut scratch = Arena.new(256 * 1024)
+    defer unkept(scratch.destroy())
+    OvfRange_plan_in(tc, decl, &scratch, lv)
+end
+
+// The plan of OvfRange_plan_root, its working state in @field(scratch).
+fn OvfRange_plan_in(tc: *TypeChecker, decl: *ASTNode, scratch: *Arena, lv: *LvState)
+    mut ctx: OvfCtx = OvfRange_ctx_new(tc, scratch)
+    OvfRange_collect(&ctx, decl, 0)
+    LoopVer_walk(&ctx, lv, tc, decl.body)
+    // The same walk says which string bindings are never written: the ones
+    // whose generation check one earlier check covers.
+    LiveElide_root(&ctx, lv, tc, decl)
+end
+
+@doc(
+    purpose: "Walk the root at position @field(k) of @field(order) again (OvfCtx.update), and mark for walking again every root that read its result where that result narrowed."
+    why: "A narrowed parameter fact marks its own function's root as the sites are narrowed (OvfCalls_rebuild); a narrowed result is known only after the walk, by comparing what the function's walks have recorded before and after it."
+)
+fn OvfRange_reprove(tc: *TypeChecker, roots: *Vec<*ASTNode>, order: Vec<i64>, k: i64, prog: *OvfProg)
+    prog.dirty[k] = false
+    const r: *ASTNode = roots[order[k]]
+    const fi: i64 = OvfCalls_root_fn(prog, r)
+    mut before: OvfIv = OvfRange_none()
+    if fi >= 0 before = prog.fns[fi].ctx_sum end
+    OvfRange_prove_root(tc, r, prog, fi, k, false)
+    if fi < 0 return end
+    const f: *OvfFn = prog.fns[fi]
+    if OvfCalls_tighter(f.ctx_sum, before)
+        for a in 0 .. f.askers.length
+            prog.dirty[f.askers[a]] = true
+        end
+    end
+end
+
+// Is @field(n) a declaration the range pass analyses on its own?
+fn OvfRange_is_root(n: *ASTNode) -> bool
+    return n.type == NodeType.FunctionDef or n.type == NodeType.TransitionDef or n.type == NodeType.TestDef
+end
+
+@doc(
+    purpose: "Append to @field(roots), in program order, every declaration under @field(tree) the range pass analyses: each function, transition and `test`, the ones carrying a schemata build's mutants left out."
+    why: "A function carrying a schemata build's mutants shares one emission with all of them, and a proof here is about the code as written (codegen_schemata.blz): every check in it stays, it adds no argument to a callee's facts and its summary is no one's — its calls are counted (ovf_calls.blz) but never added, so a callee it calls takes no parameter fact."
+)
+fn OvfRange_roots(tree: *ASTNode, roots: *Vec<*ASTNode>)
+    if tree == null return end
+    if OvfRange_is_root(tree)
+        if tree.annex != null and tree.annex.mut_kind == MUT_SITE_ROOT return end
+        Vec_push<*ASTNode>(roots, tree)
+        return
+    end
+    OvfRange_roots(tree.left, roots)
+    OvfRange_roots(tree.right, roots)
+    OvfRange_roots(tree.body, roots)
+    OvfRange_roots(tree.alt_body, roots)
+    for i in 0 .. tree.children.length
+        OvfRange_roots(tree.children[i], roots)
+    end
+end
+
+@doc(
+    purpose: "Mark every integer operation in @field(tree) whose exact result provably fits its type (ASTNode.ovf_proven), so codegen emits it without its overflow check; then plan loop versioning over the same declarations."
+    why: "Runs over the typechecked tree before any C is emitted and reads only what the typechecker recorded, so it is one decision per node however many times codegen emits that node — a generic body's instantiations, a closure's per-call-site helpers. A proof in a generic body uses only the concrete types it names, never a type parameter's, so it holds for every instantiation."
+    why: "Each declaration is analysed in an arena of its own: nothing the analysis builds outlives the declaration but the marks on the tree and the program's call facts (ovf_calls.blz) — a few entries per function, kept in the typechecker's arena with the tree they describe."
+)
+fn OvfRange_mark_program(tc: *TypeChecker, tree: *ASTNode, lv: *LvState)
+    if tree == null return end
+    mut roots: Vec<*ASTNode> = Vec.new(tc.arena, 64)
+    OvfRange_roots(tree, &roots)
+    mut prog: OvfProg = OvfCalls_new(tc, tc.arena)
+    mut unresolved: HashMap<string, bool> = HashMap.new(tc.arena, 16)
+    OvfCalls_scan(&prog, tree, &unresolved)
+    OvfCalls_hide(&prog, &unresolved)
+    const order: Vec<i64> = OvfCalls_order(&prog, &roots)
+    OvfCalls_summaries(&prog)
+    for k in 0 .. order.length
+        const fi: i64 = OvfCalls_root_fn(&prog, roots[order[k]])
+        if fi >= 0 prog.fns[fi].pos = k end
+        prog.dirty.push(false)
+    end
+    for k in 0 .. order.length
+        const r: *ASTNode = roots[order[k]]
+        prog.ask_lo.push(prog.asks.length)
+        OvfRange_prove_root(tc, r, &prog, OvfCalls_root_fn(&prog, r), k, true)
+        prog.ask_hi.push(prog.asks.length)
+    end
+    OvfCalls_askers(&prog)
+    for k in 0 .. order.length
+        if OvfCalls_stale(&prog, k) prog.dirty[k] = true end
+    end
+    // The rounds: each walks again, callers first and then callees first,
+    // every root whose facts narrowed — a parameter fact rebuilt from a site
+    // a walk narrowed, a result it read that narrowed — until a round walks
+    // none. Callers first carries a parameter fact down a chain of calls in
+    // one round and callees first a result up it, so where no fact depends on
+    // itself every one has narrowed fully after one round per alternation
+    // between the two along a chain, and a chain alternates at most once per
+    // root it passes: the number of roots bounds the rounds that can narrow.
+    // DEBT(ovf-fixpoint-rounds): a fact that depends on itself through a call
+    // (`x = f(x)` in a loop, `f` returning `x - 1`) can narrow by a step per
+    // round; past that bound it keeps what the last round gave.
+    mut round: i64 = 0
+    loop
+        if round > order.length break end
+        mut walked: bool = false
+        for k in 0 .. order.length
+            if prog.dirty[k]
+                OvfRange_reprove(tc, &roots, order, k, &prog)
+                walked = true
+            end
+        end
+        mut k: i64 = order.length - 1
+        loop
+            if k < 0 break end
+            if prog.dirty[k]
+                OvfRange_reprove(tc, &roots, order, k, &prog)
+                walked = true
+            end
+            k = k - 1
+        end
+        if walked == false break end
+        round = round + 1
+    end
+    for k in 0 .. roots.length
+        OvfRange_plan_root(tc, roots[k], lv)
+    end
+end

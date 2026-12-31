@@ -1,0 +1,214 @@
+// =========================================================================
+// tc_chain_slots.blz — what a fused chain hands its closures
+// =========================================================================
+// A chain is lowered to one loop (CodeGen_emit_iter_chain), whose calls of the links' closures and whose
+// accumulator nobody wrote. So no call and no assignment asked whether a value fits the slot that the loop puts
+// it into, and C converted it: 300 read as `x: u8` was 44 (#2241).
+//
+// The slots are those that the loop fills:
+//   the Vec               into the head's `*Vec<T>`, in the form `Vec_iter<T>(&v)`
+//   the element           into the last parameter of each link's closure
+//   what `map` returns    the element from there on
+//   what the others return into the bool that `filter`, `any` and `all` read
+//   `fold`'s first value  into the accumulator, which has the type that its closure returns
+//   the accumulator       into the first parameter of `fold`'s closure
+// The chain's own value meets its slot as any expression's does.
+//
+// Before that each link is asked as a call: how many arguments it was given, and whether the one that the loop
+// calls is a function (#2252). An argument too many was never run, and a missing one reached C.
+//
+// Defines: TC_chain_acc_ty, TC_check_chain_calls, TC_chain_is_faulty, TC_chain_call_fault, TC_chain_hands_nothing,
+//          TC_check_chain_slots, TC_chain_slot, TC_chain_mismatch
+// Inbound: TypeChecker_check_expr, at the link that ends the chain; TC_arg_slot; TC_mentions_unknown_name and
+//          TC_closure_awaits_call, which leave a chain with a fault to its one report; CodeGen, for the loop.
+// =========================================================================
+
+import "src/parser.blz"
+import "src/tc_closure_types.blz"
+import "src/tc_hints.blz"
+import "src/tc_members.blz"
+import "src/tc_intconv.blz"
+import "src/tc_overflow.blz"
+import "src/tc_templates.blz"
+import "src/tc_typeresolve.blz"
+import "src/ty.blz"
+import "src/typechecker.blz"
+
+// The slot of the first value of the `fold` at @field(link): the accumulator, which has the type that the closure
+// returns. Null for another link, where the closure says none, and where the closure took that type from the first
+// value (ITER_ACC_OF_FIRST): told back to it, a `Vec.new` that nothing gives a type would be a `Vec<T>` of no T.
+fn TC_chain_acc_ty(tc: *TypeChecker, link: *ASTNode) -> *Ty
+    if Iter_link_role(link.lexeme) != ITER_L_FOLD or link.scope.eq(ITER_ACC_OF_FIRST) return null end
+    return TC_inst_ty(tc, TC_closure_ret_type(tc, Iter_closure_of(link)))
+end
+
+// Report what is wrong with the calls of the chain that ends at @field(node), whose head is @field(head), as calls.
+fn TC_check_chain_calls(tc: *TypeChecker, node: *ASTNode, head: *ASTNode)
+    mut links: Vec<*ASTNode> = Vec.new(tc.arena, 4)
+    Iter_links(node, &links)
+    links.push(head)
+    for back in 0 .. links.length
+        TC_chain_call_fault(tc, links[links.length - 1 - back], true)
+    end
+end
+
+// Is a call of the chain that ends at @field(node) at fault, so that the chain has no value to judge?
+fn TC_chain_is_faulty(tc: *TypeChecker, node: *ASTNode) -> bool
+    mut links: Vec<*ASTNode> = Vec.new(tc.arena, 4)
+    const head: *ASTNode = Iter_links(node, &links)
+    if head != null links.push(head) end
+    for i in 0 .. links.length
+        if TC_chain_call_fault(tc, links[i], false) return true end
+    end
+    return false
+end
+
+@doc(
+    purpose: "Is @field(link), a link of a chain or its head, at fault as a call? Reported where @field(say): E_ARITY where it was given another number of arguments than it takes, E_ARG_TYPE where the one that the loop calls is no function, E_VOID_VALUE where it reads what the `map` before it doesn't hand on (`count` reads nothing)."
+    why: "A link has no declaration, so nothing else counts what it is given (#2252): `count(side())` dropped the call in silence, and `map()` and `any(true)` reached C as a call of a function that nobody defines. What a link takes is read off the two numbers that the lowering reads, Iter_link_inits and Iter_link_literals. A `collect` has its own report (TC_report_collect)."
+)
+fn TC_chain_call_fault(tc: *TypeChecker, link: *ASTNode, say: bool) -> bool
+    const role: i64 = Iter_link_role(link.lexeme)
+    const prefix: bool = Iter_is_prefix_head(link)
+    if Iter_is_receiver_head(link) or role == ITER_L_COLLECT return false end
+    mut name: string = link.lexeme
+    mut takes: i64 = Iter_link_inits(role) + Iter_link_literals(role)
+    if prefix
+        name = "Vec_iter"
+        takes = 1
+    end
+    const given: i64 = link.children.length
+    if given != takes
+        const count: string = String.fromInt(tc.arena, takes).concat(tc.arena, TC_plural(takes, " argument", " arguments"))
+        const were: string = String.fromInt(tc.arena, given).concat(tc.arena, TC_plural(given, " was given.", " were given."))
+        if say TypeChecker_error(tc, "E_ARITY: '".concat(tc.arena, name).concat(tc.arena, "' takes ").concat(tc.arena, count).concat(tc.arena, ", but ").concat(tc.arena, were), link.line) end
+        return true
+    end
+    if prefix
+        if Ty_is_named(TC_canonical_value_type(tc, link.children[0]), "null") == false return false end
+        if say TypeChecker_error(tc, "E_ARG_TYPE: argument 1 of 'Vec_iter' is the Vec whose elements the chain reads, `&v`, but got 'null'.", link.line) end
+        return true
+    end
+    if role != ITER_L_COUNT and TC_chain_hands_nothing(tc, link.left)
+        if say TypeChecker_error(tc, "E_VOID_VALUE: `".concat(tc.arena, name).concat(tc.arena, "` reads what the `map` before it hands on, and that one's closure returns nothing. Return a value there, or end the chain in `for_each`, which takes a closure that returns none."), link.line) end
+        return true
+    end
+    if Iter_link_literals(role) == 0 return false end
+    const f: *ASTNode = link.children[takes - 1]
+    if f.type != NodeType.FunctionLiteral
+        const got: *Ty = TC_canonical_value_type(tc, f)
+        if got == null return false end
+        mut m: string = "E_ARG_TYPE: argument ".concat(tc.arena, String.fromInt(tc.arena, takes)).concat(tc.arena, " of '").concat(tc.arena, name)
+        m = m.concat(tc.arena, "' is the function that the chain calls for each element, but got '").concat(tc.arena, TC_ty_display(tc, got)).concat(tc.arena, "'.")
+        if say TypeChecker_error(tc, m, link.line) end
+        return true
+    end
+    return false
+end
+
+// Is @field(link) a `map` whose closure returns nothing, so that it has no value to hand on?
+fn TC_chain_hands_nothing(tc: *TypeChecker, link: *ASTNode) -> bool
+    if link == null or link.type != NodeType.MethodCall or Iter_link_role(link.lexeme) != ITER_L_MAP return false end
+    const f: *ASTNode = Iter_closure_of(link)
+    if f == null or f.type != NodeType.FunctionLiteral return false end
+    if f.condition != null return Ty_is_named(TC_denotes(tc, f.condition), "void") end
+    return TC_returns_value(f.body) == false
+end
+
+@doc(
+    purpose: "Judge each value that the chain ending at @field(node), whose head is @field(head) — null for a call that ends none —, hands to a slot of its loop, as a written call or assignment of it is: E_ARG_TYPE where the types don't agree, E_INT_CONVERT where an integer may not keep its value."
+    why: "The loop is no call that an author wrote, so the checks of calls never saw it and C converted in silence. They are asked here with the same two questions (TC_types_assignable, TC_int_conv_preserves). A closure whose number of parameters is wrong has its own error (E_ARITY)."
+)
+fn TC_check_chain_slots(tc: *TypeChecker, node: *ASTNode, head: *ASTNode)
+    if head == null return end
+    mut links: Vec<*ASTNode> = Vec.new(tc.arena, 4)
+    Iter_links(node, &links)
+    mut elem: *Ty = TC_iter_end_elem(tc, head, null)
+    if Iter_is_receiver_head(head) == false and elem != null and head.children.length == 1
+        mut of: Vec<*Ty> = Vec.new(tc.arena, 1)
+        of.push(elem)
+        const want: *Ty = Ty_generic(tc.arena, "Vec", of, 1)
+        const got: *Ty = TC_canonical_value_type(tc, head.children[0])
+        if TC_types_assignable(tc, want, got) == false TCHint_arg_type(tc, "Vec_iter", 0, head.children[0], want, got, head.line) end
+    end
+    for back in 0 .. links.length
+        const link: *ASTNode = links[links.length - 1 - back]
+        const role: i64 = Iter_link_role(link.lexeme)
+        const lit: *ASTNode = Iter_closure_of(link)
+        const inits: i64 = Iter_link_inits(role)
+        if lit == null or lit.type != NodeType.FunctionLiteral or lit.children.length != inits + 1 continue end
+        const ret: *Ty = TC_inst_ty(tc, TC_closure_ret_type(tc, lit))
+        if role == ITER_L_FOLD
+            const init: *ASTNode = link.children[0]
+            if link.scope.eq(ITER_ACC_OF_FIRST) == false TC_note_slot_ty(tc, init, ret) end
+            const first: *Ty = TC_canonical_value_type(tc, init)
+            if TC_types_assignable(tc, ret, first) == false
+                TC_chain_mismatch(tc, "`fold` starts from a value of type '", first, "', and its closure returns '", ret, "', the type of what it carries on.", init.line)
+            end
+            TC_chain_slot(tc, link, "what it carries on", ret, lit.children[0])
+        end
+        TC_chain_slot(tc, link, "an element", elem, lit.children[inits])
+        if role == ITER_L_MAP elem = ret end
+        if role == ITER_L_FILTER or role == ITER_L_ANY or role == ITER_L_ALL
+            const yes: *Ty = TC_ty(tc, "bool")
+            if TC_types_assignable(tc, yes, ret) == false
+                TC_chain_mismatch(tc, "`".concat(tc.arena, link.lexeme).concat(tc.arena, "` asks its closure for a '"), yes, "', and it returns '", ret, "'.", lit.line)
+            end
+        end
+    end
+end
+
+// The question for one slot: the link @field(link) hands its closure @field(what), of the type @field(from), as its
+// parameter @field(p).
+fn TC_chain_slot(tc: *TypeChecker, link: *ASTNode, what: string, from: *Ty, p: *ASTNode)
+    const to: *Ty = TC_inst_ty(tc, TC_denotes(tc, p.condition))
+    if from == null or to == null return end
+    const hands: string = "`".concat(tc.arena, link.lexeme).concat(tc.arena, "` hands its closure ").concat(tc.arena, what).concat(tc.arena, " of type '")
+    if TC_types_assignable(tc, to, from) == false
+        TC_chain_mismatch(tc, hands, from, "', and its parameter '".concat(tc.arena, p.lexeme).concat(tc.arena, "' is declared '"), to, "'.", p.line)
+        return
+    end
+    if TC_int_into_state(tc, from, to) or TC_int_into_enum(tc, from, to)
+        TC_chain_into_enum(tc, hands, from, to, p)
+        return
+    end
+    const f: string = TC_enum_as_int_ty(tc, from)
+    const t: string = TC_enum_as_int_ty(tc, to)
+    if Ty_int_width(f) == 0 or Ty_int_width(t) == 0 or TC_int_conv_preserves(f, t) return end
+    const own: string = TC_ty_display(tc, from)
+    const slot: string = TC_ty_display(tc, to)
+    const asked: string = "`const ".concat(tc.arena, p.lexeme).concat(tc.arena, "_").concat(tc.arena, slot).concat(tc.arena, ": ").concat(tc.arena, slot).concat(tc.arena, " = ")
+    mut m: string = "E_INT_CONVERT: ".concat(tc.arena, hands).concat(tc.arena, own).concat(tc.arena, "', and its parameter '").concat(tc.arena, p.lexeme)
+    m = m.concat(tc.arena, "' is declared '").concat(tc.arena, slot).concat(tc.arena, "': the implicit conversion ").concat(tc.arena, TC_int_conv_kind(f, t))
+    m = m.concat(tc.arena, ", so it can change the value. Declare it `").concat(tc.arena, p.lexeme).concat(tc.arena, ": ").concat(tc.arena, own)
+    // A form converts where the narrower type stands: a binding in the closure.
+    m = m.concat(tc.arena, "`. Where the closure needs a value of type '").concat(tc.arena, slot).concat(tc.arena, "', say which conversion you mean: ").concat(tc.arena, asked)
+    m = m.concat(tc.arena, "wrapping(").concat(tc.arena, p.lexeme).concat(tc.arena, ")` keeps the low ").concat(tc.arena, String.fromInt(tc.arena, Ty_int_width(t)))
+    m = m.concat(tc.arena, " bits, and ").concat(tc.arena, asked).concat(tc.arena, "checked(").concat(tc.arena, p.lexeme).concat(tc.arena, ") ?? 0` is 0 when the value does not fit.")
+    TypeChecker_error(tc, m, p.line)
+end
+
+// E_INT_CONVERT where the integer of the type @field(from) that a link hands on goes to the parameter @field(p), of the
+// enum @field(to) or a machine's state; @field(hands) says which link.
+fn TC_chain_into_enum(tc: *TypeChecker, hands: string, from: *Ty, to: *Ty, p: *ASTNode)
+    const arena: *Arena = tc.arena
+    const own: string = TC_ty_display(tc, from)
+    const slot: string = TC_ty_display(tc, to)
+    const name: string = p.lexeme
+    mut m: string = f"E_INT_CONVERT: {hands}{own}', and its parameter '{name}' is declared '{slot}', "
+    const def: *ASTNode = TC_enum_lookup(tc, to.base)
+    if def == null or def.children.length == 0
+        m = m.concat(arena, f"which no integer is. Declare it `{name}: {own}`.")
+    else
+        const first: string = f"{slot}.{def.children[0].lexeme}"
+        m = m.concat(arena, f"whose values are its members ({TC_member_list(tc, "enum", to.base)}): an integer may be none of them. Declare it `{name}: {own}`. ")
+        m = m.concat(arena, f"Where the closure needs a value of type '{slot}', `const {name}_{slot}: {slot} = checked({name}) ?? {first}` is {first} when it is none.")
+    end
+    TypeChecker_error(tc, m, p.line)
+end
+
+// E_ARG_TYPE between the types @field(a) and @field(b), in the words around them.
+fn TC_chain_mismatch(tc: *TypeChecker, before: string, a: *Ty, between: string, b: *Ty, after: string, line: i64)
+    const m: string = "E_ARG_TYPE: ".concat(tc.arena, before).concat(tc.arena, TC_ty_display(tc, a)).concat(tc.arena, between).concat(tc.arena, TC_ty_display(tc, b)).concat(tc.arena, after)
+    TypeChecker_error(tc, m, line)
+end

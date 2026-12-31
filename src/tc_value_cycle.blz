@@ -1,0 +1,223 @@
+// =========================================================================
+// tc_value_cycle.blz — a type that holds itself by value
+// =========================================================================
+// A value of such a type would contain another whole value of it, without
+// end: it has no size, and the program that declares it has no meaning. It is
+// refused where the declarations are checked (E_VALUE_CYCLE), before any pass
+// walks what a value holds: the lifetime model follows a type's members down to
+// what they are, and code generation writes each type after those it holds.
+//
+// By value: a struct's and a resource's field, a union's payload, a `Result`'s
+// value. A pointer is no edge, and a container holds its elements behind one.
+//
+// Beside it, a generic whose members name a larger instance of it at each step
+// (`Tree<T>` with a `*Tree<Tree<T>>`): its instances have no end, by value or
+// behind a pointer (E_TYPE_NEST).
+//
+// Defines: TC_check_value_cycles.
+// Inbound: TypeChecker_check (typechecker.blz).
+// =========================================================================
+
+import "src/typechecker.blz"
+import "src/parser.blz"
+import "src/ty.blz"
+import "src/arena_hint.blz"
+import "src/decl_index.blz"
+
+// The walk: the types it is inside of, outermost first, those done, and where
+// each declaration is.
+struct ValueCycles
+    path: Vec<*Ty>
+    keys: Vec<string>
+    done: HashMap<string, bool>
+    files: HashMap<string, string>
+    lines: HashMap<string, i64>
+end
+
+// How deep the type arguments of an instance that a declaration names may nest: more is a declaration whose instances have
+// no end. (What an author writes nests far less, and has the bound that code generation holds, of 32.)
+const TC_NEST_MAX: i64 = 32
+
+@doc(
+    purpose: "Report E_VALUE_CYCLE for each declared type of the program @field(tree) that holds itself by value, through any number of others."
+    why: "Asked of the declarations, a generic one with its own parameters as they are written: whatever its arguments, an instance holds what the declaration says. So every such type is refused by one rule, used or not, before a pass that reads what a value holds."
+)
+fn TC_check_value_cycles(tc: *TypeChecker, tree: *ASTNode)
+    if tree == null return end
+    const a: *Arena = tc.arena
+    const decls: *DeclIndex = DeclIndex_for(tc)
+    mut w: ValueCycles = ValueCycles { path: Vec.new(a, 8), keys: Vec.new(a, 8), done: HashMap.new(a, 64), files: HashMap.new(a, 64), lines: HashMap.new(a, 64) }
+    mut starts: Vec<*Ty> = Vec.new(a, 32)
+    mut file: string = tc.current_file
+    for i in 0 .. tree.children.length
+        const child: *ASTNode = tree.children[i]
+        if child == null continue end
+        if child.type == NodeType.FileBoundary
+            file = child.lexeme
+            continue
+        end
+        mut decl: *ASTNode = child
+        if child.type == NodeType.GenericDef decl = child.body end
+        if decl == null or ArenaHint_has_value_members(decl) == false or w.files.has(decl.lexeme) continue end
+        w.files.insert(decl.lexeme, file)
+        w.lines.insert(decl.lexeme, decl.line)
+        mut t: *Ty = Ty_named(a, decl.lexeme)
+        if child.type == NodeType.GenericDef
+            mut args: Vec<*Ty> = Vec.new(a, 2)
+            loop
+                const p: string = Parser_name_at(a, child.lexeme, args.length)
+                if p.length == 0 break end
+                args.push(Ty_named(a, p))
+            end
+            t = Ty_generic(a, decl.lexeme, args, 0)
+        end
+        starts.push(t)
+    end
+    // (First the instances: with no end to them there is none to the types below.)
+    mut met: HashMap<string, bool> = HashMap.new(a, 64)
+    for i in 0 .. starts.length
+        if TC_instances_end(tc, decls, &met, starts[i]) == false
+            TC_nest_report(tc, &w, starts[i])
+            return
+        end
+    end
+    for i in 0 .. starts.length
+        TC_value_cycle_walk(tc, decls, &w, starts[i])
+    end
+end
+
+// Have the types that the members of @field(t) name, and theirs, an end? Each is asked once (@field(met)). A type's
+// arguments are asked before its members; what is still to ask is in the arena, the next one last (#1832).
+fn TC_instances_end(tc: *TypeChecker, decls: *DeclIndex, met: *HashMap<string, bool>, t: *Ty) -> bool
+    const a: *Arena = tc.arena
+    mut todo: Vec<ValueAt> = Vec.new(a, 8)
+    todo.push(ValueAt { ty: t, then: false })
+    loop
+        if todo.length == 0 return true end
+        const here: ValueAt = todo[todo.length - 1]
+        todo.truncate(todo.length - 1)
+        const u: *Ty = here.ty
+        if u == null continue end
+        if here.then == false
+            if Ty_depth(u) > TC_NEST_MAX return false end
+            todo.push(ValueAt { ty: u, then: true })
+            mut i: i64 = u.args.length - 1
+            loop
+                if i < 0 break end
+                todo.push(ValueAt { ty: u.args[i], then: false })
+                i = i - 1
+            end
+            continue
+        end
+        const def: *ASTNode = DeclIndex_aggregate(decls, u)
+        if def == null or ArenaHint_has_value_members(def) == false continue end
+        const key: string = ArenaHint_instance_key(decls, a, u)
+        if met.has(key) continue end
+        met.insert(key, true)
+        const ms: Vec<*Ty> = ArenaHint_member_tys(a, decls, u)
+        mut i: i64 = ms.length - 1
+        loop
+            if i < 0 break end
+            todo.push(ValueAt { ty: ms[i], then: false })
+            i = i - 1
+        end
+    end
+end
+
+// A type a walk of this file has still to see, and whether it comes back to it: to its members once its arguments are
+// asked (TC_instances_end), or to leave it once what it holds is walked (TC_value_cycle_walk).
+struct ValueAt
+    ty: *Ty
+    then: bool
+end
+
+fn TC_nest_report(tc: *TypeChecker, w: *ValueCycles, t: *Ty)
+    const a: *Arena = tc.arena
+    tc.no_size = true
+    const line: i64 = w.lines.get(t.base) ?? 0
+    const here: string = tc.current_file
+    tc.current_file = w.files.get(t.base) ?? here
+    TypeChecker_error_with_fix(tc, f"E_TYPE_NEST: the types that '{Ty_source(a, t)}' names in its members have no end: each instance names one with a larger type argument, nested deeper than {TC_NEST_MAX} levels.", line, "hint", line, "", "", "name the member's type with the parameter itself (`*Tree<T>`), and not with a type built of it (`*Tree<Tree<T>>`).")
+    tc.current_file = here
+end
+
+// Follow what a value of type @field(t) holds by value. The way to the type being followed is @field(w).path, and what
+// is still to follow is in the arena too, the next one last: types hold one another as deep as they are declared (#1832).
+fn TC_value_cycle_walk(tc: *TypeChecker, decls: *DeclIndex, w: *ValueCycles, t: *Ty)
+    const a: *Arena = tc.arena
+    mut todo: Vec<ValueAt> = Vec.new(a, 8)
+    todo.push(ValueAt { ty: t, then: false })
+    loop
+        if todo.length == 0 return end
+        const here: ValueAt = todo[todo.length - 1]
+        todo.truncate(todo.length - 1)
+        if here.then
+            w.path.truncate(w.path.length - 1)
+            w.keys.truncate(w.keys.length - 1)
+            continue
+        end
+        const u: *Ty = here.ty
+        if u == null or u.ptrs > 0 continue end
+        const of_result: bool = u.base.eq("Result")
+        const def: *ASTNode = DeclIndex_aggregate(decls, u)
+        if of_result == false and (def == null or ArenaHint_has_value_members(def) == false) continue end
+        const key: string = Ty_canonical(decls.ty_print, a, u)
+        mut on_path: i64 = -1
+        for i in 0 .. w.keys.length
+            if w.keys[i].eq(key)
+                on_path = i
+                break
+            end
+        end
+        if on_path >= 0
+            TC_value_cycle_report(tc, w, on_path)
+            continue
+        end
+        if w.done.has(key) continue end
+        w.done.insert(key, true)
+        w.path.push(u)
+        w.keys.push(key)
+        todo.push(ValueAt { ty: null, then: true })
+        if of_result
+            if u.args.length > 0 todo.push(ValueAt { ty: u.args[0], then: false }) end
+        else
+            const ms: Vec<*Ty> = ArenaHint_member_tys(a, decls, u)
+            mut i: i64 = ms.length - 1
+            loop
+                if i < 0 break end
+                todo.push(ValueAt { ty: ms[i], then: false })
+                i = i - 1
+            end
+        end
+    end
+end
+
+// The cycle is the path from its place @field(at) on. It is told from the first type on it that the program declares
+// with no parameters, else from the first it declares: whichever the walk came in by.
+fn TC_value_cycle_report(tc: *TypeChecker, w: *ValueCycles, at: i64)
+    const a: *Arena = tc.arena
+    tc.no_size = true
+    const m: i64 = w.path.length - at
+    mut start: i64 = -1
+    for j in 0 .. m
+        const t: *Ty = w.path[at + j]
+        if w.lines.has(t.base) == false continue end
+        if start < 0 start = j end
+        if t.args.length == 0
+            start = j
+            break
+        end
+    end
+    if start < 0 start = 0 end
+    const first: string = Ty_source(a, w.path[at + start])
+    mut chain: string = first
+    for j in 1 .. m + 1
+        chain = chain.concat(a, " → ").concat(a, Ty_source(a, w.path[at + (start + j) % m]))
+    end
+    const base: string = w.path[at + start].base
+    const line: i64 = w.lines.get(base) ?? 0
+    const here: string = tc.current_file
+    tc.current_file = w.files.get(base) ?? here
+    TypeChecker_error_with_fix(tc, f"E_VALUE_CYCLE: '{first}' holds itself by value: {chain}. A value of it would contain another whole value of it, without end, so it has no size.", line, "hint", line, "", "", "hold one link of the cycle through a pointer (`next: *Node`) or in a container (`Vec<Node>` holds its elements behind a pointer).")
+    tc.current_file = here
+end

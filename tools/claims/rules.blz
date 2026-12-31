@@ -1,0 +1,895 @@
+// The check: what the documents say, what the files show, and the lock, joined.
+// Each rule has a name; `without` takes one out, which only the self-test does.
+
+import "std/iter.blz"
+import "std/crypto.blz"
+import "text.blz"
+import "config.blz"
+import "glob.blz"
+import "repo.blz"
+import "blocks.blz"
+import "tags.blz"
+import "evidence.blz"
+import "lock.blz"
+import "sidecar.blz"
+import "cover.blz"
+
+pub struct Finding
+    path: string
+    line: i64
+    rule: string
+    message: string
+    paste: string
+end
+
+pub struct Claim
+    id: string
+    path: string
+    line: i64
+    first: i64
+    text: string
+    seen: string
+    ref: string
+end
+
+// A tag that nothing shows: OPINION, NONE and INTENT, a plan with its id and
+// the addresses it is followed at.
+pub struct Plain
+    word: string
+    id: string
+    refs: Vec<string>
+    path: string
+    line: i64
+    first: i64
+    text: string
+    seen: string
+end
+
+// What a document says is unverified: the tags of its head and headings, and
+// the sentences without a tag under them.
+pub struct Stand
+    path: string
+    scopes: Vec<Scope>
+    said: Vec<Said>
+end
+
+pub struct World
+    repo: Repo
+    config: Config
+    files: Vec<string>
+    documents: Vec<string>
+    stands: Vec<Stand>
+    claims: Vec<Claim>
+    plain: Vec<Plain>
+    bare: Vec<Finding>
+    places: Vec<Place>
+    lock: Lock
+    findings: Vec<Finding>
+    // places in files that git does not track yet
+    untracked: Vec<Place>
+    // ids whose entry in a sidecar is of another text than the sentence
+    stale: Vec<string>
+    // the tool as it is typed, for the messages
+    command: string
+end
+
+pub enum CheckError
+    CannotJudge
+end
+
+pub fn finding(w: *World, path: string, line: i64, rule: string, message: string, paste: string) allocs
+    w.findings.push(Finding { path: path, line: line, rule: rule, message: message, paste: paste })
+end
+
+fn readText(path: string) -> Result<string, CheckError> allocs performs env, fs, proc
+    match File.read(ambient, path)
+        case Ok(text) => return Ok(text)
+        case Error(e) => return Error(CheckError.CannotJudge, f"cannot read {path}: {e}")
+    end
+end
+
+// The text of a file that may be absent: "" then.
+fn readIfThere(path: string) -> Result<string, CheckError> allocs performs env, fs, proc
+    const there: Result<bool> = File.exists(ambient, path)
+    if not there.ok return Error(CheckError.CannotJudge, f"cannot look at {path}: {there.error}") end
+    if not there.value return Ok("") end
+    return readText(path)
+end
+
+fn listLines(text: string) -> Vec<string> allocs
+    mut out: Vec<string> = Vec.new(ambient, 16)
+    const all: Vec<string> = lines(text)
+    for i in 0 .. all.length
+        const t: string = all[i].trim(ambient)
+        if t.length > 0 and not t.startsWith("#") out.push(t) end
+    end
+    return out
+end
+
+// A first words' id to paste for a sentence that has none.
+fn suggestedId(text: string) -> string allocs
+    mut sb: StringBuilder = StringBuilder.new(ambient, 48)
+    mut gap: bool = false
+    mut n: i64 = 0
+    const low: string = text.toLower(ambient)
+    for i in 0 .. low.length
+        const c: i64 = low[i]
+        if (c >= 97 and c <= 122) or low.isDigit(i)
+            if gap
+                n = n + 1
+                if n == 4 break end
+                sb.appendChar(45)
+            end
+            gap = false
+            sb.appendChar(low[i])
+        else
+            gap = sb.length > 0
+        end
+    end
+    if sb.length == 0 return "a-name" end
+    return sb.build()
+end
+
+// A tag that its author takes to be checked, in a file that no rule reads.
+fn claimLeftOut(w: *World, path: string, text: string) allocs
+    const doc: Doc = docRead(text)
+    mut got: Tagged = tagsNew()
+    for i in 0 .. doc.blocks.length
+        const b: Block = doc.blocks[i]
+        tagsOf(&b, "", false, &got)
+    end
+    for i in 0 .. got.tags.length
+        const t: Tag = got.tags[i]
+        if t.word.eq("CLAIM") finding(w, path, t.line, "claim-left-out", "a CLAIM in a file that a [[leftout]] takes out is checked by nothing: remove the tag, or the file from [[leftout]]", "") end
+    end
+end
+
+// The tags of a document and of its sidecar, and what they cover.
+struct Marks
+    got: Tagged
+    cover: Cover
+    differs: Vec<Differs>
+    stale: Vec<string>
+    // the lines of tags that stand in a document that has a sidecar
+    in_text: Vec<i64>
+end
+
+fn marksOf(document: string, beside: string, has_beside: bool) -> Marks allocs
+    const doc: Doc = docRead(document)
+    mut cover: Cover = coverRead(&doc)
+    mut got: Tagged = tagsNew()
+    for i in 0 .. doc.blocks.length
+        const b: Block = doc.blocks[i]
+        tagsOf(&b, cover.chains[i], not has_beside and covers(&cover, cover.chains[i]), &got)
+    end
+    mut m: Marks = Marks { got: got, cover: cover, differs: Vec.new(ambient, 4), stale: Vec.new(ambient, 4), in_text: Vec.new(ambient, 4) }
+    if not has_beside return m end
+    for i in 0 .. got.tags.length
+        m.in_text.push(got.tags[i].line)
+    end
+    for i in 0 .. cover.scopes.length
+        m.in_text.push(cover.scopes[i].line)
+    end
+    const b: Beside = readBeside(document, beside)
+    m.got = b.got
+    m.differs = b.differs
+    m.stale = b.stale
+    cover.scopes = b.scopes
+    m.cover = cover
+    return m
+end
+
+// The line that a reader sees is the first thing under the title: what stands
+// above it in the file is blank, a comment, front matter or the title. One that
+// is below anything else is late.
+fn firstUnderTitle(document: string, c: Cover) -> Cover allocs
+    mut out: Cover = c
+    const notices: Vec<i64> = c.notices
+    if notices.length == 0 return out end
+    mut seen: Vec<i64> = Vec.new(ambient, 2)
+    for k in 0 .. notices.length
+        if clearAbove(document, notices[k])
+            seen.push(notices[k])
+        else
+            out.late.push(notices[k])
+        end
+    end
+    out.notices = seen
+    return out
+end
+
+fn clearAbove(document: string, line: i64) -> bool allocs
+    const all: Vec<string> = lines(document)
+    mut comment: bool = false
+    mut front: bool = all.length > 0 and all[0].trimView().eq("---")
+    mut titles: i64 = 0
+    for i in 0 .. line - 1
+        if front
+            if i > 0 and all[i].trimView().eq("---") front = false end
+            continue
+        end
+        mut t: string = all[i].trim(ambient)
+        // what is left of the line without its comments
+        loop
+            if comment
+                const stop: i64 = t.indexOf("-->")
+                if stop < 0
+                    t = ""
+                    break
+                end
+                comment = false
+                t = t.view(stop + 3, t.length - (stop + 3)).trim(ambient)
+                continue
+            end
+            if not t.startsWith("<!--") break end
+            comment = true
+            t = t.view(4, t.length - 4)
+        end
+        if t.length == 0 continue end
+        if not t.startsWith("# ") return false end
+        titles = titles + 1
+    end
+    return titles <= 1
+end
+
+// The line that a reader sees is there exactly where the head has the tag.
+fn noticeRules(w: *World, path: string, c: *Cover) allocs
+    const late: Vec<i64> = c.late
+    for i in 0 .. late.length
+        finding(w, path, late[i], "unverified-line", "this line says that the page is unverified, and stands at its head", "")
+    end
+    mut at: i64 = 0
+    for i in 0 .. c.scopes.length
+        if c.scopes[i].name.length == 0 at = c.scopes[i].line end
+    end
+    const notices: Vec<i64> = c.notices
+    if coverWhole(c) and notices.length == 0
+        if File.isFile(ambient, repoPath(&w.repo, sidecarPath(path))) ?? false at = 1 end
+        finding(w, path, at, "unverified-line", "a document that is UNVERIFIED at its head says so to who reads it: add the line under its title", f"> {NOTICE}")
+    elif not coverWhole(c) and notices.length > 0
+        finding(w, path, notices[0], "unverified-line", "this line stands without <!-- UNVERIFIED --> at the head of the document: put the tag there, or take the line out", "")
+    end
+end
+
+// Whether nobody has read this sentence, as its tag and cover say.
+pub fn unread(s: *Said) -> bool
+    return s.unverified or s.under
+end
+
+// A tag over a part where every sentence has another tag says what is not so.
+fn emptyCovers(w: *World, path: string, c: *Cover, said: *Vec<Said>) allocs
+    for i in 0 .. c.scopes.length
+        const scope: Scope = c.scopes[i]
+        const keys: Vec<string> = c.keys
+        // the tag of a heading that is gone is a finding of its own
+        if scope.name.length > 0 and not holds(&keys, scope.name) continue end
+        mut left: bool = false
+        for k in 0 .. said.length
+            const s: Said = said[k]
+            if unread(&s) and underTag(s.chain, scope.name) left = true end
+        end
+        if not left
+            mut line: i64 = scope.line
+            if File.isFile(ambient, repoPath(&w.repo, sidecarPath(path))) ?? false line = 1 end
+            mut what: string = "the document"
+            if scope.name.length > 0 what = f"\"{scope.name}\"" end
+            finding(w, path, line, "unverified-empty", f"nothing under the UNVERIFIED of {what} is unread: take the tag out (and at a head the line)", "")
+        end
+    end
+end
+
+fn readDocument(w: *World, path: string, document: string) allocs
+    const doc: Doc = docRead(document)
+    for i in 0 .. doc.problems.length
+        finding(w, path, doc.problems[i].line, "unclosed", doc.problems[i].what, "")
+    end
+    const beside: string = sidecarPath(path)
+    mut text: string = ""
+    mut has: bool = File.isFile(ambient, repoPath(&w.repo, beside)) ?? false
+    if has
+        match File.read(ambient, repoPath(&w.repo, beside))
+            case Ok(t) => text = t
+            case Error(e) =>
+                finding(w, beside, 1, "tag", f"cannot be read: {e}", "")
+                has = false
+        end
+    end
+    mut m: Marks = marksOf(document, text, has)
+    m.cover = firstUnderTitle(document, m.cover)
+    // one form for each document
+    const in_text: Vec<i64> = m.in_text
+    for i in 0 .. in_text.length
+        finding(w, path, in_text[i], "both-forms", f"the tags of this document are in {beside}: none stands in it", "")
+    end
+    const differs: Vec<Differs> = m.differs
+    for i in 0 .. differs.length
+        finding(w, path, differs[i].line, differs[i].rule, differs[i].what, f"{w.command} sync {path}")
+    end
+    const stale: Vec<string> = m.stale
+    for i in 0 .. stale.length
+        w.stale.push(stale[i])
+    end
+    const cover: Cover = m.cover
+    for i in 0 .. cover.problems.length
+        finding(w, path, cover.problems[i].line, "tag", cover.problems[i].what, "")
+    end
+    noticeRules(w, path, &cover)
+    const got: Tagged = m.got
+    w.stands.push(Stand { path: path, scopes: cover.scopes, said: got.said })
+    emptyCovers(w, path, &cover, &got.said)
+    for i in 0 .. got.problems.length
+        finding(w, path, got.problems[i].line, "tag", got.problems[i].what, "")
+    end
+    for i in 0 .. got.several.length
+        finding(w, path, got.several[i].line, "sentence", f"a sentence ends here with no tag: \"...{tail(got.several[i].what)}\"", "<!-- CLAIM(a-name) -->  or OPINION, INTENT, NONE, UNVERIFIED")
+    end
+    for i in 0 .. got.bare.length
+        const f: Finding = Finding {
+            path: path, line: got.bare[i].line, rule: "bare",
+            message: f"no tag after \"{head(got.bare[i].what)}\"",
+            paste: f"<!-- CLAIM({suggestedId(got.bare[i].what)}) -->  or <!-- NONE -->"
+        }
+        w.bare.push(f)
+    end
+    for i in 0 .. got.tags.length
+        const t: Tag = got.tags[i]
+        if not t.word.eq("CLAIM")
+            mut id: string = ""
+            if t.ids.length > 0 id = t.ids[0] end
+            w.plain.push(Plain { word: t.word, id: id, refs: t.refs, path: path, line: t.line, first: t.first, text: t.text, seen: t.seen })
+            continue
+        end
+        for k in 0 .. t.ids.length
+            w.claims.push(Claim { id: t.ids[k], path: path, line: t.line, first: t.first, text: t.text, seen: t.seen, ref: t.ref })
+        end
+    end
+end
+
+fn head(s: string) -> string allocs
+    if s.length <= 60 return s end
+    mut n: i64 = 60
+    loop
+        if n == 0 or s[n] == 32 break end
+        n = n - 1
+    end
+    return f"{s.view(0, n)} ..."
+end
+
+fn tail(s: string) -> string allocs
+    if s.length <= 60 return s end
+    mut n: i64 = s.length - 60
+    loop
+        if n == s.length or s[n] == 32 break end
+        n = n + 1
+    end
+    return s.view(n, s.length - n)
+end
+
+// Everything that is read: the configuration, the files, the documents, the
+// places and the lock. No rule about the base is judged here.
+pub fn gather(folder: string, command: string) -> Result<World, CheckError> allocs performs env, fs, proc
+    const opened: Result<Repo> = repoOpen(folder)
+    if not opened.ok return Error(CheckError.CannotJudge, opened.error) end
+    const repo: Repo = opened.value
+    const config_text: string = readText(repoPath(&repo, "claims.toml"))?
+    const config_read: Result<Config> = configRead(config_text, false)
+    if not config_read.ok return Error(CheckError.CannotJudge, config_read.error) end
+    const config: Config = config_read.value
+    const files: Result<Vec<string>> = repoFiles(&repo)
+    if not files.ok return Error(CheckError.CannotJudge, files.error) end
+    const lock: Lock = lockRead(readIfThere(repoPath(&repo, "claims.lock"))?)
+    mut w: World = World {
+        repo: repo, config: config, files: Vec.new(ambient, files.value.length + 1),
+        documents: Vec.new(ambient, 64), stands: Vec.new(ambient, 64),
+        claims: Vec.new(ambient, 64), plain: Vec.new(ambient, 64), bare: Vec.new(ambient, 64),
+        places: Vec.new(ambient, 64), lock: lock, findings: Vec.new(ambient, 16),
+        untracked: Vec.new(ambient, 4), stale: Vec.new(ambient, 4), command: command
+    }
+    mut scan: Scan = scanNew()
+    // whether each [[leftout]] covers a Markdown file of the tree
+    mut covers: Vec<bool> = Vec.filled(ambient, w.config.leftout.length, false)
+    for i in 0 .. files.value.length
+        const path: string = files.value[i]
+        // Deleted and not yet told to git, or a folder of another repository.
+        const full: string = repoPath(&w.repo, path)
+        const is_file: Result<bool> = File.isFile(ambient, full)
+        if not (is_file ?? false) continue end
+        w.files.push(path)
+        if path.endsWith(".claims")
+            const of: string = path.view(0, path.length - 7)
+            if isMarkdown(of) and not (configDocument(&w.config, of) and (File.isFile(ambient, repoPath(&w.repo, of)) ?? false))
+                finding(&w, path, 1, "sidecar-orphan", f"the tags of {of}, which is no document of this tree", "")
+            end
+        end
+        const skipped: bool = configSkips(&w.config, path)
+        const document: bool = configDocument(&w.config, path)
+        if isMarkdown(path) and not document and not configLeftOut(&w.config, path)
+            finding(&w, path, 1, "uncovered", "a Markdown file that claims.toml neither reads nor leaves out: name it in `documents`, or leave it out with its reason in a [[leftout]]", "")
+        end
+        if skipped and document
+            finding(&w, path, 1, "skip-document", "a document is under `skip` in claims.toml: that would take its claims out in silence", "")
+        end
+        const left: bool = isMarkdown(path) and configLeftOut(&w.config, path)
+        if left
+            for k in 0 .. w.config.leftout.length
+                if globMatches(w.config.leftout[k].glob, path) covers[k] = true end
+            end
+        end
+        if skipped continue end
+        const text: string = readText(full)?
+        if left claimLeftOut(&w, path, text) end
+        const seen_problems: i64 = scan.problems.length
+        const seen_wrapped: i64 = scan.wrapped.length
+        const seen_empty: i64 = scan.empty.length
+        scanFile(path, configPlace(&w.config, path).kind, text, &scan)
+        for k in seen_wrapped .. scan.wrapped.length
+            finding(&w, path, scan.wrapped[k].line, "evidence-wrapped", scan.wrapped[k].what, "")
+        end
+        for k in seen_empty .. scan.empty.length
+            finding(&w, path, scan.empty[k].line, "evidence-empty", scan.empty[k].what, "")
+        end
+        for k in seen_problems .. scan.problems.length
+            finding(&w, path, scan.problems[k].line, "tag", scan.problems[k].what, "")
+        end
+        if document
+            w.documents.push(path)
+            readDocument(&w, path, text)
+        end
+    end
+    w.places = scan.places
+    for k in 0 .. covers.length
+        if not covers[k] finding(&w, "claims.toml", 1, "leftout-stale", f"the [[leftout]] '{w.config.leftout[k].glob}' covers no Markdown file of this tree: remove it", "") end
+    end
+    const others: Result<Vec<string>> = repoUntracked(&w.repo)
+    if not others.ok return Error(CheckError.CannotJudge, others.error) end
+    mut loose: Scan = scanNew()
+    for i in 0 .. others.value.length
+        const path: string = others.value[i]
+        if configSkips(&w.config, path) continue end
+        const full: string = repoPath(&w.repo, path)
+        if not (File.isFile(ambient, full) ?? false) continue end
+        const text: Result<string> = File.read(ambient, full)
+        if text.ok scanFile(path, "source", text.value, &loose) end
+    end
+    w.untracked = loose.places
+    for i in 0 .. w.lock.problems.length
+        finding(&w, "claims.lock", w.lock.problems[i].line, "lock-broken", w.lock.problems[i].what, "")
+    end
+    return Ok(w)
+end
+
+// What the pages of the base held, by the words of each sentence.
+struct Before
+    // read on some page
+    read: HashMap<string, bool>
+    // unverified on some page, and how often on each
+    unread: HashMap<string, bool>
+    times: HashMap<string, i64>
+    // for a sentence that tags cut in two kinds, on each page: the pieces that
+    // were read, a line each, and a blank line between two that read alike
+    kept: HashMap<string, string>
+    // the pages that had the tag, anywhere and at the head
+    tagged: Vec<string>
+    headed: Vec<string>
+end
+
+// The keys of the pieces that were read, of the sentence whose whole is at @at.
+fn readPieces(said: *Vec<Said>, at: i64, listed: bool) -> Vec<string> allocs
+    mut out: Vec<string> = Vec.new(ambient, 2)
+    for i in at + 1 .. said.length
+        const s: Said = said[i]
+        if s.whole or s.sentence != said[at].sentence break end
+        if s.tagged or (s.open and not listed) out.push(s.key) end
+    end
+    return out
+end
+
+// Whether the sentence whose whole is at @at has as read every piece that was
+// read of one of the like sentences of the base.
+fn keepsRead(said: *Vec<Said>, at: i64, kept: string) -> bool allocs
+    const now: Vec<string> = readPieces(said, at, false)
+    const alike: Vec<string> = kept.split(ambient, "\n\n")
+    for i in 0 .. alike.length
+        const pieces: Vec<string> = alike[i].split(ambient, "\n")
+        mut all: bool = true
+        for k in 0 .. pieces.length
+            if not holds(&now, pieces[k]) all = false end
+        end
+        if all return true end
+    end
+    return false
+end
+
+// One page of the base. A page of the list was read by nobody.
+fn pageBefore(was: *Before, path: string, st: *Stand, listed: bool) allocs
+    const said: Vec<Said> = st.said
+    const scopes: Vec<Scope> = st.scopes
+    mut tagged: bool = listed or scopes.length > 0
+    for i in 0 .. said.length
+        const s: Said = said[i]
+        if s.unverified tagged = true end
+        // a sentence with a piece that was read is read, whatever the rest; its
+        // pieces say what of it may stay unread
+        const read: bool = s.tagged or (s.open and not listed)
+        const rest: bool = unread(&s) or (listed and s.open)
+        if read _ = was.read.insert(s.key, true) end
+        if rest and not (s.whole and read)
+            _ = was.unread.insert(s.key, true)
+            const at: string = f"{path}\n{s.key}"
+            _ = was.times.insert(at, (was.times.get(at) ?? 0) + 1)
+        end
+        if s.whole and read and rest
+            const at: string = f"{path}\n{s.key}"
+            const pieces: string = String.join(ambient, readPieces(&said, i, listed), "\n")
+            mut all: string = pieces
+            if was.kept.has(at) all = f"{was.kept.get(at) ?? ""}\n\n{pieces}" end
+            _ = was.kept.insert(at, all)
+        end
+    end
+    mut head_tag: bool = listed
+    for i in 0 .. scopes.length
+        if scopes[i].name.length == 0 head_tag = true end
+    end
+    if tagged was.tagged.push(path) end
+    if head_tag was.headed.push(path) end
+end
+
+const WENT_UP: string = "UNVERIFIED only goes down: what was read is not unread again"
+
+// The tags of one page against what the pages of the base held. @from is the
+// name the page had there.
+fn grew(w: *World, st: *Stand, from: string, left_out: bool, was: *Before) allocs
+    const said: Vec<Said> = st.said
+    const scopes: Vec<Scope> = st.scopes
+    mut at: i64 = 0
+    mut head_tag: bool = false
+    for i in 0 .. scopes.length
+        if at == 0 at = scopes[i].line end
+        if scopes[i].name.length == 0
+            head_tag = true
+            at = scopes[i].line
+        end
+    end
+    // only a page that had the tag takes new words under it
+    const had: bool = holds(&was.tagged, from)
+    mut read_here: string = ""
+    for i in 0 .. said.length
+        const s: Said = said[i]
+        if was.read.has(s.key) and not was.unread.has(s.key)
+            read_here = s.text
+            break
+        end
+    end
+    if head_tag and not holds(&was.headed, from) and read_here.length > 0
+        finding(w, st.path, at, "unverified-grew", f"the head takes the tag anew and the page holds what was read at the base, as \"{head(read_here)}\": put the tag on the sections or sentences that are unread. {WENT_UP}", "")
+    end
+    mut here: HashMap<string, i64> = HashMap.new(ambient, 64)
+    // the sentences that have their finding: whole and pieces are one
+    mut told: HashMap<i64, bool> = HashMap.new(ambient, 16)
+    for i in 0 .. said.length
+        const s: Said = said[i]
+        if not unread(&s) continue end
+        // one that was cut in two kinds is held by the pieces that were read
+        const at_key: string = f"{from}\n{s.key}"
+        if s.whole and was.kept.has(at_key)
+            if keepsRead(&said, i, was.kept.get(at_key) ?? "") continue end
+            if told.has(s.sentence) continue end
+            _ = told.insert(s.sentence, true)
+            finding(w, st.path, s.line, "unverified-grew", f"\"{head(s.text)}\" was read in part at the base, and that part stands unverified here: give it its tag again. {WENT_UP}", "")
+            continue
+        end
+        if was.read.has(s.key)
+            const n: i64 = (here.get(s.key) ?? 0) + 1
+            _ = here.insert(s.key, n)
+            if was.unread.has(s.key) and n <= (was.times.get(f"{from}\n{s.key}") ?? 0) continue end
+            if told.has(s.sentence) continue end
+            _ = told.insert(s.sentence, true)
+            finding(w, st.path, s.line, "unverified-grew", f"\"{head(s.text)}\" was read at the base and stands unverified here: give it the tag of what it is (CLAIM, NONE, OPINION or INTENT). {WENT_UP}", "")
+        elif not had and not was.unread.has(s.key)
+            if told.has(s.sentence) continue end
+            _ = told.insert(s.sentence, true)
+            mut why: string = "was never read: on a page that had no UNVERIFIED at the base, new words take a tag of their own (to split a page, move the words first and change them after)"
+            if left_out why = "comes from a file that was left out at the base, which says of no sentence that it is unread: give each sentence its tag" end
+            finding(w, st.path, s.line, "unverified-grew", f"\"{head(s.text)}\" {why}", "")
+        end
+    end
+end
+
+// The marks of a page as the base has it.
+fn standAt(w: *World, rev: string, path: string, has_beside: bool) -> Result<Stand, CheckError> allocs performs env, fs, proc
+    const t: Result<string> = repoShow(&w.repo, rev, path)
+    if not t.ok return Error(CheckError.CannotJudge, t.error) end
+    mut side: string = ""
+    if has_beside
+        const s: Result<string> = repoShow(&w.repo, rev, sidecarPath(path))
+        if not s.ok return Error(CheckError.CannotJudge, s.error) end
+        side = s.value
+    end
+    const m: Marks = marksOf(t.value, side, has_beside)
+    return Ok(Stand { path: path, scopes: m.cover.scopes, said: m.got.said })
+end
+
+// A claim as the merge base has it: its sentence and ref=, or nothing.
+pub struct Was
+    found: bool
+    text: string
+    ref: string
+end
+
+// CLAIM(@id) at @rev: on the page @page, or wherever else it stood.
+pub fn claimAt(w: *World, rev: string, page: string, id: string) -> Result<Was, CheckError> allocs performs env, fs, proc
+    const at: Result<Vec<string>> = repoFilesAt(&w.repo, rev)
+    if not at.ok return Error(CheckError.CannotJudge, at.error) end
+    const before: Vec<string> = at.value
+    mut pages: Vec<string> = Vec.new(ambient, 64)
+    pages.push(page)
+    for i in 0 .. before.length
+        if configDocument(&w.config, before[i]) and not before[i].eq(page) pages.push(before[i]) end
+    end
+    for i in 0 .. pages.length
+        const path: string = pages[i]
+        if not holds(&before, path) continue end
+        const t: Result<string> = repoShow(&w.repo, rev, path)
+        if not t.ok return Error(CheckError.CannotJudge, t.error) end
+        const beside: string = sidecarPath(path)
+        const has: bool = holds(&before, beside)
+        mut side: string = ""
+        if has
+            const s: Result<string> = repoShow(&w.repo, rev, beside)
+            if not s.ok return Error(CheckError.CannotJudge, s.error) end
+            side = s.value
+        end
+        if not t.value.contains(id) and not side.contains(id) continue end
+        const m: Marks = marksOf(t.value, side, has)
+        const tags: Vec<Tag> = m.got.tags
+        for k in 0 .. tags.length
+            const tag: Tag = tags[k]
+            const ids: Vec<string> = tag.ids
+            if tag.word.eq("CLAIM") and holds(&ids, id) return Ok(Was { found: true, text: tag.text, ref: tag.ref }) end
+        end
+    end
+    return Ok(Was { found: false, text: "", ref: "" })
+end
+
+// The documents against the base: none may leave `documents`, and UNVERIFIED
+// only goes down. A base without claims.toml is where the tool came in.
+fn againstBase(w: *World, base: string) -> Result<void, CheckError> allocs performs env, fs, proc
+    const merge: Result<string> = repoMergeBase(&w.repo, base)
+    if not merge.ok return Error(CheckError.CannotJudge, f"the base '{base}' can't be read ({merge.error}): fetch it, or give one with --base") end
+    const at: Result<Vec<string>> = repoFilesAt(&w.repo, merge.value)
+    if not at.ok return Error(CheckError.CannotJudge, at.error) end
+    const before: Vec<string> = at.value
+    if not holds(&before, "claims.toml") return Ok() end
+    const old_text: Result<string> = repoShow(&w.repo, merge.value, "claims.toml")
+    if not old_text.ok return Error(CheckError.CannotJudge, old_text.error) end
+    const old_read: Result<Config> = configRead(old_text.value, true)
+    if not old_read.ok return Error(CheckError.CannotJudge, f"at the base: {old_read.error}") end
+    mut base_config: Config = old_read.value
+    const moved: Result<HashMap<string, string>> = repoRenames(&w.repo, merge.value)
+    if not moved.ok return Error(CheckError.CannotJudge, moved.error) end
+    mut old_list: Vec<string> = Vec.new(ambient, 16)
+    if base_config.untagged.length > 0 and holds(&before, base_config.untagged)
+        const t: Result<string> = repoShow(&w.repo, merge.value, base_config.untagged)
+        if not t.ok return Error(CheckError.CannotJudge, t.error) end
+        old_list = listLines(t.value)
+    end
+    const names: HashMap<string, string> = moved.value
+    const touched: Result<Vec<string>> = repoChanged(&w.repo, merge.value)
+    if not touched.ok return Error(CheckError.CannotJudge, touched.error) end
+    const changes: Vec<string> = touched.value
+    const stands: Vec<Stand> = w.stands
+    mut at_head: HashMap<string, i64> = HashMap.new(ambient, 64)
+    for i in 0 .. stands.length
+        _ = at_head.insert(stands[i].path, i)
+    end
+    mut was: Before = Before { read: HashMap.new(ambient, 256), unread: HashMap.new(ambient, 256), times: HashMap.new(ambient, 256), kept: HashMap.new(ambient, 64), tagged: Vec.new(ambient, 64), headed: Vec.new(ambient, 64) }
+    for i in 0 .. before.length
+        const path: string = before[i]
+        if not configDocument(&base_config, path) or configSkips(&base_config, path) continue end
+        const beside: string = sidecarPath(path)
+        const same: i64 = at_head.get(path) ?? -1
+        // a page that nothing touched is read once
+        if same >= 0 and not holds(&changes, path) and not holds(&changes, beside)
+            const st: Stand = stands[same]
+            pageBefore(&was, path, &st, holds(&old_list, path))
+        else
+            const st: Stand = standAt(w, merge.value, path, holds(&before, beside))?
+            pageBefore(&was, path, &st, holds(&old_list, path))
+        end
+    end
+    for i in 0 .. stands.length
+        const st: Stand = stands[i]
+        const from: string = names.get(st.path) ?? st.path
+        grew(w, &st, from, holds(&before, from) and configLeftOut(&base_config, from), &was)
+    end
+    // under its new name, where it was moved
+    mut new_name: HashMap<string, string> = HashMap.new(ambient, 16)
+    const froms: Vec<string> = names.keys(ambient)
+    for i in 0 .. froms.length
+        _ = new_name.insert(names.get(froms[i]) ?? "", froms[i])
+    end
+    for i in 0 .. before.length
+        const was: string = before[i]
+        if not configDocument(&base_config, was) or configSkips(&base_config, was) continue end
+        const now: string = new_name.get(was) ?? was
+        // a document of the base's list was read by nobody, and may be left out
+        if holds(&old_list, was) and configLeftOut(&w.config, now) continue end
+        if holds(&w.files, now) and not holds(&w.documents, now)
+            finding(w, "claims.toml", 1, "documents-shrunk", f"'{now}' was a document at the base and `documents` no longer names it", "")
+        end
+    end
+    return Ok()
+end
+
+// The text without a tag is a finding of its own.
+fn bareRules(w: *World) allocs
+    for i in 0 .. w.bare.length
+        w.findings.push(w.bare[i])
+    end
+end
+
+// The lock's key of the place at @at.
+pub fn placeKey(w: *World, at: i64) -> string allocs
+    const p: Place = w.places[at]
+    mut n: i64 = 1
+    for i in 0 .. at
+        if w.places[i].proof == p.proof and w.places[i].id.eq(p.id) and w.places[i].path.eq(p.path) n = n + 1 end
+    end
+    mut word: string = "evidence"
+    if p.proof word = "proof" end
+    return f"{word} {p.id} {p.path} {n}"
+end
+
+// ", in <file>, which git does not track" for a place of @id there, or "".
+fn untrackedNote(w: *World, id: string) -> string allocs
+    for i in 0 .. w.untracked.length
+        if w.untracked[i].id.eq(id) return f" (there is one in {w.untracked[i].path}, which git does not track: git add it)" end
+    end
+    return ""
+end
+
+// Whether an id's sentence says "every" and the like with no PROOF to show it.
+pub fn casesWanted(w: *World, c: *Claim) -> Vec<string> allocs
+    for i in 0 .. w.places.length
+        if w.places[i].proof and w.places[i].id.eq(c.id)
+            mut none: Vec<string> = Vec.new(ambient, 1)
+            return none
+        end
+    end
+    return wordsOfEveryCase(c.seen)
+end
+
+fn joinRules(w: *World) allocs
+    mut first: HashMap<string, i64> = HashMap.new(ambient, 64)
+    for i in 0 .. w.claims.length
+        const c: Claim = w.claims[i]
+        if first.has(c.id)
+            const other: Claim = w.claims[first.get(c.id) ?? 0]
+            finding(w, c.path, c.line, "duplicate-id", f"'{c.id}' names a second sentence: the first is at {other.path}:{other.line}", "")
+            continue
+        end
+        _ = first.insert(c.id, i)
+    end
+    // an id is of one sentence, a claim's or a plan's
+    mut plans: HashMap<string, i64> = HashMap.new(ambient, 16)
+    for i in 0 .. w.plain.length
+        const p: Plain = w.plain[i]
+        if p.id.length == 0 continue end
+        if first.has(p.id)
+            const other: Claim = w.claims[first.get(p.id) ?? 0]
+            finding(w, p.path, p.line, "duplicate-id", f"'{p.id}' names a second sentence: the first is at {other.path}:{other.line}", "")
+        elif plans.has(p.id)
+            const other: Plain = w.plain[plans.get(p.id) ?? 0]
+            finding(w, p.path, p.line, "duplicate-id", f"'{p.id}' names a second sentence: the first is at {other.path}:{other.line}", "")
+        else
+            _ = plans.insert(p.id, i)
+        end
+    end
+    mut shown: HashMap<string, i64> = HashMap.new(ambient, 64)
+    for i in 0 .. w.places.length
+        const p: Place = w.places[i]
+        _ = shown.insert(p.id, i)
+        mut word: string = "EVIDENCE"
+        if p.proof word = "PROOF" end
+        if not first.has(p.id) and plans.has(p.id)
+            finding(w, p.path, p.line, "orphan", f"{word}({p.id}) and {p.id} is a plan, INTENT: nothing shows what is not so yet", "")
+        elif not first.has(p.id)
+            finding(w, p.path, p.line, "orphan", f"{word}({p.id}) and no sentence names it", f"<!-- CLAIM({p.id}) -->")
+        end
+        const rule: PlaceRule = configPlace(&w.config, p.path)
+        if p.proof and (rule.kind.eq("tested") or rule.kind.eq("gated") or rule.kind.eq("measured"))
+            finding(w, p.path, p.line, "proof-kind", f"PROOF says there is no other case, and this place is {rule.kind}: it shows cases", f"EVIDENCE({p.id}): <what it shows>")
+        end
+        if (rule.kind.eq("tested") or rule.kind.eq("gated")) and rule.run.length == 0
+            finding(w, p.path, p.line, "no-run", f"claims.toml says this place is {rule.kind} and names nothing that runs it (`run`)", "")
+        end
+    end
+    for i in 0 .. w.claims.length
+        const c: Claim = w.claims[i]
+        if (first.get(c.id) ?? -1) != i continue end
+        if not shown.has(c.id) and c.ref.length == 0
+            finding(w, c.path, c.line, "no-evidence", f"nothing shows CLAIM({c.id}){untrackedNote(w, c.id)}", f"// EVIDENCE({c.id}): <what it shows>   (the file's own comment mark)")
+            continue
+        end
+        const words: Vec<string> = casesWanted(w, &c)
+        if words.length > 0 and lockGet(&w.lock, f"cases {c.id}").length == 0
+            const list: Vec<string> = words
+            finding(w, c.path, c.line, "needs-cases", f"CLAIM({c.id}) says \"{String.join(ambient, list, "\", \"")}\" and shows cases: narrow it, prove it, or say why they are enough", f"{w.command} accept {c.id} --cases \"<why the cases are enough>\"")
+        end
+    end
+end
+
+fn lockRules(w: *World) allocs
+    mut live: HashMap<string, i64> = HashMap.new(ambient, 64)
+    for i in 0 .. w.claims.length
+        const c: Claim = w.claims[i]
+        const key: string = f"claim {c.id}"
+        if live.has(key) continue end
+        _ = live.insert(key, i)
+        _ = live.insert(f"cases {c.id}", i)
+        const was: string = lockGet(&w.lock, key)
+        if was.length == 0
+            finding(w, c.path, c.line, "unlocked", f"CLAIM({c.id}) is not in claims.lock: read it against its evidence, then accept it", f"{w.command} accept {c.id}")
+        elif not was.eq(claimHash(c.text, c.ref))
+            finding(w, c.path, c.line, "changed", f"the sentence of CLAIM({c.id}) is not the one that was accepted", f"{w.command} accept {c.id}")
+        end
+    end
+    for i in 0 .. w.places.length
+        const p: Place = w.places[i]
+        // a place that no sentence names is an orphan, and nothing more
+        if not live.has(f"claim {p.id}") continue end
+        const key: string = placeKey(w, i)
+        _ = live.insert(key, i)
+        mut word: string = "EVIDENCE"
+        mut changed: string = "evidence-changed"
+        if p.proof
+            word = "PROOF"
+            changed = "proof-changed"
+        end
+        const was: string = lockGet(&w.lock, key)
+        if was.length == 0
+            finding(w, p.path, p.line, "unlocked", f"{word}({p.id}) here is not in claims.lock: read it against the sentence", f"{w.command} accept {p.id}")
+        elif not was.eq(p.hash)
+            finding(w, p.path, p.line, changed, f"what shows CLAIM({p.id}) here is not what was accepted: read it against the sentence", f"{w.command} accept {p.id}")
+        end
+    end
+    for i in 0 .. w.lock.entries.length
+        const key: string = w.lock.entries[i].key
+        if live.has(key) continue end
+        const parts: Vec<string> = key.split(ambient, " ")
+        const id: string = parts[1]
+        const place: bool = parts[0].eq("evidence") or parts[0].eq("proof")
+        if place and live.has(f"claim {id}")
+            finding(w, "claims.lock", 1, "evidence-gone", f"CLAIM({id}) was accepted with {parts[0]} in {parts[2]}, which is not there now{untrackedNote(w, id)}", f"{w.command} accept {id}")
+        else
+            finding(w, "claims.lock", 1, "lock-stale", f"'{key}' is of nothing that the tree holds", f"{w.command} accept {id}")
+        end
+    end
+end
+
+// The hash of a covered text (its white space is one already) and of the
+// address beside it.
+pub fn claimHash(text: string, ref: string) -> string allocs
+    return Crypto.sha256Hex(ambient, f"{text}\n{ref}")
+end
+
+pub fn check(folder: string, base: string, without: string, command: string) -> Result<World, CheckError> allocs performs env, fs, proc
+    mut w: World = gather(folder, command)?
+    mut against: string = base
+    if against.length == 0 against = w.config.base end
+    againstBase(&w, against)?
+    joinRules(&w)
+    lockRules(&w)
+    bareRules(&w)
+    mut kept: Vec<Finding> = Vec.new(ambient, w.findings.length + 1)
+    for i in 0 .. w.findings.length
+        if not w.findings[i].rule.eq(without) kept.push(w.findings[i]) end
+    end
+    kept.sort(fn(x, y)
+        const by: i64 = x.path.cmp(y.path)
+        if by != 0 return by end
+        return x.line - y.line
+    end)
+    w.findings = kept
+    return Ok(w)
+end

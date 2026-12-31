@@ -1,0 +1,449 @@
+// =========================================================================
+// tc_callform.blz — the Blitz spelling of a call, for a diagnostic to print
+// =========================================================================
+// One concept: a call that does not fit its callee is answered with the call
+// that DOES — the declared parameter list, in the spelling the author wrote the
+// call in (`name(...)`, `Ns.name(...)`, `recv.name(...)`), and for the two
+// shapes whose fix is mechanical, the corrected call itself: an arena-first
+// method called without its arena (`s.trim()` → `s.trim(arena)`), and a print
+// given several values (`println("a", n)` → `println(f"a {n}")`). A count
+// alone ("takes 2, but 1 were given") states a fact and leaves the form to be
+// guessed, and a guessed form is where the next rejection comes from.
+//
+// Defines: TC_callee_decl, TC_param_list,
+//          TC_arena_in_scope, TC_expr_text, TCHint_arity,
+//          TC_arena_first_missing, TC_arena_param, TC_print_fstring_form
+
+import "src/decl_index.blz"
+import "src/arena_hint.blz"
+import "src/contract_verifier.blz"
+import "src/parser.blz"
+import "src/scope.blz"
+import "src/tc_call.blz"
+import "src/tc_da.blz"
+import "src/tc_held.blz"
+import "src/tc_generated.blz"
+import "src/tc_hints.blz"
+import "src/tc_registries.blz"
+import "src/tc_typeresolve.blz"
+import "src/ty.blz"
+import "src/typechecker.blz"
+import "src/error_path.blz"
+
+@doc(
+    purpose: "The FunctionDef that declares @field(name) — a plain fn, a generic template's body, or an `implement` block's method — or null."
+    why: "The parameter NAMES live only on the declaration; the signature registry keeps types. A printed signature with names (`capacity: i64`) says what each slot is for, which a bare type list does not."
+)
+fn TC_callee_decl(tc: *TypeChecker, name: string) -> *ASTNode
+    if tc.program == null return null end
+    return DeclIndex_for(tc).callables.get(name) ?? null
+end
+
+@doc(
+    purpose: "The declared parameter list of @field(name) as source text (`arena: *Arena, capacity: i64`), leaving out slot @field(skip) (-1 keeps every slot) — the slot a receiver fills."
+    why: "Read off the declaration when there is one, so the names come with the types; a builtin registered without a declaration (`Arena_new`) answers from the signature registry, types only, each marked as a placeholder (`<i64>`) because there is no name to print."
+)
+fn TC_param_list(tc: *TypeChecker, name: string, skip: i64) -> string
+    mut out: string = ""
+    mut d: *ASTNode = TC_callee_decl(tc, name)
+    if d != null
+        for i in 0 .. d.children.length
+            if i == skip continue end
+            mut p: *ASTNode = d.children[i]
+            if p == null continue end
+            if out.length > 0 out = out.concat(tc.arena, ", ") end
+            out = out.concat(tc.arena, p.lexeme)
+            if p.condition != null
+                out = out.concat(tc.arena, ": ")
+                out = out.concat(tc.arena, Ty_source(tc.arena, TC_denotes(tc, p.condition)))
+            end
+        end
+        return out
+    end
+    // A generated helper has no declaration, but its parameters have the
+    // names the helper table shows its signature with.
+    const helper: string = TC_type_helper_suffix(tc, name)
+    const n: i64 = FnSigRegistry_arity(tc.fn_sigs, name)
+    for i in 0 .. n
+        if i == skip continue end
+        if out.length > 0 out = out.concat(tc.arena, ", ") end
+        const pt: string = Ty_source(tc.arena, FnSigRegistry_param_type(tc.fn_sigs, name, i))
+        if helper.length > 0
+            out = out.concat(tc.arena, TC_helper_param_name(helper, i)).concat(tc.arena, ": ").concat(tc.arena, pt)
+        else
+            out = out.concat(tc.arena, "<").concat(tc.arena, pt).concat(tc.arena, ">")
+        end
+    end
+    return out
+end
+
+@doc(
+    purpose: "An arena expression an author can pass here as a `*Arena` argument — `ambient` inside an `allocs` function or a `with arena` block, else the nearest binding typed `*Arena` (its name) or `Arena` (its address, `&arena`) — or \"\" when there is none."
+    why: "A corrected call that supplies an arena must name one the author can actually pass; printing a name nothing binds would trade this diagnostic for E_UNDECLARED, and an owned `Arena` binding is passed by address, as every allocating call in the canonical idioms writes it."
+)
+fn TC_arena_in_scope(tc: *TypeChecker) -> string
+    if tc.current_fn_is_allocs or tc.with_arena_depth > 0 return "ambient" end
+    mut s: *Scope = tc.current_scope
+    loop
+        if s == null break end
+        for i in 0 .. s.symbols.length
+            mut sym: *Symbol = s.symbols[s.symbols.length - 1 - i]
+            const st: *Ty = sym.ty
+            if st == null or st.args.length > 0 or st.base.eq("Arena") == false continue end
+            if st.ptrs == 1 return sym.name end
+            if st.ptrs == 0 return "&".concat(tc.arena, sym.name) end
+        end
+        s = s.parent
+    end
+    return ""
+end
+
+@doc(
+    purpose: "L013 for `alloc T {...}` (@field(node)) where no ambient arena is: with an arena in scope (TC_arena_in_scope), the form that allocates into THAT arena — `mut x: *T = T.alloc(<arena>)` and a store per field of the literal, as written — else the two ways to get an ambient arena."
+    why: "An `*Arena` parameter is an arena, not an ambient one, and the message used to offer only `allocs` and `with arena(N) as a` — the second making a NEW arena — so an author holding one cycled through spellings for five rounds (#507). The arena is read off the enclosing scope as E_ARENA_ARG reads it, and the stores off the literal, so the fix applied as written compiles."
+    why: "A type whose ZERO holds an invariant (TC_zero_reaches_invariant) stops at `T.alloc`, which checks the zero it hands out, so for it `allocs` comes first: the literal is built whole and checked once."
+)
+fn TC_report_alloc_no_ambient(tc: *TypeChecker, node: *ASTNode)
+    const lit: *ASTNode = node.left
+    mut ty: *Ty = null
+    mut tname: string = node.lexeme
+    if lit != null and lit.condition != null
+        ty = TC_denotes(tc, lit.condition)
+        if ty != null tname = Ty_source(tc.arena, ty) end
+    end
+    mut m: string = "L013: `alloc ".concat(tc.arena, tname).concat(tc.arena, " {...}` allocates into the ambient arena, and there is none here — only an `allocs` function and a `with arena` block have one. ")
+    const here: string = TC_arena_in_scope(tc)
+    if here.length == 0
+        m = m.concat(tc.arena, "Fix: declare the enclosing function `allocs`, or wrap the use in a `with arena(N) as a` block.")
+        TypeChecker_error(tc, m, node.line)
+        return
+    end
+    // The constructor as the source spells it: a generic struct's is the
+    // prefix form with its arguments (`Box_alloc<i64>`).
+    mut ctor: string = tname.concat(tc.arena, ".alloc")
+    if ty != null and ty.args.length > 0
+        ctor = ty.base.concat(tc.arena, "_alloc<").concat(tc.arena, Ty_args_source(tc.arena, ty)).concat(tc.arena, ">")
+    end
+    mut x: string = "x"
+    mut k: i64 = 1
+    loop
+        if Scope_lookup(tc.current_scope, x) == null break end
+        x = "x".concat(tc.arena, String.fromInt(tc.arena, k))
+        k = k + 1
+    end
+    mut form: string = "`mut ".concat(tc.arena, x).concat(tc.arena, ": *").concat(tc.arena, tname).concat(tc.arena, " = ").concat(tc.arena, ctor)
+    form = form.concat(tc.arena, "(").concat(tc.arena, here).concat(tc.arena, ")`")
+    mut spread: bool = false
+    if lit != null
+        for i in 0 .. lit.children.length
+            const f: *ASTNode = lit.children[i]
+            if f == null continue end
+            if f.type == NodeType.SpreadField
+                spread = true
+                continue
+            end
+            if f.type != NodeType.FieldInit continue end
+            mut v: string = f.lexeme
+            if f.left != null v = ContractVerifier_expr_str(tc.arena, f.left) end
+            form = form.concat(tc.arena, ", then `").concat(tc.arena, x).concat(tc.arena, ".").concat(tc.arena, f.lexeme).concat(tc.arena, " = ").concat(tc.arena, v).concat(tc.arena, "`")
+        end
+    end
+    if spread form = form.concat(tc.arena, ", then a store per field the spread supplies") end
+    // A parameter is dropped with `allocs`; an arena the function made is
+    // not its caller's to replace.
+    mut allocs_form: string = "declare the function `allocs` — the literal then allocates into its caller's arena"
+    if here.startsWith("&") == false
+        allocs_form = allocs_form.concat(tc.arena, " — and drop the `").concat(tc.arena, here).concat(tc.arena, "` parameter, which its callers then no longer pass")
+    end
+    m = m.concat(tc.arena, "`").concat(tc.arena, here).concat(tc.arena, "` is an arena in scope, but a held arena is not ambient. ")
+    if TC_zero_holds_result(tc, ty)
+        m = m.concat(tc.arena, "The zero `").concat(tc.arena, ctor).concat(tc.arena, "` hands out would hold a Result, an Error that nobody built (E_ZERO_RESULT), so build it whole: ").concat(tc.arena, allocs_form).concat(tc.arena, ".")
+    elif TC_zero_holds_machine(tc, ty)
+        m = m.concat(tc.arena, "The zero `").concat(tc.arena, ctor).concat(tc.arena, "` hands out would hold a machine in a state that nobody named (E_MACHINE_STATE), so build it whole: ").concat(tc.arena, allocs_form).concat(tc.arena, ".")
+    elif TC_zero_reaches_invariant(tc, ty)
+        m = m.concat(tc.arena, "`").concat(tc.arena, tname).concat(tc.arena, "` declares an `invariant`, and the zero `").concat(tc.arena, ctor)
+        m = m.concat(tc.arena, "` hands out is checked against it, so build it whole: ").concat(tc.arena, allocs_form).concat(tc.arena, ".")
+    else
+        m = m.concat(tc.arena, "Fix: allocate into `").concat(tc.arena, here).concat(tc.arena, "` with the type's constructor and store the fields — ").concat(tc.arena, form)
+        m = m.concat(tc.arena, "; or ").concat(tc.arena, allocs_form).concat(tc.arena, ".")
+    end
+    TypeChecker_error(tc, m, node.line)
+end
+
+@doc(
+    purpose: "How the code at this site gets an arena when TC_arena_in_scope has none to name: the caller's, when the enclosing function's declared return can carry an allocation, else one it creates."
+    why: "Read off the enclosing function's declaration (ArenaHint_take_one), so E_ARENA_ARG, the arena-first E_ARITY and E_PRINT_ARG give the same advice E_FSTRING_ARENA and L015 give — the local arena they all used to offer is a use-after-free (L015) the moment the function returns what it allocated."
+)
+fn TC_arena_take_here(tc: *TypeChecker) -> string
+    mut fnode: *ASTNode = tc.current_fn_node
+    if fnode == null return ArenaHint_local() end
+    return ArenaHint_take_one(tc.arena, fnode.lexeme, TypeChecker_declared_ret(tc, fnode))
+end
+
+@doc(
+    purpose: "E_ARENA_ARG: a name nothing declares, passed where the callee declares an `*Arena` — answered with the arena this site has, or how it gets one."
+    why: "Hints teach by example with an `arena` the example never creates (`Vec.new(arena, 4)`), and the name, copied, met the generic uncoded \"Use of undeclared identifier\" (R67 run 4, blind arm: rounds 3-8 of the Vec tasks). The slot says what the name was meant to be, so the answer is the arena form available HERE: `ambient` in a `test` block, an `allocs` function or a `with arena` block, the name of an `*Arena` parameter, `&x` for a local arena — and otherwise how this function takes one. @field(name)"
+)
+fn TCHint_arena_arg(tc: *TypeChecker, name: string, line: i64)
+    const here: string = TC_arena_in_scope(tc)
+    mut m: string = "E_ARENA_ARG: `".concat(tc.arena, name)
+    m = m.concat(tc.arena, "` names nothing in scope, and this argument is an `*Arena` — ")
+    if here.length > 0
+        m = m.concat(tc.arena, "the arena here is `").concat(tc.arena, here).concat(tc.arena, "`: pass that.")
+    else
+        m = m.concat(tc.arena, "no arena is in scope here: ").concat(tc.arena, TC_arena_take_here(tc)).concat(tc.arena, ".")
+    end
+    TypeChecker_error_with_fix(tc, m, line, TCHintAction_replace(), line, name, here, "An allocating call takes the arena it allocates into as an `*Arena` argument.")
+end
+
+@doc(
+    purpose: "Is argument @field(i) of the call @field(call) in a slot its callee declares `*Arena`?"
+    why: "Asked only after the argument turned out to be a name nothing declares, so the declaration scan it costs is paid by broken programs. The slot is read the way the lowering fills it: a namespace call's arguments are its slots in order; a receiver call skips the slot its receiver fills (TC_ufcs_receiver_slot, read off the declaration)."
+)
+fn TC_arg_is_arena_slot(tc: *TypeChecker, call: *ASTNode, i: i64) -> bool
+    ErrorPath_enter(tc.arena, "arena-slot lookup")
+    if call == null return false end
+    mut callee: string = ""
+    mut slot: i64 = i
+    if call.type == NodeType.FunctionCall
+        if TC_call_is_struct_literal(call) return false end
+        callee = call.lexeme
+    elif call.type == NodeType.MethodCall
+        callee = TC_namespace_call_name(tc, call)
+        if callee.length == 0
+            callee = TC_ufcs_call_name(tc, call)
+            if callee.length == 0 return false end
+            const rs: i64 = TC_ufcs_receiver_slot(tc, call, callee)
+            if slot >= rs slot = slot + 1 end
+        end
+    else
+        return false
+    end
+    mut d: *ASTNode = TC_callee_decl(tc, callee)
+    if d != null
+        if slot >= d.children.length return false end
+        mut prm: *ASTNode = d.children[slot]
+        if prm == null or prm.condition == null return false end
+        return TC_canonical_type(tc, prm.condition).eq("Arena*")
+    end
+    return Ty_is_arena_ptr(FnSigRegistry_param_type(tc.fn_sigs, callee, slot))
+end
+
+@doc(
+    purpose: "Source text for @field(node) when it has a short spelling (a name, a field chain, a literal, a call), or @field(fallback)."
+    why: "The corrected call is printed with the author's own receiver and arguments, not placeholders, so it can be pasted over the line that failed. The one AST renderer answers; an expression it cannot spell compactly falls back rather than printing something the author did not write."
+)
+fn TC_expr_text(tc: *TypeChecker, node: *ASTNode, fallback: string) -> string
+    if node == null return fallback end
+    const s: string = ContractVerifier_expr_str(tc.arena, node)
+    if s.length == 0 or s.length > 40 return fallback end
+    return s
+end
+
+@doc(
+    purpose: "Source text for @field(node) as the RECEIVER of a dot — TC_expr_text, parenthesized when it is not one indivisible unit — or @field(fallback)."
+    why: "A message that prints `<receiver>.<method>(...)` joins the dot itself, so the receiver has to be spelled as an operand of that dot: `(g() ?? 1.0).floor(...)`, never `g() ?? 1.0.floor(...)`, which is a different expression. The parenthesization is the renderer's own postfix rule (ContractVerifier_postfix_operand), so a message and a contract report print a receiver alike."
+)
+fn TC_receiver_text(tc: *TypeChecker, node: *ASTNode, fallback: string) -> string
+    if node == null return fallback end
+    const s: string = ContractVerifier_postfix_operand(tc.arena, node)
+    if s.length == 0 or s.length > 40 return fallback end
+    return s
+end
+
+@doc(
+    purpose: "E_ARITY, with the declared parameter list written in the spelling the call used. @field(spelled) is that spelling's callee — `name`, `Ns.name` or `recv.name` — and @field(skip) the slot a receiver fills (-1 for none)."
+    why: "Every E_ARITY site used to print only the two counts, so the author learned the call was wrong and not what the right one is. The parameter list is read off the declaration (TC_param_list), so the next callee of any shape prints its own."
+)
+fn TCHint_arity(tc: *TypeChecker, name: string, spelled: string, want: i64, got: i64, skip: i64, line: i64)
+    mut m: string = "E_ARITY: '".concat(tc.arena, name)
+    m = m.concat(tc.arena, "' takes ")
+    m = m.concat(tc.arena, String.fromInt(tc.arena, want))
+    if want == 1
+        m = m.concat(tc.arena, " argument, but ")
+    else
+        m = m.concat(tc.arena, " arguments, but ")
+    end
+    m = m.concat(tc.arena, String.fromInt(tc.arena, got))
+    m = m.concat(tc.arena, " were given")
+    if skip >= 0
+        m = m.concat(tc.arena, " (the receiver fills one)")
+    end
+    m = m.concat(tc.arena, ".")
+    mut expl: string = "Its declaration: `".concat(tc.arena, spelled)
+    expl = expl.concat(tc.arena, "(")
+    expl = expl.concat(tc.arena, TC_param_list(tc, name, skip))
+    expl = expl.concat(tc.arena, ")`.")
+    TypeChecker_error_with_fix(tc, m, line, TCHintAction_hint(), line, "", "", expl)
+end
+
+@doc(
+    purpose: "E_ARITY for a method called without its arena — `s.trim()`, `a.clone()` — printing the corrected call with the arena in the slot its declaration gives it: `s.trim(arena)`, `a.clone(arena)`. Answers true when it reported."
+    why: "An arena-first method takes the arena FIRST in the argument list while the receiver sits left of the dot, so the count message (`takes 2, but 1 were given (the receiver fills one)`) plus the E_ARG_TYPE that followed it — argument 1 declared `Arena*` but got `string` — read as \"move the string\", and `arena.trim(s)` is what an author wrote next. A derived `_clone` takes it LAST. Either way the corrected call is the one spelling that answers it."
+    why: "Fires only when exactly the arena is missing: one argument is short, no argument given is itself an arena, and the declaration has an arena parameter the receiver does not fill — read off the declared parameters (TC_arena_param), with the receiver's slot read off the declaration too (TC_ufcs_receiver_slot, the predicate the lowering uses). The arena named is one in scope (TC_arena_in_scope); with none, the message says how to make one."
+)
+fn TC_arena_first_missing(tc: *TypeChecker, node: *ASTNode, name: string, want: i64, got: i64) -> bool
+    if got != want - 1 return false end
+    const slot: i64 = TC_ufcs_receiver_slot(tc, node, name)
+    mut ai: i64 = TC_arena_param(tc, name, slot)
+    // A generic template's parameters are not in the signature registry; its
+    // receiver slot alone says the arena precedes it.
+    if ai < 0 and slot == 1 ai = 0 end
+    if ai < 0 return false end
+    for i in 0 .. node.children.length
+        // An `Arena` or `*Arena` argument is the arena already.
+        const t0: *Ty = TC_resolve_expr_type(tc, node.children[i])
+        if t0 != null and t0.base.eq("Arena") and t0.ptrs <= 1 and t0.args.length == 0 return false end
+    end
+    // The written argument the arena becomes: its declared slot, less the
+    // receiver's when the receiver precedes it.
+    mut wi: i64 = ai
+    if slot < ai wi = ai - 1 end
+    mut arena_name: string = TC_arena_in_scope(tc)
+    const have_arena: bool = arena_name.length > 0
+    if have_arena == false
+        // The call is written with the arena the advice below makes: the
+        // caller's (`ambient`, once the function is `allocs`) or a local one.
+        arena_name = "&arena"
+        if tc.current_fn_node != null and ArenaHint_needs_caller(tc.current_fn_node.lexeme, TypeChecker_declared_ret(tc, tc.current_fn_node))
+            arena_name = "ambient"
+        end
+    end
+    const recv: string = TC_receiver_text(tc, node.left, "s")
+    mut call: string = recv.concat(tc.arena, ".")
+    call = call.concat(tc.arena, node.lexeme)
+    call = call.concat(tc.arena, "(")
+    for i in 0 .. node.children.length + 1
+        if i > 0 call = call.concat(tc.arena, ", ") end
+        if i == wi
+            call = call.concat(tc.arena, arena_name)
+        elif i < wi
+            call = call.concat(tc.arena, TC_expr_text(tc, node.children[i], "<arg>"))
+        else
+            call = call.concat(tc.arena, TC_expr_text(tc, node.children[i - 1], "<arg>"))
+        end
+    end
+    call = call.concat(tc.arena, ")")
+    mut m: string = "E_ARITY: `".concat(tc.arena, node.lexeme)
+    // The reason is the callee's own: read off its declared return type, or the
+    // registered signature's for a builtin with no declaration.
+    mut ret: *Ty = TypeChecker_declared_ret(tc, TC_callee_decl(tc, name))
+    if ret == null ret = FnSigRegistry_ret(tc.fn_sigs, name) end
+    m = m.concat(tc.arena, "` ").concat(tc.arena, ArenaHint_why_arena(ret))
+    if slot == 1 and ai == 0
+        m = m.concat(tc.arena, ", so it takes an arena FIRST, before any other argument (the receiver stays left of the dot) — write `")
+    else
+        m = m.concat(tc.arena, ", so it takes an arena (the receiver stays left of the dot) — write `")
+    end
+    m = m.concat(tc.arena, call)
+    m = m.concat(tc.arena, "`.")
+    mut expl: string = "Its declaration: `".concat(tc.arena, name)
+    expl = expl.concat(tc.arena, "(")
+    expl = expl.concat(tc.arena, TC_param_list(tc, name, 0 - 1))
+    if slot == 1 and ai == 0
+        expl = expl.concat(tc.arena, ")` — the receiver fills the parameter after the arena.")
+    else
+        expl = expl.concat(tc.arena, ")` — the receiver fills parameter ").concat(tc.arena, String.fromInt(tc.arena, slot + 1)).concat(tc.arena, ".")
+    end
+    if have_arena == false
+        expl = expl.concat(tc.arena, " No arena is in scope here: ").concat(tc.arena, TC_arena_take_here(tc)).concat(tc.arena, ".")
+    end
+    TypeChecker_error_with_fix(tc, m, node.line, TCHintAction_hint(), node.line, "", call, expl)
+    return true
+end
+
+// The index of the `*Arena` parameter of the registered function @field(name)
+// that the receiver (in slot @field(slot)) does not fill — the first one — or
+// -1 when it has none or is not in the signature registry.
+fn TC_arena_param(tc: *TypeChecker, name: string, slot: i64) -> i64
+    const n: i64 = FnSigRegistry_arity(tc.fn_sigs, name)
+    for i in 0 .. n
+        if i == slot continue end
+        const t: *Ty = FnSigRegistry_param_type(tc.fn_sigs, name, i)
+        if t != null and t.base.eq("Arena") and t.ptrs == 1 and t.args.length == 0 return i end
+    end
+    return 0 - 1
+end
+
+// The literal text of a StringLiteral node, quotes stripped.
+fn TC_string_literal_text(tc: *TypeChecker, a: *ASTNode) -> string
+    mut lit: string = a.lexeme
+    if lit.length >= 2 and lit[0] == 34 and lit[lit.length - 1] == 34
+        lit = lit.slice(tc.arena, 1, lit.length - 1)
+    end
+    return lit
+end
+
+@doc(
+    purpose: "Substitute @field(node)'s trailing arguments into @field(lit)'s printf/format placeholders (`{}`, `%d`, `%s`, `%i`, `%f`) IN ORDER — `println(\"{}: {}\", word, n)` becomes the body `{word}: {n}`, not the literal placeholders left untouched plus every argument appended. \"\" when @field(lit) does not carry EXACTLY one placeholder per remaining argument, so the caller falls back to its own join-by-space form rather than guess at a mismatched count."
+    why: "The printf/format-string prior (C, Python %-formatting, Go) writes the placeholders AND the values, unlike the plain multi-argument prior (`println(\"a\", n, \"b\")`) TC_print_fstring_form already answers for. Treating a placeholder as ordinary text repeated it verbatim in the suggested fix — `println(f\"{}: {} {word} {n}\")` — which still has unresolved braces AND restates the values a second time, so a model reading the fix could not tell what to do with it. Requiring an EXACT count match (rather than substituting as many as fit) is the same stance E_ARITY takes: a guessed count is worse than admitting the shapes don't line up."
+)
+fn TC_print_placeholder_form(tc: *TypeChecker, node: *ASTNode, lit: string) -> string
+    const n_args: i64 = node.children.length - 1
+    if n_args <= 0 return "" end
+    mut out: string = ""
+    mut next_arg: i64 = 1
+    mut matched: i64 = 0
+    mut i: i64 = 0
+    loop
+        if i >= lit.length break end
+        const c: i64 = lit[i]
+        mut plen: i64 = 0
+        if c == 123 and i + 1 < lit.length and lit[i + 1] == 125
+            // '{' '}'
+            plen = 2
+        elif c == 37 and i + 1 < lit.length
+            const c2: i64 = lit[i + 1]
+            // '%' followed by one of d s i f — the printf conversions an
+            // author reaches for on a scalar.
+            if c2 == 100 or c2 == 115 or c2 == 105 or c2 == 102
+                plen = 2
+            end
+        end
+        if plen > 0
+            if next_arg >= node.children.length return "" end
+            out = out.concat(tc.arena, "{")
+            out = out.concat(tc.arena, TC_expr_text(tc, node.children[next_arg], "..."))
+            out = out.concat(tc.arena, "}")
+            next_arg = next_arg + 1
+            matched = matched + 1
+            i = i + plen
+        else
+            out = out.concat(tc.arena, String.fromChar(tc.arena, lit[i]))
+            i = i + 1
+        end
+    end
+    if matched != n_args return "" end
+    return out
+end
+
+@doc(
+    purpose: "The f-string that prints what @field(node)'s several arguments meant — `println(\"doc\", n, \"words\")` becomes `println(f\"doc {n} words\")`, and a leading printf/format-style literal (`println(\"{}: {}\", word, n)`) becomes `println(f\"{word}: {n}\")` with the placeholders themselves replaced, not repeated."
+    why: "The argument list is the author's own, so the form is built from it rather than from a template. Two shapes reach here: a format string whose placeholder count matches the remaining arguments exactly (TC_print_placeholder_form substitutes them in order) and everything else, where a string literal contributes its text as-is and any other argument its source inside `{...}`, joined by one space — the separator every print-with-many-arguments prior (Python, JavaScript) puts between them."
+)
+fn TC_print_fstring_form(tc: *TypeChecker, node: *ASTNode) -> string
+    if node.children.length >= 2 and node.children[0].type == NodeType.StringLiteral
+        const lit0: string = TC_string_literal_text(tc, node.children[0])
+        const sub: string = TC_print_placeholder_form(tc, node, lit0)
+        if sub.length > 0
+            mut pf: string = node.lexeme.concat(tc.arena, "(f\"")
+            pf = pf.concat(tc.arena, sub)
+            return pf.concat(tc.arena, "\")")
+        end
+    end
+    mut body: string = ""
+    for i in 0 .. node.children.length
+        mut a: *ASTNode = node.children[i]
+        if i > 0 body = body.concat(tc.arena, " ") end
+        if a.type == NodeType.StringLiteral
+            body = body.concat(tc.arena, TC_string_literal_text(tc, a))
+        else
+            body = body.concat(tc.arena, "{")
+            body = body.concat(tc.arena, TC_expr_text(tc, a, "..."))
+            body = body.concat(tc.arena, "}")
+        end
+    end
+    mut f: string = node.lexeme.concat(tc.arena, "(f\"")
+    f = f.concat(tc.arena, body)
+    return f.concat(tc.arena, "\")")
+end

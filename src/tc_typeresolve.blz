@@ -1,0 +1,2585 @@
+// =========================================================================
+// tc_typeresolve.blz — source-level type resolution for the typechecker
+// =========================================================================
+// Defines: TC_find_struct, TC_generic_struct_def, TC_struct_field_ty,
+//          TC_names_type_param, TC_field_type_of, TC_field_access_type, TC_resolve_expr_type,
+//          TC_deduced_generic_ret, TC_instance_alloc_ret,
+//          TC_record_value_type / TC_note_slot (ASTNode.value_ty/slot_ty),
+//          TC_note_slot_as, TC_check_slot_value, TC_check_value_typed, TC_report_receiver_closure,
+//          TC_announce_slot, TC_check_slot_announced,
+//          TC_slot_reading_callee,
+//          the arithmetic typing rule (TC_arith_operand_type,
+//          TC_usual_arith_type),
+//          TC_is_numeric_type, TC_types_assignable,
+//          TC_match_type_compatible,
+//          TC_canonical_type, TC_canonical_type_args, TC_source_type
+//
+// WHY A SECOND RESOLVER (codegen_typeresolve.blz already exists):
+// the two answer DIFFERENT questions, and conflating them would couple the
+// typechecker's soundness to codegen's emission order.
+//   - CodeGen_resolve_expr_type answers "what C type will I emit?" — it is
+//     post-monomorphization, mangled (`Vec_i64`, `Result_i64`), and reads
+//     VarRegistry, which is populated DURING emission.
+//   - This one answers "what type did the AUTHOR declare?" — pre-mono,
+//     source-level (`Vec`, `Result`), reading Scope/Symbol, populated during
+//     the walk.
+// Sharing would need a TypeEnv abstraction over five registries with different
+// key spaces AND different population timing; Blitz has no trait mechanism for
+// that, so it would mean threading six pointers. Two questions, two resolvers,
+// stated here on purpose.
+//
+// THE INVARIANT THAT MAKES THIS SAFE: "" means UNKNOWN, never "no type". Every
+// escape hatch returns "", whose tree is null (TC_ty), and TC_types_assignable
+// treats null on either side as assignable. A resolver that guessed would produce false positives on valid
+// code, which is far worse than a missed error.
+// =========================================================================
+
+import "src/tc_error_kind.blz"
+import "src/contract_verifier.blz"
+import "src/edit_distance.blz"
+import "src/chars.blz"
+import "src/lexer.blz"
+import "src/decl_index.blz"
+import "src/intrinsics.blz"
+import "src/parser.blz"
+import "src/scope.blz"
+import "src/tc_call.blz"
+import "src/tc_clone.blz"
+import "src/tc_closure_types.blz"
+import "src/tc_failure.blz"
+import "src/tc_generated.blz"
+import "src/tc_generic_call.blz"
+import "src/tc_hints.blz"
+import "src/tc_imports.blz"
+import "src/tc_ffi.blz"
+import "src/tc_members.blz"
+import "src/tc_operators.blz"
+import "src/tc_overflow.blz"
+import "src/tc_bounds.blz"
+import "src/tc_registries.blz"
+import "src/tc_templates.blz"
+import "src/tparam_fresh.blz"   // TParam_replace_word — TC_state_type_demangle
+import "src/tc_typenames.blz"
+import "src/ty.blz"
+import "src/types_again.blz"
+import "src/tc_unknown_fn.blz"
+import "src/preamble_fields.blz"
+import "src/typechecker.blz"
+import "src/error_path.blz"
+import "src/ffi_registry.blz"   // CodeGen_is_ffi_decl — TC_noreturn_kind
+
+// The GenericDef wrapping a struct TEMPLATE named exactly `base`, or null.
+//
+// The WRAPPER is returned, not its StructDef body, because the type PARAMETERS
+// live on the wrapper (@field(lexeme) — "T" for `Vec<T>`, "K,V" for
+// `HashMap<K, V>`) while the fields live on the body. A field type read off the
+// body means nothing without them: `data: *T` names a parameter, not a type.
+fn TC_generic_struct_def(tc: *TypeChecker, base: string) -> *ASTNode
+    if tc.program == null return null end
+    if base.length == 0 return null end
+    return DeclIndex_for(tc).generic_structs.get(base) ?? null
+end
+
+// Find the StructDef (or resource) named `name` anywhere in the Program, imports
+// included, following a template name or a mangled instance name back to the
+// generic template's body; null when nothing — or more than one template —
+// answers.
+@doc(
+    purpose: "The StructDef named `name`, following a generic INSTANTIATION back to its template."
+    why: "A generic struct literal arrives MANGLED (`G<i64> {...}` is `G_i64`), and a plain StructDef scan answers null for it — so every field check keyed on this went silent for generic structs: an unknown field (T051) and a mistyped field value (T053) alike, while the same mistake in a plain struct was caught."
+    why: "An instance's C name says its template and not its arguments: which of two parameters a part of `HashMap_string_string` is cannot be read back, and is not asked here. Its head names one template (Ty_head_of). Where two are declared under that name the answer is null, so the checks stay silent rather than guess — a missed check, never a false one."
+    why: "A template's field type may spell a type PARAMETER (`v: T`), which is not a known type name, so TC_types_assignable's nominal gate leaves it alone. The concrete fields beside it are checked normally, which is the part that was worth recovering."
+)
+fn TC_find_struct(tc: *TypeChecker, name: string) -> *ASTNode
+    if tc.program == null return null end
+    if name.length == 0 return null end
+    // A `resource` declares its fields exactly as a struct does, and codegen
+    // lays it out as one — `self.log.count` on a resource reads a field like
+    // any other.
+    const idx: *DeclIndex = DeclIndex_for(tc)
+    const direct: Result<*ASTNode> = idx.structs.get(name)
+    if direct.ok return direct.value end
+    // A type WITH its arguments (`Vec_box<i64>`, how a binding typed from its
+    // initializer is read) names its declaration by its base: the arguments
+    // are which instance, never which declaration — reversing the whole
+    // spelling read `Vec_box<i64>` as the stdlib's `Vec`.
+    const typed: *Ty = TC_ty(tc, name)
+    if typed != null and typed.args.length > 0 return TC_find_struct(tc, typed.base) end
+    // The template named EXACTLY `name` (`Vec`). This is the spelling a lookup
+    // on an annotated generic BINDING arrives with — its Symbol keeps the base
+    // in type_name and the arguments in type_args — and it is the unambiguous
+    // case, so it is asked before the mangled reversal below.
+    mut tmpl: *ASTNode = TC_generic_struct_def(tc, name)
+    if tmpl != null return tmpl.body end
+    // An instance's C name (`Vec_i64`): the template its head names, unless
+    // two are declared under that name.
+    return DeclIndex_only_generic_struct(idx, Ty_head_of(&idx.key, name))
+end
+
+// The EnumDef named `name` in this file's Program, or null when nothing by
+// that name is an enum. Mirrors CodeGen_enum_lookup so the typechecker's
+// match-exhaustiveness check enumerates the SAME member list codegen used to
+// emit the constants — one source of truth, read twice.
+fn TC_enum_lookup(tc: *TypeChecker, name: string) -> *ASTNode
+    if tc.program == null return null end
+    if name.length == 0 return null end
+    return DeclIndex_for(tc).enums.get(name) ?? null
+end
+
+// The MachineDef named `name` in this file's Program, or null. Its Identifier
+// children (states) are the closed set a `match m.state` is checked against —
+// mirrors TC_enum_lookup for the other closed-constant kind this file matches
+// over.
+fn TC_machine_lookup(tc: *TypeChecker, name: string) -> *ASTNode
+    if tc.program == null return null end
+    if name.length == 0 return null end
+    return DeclIndex_for(tc).machines.get(name) ?? null
+end
+
+// The type of `field` on `sname`, a struct this unit does not declare: the one
+// a preamble struct or a tag fixes for it, "" when neither knows.
+fn TC_foreign_field_type(tc: *TypeChecker, sname: string, field: string) -> string
+    const pf: string = TC_preamble_field_type(sname, field)
+    if pf.length > 0 return pf end
+    return TC_tag_field_type(tc, sname, field)
+end
+
+// The whole declared type of @field(field) on struct @field(sname) — the field's
+// type node as it denotes (`Vec<i64>`, `Pair<T>*`), in the struct's own terms —
+// or the type a preamble struct or a tag fixes for it; null when neither knows.
+fn TC_struct_field_ty(tc: *TypeChecker, sname: string, field: string) -> *Ty
+    mut sd: *ASTNode = TC_find_struct(tc, sname)
+    if sd == null return TC_ty(tc, TC_foreign_field_type(tc, sname, field)) end
+    for i in 0 .. sd.children.length
+        mut f: *ASTNode = sd.children[i]
+        if f != null and f.lexeme.length == field.length and f.lexeme.eq(field) return TC_denotes(tc, f.condition) end
+    end
+    return null
+end
+
+// A struct field's declared type in CANONICAL spelling (`Vec<i64>`), or
+// TC_foreign_field_type's answer when the struct is not one this file declares. What a struct-pattern binding is declared with.
+fn TC_struct_field_canonical_type(tc: *TypeChecker, sname: string, field: string) -> string
+    mut sd: *ASTNode = TC_find_struct(tc, sname)
+    if sd == null return TC_foreign_field_type(tc, sname, field) end
+    for i in 0 .. sd.children.length
+        mut f: *ASTNode = sd.children[i]
+        if f != null and f.lexeme.eq(field)
+            if f.condition != null return TC_canonical_type(tc, f.condition) end
+            return ""
+        end
+    end
+    return ""
+end
+
+// Does `args` bind every one of `params`? Then a substitution of `params` by
+// `args` leaves none of them standing, by construction — and a word in its
+// output spelled like one of `params` is a type the arguments named (a program
+// `struct K` bound to a template's `V`), not a parameter. Ask this before
+// reading a substitution's OUTPUT for leftovers (TC_names_type_param).
+fn TC_binds_every_param(tc: *TypeChecker, params: string, args: Vec<*Ty>) -> bool
+    mut idx: i64 = 0
+    loop
+        const p: string = Parser_name_at(tc.arena, params, idx)
+        if p.length == 0 break end
+        if idx >= args.length or args[idx] == null return false end
+        idx = idx + 1
+    end
+    return true
+end
+
+// Does this type still NAME one of `params`, i.e. did substitution leave a
+// type parameter standing? Asked on the BASE, so `T*` counts exactly as `T` —
+// a pointer to a parameter is no more a type than the parameter is. Only
+// meaningful for a substitution that did not bind every parameter
+// (TC_binds_every_param).
+fn TC_names_type_param(tc: *TypeChecker, params: string, t: *Ty) -> bool
+    if t == null return false end
+    const base: string = t.base
+    mut idx: i64 = 0
+    loop
+        const p: string = Parser_name_at(tc.arena, params, idx)
+        if p.length == 0 break end
+        if p.eq(base) return true end
+        idx = idx + 1
+    end
+    return false
+end
+
+@doc(
+    purpose: "The type of `field` read off a receiver of type @field(recv) whose base is @field(base), with a generic INSTANTIATION's type arguments substituted in."
+    why: "A generic container's field was the one field read that resolved to nothing. `v.data` on a `Vec<i64>` reached the struct field lookup as the base name `Vec` and got back the TEMPLATE's spelling `*T` — a type parameter, not a type — so the index one hop up answered \"\", and \"\" is assignable to everything. That silenced all five assignability checks at once on `v.data[i]`, T054 included: `v.data[0] = 1.5` bound 1 without a word."
+    why: "The arguments are the ones the receiver's resolved type carries — a binding's Symbol, a field's declaration under its own owner's arguments, a call's declared return — and are applied by TC_subst_targs, the same substituter a UFCS call uses, so a field and a method on the same receiver can never disagree about what `T` is. They are read off the type its caller already resolved, never off the receiver expression again: a field chain reads each link once, where re-reading the receiver per link made typing `b.next.next…` exponential in its depth."
+    why: "An UNSUBSTITUTED parameter is returned as null, never as itself. That is what keeps this honest: the file's invariant is that no type means UNKNOWN, and a caller with no known-ness guard — T047 on a declaration is one — would otherwise compare against a name like `T` as though it were a type. Inside a template's own body, where the receiver's arguments ARE the parameters, that is exactly the path taken and the checks stay silent."
+)
+fn TC_field_type_of(tc: *TypeChecker, recv: *Ty, base: string, field: string) -> *Ty
+    const declared: *Ty = TC_struct_field_ty(tc, base, field)
+    if declared == null return null end
+    mut tmpl: *ASTNode = TC_generic_struct_def(tc, base)
+    if tmpl == null return declared end
+    const params: string = tmpl.lexeme
+    if params.length == 0 return declared end
+    const owner_args: Vec<*Ty> = Ty_args_list(tc.arena, recv)
+    const subst: *Ty = TC_subst_targs(tc, params, owner_args, declared)
+    if TC_binds_every_param(tc, params, owner_args) return subst end
+    if TC_names_type_param(tc, params, subst)
+        // Inside the TEMPLATE walk the receiver's arguments are the walked
+        // template's own parameters (`p: *Pair<T>`), so `p.first` IS a `T` —
+        // the one place a parameter is the right answer, because codegen
+        // substitutes it per instantiation (CodeGen_recorded_ty).
+        if TC_type_is_param(tc, subst) return subst end
+        return null
+    end
+    return subst
+end
+
+// True when the struct is IN THIS FILE and has no such field — the only state in
+// which an unknown-field diagnostic is safe. An out-of-file struct returns false
+// so imported and generic types never false-positive.
+fn TC_struct_lacks_field(tc: *TypeChecker, sname: string, field: string) -> bool
+    mut sd: *ASTNode = TC_find_struct(tc, sname)
+    if sd == null return false end
+    for i in 0 .. sd.children.length
+        mut f: *ASTNode = sd.children[i]
+        if f != null and f.lexeme.eq(field) return false end
+    end
+    return true
+end
+
+// The type of a field of a preamble struct — `string` (`{ unsigned char* data;
+// int64_t length; }`) or `Arena` — whose layout lib/preamble.h fixes and no
+// StructDef declares, read from the table tools/preamble_fields.sh derives from
+// those typedefs. `s.length` — the most common integer in the whole corpus —
+// resolved to nothing before a StructDef-less type had any field types at all.
+// "" for any other field or type, and for a field whose C type has no Blitz
+// spelling; the `Result` family is TC_result_field_type's, because its `value`
+// is the PAYLOAD's type, which no one typedef states.
+fn TC_preamble_field_type(t: string, field: string) -> string
+    const ty: string = PreambleFields_type_of(t, field)
+    if ty.eq("?") return "" end
+    return ty
+end
+
+@doc(
+    purpose: "The type of machine @field(machine)'s state — its `state` field, and each of its `Machine.State` constants: `<Machine>__State`, the enumeration the machine's states are emitted as."
+    why: "A state is a value of its machine's enumeration, not an integer, and the type is what every consumer reads: an f-string and `println` render a state by NAME because its recorded type says it is one, whatever expression produced it — `m.state`, a local bound to it, a state constant — and `match` covers a machine's states from its scrutinee's type. Typed `i64`, nothing in the record told a state from a number, and each consumer re-read the `.state` spelling instead: `const v = m.state` then `f\"{v}\"` printed the ordinal."
+    why: "The base is the C name of the enumeration, so a declaration of a state-typed binding is emitted in the type C already has; a diagnostic names it as the author reads it (TC_state_type_demangle)."
+)
+fn TC_machine_state_type(tc: *TypeChecker, machine: string) -> string
+    return machine.concat(tc.arena, "__State")
+end
+
+// The machine whose state type @field(base) is (TC_machine_state_type), or ""
+// when it names none.
+fn TC_state_type_machine(tc: *TypeChecker, base: string) -> string
+    if base.endsWith("__State") == false return "" end
+    const m: string = base.slice(tc.arena, 0, base.length - 7)
+    if StringSet_contains(tc.machines, m) return m end
+    return ""
+end
+
+@doc(
+    purpose: "Is the type named @field(base) an enumeration — a declared `enum`, or a machine's state type (TC_machine_state_type)?"
+    why: "Both are a set of named integers: an enum and a machine's states are emitted as a C enumeration, read as the `i64` they are at the value level by every integer rule (TC_enum_as_int), printed by member name. One question asked of both, so a rule that admits one admits the other — a state typed `i64` used to pass these rules only because it WAS an integer to the checker."
+)
+fn TC_is_enumerated(tc: *TypeChecker, base: string) -> bool
+    if StringSet_contains(tc.enums, base) return true end
+    return TC_state_type_machine(tc, base).length > 0
+end
+
+@doc(
+    purpose: "@field(msg) with every machine state type's C spelling (`Door__State`) replaced by the one the author reads it as: `Door.state`, the type of the machine's `state` field."
+    why: "A diagnostic names what the author wrote (TParam_demangle, PkgQ_demangle); a state's type is never written, and its C name is the compiler's. `Shape.payload` is the precedent: a type no declaration spells, named by the field that holds it."
+)
+fn TC_state_type_demangle(arena: *Arena, program: *ASTNode, msg: string) -> string
+    if program == null or msg.indexOf("__State") < 0 return msg end
+    mut out: string = msg
+    for i in 0 .. program.children.length
+        const m: *ASTNode = program.children[i]
+        if m == null or m.type != NodeType.MachineDef continue end
+        const c_name: string = m.lexeme.concat(arena, "__State")
+        if out.indexOf(c_name) >= 0 out = TParam_replace_word(arena, out, c_name, m.lexeme.concat(arena, ".state")) end
+    end
+    return out
+end
+
+// The DISCRIMINANT field of a machine (`state`) or a union (`tag`), which no
+// StructDef declares. A machine's `state` is a value of its state type
+// (TC_machine_state_type), which its `Machine.State` constants have too; a
+// union's `tag` is read against its variant names, typed `i64` (the
+// Identifier arm of TC_resolve_expr_type). "" for anything else.
+fn TC_tag_field_type(tc: *TypeChecker, t: string, field: string) -> string
+    if field.eq("state") and StringSet_contains(tc.machines, t) return TC_machine_state_type(tc, t) end
+    if field.eq("tag") and StringSet_contains(tc.unions, t) return "i64" end
+    return ""
+end
+
+// The PAYLOAD member of a union value. It is the anonymous C union of every
+// variant that carries a payload (CodeGen_emit_union), held BY VALUE inside the
+// union struct, so it has a type the checker can name and C cannot: spelled
+// `<Union>.payload`. A `.` never occurs in a declared type name, so the spelling
+// cannot collide with one. A read of it is refused (E_UNION_PAYLOAD), so no
+// program that reaches codegen holds this type; it is what keeps the refused
+// expression typed, and whatever takes its value from being reported as well.
+fn TC_payload_member_type(tc: *TypeChecker, u: string) -> string
+    return Ty_payload_member_name(tc.arena, u)
+end
+
+// The union whose payload member the type @field(t) is, or "" when it is none: a
+// payload member is a plain base (`Shape.payload`), never a pointer to one or an
+// application.
+fn TC_payload_member_union_ty(tc: *TypeChecker, t: *Ty) -> string
+    const u: string = Ty_payload_member_union(tc.arena, t)
+    if u.length == 0 or StringSet_contains(tc.unions, u) == false return "" end
+    return u
+end
+
+// Does @field(u) declare a variant with a payload? A union without one lowers
+// with no `payload` member at all.
+fn TC_union_has_payload(tc: *TypeChecker, u: string) -> bool
+    return TC_variant_has_payload(tc, u, "")
+end
+
+// Does variant @field(variant) of union @field(u) carry a payload? With "" for
+// the variant: does any?
+fn TC_variant_has_payload(tc: *TypeChecker, u: string, variant: string) -> bool
+    if tc.program == null return false end
+    const ud: Result<*ASTNode> = DeclIndex_for(tc).unions.get(u)
+    if ud.ok == false return false end
+    for vi in 0 .. ud.value.children.length
+        mut v: *ASTNode = ud.value.children[vi]
+        if v == null or v.type != NodeType.UnionVariant or v.condition == null continue end
+        if variant.length == 0 or v.lexeme.eq(variant) return true end
+    end
+    return false
+end
+
+// A variant member `u.payload.Variant` has the variant's declared payload type,
+// read off its receiver's type @field(recv) — the payload member of one union —
+// as the variant registry holds it, the canonical type every payload reader
+// uses. null when @field(node) is not a variant member or the variant carries none.
+fn TC_union_member_type(tc: *TypeChecker, node: *ASTNode, recv: *Ty) -> *Ty
+    if node.left == null or node.right == null return null end
+    const u: string = TC_payload_member_union_ty(tc, recv)
+    if u.length == 0 return null end
+    mut qual: string = u.concat(tc.arena, "_")
+    qual = qual.concat(tc.arena, node.right.lexeme)
+    return UnionVariantRegistry_payload(tc.union_variants_reg, qual)
+end
+
+// The fields a type is known to have WITHOUT an in-file StructDef to read, or
+// "" when the field set is not known here.
+//
+// A StructDef is one way a field set becomes known, not the only one: the
+// language fixes the fields of a `Result`, of a `string`, and of every scalar
+// (none at all), and a `union`/`enum` declared in this file is as readable as a
+// struct. Asking only TC_find_struct is what made T049 answer "false" — i.e.
+// "the field might exist" — for every one of them, so `u.age` on a
+// `Result<User>` had no Blitz diagnostic and reached GCC as `'Result_User' has
+// no member named 'age'`, naming the emitted C's type against source the author
+// never wrote.
+//
+// The marker is the leading "!": an empty field set (a scalar, an enum) must be
+// distinguishable from "not known", and both are the empty string otherwise.
+fn TC_builtin_field_set(tc: *TypeChecker, t: string) -> string
+    // A preamble struct has no StructDef anywhere to read, so its fields come
+    // from the typedef itself (src/preamble_fields.blz, derived by
+    // tools/preamble_fields.sh). `Result<T>` is asked of the BASE
+    // (TC_ty_is_result), so every spelling that arrives answers alike — the
+    // bare template, the full `Result<i64>`, the pre-mangled `Result_void` — and
+    // a program's own `Result_set` keeps the fields it declares; its field NAMES
+    // are the one every `Result_<T>` typedef states.
+    // An opaque handle (`Arena`) has none outside std/: its fields are the
+    // runtime's state, so the set the author may name is empty.
+    if TC_ty_is_result(tc, TC_ty(tc, t)) return "!".concat(tc.arena, PreambleFields_result_names()) end
+    // A program's own declaration is asked first: a preamble struct has none,
+    // so the table is consulted only for a name nothing in the program declares.
+    const kind: string = TypeChecker_decl_kind(tc, t)
+    if kind.length == 0
+        const names: string = PreambleFields_names(t)
+        if names.length > 0
+            if PreambleFields_is_opaque(t) and TC_imports_cur_is_std(tc) == false return "!" end
+            return "!".concat(tc.arena, names)
+        end
+    end
+    // Every other scalar is a C arithmetic type: no fields at all.
+    if TypeChecker_is_scalar_field_type(t) return "!" end
+    // `tag` is a union's whole surface: a variant is reached through `match` or
+    // `if const`, never as a field (E_UNION_PAYLOAD).
+    if kind.eq("union") return "!tag" end
+    // An enum value is an integer.
+    if kind.eq("enum") return "!" end
+    // A machine lowers to `{ <M>_State state; }` (CodeGen's machine struct), so
+    // `state` is its whole surface — a literal can set nothing else, and a read
+    // of any other field names a member the C struct does not have.
+    if kind.eq("machine") return "!state" end
+    return ""
+end
+
+// True when `t`'s field set is known and `field` is not in it. The union of the
+// two ways a field set becomes known — an in-file declaration, or the language
+// fixing it — so a receiver whose type resolves is checked whatever KIND it is,
+// and one whose type does not resolve stays silent exactly as before.
+fn TC_type_lacks_field(tc: *TypeChecker, t: string, field: string) -> bool
+    if TC_struct_lacks_field(tc, t, field) return true end
+    const known: string = TC_builtin_field_set(tc, t)
+    if known.length == 0 return false end
+    mut seg_start: i64 = 1
+    mut i: i64 = 1
+    loop
+        if i > known.length break end
+        if i == known.length or known[i] == 44   // ','
+            if known.slice(tc.arena, seg_start, i).eq(field) return false end
+            seg_start = i + 1
+        end
+        i = i + 1
+    end
+    return true
+end
+
+@doc(
+    purpose: "The fields of @field(t), comma-separated — an in-file struct's declared fields, or a preamble type's language-fixed set — or \"\" when it has none this checker knows."
+    why: "The one field set T049 proves a name absent from, read by both its spelling hint and its list, so the two can never name different sets."
+)
+fn TC_field_names(tc: *TypeChecker, t: string) -> string
+    mut names: string = ""
+    mut sd: *ASTNode = TC_find_struct(tc, t)
+    if sd != null
+        for i in 0 .. sd.children.length
+            mut f: *ASTNode = sd.children[i]
+            if f != null and f.lexeme.length > 0
+                if names.length > 0 names = names.concat(tc.arena, ",") end
+                names = names.concat(tc.arena, f.lexeme)
+            end
+        end
+        return names
+    end
+    const known: string = TC_builtin_field_set(tc, t)
+    if known.length > 1 return known.slice(tc.arena, 1, known.length) end
+    return ""
+end
+
+@doc(
+    purpose: "The declared field of `t` nearest `field` by edit distance, or \"\" when none is close — T049's spelling hint."
+    why: "Reads the SAME two sources TC_type_lacks_field just used to prove the field absent (an in-file StructDef's own children, or TC_builtin_field_set's language-fixed list for a preamble type), so the candidate pool is exactly the field set the error already named — never a function name, and never a field belonging to some OTHER type."
+    why: "The same bounded-Levenshtein shape TC_nearest_fn_name uses (roughly one edit per four characters, capped at 4), so a one-letter slip (`p.nam` on a `name` field) is offered while an unrelated field is not."
+)
+fn TC_nearest_field_name(tc: *TypeChecker, t: string, field: string) -> string
+    ErrorPath_enter(tc.arena, "nearest field name")
+    const names: string = TC_field_names(tc, t)
+    if names.length == 0 return "" end
+    // A LOOSER cap than TC_nearest_fn_name's — field names run shorter
+    // (`age`, `name`, `id`), and the divisor-by-4 formula floors to 1 for
+    // anything under 8 characters, which allows only an EXACT match (`d < 1`
+    // is never true once `field != cand`). `/ 3` keeps a 3-letter field like
+    // `nam` catchable at its real one-character distance from `name`.
+    mut best_dist: i64 = field.length / 3 + 1
+    if best_dist > 4 best_dist = 4 end
+    mut best: string = ""
+    mut seg_start: i64 = 0
+    mut i: i64 = 0
+    loop
+        if i >= names.length or names[i] == 44
+            if i > seg_start
+                const cand: string = names.slice(tc.arena, seg_start, i)
+                if Name_respelled(field, cand) return cand end
+                const d: i64 = Edit_distance(tc.arena, field, cand, best_dist)
+                if d < best_dist
+                    best_dist = d
+                    best = cand
+                end
+            end
+            seg_start = i + 1
+        end
+        if i >= names.length break end
+        i = i + 1
+    end
+    return best
+end
+
+fn TC_is_numeric_type(t: string) -> bool
+    return TypeChecker_binop_numeric(t)
+end
+
+
+// A numeric scalar — an integer of any width, or a float. The receiver kind the
+// numeric method rule (`<method>_<type>`) covers, at every width alike.
+fn TC_is_numeric_scalar(t: string) -> bool
+    return Ty_int_width(t) > 0 or Ty_is_float(t)
+end
+
+// A FunctionDef's declared parameter types, comma-joined positionally
+// ("i64,string,Arena*"). A FunctionDef's children ARE its parameters: lexeme =
+// name, condition = type node. An unannotated parameter contributes an empty
+// slot, which every reader treats as "unresolved" and skips.
+//
+// Read by BOTH signature registries — FnSigRegistry for a plain `fn`,
+// GenericTemplateRegistry for a `generic fn` — because a generic's parameter
+// list is spelled exactly like a plain one; only its resolution differs (its
+// type parameters bind at the call site). One joiner, so the two can never
+// drift into disagreeing about what a parameter list looks like.
+fn TC_join_param_types(tc: *TypeChecker, fnode: *ASTNode) -> string
+    mut out: string = ""
+    for i in 0 .. fnode.children.length
+        if i > 0 out = out.concat(tc.arena, ",") end
+        mut p: *ASTNode = fnode.children[i]
+        if p != null and p.condition != null
+            // The FULL type, arguments included — `Vec<string>`, not the bare
+            // lexeme `Vec`. Dropping them made `Vec<string>` and `Vec<i64>` the
+            // same string, which is why TC_types_assignable cannot reject on
+            // inequality — see ROADMAP 39.8. TC_ty_list reads
+            // this back depth-aware, so a nested `HashMap<string,i64>` still
+            // occupies exactly one positional slot.
+            out = out.concat(tc.arena, TC_canonical_type(tc, p.condition))
+        end
+    end
+    return out
+end
+
+// ── Canonical type strings (ROADMAP 39.8) ──────────────────────────────────
+// The ONE spelling both signature registries and a Symbol's split type record, so
+// that two types are the same type exactly when their canonical strings match.
+// Before this, both sides stored a type node's bare LEXEME, which drops the
+// arguments — `Vec<string>` and `Vec<i64>` were the identical string `Vec`, and
+// rejecting on inequality would have been unsound.
+//
+// Pointers normalize to TRAILING stars, after the arguments: the parser hangs a
+// pointer's star on the lexeme, so `*Vec<i64>` arrives as lexeme `Vec*` with
+// arguments beside it and the naive join reads `Vec*<i64>` — a spelling nothing
+// else in the checker produces, which would compare unequal to itself.
+// It is a key and a comparison, never a print: a message, a hint or graph
+// output names the written type with TC_source_type.
+fn TC_canonical_type(tc: *TypeChecker, tnode: *ASTNode) -> string
+    return Ty_canonical(tc.ty_print, tc.arena, TC_denotes(tc, tnode))
+end
+
+// The type the written type node @field(tnode) denotes, as its author writes
+// it (`*Vec<*N>`) — how a message, a hint or graph output names it.
+fn TC_source_type(tc: *TypeChecker, tnode: *ASTNode) -> string
+    return Ty_source(tc.arena, TC_denotes(tc, tnode))
+end
+
+// The argument list alone, canonically — `string,Vec<i64>` for
+// `HashMap<string, Vec<i64>>`, joined with a bare comma.
+fn TC_canonical_type_args(tc: *TypeChecker, tnode: *ASTNode) -> string
+    return Ty_args_canonical(tc.ty_print, tc.arena, TC_denotes(tc, tnode))
+end
+
+// The type the written type node @field(n) denotes: the one TC_denote_types
+// kept on it (ASTNode.denotes), else — a node made after that pass — built in
+// the compile's arena and not kept. In the template's terms; an instance walk
+// reads it through TC_written_ty. Null for no node.
+fn TC_denotes(tc: *TypeChecker, n: *ASTNode) -> *Ty
+    return Ty_of_written(tc.arena, n)
+end
+
+@doc(
+    purpose: "Keep on every written type node under @field(tree) the type it denotes (ASTNode.denotes, Ty_of_node): a type a declaration's `condition` holds (ASTNode_kind_condition_is_type), with its argument chain and, for a closure's phantom signature, its parameter and return types; the type arguments a call writes; and the TYPE argument of a runtime macro (ASTNode_type_arg)."
+    why: "Run once, before any pass reads a type, after the renaming passes have settled every lexeme — so the type is built once, in the compile's arena, and every later reader (the typechecker, codegen, the passes without a TypeChecker) only reads it. Filling it lazily on a reader's first ask made every reader a writer of the node it was handed, which the mutation analysis rightly reported through every caller."
+)
+fn TC_denote_types(tc: *TypeChecker, tree: *ASTNode)
+    mut walk: ASTWalk = ASTWalk.new(tc.arena, AST_every_kind())
+    walk.from(tree)
+    loop
+        const n: *ASTNode = walk.next()
+        if n == null return end
+        // The Program is flat: the declarations after a FileBoundary are that file's.
+        if n.type == NodeType.FileBoundary and tc.instances != null tc.instances.written_file = n.lexeme end
+        if n.condition != null and ASTNode_kind_condition_is_type(n.type) TC_denote_type_tree(tc, n.condition, n.line) end
+        if (n.type == NodeType.FunctionCall or n.type == NodeType.MethodCall) and n.left != null and n.left.type == NodeType.Identifier
+            mut a: *ASTNode = n.left.left
+            loop
+                if a == null break end
+                TC_denote_type_tree(tc, a, n.line)
+                a = a.right
+            end
+        end
+        // A runtime macro's TYPE argument is a written type node too: the one the
+        // parser read as a type (ASTNode_type_arg).
+        if n.type == NodeType.FunctionCall
+            const slot: i64 = ASTNode_type_arg(n)
+            if slot >= 0 and slot < n.children.length TC_denote_type_tree(tc, n.children[slot], n.line) end
+        end
+    end
+end
+
+// TC_denote_types for one type node @field(t) and every type node inside it,
+// written on the declaration, binding or call at @field(line) — a type node's
+// own line is the token's after it, the next line's for a type that ends one.
+fn TC_denote_type_tree(tc: *TypeChecker, t: *ASTNode, line: i64)
+    if t == null or t.denotes != null return end
+    t.denotes = Ty_of_node(tc.arena, t)
+    // A written application: what its arguments hold is asked once the
+    // declarations are indexed (TC_arena_args).
+    if t.left != null and tc.instances != null
+        tc.instances.written_apps.push(t)
+        tc.instances.written_files.push(tc.instances.written_file)
+        tc.instances.written_lines.push(line)
+    end
+    mut a: *ASTNode = t.left
+    loop
+        if a == null break end
+        TC_denote_type_tree(tc, a, line)
+        a = a.right
+    end
+    if Ty_is_fn_phantom(t.lexeme)
+        for i in 0 .. t.children.length
+            TC_denote_type_tree(tc, t.children[i], line)
+        end
+        TC_denote_type_tree(tc, t.condition, line)
+    end
+end
+
+@doc(
+    purpose: "The tree of the type spelled @field(t), as the typechecker reads one: parsed the first time this spelling is asked for, the same tree every time after (TySpellings)."
+    why: "The one way the typechecker turns a spelling into a tree. A `Ty_parse(tc.arena, …)` written at a reader instead parses again at every ask, into the arena the compile keeps until the end — which is what grew the self-compile's peak memory with every analysis that reads types."
+)
+fn TC_ty(tc: *TypeChecker, t: string) -> *Ty
+    return TySpellings_parse(&tc.tys, t)
+end
+
+// The types of the comma-joined list @field(list) (`i64,Vec<string>`), each
+// parsed once (TC_ty); split at its top-level commas only. Empty for "".
+fn TC_ty_list(tc: *TypeChecker, list: string) -> Vec<*Ty>
+    mut out: Vec<*Ty> = Vec_new<*Ty>(tc.arena, 2)
+    if list.length == 0 return out end
+    mut depth: i64 = 0
+    mut start: i64 = 0
+    for k in 0 .. list.length
+        const ch: i64 = list[k]
+        if ch == CH_LT depth = depth + 1 end
+        if ch == CH_GT and depth > 0 depth = depth - 1 end
+        if ch == CH_COMMA and depth == 0
+            out.push(TC_ty(tc, list.slice(tc.arena, start, k)))
+            start = k + 1
+        end
+    end
+    out.push(TC_ty(tc, list.slice(tc.arena, start, list.length)))
+    return out
+end
+
+// The type of a field read off a receiver of type @field(recv) that is a
+// `Result<T>`, or "" when it is not one.
+//
+// `Result<T>` is a PREAMBLE type, never a user StructDef, so TC_struct_field_ty
+// can no more answer for it than StructRegistry can on the codegen side. The
+// payload is the argument @field(recv) carries — the one `?` unwraps — read off
+// the type the caller resolved, never off the receiver expression again.
+//
+// `Result<void>` answers "" for `value`: it is a dummy field that exists to keep
+// `.value` addressable, and naming a type for it would invite rendering it.
+fn TC_result_field_type(tc: *TypeChecker, recv: *Ty, field: string) -> string
+    if recv == null return "" end
+    // A field read through a pointer reads the pointee's field: one level.
+    if recv.ptrs > 1 return "" end
+    // Three spellings reach here: the bare base a Symbol's split form keeps,
+    // the canonical `Result<i64>` an initializer-typed binding carries, and
+    // the pre-mangled `Result_void` TypeChecker_declared_ret records — the one
+    // pre-mangled spelling, since a source that writes another is
+    // E_MANGLED_NAME, and one whose `value` names nothing.
+    const is_void: bool = Ty_names_result_void(recv) and recv.args.length == 0
+    if recv.base.eq("Result") == false and is_void == false return "" end
+    const rb: *Ty = Ty_pointee(tc.arena, recv)
+    if field.eq("ok") return "bool" end
+    if field.eq("error") return "string" end
+    if field.eq("value") == false return "" end
+    if is_void return "" end
+    // `.value` IS the payload `?` unwraps, so it is read by the one function
+    // that answers that for every receiver shape — a binding, a call, a
+    // `checked` form. It used to answer for a binding only, so `r().value`
+    // had no type and a method on it (`r().value.get()`) went unchecked.
+    return TC_result_payload_ty(tc, rb)
+end
+
+// ── Arithmetic typing ───────────────────────────────────────────────────────
+// ONE rule decides the type an arithmetic, bitwise or comparison operator is
+// performed in, and the recorded AST types (ASTNode.value_ty) are read off it.
+
+// Does `t` name a type PARAMETER of the template being walked? Always false
+// outside one (@field(tc) generic_params is "").
+@doc(
+    purpose: "Does the WRITTEN name @field(t) denote a type parameter of the template being walked?"
+    why: "A question about a spelling in the template's own source — an annotation, a type argument, a name a visibility or import check meets — so it holds in the template walk and in every instance walk alike. Whether a resolved TYPE is a parameter is TC_type_is_param's question, which an instance walk answers no."
+)
+fn TC_is_type_param(tc: *TypeChecker, t: string) -> bool
+    if t.length == 0 or tc.generic_params.length == 0 return false end
+    // A name of the list is a part of its text.
+    if tc.generic_params.indexOf(t) < 0 return false end
+    mut idx: i64 = 0
+    loop
+        const p: string = Parser_name_at(tc.arena, tc.generic_params, idx)
+        if p.length == 0 break end
+        if String.trim(tc.arena, p).eq(t) return true end
+        idx = idx + 1
+    end
+    return false
+end
+
+@doc(
+    purpose: "Is the resolved TYPE @field(t) — a value's, a field's, a call's — named by a type parameter of the template being walked, or a dependent type (TC_dependent_type), which is one more of them; its pointers aside?"
+    why: "Only in the template walk, where parameters are opaque. An instance walk's types are in the instance's terms (TC_inst_ty read them once), so none of them is a parameter: under `first<A, Item>` instantiated as `first<Item, i64>`, a value typed `Item` is the program's struct, and reading it as the parameter would make every rule that is silent on a parameter silent on it."
+)
+fn TC_type_is_param(tc: *TypeChecker, t: *Ty) -> bool
+    if tc.inst != null or t == null return false end
+    return t.dep > 0 or TC_is_type_param(tc, t.base)
+end
+
+// The operators whose result has the common type of their two operands.
+fn TC_is_arith_op(op: string) -> bool
+    // One character each: `+ - * / %`, then `& | ^`.
+    if op.length != 1 return false end
+    const c: u8 = op[0]
+    if c == 43 or c == 45 or c == 42 or c == 47 or c == 37 return true end
+    return c == 38 or c == 124 or c == 94
+end
+
+fn TC_is_comparison_op(op: string) -> bool
+    if op.eq("==") or op.eq("!=") return true end
+    return op.eq("<") or op.eq(">") or op.eq("<=") or op.eq(">=")
+end
+
+
+@doc(
+    purpose: "Is this expression an UNTYPED numeric constant — a literal, a negated one, or arithmetic over nothing else?"
+    why: "A literal has no type of its own until it meets one: `x + 1` on a `u8` is a u8 addition, and `1 + x` is the same addition. Treating the literal as an i64 operand made the answer depend on which side it was written on — the resolver used to return the LEFT operand's type, so the two spellings of one expression typed differently."
+    why: "A named `const` is NOT untyped: its declaration gives it a type, and it participates like any other typed operand."
+)
+fn TC_is_untyped_const(node: *ASTNode) -> bool
+    if node == null return false end
+    if node.type == NodeType.NumberLiteral return true end
+    if node.type == NodeType.UnaryOp and node.lexeme.eq("-") return TC_is_untyped_const(node.right) end
+    if node.type == NodeType.BinaryOp and TC_is_arith_op(node.lexeme)
+        // The right side first: in `a + b + c`, a sum inside another on the
+        // left, it is the short one, and one operand that is no constant is
+        // the answer.
+        return TC_is_untyped_const(node.right) and TC_is_untyped_const(node.left)
+    end
+    return false
+end
+
+@doc(
+    purpose: "The common type of two TYPED numeric operands, or \"\" when either is not numeric."
+    why: "C's usual arithmetic conversions at Blitz's own widths, because that is what the emitted C computes today: a float beats an integer (the wider float beats the narrower), two integers of one signedness meet at the wider, and across signedness the unsigned type wins unless the signed one is strictly wider. Integer promotion to `int` is deliberately NOT modelled — a u8 addition is a u8 addition in Blitz's reading, whatever width C evaluates it in."
+    why: "Mixed signedness gets C's answer here rather than a rejection: this records what the program DOES, and deciding what it should be allowed to do is a separate rule with its own diagnostic."
+)
+fn TC_usual_arith_type(a: string, b: string) -> string
+    if TC_is_numeric_type(a) == false or TC_is_numeric_type(b) == false return "" end
+    if a.eq(b) return a end
+    if Ty_is_float(a) or Ty_is_float(b)
+        if a.eq("f64") or b.eq("f64") return "f64" end
+        if Ty_is_float(a) return a end
+        return b
+    end
+    const wa: i64 = Ty_int_width(a)
+    const wb: i64 = Ty_int_width(b)
+    const ua: bool = Ty_is_unsigned(a)
+    const ub: bool = Ty_is_unsigned(b)
+    if ua == ub
+        if wb > wa return b end
+        return a
+    end
+    // Mixed signedness: the unsigned operand wins unless the signed one is
+    // strictly wider (and so can hold every value of the unsigned one).
+    if ua
+        if wa >= wb return a end
+        return b
+    end
+    if wb >= wa return b end
+    return a
+end
+
+@doc(
+    purpose: "The type a `+ - * / % & | ^` is performed in, from its operand EXPRESSIONS; null when it cannot be decided."
+    why: "Reads the operand nodes, not just their types, because an untyped constant adapts to the typed side (TC_is_untyped_const). Pointer arithmetic keeps the pointer's type (`p + n`), and a pointer difference is an i64 — the only two shapes C gives a pointer operand."
+)
+fn TC_arith_operand_type(tc: *TypeChecker, op: string, l: *ASTNode, r: *ASTNode) -> *Ty
+    return TC_arith_type_of(tc, op, l, r, TC_resolve_expr_type(tc, l), TC_resolve_expr_type(tc, r))
+end
+
+// TC_arith_operand_type of operands whose types, @field(lrt) and @field(rrt),
+// their caller resolved.
+fn TC_arith_type_of(tc: *TypeChecker, op: string, l: *ASTNode, r: *ASTNode, lrt: *Ty, rrt: *Ty) -> *Ty
+    const lt: *Ty = TC_enum_as_int_tree(tc, lrt)
+    const rt: *Ty = TC_enum_as_int_tree(tc, rrt)
+    const lc: bool = TC_is_untyped_const(l)
+    const rc: bool = TC_is_untyped_const(r)
+    // Inside a template, a type PARAMETER operand is performed in that
+    // parameter — whatever each instantiation binds it to. Only the shapes
+    // whose answer does not depend on the binding are decided: the parameter
+    // against itself, or against an untyped constant (which adapts to it). A
+    // parameter meeting any other type is left undecided rather than guessed:
+    // the operation then has a dependent type (TC_resolve_expr_type_raw).
+    if TC_ty_is_param(tc, lt) or TC_ty_is_param(tc, rt)
+        if Ty_eq(lt, rt) return lt end
+        if lc and TC_ty_is_param(tc, rt) return rt end
+        if rc and TC_ty_is_param(tc, lt) return lt end
+        return null
+    end
+    if TC_ty_is_numeric(lt) and TC_ty_is_numeric(rt)
+        const lf: bool = Ty_is_float(lt.base)
+        const rf: bool = Ty_is_float(rt.base)
+        if lc and rc
+            if lf or rf return TC_ty(tc, "f64") end
+            return TC_ty(tc, "i64")
+        end
+        // An integer constant meeting a float, or a float constant meeting an
+        // integer: the float side decides, as C's conversions do.
+        if lc
+            if lf and rf == false return TC_ty(tc, "f64") end
+            return rt
+        end
+        if rc
+            if rf and lf == false return TC_ty(tc, "f64") end
+            return lt
+        end
+        return TC_ty(tc, TC_usual_arith_type(lt.base, rt.base))
+    end
+    if op.eq("+") or op.eq("-")
+        const lp: bool = lt != null and lt.ptrs > 0
+        const rp: bool = rt != null and rt.ptrs > 0
+        const lint: bool = TC_ty_is_numeric(lt) and Ty_is_float(lt.base) == false
+        const rint: bool = TC_ty_is_numeric(rt) and Ty_is_float(rt.base) == false
+        if lp and rint return lt end
+        if op.eq("+") and rp and lint return rt end
+        if op.eq("-") and lp and rp return TC_ty(tc, "i64") end
+    end
+    return null
+end
+
+// TC_enum_as_int on the tree: an enum value is the `i64` it is at the value
+// level; every other type is itself.
+@doc(
+    purpose: "The integer an ENUM value is when it meets a number — `i64` — and every other type unchanged."
+    why: "An enum IS an integer at the value level: TC_types_assignable admits it in both directions, the derivers cast it with `(i64)`, and an f-string `:x` renders its number. So `fdef_type == NodeType.StructDef` (an i64 against an enum constant) compares two integers, in the width Blitz reads every enum value at. An enum against its OWN type never reaches here: the callers settle two identical types first."
+)
+fn TC_enum_as_int_tree(tc: *TypeChecker, t: *Ty) -> *Ty
+    if t != null and t.ptrs == 0 and t.args.length == 0 and TC_is_enumerated(tc, t.base) return TC_ty(tc, "i64") end
+    return t
+end
+
+// The scalar name a value of type @field(t) meets an integer rule as — an enum
+// is the `i64` it is at the value level (TC_enum_as_int), a plain name is
+// itself — or "" for a pointer, an application or no type: none of those is a
+// scalar, which is the one question the integer-conversion walk asks of it.
+fn TC_enum_as_int_ty(tc: *TypeChecker, t: *Ty) -> string
+    if t == null or t.ptrs > 0 or t.args.length > 0 return "" end
+    if TC_is_enumerated(tc, t.base) return "i64" end
+    return t.base
+end
+
+fn TC_enum_as_int(tc: *TypeChecker, t: string) -> string
+    if t.length == 0 return t end
+    if TC_is_enumerated(tc, t) return "i64" end
+    return t
+end
+
+@doc(
+    purpose: "The payload type of a `Result`-typed expression, or \"\" when it has none or it cannot be read."
+    why: "What `e?` evaluates to. The payload is the argument of @field(e)'s type — a binding's Symbol, a call's declared return, a field's declaration, an element, `old(r)`, a pipeline — or, for a `checked` form, its operand's."
+    why: "`Result<void>` answers \"\": its payload is a dummy that only keeps `.value` addressable."
+)
+fn TC_result_payload_of(tc: *TypeChecker, e: *ASTNode) -> string
+    if e == null return "" end
+    if e.type == NodeType.OverflowForm and e.lexeme.eq("checked")
+        const p: string = Ty_canonical(tc.ty_print, tc.arena, TC_ovf_payload(tc, e))
+        if p.eq("void") return "" end
+        return p
+    end
+    // Every other expression carries its payload in its type: a binding's
+    // Symbol, a call's declared return, a field's declaration, `old(r)` its
+    // operand's, `x |> f(…)` its call's.
+    return TC_result_payload_ty(tc, TC_canonical_value_type(tc, e))
+end
+
+// The payload a value of the already-resolved type @field(t) carries when @field(t)
+// is a `Result` — "" for any other type, and for `Result<void>`, whose payload
+// is a dummy. The form of TC_result_payload_of for a caller that holds the type,
+// so it is not resolved a second time.
+fn TC_result_payload_ty(tc: *TypeChecker, t: *Ty) -> string
+    if t == null or t.base.eq("Result") == false return "" end
+    const p: string = Ty_args_canonical(tc.ty_print, tc.arena, t)
+    if p.eq("void") return "" end
+    return p
+end
+
+@doc(
+    purpose: "Give an UNANNOTATED binding the type its initializer resolves to, when nothing else has typed it."
+    why: "An unannotated binding used to carry a type only when its initializer was an aggregate, so `const n = a * b` bound a name the checker knew nothing about and every expression built on it resolved to \"\" in turn — including the arithmetic whose type codegen now reads off the AST. The initializer's type IS the binding's type; there is no second source to consult."
+    why: "Stored JOINED — the whole type in the Symbol's ty (`Vec<i64>`), its targs left empty — which is one of the four shapes the Symbol @doc lists; readers take arguments with TC_receiver_targs, which accepts it. A binding an earlier rule already typed (an aggregate initializer, a Result-returning call's arguments) is left exactly as it was. `null` teaches nothing about the binding's type and is skipped. @field(init)"
+)
+fn TC_adopt_initializer_type(tc: *TypeChecker, sym: *Symbol, ty: *Ty, init: *ASTNode)
+    if init == null or sym == null return end
+    if sym.ty != null return end
+    if ty == null or Ty_is_named(ty, "null") return end
+    sym.ty = ty
+    TC_canon_ty(tc, "symbol.adopt", ty, init.line)
+end
+
+@doc(
+    purpose: "Reject a function or closure parameter that declares no type (E_DECL_TYPE)."
+    why: "A parameter is a binding with no initializer, so its annotation is the only source of its type. Unannotated, the checker typed it as nothing while codegen declared it `i64`, so `fn half(v) -> f64` truncated its argument before dividing and `fn(v) -> f64` passed to a `fn(f64) -> f64` slot did the same — a type the author never wrote and the checker never judged a use against. @field(param)"
+)
+fn TC_require_param_type(tc: *TypeChecker, param: *ASTNode)
+    if param == null or param.condition != null return end
+    mut m: string = "E_DECL_TYPE: parameter '".concat(tc.arena, param.lexeme)
+    m = m.concat(tc.arena, "' declares no type. A parameter's type is its annotation — write `")
+    m = m.concat(tc.arena, param.lexeme).concat(tc.arena, ": T`.")
+    TypeChecker_error(tc, m, param.line)
+end
+
+@doc(
+    purpose: "The type a DECLARED binding has (`i64`, `Result<i64>`, `Vec<string>*`), or null when nothing answers — what codegen declares the binding's C variable with."
+    why: "An annotation is the type outright. Without one the binding's type is its initializer's (TC_canonical_value_type), and failing that whatever the Symbol was given by the aggregate and callee-return rules at its definition. Read once, here, so codegen declares the variable with the type this pass checked every later use against instead of letting C deduce one from the initializer — C sizes `0` as a 32-bit int and a comparison as an int, where Blitz has an i64 and a bool. @field(decl)"
+)
+fn TC_binding_decl_ty(tc: *TypeChecker, decl: *ASTNode, init_ty: *Ty) -> *Ty
+    if decl == null return null end
+    if decl.condition != null return TC_denotes(tc, decl.condition) end
+    const t: *Ty = init_ty
+    if t != null and Ty_is_named(t, "null") == false return t end
+    mut sym: *Symbol = Scope_lookup(tc.current_scope, decl.lexeme)
+    if sym == null return null end
+    return sym.ty
+end
+
+@doc(
+    purpose: "An expression's resolved type with its type arguments in it (`Result<i64>`), or null."
+    why: "Every arm of the resolver answers the whole type — a binding's Symbol, a call's declared return with its instance substituted, a field's declaration under its owner's arguments — so a binding typed from any of them carries its arguments (`r.value` on a `Result<i64>`) with nothing joined back in afterwards."
+    why: "They are kept IN the type string, where TC_receiver_targs reads them back — so a binding typed this way is a deduction source like an annotated one. Codegen reads this same recorded type (ASTNode.value_ty, through CodeGen_recorded_ty) rather than re-deriving one, which is what keeps the two passes agreeing: a checker that deduced where codegen cannot turns E_TARG_CTX into a GCC implicit declaration."
+)
+fn TC_canonical_value_type(tc: *TypeChecker, e: *ASTNode) -> *Ty
+    // `old(e)` is `e`'s value on entry and `x |> f(…)` is the value of its
+    // call, so each has exactly that expression's canonical type — the two
+    // arms TC_resolve_expr_type answers by delegating. Read off the bare base
+    // they resolve to, `old(b)` on a `b: Box<i64>` was a `Box` whose fields
+    // still spelled the template's `T`, and `const b = 5 |> mk()` declared a
+    // C `Box b` nothing defines.
+    if e != null and e.type == NodeType.FunctionLiteral return TC_closure_literal_ty(tc, e) end
+    if e != null and e.type == NodeType.OldExpr return TC_canonical_value_type(tc, e.condition) end
+    if e != null and e.type == NodeType.Pipeline
+        TC_settle_closures(tc, e)
+        return TC_canonical_value_type(tc, e.right)
+    end
+    // `alloc Foo<i64> {...}` is a pointer to its literal, and the literal's
+    // canonical type is what carries the arguments: without this an
+    // unannotated `mut head = alloc LinkNode<i64> {...}` was typed by the
+    // literal's mangled C name, and a field read through it (`head.value`)
+    // answered the template's own `T`.
+    if e != null and e.type == NodeType.AllocExpr
+        const lit: *Ty = TC_canonical_value_type(tc, e.left)
+        if lit == null return null end
+        return Ty_with_ptrs(tc.arena, lit, lit.ptrs + 1)
+    end
+    // `&x` and `*p` add and remove one pointer level from the OPERAND's
+    // canonical type, so the arguments a binding carries survive the address
+    // taken of it: `&v` on a `Vec<string>` is `Vec<string>*`, not the bare
+    // `Vec*` the resolver answers — the spelling an argument slot is judged in.
+    if e != null and e.type == NodeType.UnaryOp and (e.lexeme.eq("&") or e.lexeme.eq("*"))
+        // An operand with no type gives the `&`/`*` of it none either — the
+        // answer the resolver's own arm reaches from the same operand, so it
+        // is not asked to type that operand a second time.
+        const inner: *Ty = TC_canonical_value_type(tc, e.right)
+        if inner == null return null end
+        if e.lexeme.eq("&") return Ty_with_ptrs(tc.arena, inner, inner.ptrs + 1) end
+        return TC_deref_type(tc, e, inner)
+    end
+    return TC_resolve_expr_type(tc, e)
+end
+
+@doc(
+    purpose: "The type a match arm's payload binding has: the Result payload for `Ok`, `string` for `Error`, the variant's declared payload otherwise."
+    why: "The binding was bound with no type at all, so `case Shape.Circle(n) => return n * 2` multiplied a name the checker knew nothing about. The variant registry already holds every payload type (it is what the or-pattern rule compares), and a Result scrutinee's payload is read the way `?` reads it. null for anything neither answers — a binding stays untyped rather than guessed."
+)
+fn TC_pattern_binding_type(tc: *TypeChecker, variant: string, scrutinee: *ASTNode) -> *Ty
+    if variant.eq("Ok") return TC_ty(tc, TC_result_payload_of(tc, scrutinee)) end
+    if variant.eq("Error") return TC_ty(tc, "string") end
+    // The declared payload, arguments included (`Pair<i64>`, so `p.a` types) —
+    // the one the or-pattern rule compares.
+    return UnionVariantRegistry_payload(tc.union_variants_reg, variant)
+end
+
+// The declared payload TYPE NODE of `<Union>_<Variant>`, or null. Mirrors
+// CodeGen_union_payload_type_node — the same two lookups over the same tree.
+fn TC_union_payload_type_node(tc: *TypeChecker, full_name: string) -> *ASTNode
+    if tc.program == null or full_name.length == 0 return null end
+    const parent: string = UnionVariantRegistry_parent(tc.union_variants_reg, full_name)
+    if parent.length == 0 return null end
+    const variant: string = full_name.slice(tc.arena, parent.length + 1, full_name.length)
+    const ud: Result<*ASTNode> = DeclIndex_for(tc).unions.get(parent)
+    if ud.ok == false return null end
+    for vi in 0 .. ud.value.children.length
+        mut v: *ASTNode = ud.value.children[vi]
+        if v != null and v.type == NodeType.UnionVariant and v.lexeme.eq(variant) return v.condition end
+    end
+    return null
+end
+
+@doc(
+    purpose: "Carry a CLOSURE parameter's declared signature on its Symbol (Symbol.fn_sig): the written `fn(T1, T2) -> R` node, whose children are the parameter types and whose condition is the return."
+    why: "A closure parameter is typed by a phantom signature (`fn(i64) -> i64`, lexeme `__fn_type__`) that never becomes a C value, so a call through it — `body(1) + body(2)` — had no return type anywhere the resolver could read, and no parameter types anywhere the argument checks could: `body(\"text\")` and `body(1, 2)` compiled and reached GCC (#645). The node is kept rather than the types read off it, so each reader reads them in its own walk's terms (TC_written_ty) — one pointer, where the return alone was one before."
+)
+fn TC_record_closure_param_sig(tc: *TypeChecker, param: *ASTNode)
+    if param == null or param.condition == null return end
+    if ASTNode_is_fn_type(param.condition) == false return end
+    mut sym: *Symbol = Scope_lookup(tc.current_scope, param.lexeme)
+    if sym == null return end
+    sym.fn_sig = param.condition
+    if param.condition.condition != null
+        TC_canon_ty(tc, "symbol.closure-ret", TC_written_ty(tc, param.condition.condition), param.line)
+    end
+end
+
+// The written signature (`fn(T) -> R`, TC_record_closure_param_sig) of the
+// closure parameter a call to @field(name) goes through, or null when the name
+// is no closure parameter in scope.
+fn TC_closure_param_sig(tc: *TypeChecker, name: string) -> *ASTNode
+    if AST_is_closure_param_name(name) == false return null end
+    const sym: *Symbol = Scope_lookup(tc.current_scope, name)
+    if sym == null or Ty_names_fn_phantom(sym.ty) == false return null end
+    return sym.fn_sig
+end
+
+// Is @field(node) a call through a closure binding — the name resolves, in
+// scope, to a parameter typed `fn(...) -> R`? The innermost binding is the
+// callee, so a top-level function of the same name is not what it calls:
+// every signature, effect and declaration of the call is the binding's.
+fn TC_call_through_binding(tc: *TypeChecker, node: *ASTNode) -> bool
+    if node == null or node.type != NodeType.FunctionCall or AST_is_closure_param_name(node.lexeme) == false or TC_call_is_struct_literal(node) return false end
+    const sym: *Symbol = Scope_lookup(tc.current_scope, node.lexeme)
+    return sym != null and Ty_names_fn_phantom(sym.ty)
+end
+
+// The declared type of parameter @field(i) of the closure signature
+// @field(sig), in the walk's terms, or null past its end.
+fn TC_closure_param_ty(tc: *TypeChecker, sig: *ASTNode, i: i64) -> *Ty
+    if sig == null or i < 0 or i >= sig.children.length return null end
+    return TC_written_ty(tc, sig.children[i])
+end
+
+// EVIDENCE(ast-kept): the recorded type is marked as kept
+@doc(
+    purpose: "Record @field(t), what TC_resolve_expr_type answers of @field(node), as its type, and keep it: until it is taken back (TC_take_type_back), an ask outside an instance walk is answered with it."
+    why: "An expression stands in one place, and its type is worked out where it stands, in the scope that its names are resolved in. Each check of the expression, and of each one around it, asked it anew from its parts: a node of bgrep's was asked four times. What the answer is read off, and why none of it moves once the expression pass has recorded it, is docs/ai/skills/01_ast_architecture.md §6; tools/types_again.sh asks again and compares. No type is kept of a closure literal, whose own is its signature and which answers none, nor of a node that has none yet."
+)
+fn TC_keep_type(node: *ASTNode, t: *Ty)
+    node.value_ty = t
+    node.type_kept = t != null and node.type != NodeType.FunctionLiteral
+end
+
+// EVIDENCE(ast-take-back): the three places are named here
+@doc(
+    purpose: "The type recorded on @field(node) is not, or may not be, what an ask of it answers from here on: work it out at each. @field(place) names who takes it back."
+    why: "Three do. `constant`: an untyped float constant is recorded in the type of the slot or the operation it adapts to, and answers f64. `overflow`: a `?` or `??` over a `checked` has just been given the slot that is the form's target, and is recorded anew at once. `hidden`: the expression names the binding that was just made of it, so its names say something else from here on (TC_take_hidden_back). BLITZ_TYPES_AGAIN=<place> has one leave it, for the probe to find (src/types_again.blz)."
+)
+fn TC_take_type_back(tc: *TypeChecker, node: *ASTNode, place: string)
+    if TypesAgain_leaves(tc.types_again, place) == false node.type_kept = false end
+end
+
+// Work out anew the type that @field(node) kept, with nothing kept below it, and compare.
+fn TC_ask_type_again(tc: *TypeChecker, node: *ASTNode) -> *Ty
+    tc.types_again.asking = true
+    const now: *Ty = TC_resolve_expr_type(tc, node)
+    tc.types_again.asking = false
+    return TypesAgain_judge(tc.types_again, tc.arena, node, now, tc.current_file)
+end
+
+// EVIDENCE(ast-record): the type resolved for a node is recorded on it
+@doc(
+    purpose: "Record on @field(node) the type the typechecker resolved for it (ASTNode.value_ty)."
+    why: "Codegen cannot tell a u64 multiply from an i64 one on its own — its resolver answered `i64` for every integer operator — and every later integer-safety rule needs, per node, the exact type the operation is performed in. The typechecker already decides it; recording it is what lets codegen read the answer instead of re-deriving a coarser one."
+    why: "Every node records the type of the value it yields — a comparison and `and`/`or` `bool` — in CANONICAL spelling — its type arguments written in (`Result<i64>`, not the bare `Result` the signature registries hold). Argument deduction reads the arguments out of it in both codegen passes (CodeGen_deduce_slot), so the three passes that decide a deduction answer from one type. Called from the expression pass, which walks every expression in the scope it is evaluated in, so an identifier resolves against the binding actually visible there."
+)
+fn TC_record_value_type(tc: *TypeChecker, node: *ASTNode)
+    if node == null return end
+    // An instance walk re-reads a template's nodes with its parameters bound;
+    // what they RECORD must stay in the template's own spelling for codegen.
+    // The generic struct instantiations they perform are the instance's own.
+    // A call the template walk gave a dependent type is typed here, so the
+    // instance binds it (TemplateInstances_bind_dependent) whether or not
+    // anything else asks: a bare call statement asks nothing, and codegen
+    // read the unbound name as no type at all.
+    if tc.inst != null
+        if node.memo != null and node.memo.dep_type != null
+            TC_resolve_expr_type(tc, node)
+        end
+        if tc.instances.note_structs TC_note_type_instances(tc, TC_canonical_value_type(tc, node), node.line) end
+        return
+    end
+    // Does an operand of this operation hold an untyped float constant that
+    // takes the type the operation is performed in (TC_adapt_operand_consts)?
+    mut float_operand: bool = false
+    if node.type == NodeType.BinaryOp
+        float_operand = TC_float_const_operand(node.left) or TC_float_const_operand(node.right)
+        const cmp: bool = TC_is_comparison_op(node.lexeme)
+        if cmp and float_operand
+            TC_adapt_operand_consts(tc, node, TC_arith_operand_type(tc, node.lexeme, node.left, node.right))
+        end
+        if cmp or node.lexeme.eq("and") or node.lexeme.eq("or")
+            TC_keep_type(node, TC_ty(tc, "bool"))
+            return
+        end
+    end
+    // An untyped float constant an enclosing operation or slot adapted (the
+    // expression pass records a parent before its operands) keeps that type.
+    if node.value_ty != null and TC_float_const_adapted(tc, node) return end
+    const t: *Ty = TC_canonical_value_type(tc, node)
+    TC_keep_type(node, t)
+    if float_operand and TC_is_arith_op(node.lexeme) TC_adapt_operand_consts(tc, node, t) end
+    TC_canon_ty(tc, "record.value", t, node.line)
+    if tc.instances.note_structs TC_note_type_instances(tc, t, node.line) end
+end
+
+@doc(
+    purpose: "Record on each untyped-constant operand of the arithmetic or comparison @field(op) the type @field(t) the operation is performed in, when that is a type a float constant adapts to."
+    why: "TC_arith_operand_type decides that `m + 0.05` on an `f32` is an f32 addition: the constant adapts to the typed side. The constant's own record said f64, and codegen emitted it as C's `0.05` — a double, so C promoted `m` and computed the whole expression in double, rounding once at the store: an f32 program that silently computed something else. The operation's type is only on the operation; recording it on the constant is what lets codegen write the literal C evaluates in that type."
+)
+fn TC_adapt_operand_consts(tc: *TypeChecker, op: *ASTNode, t: *Ty)
+    TC_adapt_float_const(tc, op.left, t)
+    TC_adapt_float_const(tc, op.right, t)
+end
+
+@doc(
+    purpose: "Record @field(t) on every float-yielding node of the untyped constant @field(n), when @field(t) is a type a float constant adapts to (TC_float_const_target)."
+    why: "The constant is a TREE (`-0.5`, `0.1 * 2.0`), and every float node of it is evaluated in the adapted type, so each carries it. An integer-only subtree keeps its integer record: `m + 1 / 2` divides integers, which is what C computes from it."
+)
+fn TC_adapt_float_const(tc: *TypeChecker, n: *ASTNode, t: *Ty)
+    // Cheapest question first: most operands and slot values are not untyped
+    // constants, and the target question may look a type parameter up.
+    if n == null or TC_is_untyped_const(n) == false return end
+    if TC_const_has_float(n) == false or TC_float_const_target(tc, t) == false return end
+    TC_adapt_float_tree(tc, n, t)
+end
+
+// Is the operand @field(n) an untyped constant that holds a float literal?
+fn TC_float_const_operand(n: *ASTNode) -> bool
+    return TC_is_untyped_const(n) and TC_const_has_float(n)
+end
+
+// TC_adapt_float_const below its untyped-constant root.
+fn TC_adapt_float_tree(tc: *TypeChecker, n: *ASTNode, t: *Ty)
+    if n == null or TC_const_has_float(n) == false return end
+    n.value_ty = t
+    TC_take_type_back(tc, n, "constant")
+    if n.type == NodeType.NumberLiteral return end
+    TC_adapt_float_tree(tc, n.left, t)
+    TC_adapt_float_tree(tc, n.right, t)
+end
+
+// Does the untyped constant @field(n) contain a float literal?
+fn TC_const_has_float(n: *ASTNode) -> bool
+    if n == null return false end
+    if n.type == NodeType.NumberLiteral return Lexer_lexemeIsFloat(n.lexeme) end
+    return TC_const_has_float(n.left) or TC_const_has_float(n.right)
+end
+
+@doc(
+    purpose: "Is @field(t) a type an untyped float constant is recorded as when it adapts to it — a float narrower than f64, or a type parameter (which an instance may bind to one)?"
+    why: "f64 is the type a float constant already has, so adapting to it records nothing new; a parameter is recorded in the template's spelling, and codegen reads the instance's binding through CodeGen_recorded_ty."
+)
+fn TC_float_const_target(tc: *TypeChecker, t: *Ty) -> bool
+    if t == null or t.ptrs > 0 or t.args.length > 0 return false end
+    if Ty_is_float(t.base) return t.base.eq("f64") == false end
+    return TC_ty_is_param(tc, t)
+end
+
+// Has an enclosing operation or slot already recorded on the untyped float
+// constant @field(node) the type it adapts to? Its own record would be f64.
+fn TC_float_const_adapted(tc: *TypeChecker, node: *ASTNode) -> bool
+    // Cheapest question first: almost no node is an untyped constant, and the
+    // target question may look a type parameter up.
+    if node.value_ty == null or TC_is_untyped_const(node) == false return false end
+    return TC_const_has_float(node) and TC_float_const_target(tc, node.value_ty)
+end
+
+// Record the type of every node of a CONSTANT expression — a field default, the
+// one expression position the body pass never walks (it lives on a StructDef).
+// Constants reference only literals and global consts, so no scope beyond the
+// global one is needed to type them.
+fn TC_record_constant_tree(tc: *TypeChecker, n: *ASTNode)
+    if n == null return end
+    TC_record_value_type(tc, n)
+    // A name in it is a const read as a value, under its binding's C name.
+    if n.type == NodeType.Identifier
+        Symbol_resolve_binding(tc.arena, n, Scope_lookup(tc.current_scope, n.lexeme), tc.inst == null)
+    end
+    TC_record_constant_tree(tc, n.left)
+    TC_record_constant_tree(tc, n.right)
+end
+
+@doc(
+    purpose: "Announce the declared type of the slot @field(node) flows into BEFORE @field(node) is walked, so a generic call there is typed in it."
+    why: "A generic call that writes no type arguments reads them off its slot (TC_call_targs), and it is typed, gated (E_TARG_CTX), instantiated and argument-checked while its own node is walked — so the slot has to be on the node by then. TC_note_slot records the same slot AFTER the walk, where the conversion rules read it; this is the same record made early. TC_check_slot_announced holds the two to one answer."
+)
+fn TC_announce_slot(tc: *TypeChecker, node: *ASTNode, declared: string)
+    if node == null or declared.length == 0 return end
+    if tc.inst != null return end
+    TC_announce_slot_ty(tc, node, TC_ty(tc, declared))
+    TC_canon(tc, "record.slot-announce", declared, node.line)
+end
+
+// TC_announce_slot of a slot type held as a tree.
+// EVIDENCE(ast-same): the slot is written on the node before the call is checked
+fn TC_announce_slot_ty(tc: *TypeChecker, node: *ASTNode, declared: *Ty)
+    if node == null or declared == null or tc.inst != null return end
+    node.slot_ty = declared
+    node.slot_fixed = false
+    TC_ovf_announced(tc, node)
+end
+
+// EVIDENCE(ast-slot): a recorded slot that makes another instance is reported
+@doc(
+    purpose: "Report a broken compiler invariant (`internal:`): a generic call was checked as one instance, and the slot recorded for it after the walk makes it another — the position did not announce that slot before walking it."
+    why: "A slot is announced by the position that declares it (TC_announce_slot), and recorded again after the walk (TC_note_slot) at every position where a value meets a declared type. The two must agree for a call that reads its slot, or the call was typed, gated and argument-checked in a type the slot then contradicts — codegen would name the slot's instance and GCC would report a type mismatch against the emitted C. A position added without its announcement is therefore a compiler error here, naming the call, not a GCC error there. It carries no code: no program can reach it through a correct compiler, so no test can — the `internal:` convention (tools/lint_diag_codes.sh). @field(node)"
+)
+fn TC_check_slot_announced(tc: *TypeChecker, node: *ASTNode, declared: *Ty)
+    if Ty_eq(node.slot_ty, declared) return end
+    if TC_is_bare_result_ctor(node)
+        TC_check_bare_result_announced(tc, node, declared)
+        return
+    end
+    const name: string = TC_slot_reading_callee(tc, node)
+    if name.length == 0 return end
+    mut g: *ASTNode = TypeChecker_generic_fn_template(tc, name)
+    // What the call was checked as, against what the recorded slot makes it:
+    // TC_call_targs under each slot. Only a DIFFERENT instance is a defect — a
+    // language-fixed slot (`v[min(i, 3)]`) records the i64 the literal already
+    // chose — and a call checked as no instance at all was E_TARG_CTX already.
+    if node.slot_fixed return end
+    const recv: i64 = TC_slot_reading_recv(tc, node, name)
+    const had: Vec<*Ty> = TC_call_targs_in(tc, node, name, node.slot_ty, recv)
+    if had.length == 0 return end
+    const want: Vec<*Ty> = TC_call_targs_in(tc, node, name, declared, recv)
+    if Ty_list_eq(&want, &had) return end
+    mut m: string = "internal: `".concat(tc.arena, name)
+    m = m.concat(tc.arena, "` takes its type arguments from the slot it flows into, but it was checked in `")
+    m = m.concat(tc.arena, Ty_source(tc.arena, node.slot_ty)).concat(tc.arena, "` and that slot is recorded as `").concat(tc.arena, Ty_source(tc.arena, declared))
+    m = m.concat(tc.arena, "`. Give the call its type arguments explicitly and report this.")
+    TypeChecker_error(tc, m, node.line)
+end
+
+// TC_check_slot_announced for a bare `Ok`/`Error` @field(node): the Result it
+// was typed as, from the slot announced before the walk, against the one the
+// slot recorded after it (@field(declared)) gives (TC_bare_result_ctx_ty). A
+// slot that gives no Result leaves the enclosing body's return to answer, so
+// two slots that differ only in that way are the same answer.
+fn TC_check_bare_result_announced(tc: *TypeChecker, node: *ASTNode, declared: *Ty)
+    if node.slot_fixed return end
+    const ctx: *Ty = TC_written_ty(tc, TC_result_ctx_node(tc))
+    mut had: *Ty = TC_bare_result_slot_ty(tc, node.slot_ty, false)
+    if had == null had = ctx end
+    mut want: *Ty = TC_bare_result_slot_ty(tc, declared, false)
+    if want == null want = ctx end
+    if Ty_eq(had, want) return end
+    mut m: string = "internal: `".concat(tc.arena, node.lexeme)
+    m = m.concat(tc.arena, "(...)` takes its type argument from the slot it flows into, but it was checked as `")
+    m = m.concat(tc.arena, Ty_source(tc.arena, had)).concat(tc.arena, "` and that slot is recorded as `").concat(tc.arena, Ty_source(tc.arena, declared))
+    m = m.concat(tc.arena, "`. Give it its type argument explicitly and report this.")
+    TypeChecker_error(tc, m, node.line)
+end
+
+// The generic template a call that writes NO type arguments names — the prefix
+// spelling's lexeme, or a namespace call's flat name (`Vec.new` is `Vec_new`) —
+// or "" when @field(node) is not such a call.
+fn TC_slot_reading_callee(tc: *TypeChecker, node: *ASTNode) -> string
+    if node == null return "" end
+    mut name: string = ""
+    if node.type == NodeType.FunctionCall
+        if TC_call_is_struct_literal(node) return "" end
+        if node.left != null and node.left.left != null return "" end
+        name = node.lexeme
+    elif node.type == NodeType.MethodCall
+        name = TC_namespace_call_name(tc, node)
+        // A receiver call reads its slot when its receiver leaves a type
+        // parameter to the call's other sources (TC_dot_call_binding).
+        if name.length == 0 and node.left != null
+            const rname: string = TC_ufcs_call_name(tc, node)
+            if rname.length == 0 return "" end
+            const gi: i64 = TC_ufcs_generic_index(tc, node, rname)
+            if gi < 0 return "" end
+            const recv: *Ty = TC_receiver_canonical_type(tc, node.left)
+            if recv == null return "" end
+            mut m: TyMatch = TC_dot_receiver_match_ty(tc, gi, recv)
+            if m.ok == false or TyMatch_complete(&m) return "" end
+            return tc.generics.names[gi]
+        end
+    end
+    if name.length == 0 return "" end
+    if TypeChecker_generic_fn_template(tc, name) == null return "" end
+    return name
+end
+
+// The parameter @field(node)'s receiver fills in template @field(name)
+// (TC_ufcs_receiver_slot), or -1 for a call with no receiver.
+fn TC_slot_reading_recv(tc: *TypeChecker, node: *ASTNode, name: string) -> i64
+    if node.type == NodeType.MethodCall and TC_namespace_call_name(tc, node).length == 0 return TC_ufcs_receiver_slot(tc, node, name) end
+    return 0 - 1
+end
+
+@doc(
+    purpose: "Record the DESTINATION type of an implicit-conversion slot on the value flowing into it (ASTNode.slot_ty)."
+    why: "Every position where a value meets a declared type — annotated declaration, assignment, argument, return, struct-literal field, and the slots the language itself types — is already a call to TC_types_assignable. Recording the declared side at each of those calls, on the VALUE node, pairs it with the source type that node already carries in value_ty: an argument has no slot node of its own to hold it, and an index slot's node already carries the element type."
+)
+fn TC_note_slot(tc: *TypeChecker, node: *ASTNode, declared: string)
+    TC_note_slot_as(tc, node, declared, false)
+end
+
+// TC_note_slot of a slot type held as a tree.
+fn TC_note_slot_ty(tc: *TypeChecker, node: *ASTNode, declared: *Ty)
+    TC_note_slot_as_ty(tc, node, declared, false)
+end
+
+// TC_note_slot for a slot the LANGUAGE fixes (@field(fixed)): recorded for the
+// conversion rules like any slot, but it declares no type for the value — the
+// grammar coerces into it — so it names no generic call's type arguments
+// (TC_slot_targs_of, CodeGen_slot_tys) and is not announced.
+fn TC_note_slot_as(tc: *TypeChecker, node: *ASTNode, declared: string, fixed: bool)
+    if node == null return end
+    if tc.inst == null TC_canon(tc, "record.slot", declared, node.line) end
+    TC_note_slot_as_ty(tc, node, TC_ty(tc, declared), fixed)
+end
+
+// TC_note_slot_as of a slot type held as a tree.
+fn TC_note_slot_as_ty(tc: *TypeChecker, node: *ASTNode, declared: *Ty, fixed: bool)
+    if node == null return end
+    // An `Arena` fills a `*Arena` slot by its address, which only a place has.
+    if declared != null and declared.ptrs == 1 and declared.base.eq("Arena") and TC_expr_is_place(tc, node) == false
+        const vt: *Ty = TC_resolve_expr_type(tc, node)
+        if vt != null and Ty_is_named(vt, "Arena") TCHint_arena_without_place(tc, node) end
+    end
+    TC_check_slot_value(tc, node, declared)
+    if tc.inst != null return end
+    if fixed == false TC_check_slot_announced(tc, node, declared) end
+    node.slot_ty = declared
+    node.slot_fixed = fixed
+    // An untyped float constant flowing into the slot is a value of its type.
+    TC_adapt_float_const(tc, node, declared)
+    // A `checked`/`wrapping` form takes its conversion target from the slot.
+    TC_ovf_adapt(tc, node, declared)
+end
+
+@doc(
+    purpose: "Report @field(node), the value a slot of type @field(declared) takes, when it is no value (E_VOID_VALUE: a call that returns `void`, a `?` on a `Result<void>`) or one whose type the checker cannot tell (E_TYPE_UNRESOLVED)."
+    why: "Assignability answers yes to an unknown type (TC_types_assignable), so an expression with none filled a slot of any type: a `ptr` moved by 0 became a `*Num`, and `f()?` on a `Result<void>`, a type's name and `_` each passed for an `i64`, a bool and a pointer alike (#1752). What a program may do with a pointer rests on the pointer keeping its type, so the type is asked here, where every slot is recorded (TC_note_slot_as_ty), and not at each position that declares one."
+    why: "The type is the one the expression pass recorded, so asking costs one read. A slot declared `void` takes the value of a call that returns none. An instance walk asks only of an expression whose type the template left to it (a dependent type, read through a binding too): of the others the template walk has answered. A closure literal's type is its signature, judged where the slot is."
+    why: "Silent where the lack of a type has its diagnostic already (TC_untyped_has_reason)."
+)
+fn TC_check_slot_value(tc: *TypeChecker, node: *ASTNode, declared: *Ty)
+    if declared == null or Ty_is_named(declared, "void") or node.type == NodeType.FunctionLiteral return end
+    TC_check_value_typed(tc, node, declared)
+end
+
+// TC_check_slot_value of the value @field(node) wherever it is read: by a slot of type
+// @field(declared), or by none (null) — what a `match` reads, what gives a binding its type.
+fn TC_check_value_typed(tc: *TypeChecker, node: *ASTNode, declared: *Ty)
+    mut t: *Ty = node.value_ty
+    if tc.inst != null
+        if t == null or t.dep == 0 return end
+        t = TC_resolve_expr_type(tc, node)
+    elif t == null
+        // A `??` default's slot is recorded before the default is walked.
+        t = TC_canonical_value_type(tc, node)
+    end
+    if t != null and Ty_is_named(t, "void") == false return end
+    if TC_untyped_has_reason(tc, node) return end
+    TCHint_slot_value_untyped(tc, node, t, declared)
+end
+
+@doc(
+    purpose: "E_UFCS_CLOSURE where @field(node) is a receiver call that takes a closure and its receiver is typed by a type parameter; false, and nothing reported, for any other expression."
+    why: "Every other receiver call that takes a closure is the prefix call it means (TC_receiver_call_become_prefix). This one names a different function in each instance — `x.apply(f)` is `Box_apply` where `T` is a `Box` — while a closure is compiled for the one function it is passed to, so no form of the call lowers and the fix is another signature."
+)
+fn TC_report_receiver_closure(tc: *TypeChecker, node: *ASTNode) -> bool
+    if node.type != NodeType.MethodCall or ASTNode_has_closure_arg(node) == false or TC_receiver_is_param(tc, node) == false return false end
+    const recv: string = Ty_source(tc.arena, TC_resolve_expr_type(tc, node.left))
+    mut m: string = "E_UFCS_CLOSURE: '".concat(tc.arena, node.lexeme)
+    m = m.concat(tc.arena, "' takes a closure, and its receiver is a `").concat(tc.arena, recv)
+    m = m.concat(tc.arena, "`, a type parameter: it names a different function in each instance, and a closure is compiled for one.")
+    TypeChecker_error_with_fix(tc, m, node.line, TCHintAction_hint(), node.line, "", "",
+        "Declare the parameter as the type that has '".concat(tc.arena, node.lexeme).concat(tc.arena, "' (`v: *Vec<T>` for `v.sort(...)`), or call by name a function that takes every `T`: `").concat(tc.arena, node.lexeme).concat(tc.arena, "(").concat(tc.arena, ContractVerifier_expr_str(tc.arena, node.left)).concat(tc.arena, ", ...)`."))
+    return true
+end
+
+@doc(
+    purpose: "The value type of a fused iterator-chain TERMINAL (`v.iter().map(f).fold(0, g)`), or null when @field(node) is not one."
+    why: "A chain has no declarations to read — it is a syntactic lowering (CodeGen_emit_iter_chain), so ordinary method-call resolution finds nothing and every arithmetic built on a chain's value went untyped. Its terminals fix their own types: `count` is an i64, `any`/`all` a bool, `fold` returns what its closure declares, and `sum` returns the element type the chain ends on — the last `map`'s declared return, or the head's own element type."
+    why: "The chain is recognised by the SAME definition codegen lowers it by (Iter_chain_head): terminal, then only `map`/`filter` links, then a head — `v.iter()` on a Vec, or the prefix `Vec_iter<T>(&v)`. One definition read twice, so the two cannot disagree about what a chain is."
+)
+fn TC_iter_terminal_type(tc: *TypeChecker, node: *ASTNode) -> *Ty
+    const term: string = node.lexeme
+    // Every terminal but `for_each` gives a value.
+    const role: i64 = Iter_link_role(term)
+    if Iter_is_terminal(term) == false or role == ITER_L_EACH return null end
+    const head: *ASTNode = TC_iter_chain_head(tc, node)
+    if head == null return null end
+    mut last_map: *ASTNode = null
+    mut cur: *ASTNode = node.left
+    loop
+        if cur == head break end
+        if last_map == null and cur.lexeme.eq("map") last_map = cur end
+        cur = cur.left
+    end
+    if term.eq("count") return TC_ty(tc, "i64") end
+    if term.eq("any") or term.eq("all") return TC_ty(tc, "bool") end
+    if term.eq("fold")
+        if node.children.length < 2 return null end
+        return TC_inst_ty(tc, TC_closure_ret_type(tc, node.children[1]))
+    end
+    const elem: *Ty = TC_iter_end_elem(tc, head, last_map)
+    // `+` of two members of an enumeration is an i64, and a sum is `+` over the elements.
+    if role == ITER_L_SUM and elem != null and elem.ptrs == 0 and TC_is_enumerated(tc, elem.base) return TC_ty(tc, "i64") end
+    if role != ITER_L_COLLECT or elem == null return elem end
+    // One TC_collect_to_fold left as written: its Vec, all the same.
+    mut elems: Vec<*Ty> = Vec.new(tc.arena, 1)
+    elems.push(elem)
+    return Ty_generic(tc.arena, "Vec", elems, 0)
+end
+
+// The element type a fused chain ends on: what its last `map` (@field(last_map),
+// null without one) returns, or the element of the Vec its @field(head) reads.
+fn TC_iter_end_elem(tc: *TypeChecker, head: *ASTNode, last_map: *ASTNode) -> *Ty
+    if last_map != null
+        if last_map.children.length < 1 return null end
+        return TC_inst_ty(tc, TC_closure_ret_type(tc, last_map.children[0]))
+    end
+    if Iter_is_receiver_head(head) return TC_first_targ(tc, head.left) end
+    if head.left.left != null return TC_inst_ty(tc, TC_denotes(tc, head.left.left)) end
+    if head.children.length < 1 return null end
+    return TC_first_targ(tc, TC_addr_operand(head.children[0]))
+end
+
+// The first type argument owner expression @field(recv) carries — a Vec's
+// element type — or null.
+fn TC_first_targ(tc: *TypeChecker, recv: *ASTNode) -> *Ty
+    const targs: Vec<*Ty> = TC_owner_targs(tc, recv)
+    if targs.length == 0 return null end
+    return targs[0]
+end
+
+@doc(
+    purpose: "The head of the fused chain terminal @field(node) ends (Iter_chain_head), or null — with a receiver-form head admitted only on a receiver whose type is a Vec."
+    why: "The shape is shared with codegen (Iter_chain_head); the receiver's TYPE is this pass's question, because `x.iter()` on a type that declares its own `iter` is that type's method, not a chain."
+)
+fn TC_iter_chain_head(tc: *TypeChecker, node: *ASTNode) -> *ASTNode
+    const head: *ASTNode = Iter_chain_head(node)
+    if head == null return null end
+    if Iter_is_receiver_head(head) and TC_is_vec_receiver(tc, head) == false return null end
+    return head
+end
+
+// Is @field(node)'s receiver a Vec (or a pointer to one)?
+fn TC_is_vec_receiver(tc: *TypeChecker, node: *ASTNode) -> bool
+    if node == null or node.left == null return false end
+    const rt: *Ty = TC_resolve_expr_type(tc, node.left)
+    return rt != null and rt.base.eq("Vec")
+end
+
+@doc(
+    purpose: "The return type of a helper codegen synthesizes for a declared struct or machine (`<Type>_hash`, `<Type>_alloc`, …), or \"\" when @field(name) is not one."
+    why: "The same admit-list E_UNKNOWN_FN validates these names against (TC_is_type_helper), read for the one further fact the resolver needs: what the generator returns. The answer is the helper table's (TC_helper_ret), the one every reader of a helper's signature uses — a hand-written stand-in is checked against it where it is declared. A generic struct's instance has one, its allocator, whose owner arrives mangled: TC_instance_alloc_ret answers for it."
+)
+fn TC_type_helper_ret(tc: *TypeChecker, name: string) -> string
+    const suffix: string = TC_type_helper_suffix(tc, name)
+    if suffix.length == 0 return "" end
+    const owner: string = name.slice(tc.arena, 0, name.length - suffix.length)
+    if suffix.eq("_alloc") or suffix.eq("_allocTracked") or suffix.eq("_clone")
+        if TypeChecker_has_struct(tc, owner) == false and StringSet_contains(tc.machines, owner) == false return "" end
+    end
+    // Every resource gets this one, and nothing else does: it is bound in scope
+    // where the resource is declared.
+    if suffix.eq("_newTracked") and Scope_lookup(tc.current_scope, name) == null return "" end
+    return TC_helper_ret(tc, owner, suffix)
+end
+
+@doc(
+    purpose: "The type `Box_alloc<i64>(arena)` returns, `*Box<i64>` — the call @field(node) of a generic struct's allocator with its type arguments written — or null for any other call."
+    why: "The parser names the instance's allocator in the call (`Box_i64_alloc`), so its owner is no declaration's name and the helper table answered nothing: the call had no type, and a `*Box<i64>` filled a `*Num` (#1752). The arguments are read where they are written, on the callee."
+)
+fn TC_instance_alloc_ret(tc: *TypeChecker, node: *ASTNode) -> *Ty
+    const targ: *ASTNode = TC_generic_call_targs(node)
+    if targ == null return null end
+    const gi: i64 = TC_generic_alloc_owner(tc, node.lexeme)
+    if gi < 0 return null end
+    return Ty_generic(tc.arena, tc.generics.names[gi], TC_written_tys(tc, targ), 1)
+end
+
+// The helper suffix @field(name) carries when it names a helper codegen
+// synthesizes for a declared type (TC_is_type_helper) — the longest one, so
+// `_allocTracked` is not read as `_alloc` — or "".
+fn TC_type_helper_suffix(tc: *TypeChecker, name: string) -> string
+    if TC_is_type_helper(tc, name, "allocTracked") return "_allocTracked" end
+    if TC_is_type_helper(tc, name, "newTracked") return "_newTracked" end
+    if TC_is_type_helper(tc, name, "alloc") return "_alloc" end
+    if TC_is_type_helper(tc, name, "clone") return "_clone" end
+    if TC_is_type_helper(tc, name, "toString") return "_toString" end
+    if TC_is_type_helper(tc, name, "equal") return "_equal" end
+    if TC_is_type_helper(tc, name, "hash") return "_hash" end
+    return ""
+end
+
+@doc(
+    purpose: "The declared C type of parameter @field(idx) of a helper codegen synthesizes for a struct — `Arena*` for the arena of `_alloc`, `_allocTracked`, `_clone` and `_toString`, `<Type>*` for a receiver — or \"\" when @field(name) is not one or has no such parameter."
+    why: "The generated helpers have no declaration in the tree, so every reader of a signature found none: codegen's value-arena auto-ref (CodeGen_autoref_arena_arg) never fired for them, and `Foo.alloc(a)` on a `with arena` binding reached GCC without its `&`. Read off the helper table (TC_helper_param), so a helper's parameters, its return and the signature a stand-in must have are one rule."
+)
+fn TC_type_helper_param(tc: *TypeChecker, name: string, idx: i64) -> string
+    const suffix: string = TC_type_helper_suffix(tc, name)
+    if suffix.length == 0 return "" end
+    const owner: string = name.slice(tc.arena, 0, name.length - suffix.length)
+    return TC_helper_param(tc, owner, suffix, idx)
+end
+
+@doc(
+    purpose: "The return of a generic call written without type arguments whose template returns its bare type parameter — `min(9, 2)` is an i64, `const b: u8 = max(3, 4)` a u8 — or null."
+    why: "A template with ONE type parameter that returns it bare returns exactly the argument the call performs, so the call's type is TC_call_targs — the one answer the E_TARG_CTX gate, the instance walk and codegen's CodeGen_call_targs also read. An identifier argument is deliberately not a source there, so it is not a typing source here either."
+)
+fn TC_bare_param_ret(tc: *TypeChecker, node: *ASTNode) -> *Ty
+    if node.left != null and node.left.left != null return null end
+    mut g: *ASTNode = TypeChecker_generic_fn_template(tc, node.lexeme)
+    if g == null or g.body == null return null end
+    mut rt: *ASTNode = g.body.condition
+    if rt == null or rt.left != null return null end
+    if rt.lexeme.eq(g.lexeme) == false return null end
+    // One type parameter, returned bare: the argument the call performs IS its
+    // return — however TC_call_targs finds it.
+    const targs: Vec<*Ty> = TC_call_targs(tc, node, node.lexeme)
+    if targs.length == 0 return null end
+    return targs[0]
+end
+
+@doc(
+    purpose: "The return of a generic call written WITHOUT type arguments whose arguments deduce them — `wrap(4)` on `generic fn wrap<T>(x: T) -> Result<T>` is a `Result` — or \"\"."
+    why: "TC_generic_call_ret substitutes the arguments a call WRITES, and a deduced call writes none, so `const u = wrap(4)` bound a name the checker could not type and codegen refused to declare it (E_DECL_TYPE). The arguments come from TC_call_targs, the same function that decides whether E_TARG_CTX fires — so a call that is typed here is exactly a call that is allowed to deduce."
+    why: "The declared return, whole, with the deduced arguments substituted in. A substitution still naming a type parameter answers \"\" rather than a type that does not exist at this call."
+)
+fn TC_deduced_generic_ret(tc: *TypeChecker, node: *ASTNode) -> *Ty
+    if node.left != null and node.left.left != null return null end
+    const gi: i64 = TC_generic_index_by_name(tc, node.lexeme)
+    if gi < 0 return null end
+    const ret: *Ty = tc.generics.rets[gi]
+    if ret == null return null end
+    const targs: Vec<*Ty> = TC_call_targs(tc, node, node.lexeme)
+    if targs.length == 0 return null end
+    const params: string = tc.generics.type_params[gi]
+    const sub: *Ty = TC_subst_targs(tc, params, targs, ret)
+    if TC_binds_every_param(tc, params, targs) return sub end
+    if TC_names_type_param(tc, params, sub) return null end
+    return sub
+end
+
+@doc(
+    purpose: "The return of a dot-form call on a generic template — `ch.recv(a)` on a `Channel<i64>`, `n.cnt()` on an f64, `Num.pick(7, 4)` — with the binding that chooses the call's instance substituted in."
+    why: "TC_generic_call_ret binds a template's parameters from the type arguments a call WRITES, and the dot form writes none. Whatever binds them instead — a container receiver's arguments, a number receiver itself, a namespace call's slot or arguments — is the answer TC_instance_of_call gives (TC_dot_call_binding), the one the instance walk and the argument check read. Read here too, the return cannot be typed in another instance than the one the call performs: substituting the receiver's arguments for every spelling left a namespace call's `T` standing, which an enclosing template's instance walk then read as ITS `T` (`Num.pick(7, 4)` typed f64 in `outer<f64>` while `Num_pick_i64` was called), and a numeric receiver's return typed only when it was the bare parameter."
+    why: "The declared return is substituted whole, its arguments included. A return that still names a parameter no binding supplies has no type here."
+)
+fn TC_ufcs_generic_ret(tc: *TypeChecker, node: *ASTNode, name: string) -> *Ty
+    const gi: i64 = TC_ufcs_generic_index(tc, node, name)
+    if gi < 0 return null end
+    const ret: *Ty = tc.generics.rets[gi]
+    if ret == null
+        if TC_generic_is_noreturn(tc, gi) return TC_implicit_ret_node(tc).denotes end
+        return null
+    end
+    const params: string = tc.generics.type_params[gi]
+    const targs: Vec<*Ty> = TC_dot_call_binding(tc, node, name, gi)
+    const sub: *Ty = TC_subst_targs(tc, params, targs, ret)
+    if TC_binds_every_param(tc, params, targs) return sub end
+    // No instance binds the parameter the return still names: the call has no
+    // type, rather than the callee's own `T`, which an instance walk would read
+    // as its CALLER's.
+    if TC_names_type_param(tc, params, sub) return null end
+    return sub
+end
+
+@doc(
+    purpose: "The type `a ?? b` yields: a Result's payload, or the left side's own type when it is a nullable pointer or an optional chain."
+    why: "`??` substitutes for an ABSENT value, so its value has the type of the value that was present — the same two readings codegen dispatches on (BLITZ_COALESCE_RESULT vs BLITZ_COALESCE_PTR). A left side that resolves to nothing leaves the answer null; the right side is never consulted, since it only supplies the fallback."
+)
+fn TC_coalesce_type(tc: *TypeChecker, node: *ASTNode) -> *Ty
+    const lt: *Ty = TC_canonical_value_type(tc, node.left)
+    if lt == null return null end
+    // `null ?? e` is `e`: `null` itself fits every pointer slot, and what stands
+    // in for it does not.
+    if Ty_is_named(lt, "null") return TC_canonical_value_type(tc, node.right) end
+    // A pointer to a Result is a nullable pointer like any other: `??` stands
+    // in for a null one, the reading TC_coalesce_lhs_ok and codegen
+    // (CodeGen_expr_is_result) give it too.
+    if TC_ty_is_result(tc, lt)
+        const p: string = TC_result_payload_ty(tc, lt)
+        if p.length > 0 return TC_ty(tc, p) end
+        const inner: string = Ty_args_canonical(tc.ty_print, tc.arena, lt)
+        if inner.eq("void") return null end
+        return TC_ty(tc, inner)
+    end
+    // A type parameter may be bound to a Result, whose `??` is its payload.
+    if TC_ty_is_param(tc, lt) return TC_part_type(tc, node, null, lt) end
+    return lt
+end
+
+// What a call of a function whose declaration writes NO return type returns
+// (TC_noreturn_kind): nothing to say (another callee), a `Result<void>` (a
+// function with a Blitz body, or an `@extern` binding, which is emitted as
+// one), or nothing at all (a runtime FFI builtin, a C `void`).
+const TC_NORET_NONE: i64 = 0
+const TC_NORET_RESULT: i64 = 1
+const TC_NORET_C_VOID: i64 = 2
+
+@doc(
+    purpose: "Classify the plain function @field(name) by what its call returns when its declaration writes no return type: TC_NORET_RESULT for a function with a Blitz body — a generic template's included, named by its own name — or an `@extern` binding, TC_NORET_C_VOID for a runtime FFI builtin (an empty-bodied std/ declaration the preamble implements), TC_NORET_NONE for any other callee — one that declares a return, `main`, a name no declaration holds."
+    why: "A function written with no return type is emitted as a `Result<void>` (CodeGen_emit_return_type), so its call IS one: `?` propagates its Error and E_UNUSED_RESULT tells the author to bind it as `const r: Result<void> = ...`. The resolver gave its call no type at all, so `takes_i64(n())` and `show(n())` were judged silent and reached GCC (#651). An `@extern` binding with no return is that too — codegen wraps the C `void` function in one returning `Ok_void()` (IDIOMS, \"Calling a C library\"). A runtime FFI builtin binds the preamble's C function itself, so where it returns `void` its call has no value of any type (TC_check_void_value)."
+    why: "Read off the declaration (DeclIndex.callables, ASTNode_is_extern, CodeGen_is_ffi_decl — the predicate codegen skips a body by), never off a list of names, so the next std/ leaf and the next `@extern` binding are classified by what they are."
+)
+fn TC_noreturn_kind(tc: *TypeChecker, name: string) -> i64
+    if name.length == 0 or name.eq("main") return TC_NORET_NONE end
+    // Registered (a zero-parameter bodiless declaration under the unknown
+    // arity, -1), and registered with no return.
+    if FnSigRegistry_has(tc.fn_sigs, name) == false
+        // A generic template, by its own name (a call's recorded callee).
+        const gi: i64 = TC_generic_index_by_name(tc, name)
+        if gi >= 0 and TC_generic_is_noreturn(tc, gi) return TC_NORET_RESULT end
+        return TC_NORET_NONE
+    end
+    if FnSigRegistry_ret(tc.fn_sigs, name) != null return TC_NORET_NONE end
+    const d: Result<*ASTNode> = DeclIndex_for(tc).callables.get(name)
+    if d.ok == false or d.value == null return TC_NORET_NONE end
+    if d.value.type != NodeType.FunctionDef or d.value.condition != null return TC_NORET_NONE end
+    if ASTNode_is_extern(d.value) return TC_NORET_RESULT end
+    if CodeGen_is_ffi_decl(d.value) return TC_NORET_C_VOID end
+    return TC_NORET_RESULT
+end
+
+@doc(
+    purpose: "The declared return-type node a `return` or bare `Ok`/`Error` answers to: the innermost closure's inside a closure body, else the enclosing function's — for a function written with no return type, a `Result<void>` node standing for the one it is (TC_body_is_implicit_result_void); null when the body declares none."
+    why: "`current_fn_node` keeps naming the enclosing function while a closure is visited, so reading it directly judges a closure's constructor against the wrong signature — a false E_RESULT_CTX in an `-> i64` function, and a silent wrong payload type in a `-> Result<U>` one. @field(tc)"
+    why: "The implicit return is answered as a NODE, made once per compile with its type already recorded (ASTNode.denotes), so every reader of the body's return — the bare constructor's context, E_RESULT_CTX, E_OK_VOID_ARG's wording, the announced-slot invariant — reads it the one way it reads a written `-> Result<void>`."
+)
+fn TC_result_ctx_node(tc: *TypeChecker) -> *ASTNode
+    if tc.closure_depth > 0 return tc.closure_ret_node end
+    if tc.current_fn_node == null return null end
+    if tc.current_fn_node.condition != null return tc.current_fn_node.condition end
+    if TC_body_is_implicit_result_void(tc) == false return null end
+    return TC_implicit_ret_node(tc)
+end
+
+// Is generic template @field(gi) a function written with no return type — one
+// every instance of which is emitted as a `Result<void>`?
+fn TC_generic_is_noreturn(tc: *TypeChecker, gi: i64) -> bool
+    if tc.generics.rets[gi] != null return false end
+    const g: *ASTNode = TypeChecker_generic_fn_template(tc, tc.generics.names[gi])
+    if g == null or g.body == null or g.body.type != NodeType.FunctionDef return false end
+    return g.body.condition == null
+end
+
+// The `Result<void>` return-type node standing for the return of a function
+// written with none (TC_result_ctx_node), its type recorded as a written
+// `-> Result<void>`'s is (ASTNode.denotes); made once per compile.
+fn TC_implicit_ret_node(tc: *TypeChecker) -> *ASTNode
+    if tc.implicit_ret_node == null
+        mut n: *ASTNode = ASTNode.new(tc.arena, NodeType.Identifier, TY_RESULT_VOID_C, 0)
+        n.denotes = Ty_applied(tc.arena, TY_RESULT, Ty_named(tc.arena, "void"))
+        tc.implicit_ret_node = n
+    end
+    return tc.implicit_ret_node
+end
+
+@doc(
+    purpose: "The Result type a bare `Ok(...)`/`Error(...)` @field(node) builds: the type the slot it flows into declares, when that is a Result; else the innermost enclosing body's declared return (TC_result_ctx_node), which may be no Result at all."
+    why: "A bare constructor is a generic whose type parameter appears only in its return, so it reads its type argument the way `abs(n)` does: off the slot its value flows into — an annotated binding, an assignment's target, a parameter, a struct-literal field, a variant's or an `Ok`'s payload, a `return`. Reading the enclosing function's return instead made `show(Error(\"x\"))` inside a `-> Result<void>` body build a `Result<void>` for a `Result<i64>` parameter, and GCC rejected the call (#635)."
+    why: "A position that declares no Result — an unannotated binding, a `match` scrutinee, a `?` operand, a parameter whose `Result<T>` waits on this very argument to bind `T` (TC_generic_param_slot_ty answers null for it) — has nothing to read, and the enclosing body's return answers, as it always has. A `return` is a slot that declares exactly that return, so the two sources agree there."
+    why: "The slot is the one announced before the walk (TC_announce_slot), read in the instance's terms inside an instance walk (TC_inst_ty); TC_check_slot_announced holds the slot recorded after the walk to the same answer."
+)
+fn TC_bare_result_ctx_ty(tc: *TypeChecker, node: *ASTNode) -> *Ty
+    const slot: *Ty = TC_bare_result_slot_ty(tc, node.slot_ty, node.slot_fixed)
+    if slot != null return slot end
+    return TC_written_ty(tc, TC_result_ctx_node(tc))
+end
+
+@doc(
+    purpose: "Is the body being walked a function written with no return type — one emitted as a `Result<void>` — rather than `main`, a closure, or a function that declares its return?"
+    why: "Such a function IS a `-> Result<void>` one (CodeGen_emit_return_type): its `?` returns an Error, its call is a `Result<void>` (TC_noreturn_kind). So a bare `Error(\"x\")` or `Ok()` in it builds that Result, and `return Error(\"x\")` returns it, as in a function that writes `-> Result<void>`; it was E_RESULT_CTX and E_RETURN_VALUE, while the Error a `?` hands on was legal. `main` is excluded (its exit code is `fn main() -> i64`, and a failing `?` in it exits 1), and a closure answers for itself (TC_result_ctx_node)."
+)
+fn TC_body_is_implicit_result_void(tc: *TypeChecker) -> bool
+    if tc.closure_depth > 0 return false end
+    const f: *ASTNode = tc.current_fn_node
+    if f == null or f.type != NodeType.FunctionDef or f.condition != null return false end
+    return f.lexeme.eq("main") == false
+end
+
+// The Result type a slot recorded as @field(slot) gives a bare `Ok`/`Error`
+// flowing into it (TC_bare_result_ctx_ty), or null when it gives none — no
+// slot, a slot the language fixes, or a slot of another type.
+fn TC_bare_result_slot_ty(tc: *TypeChecker, slot: *Ty, fixed: bool) -> *Ty
+    if slot == null or fixed return null end
+    const s: *Ty = TC_inst_ty(tc, slot)
+    if Ty_value_base(s).eq("Result") == false or s.args.length != 1 return null end
+    return s
+end
+
+// Is @field(node) a bare `Ok(...)`/`Error(...)` — a Result constructor that
+// writes no type argument (a written one is mangled onto the lexeme)?
+fn TC_is_bare_result_ctor(node: *ASTNode) -> bool
+    if node == null or node.type != NodeType.FunctionCall return false end
+    return node.lexeme.eq("Ok") or node.lexeme.eq("Error")
+end
+
+// The type a struct literal @field(node) builds: the one it writes, read off its
+// type node in the walk's terms — `Pair<i64>` for a generic one, whose node
+// carries the instance's C name (`Pair_i64`), which no template answers to —
+// else its own name.
+fn TC_struct_literal_ty(tc: *TypeChecker, node: *ASTNode) -> *Ty
+    if node.condition != null and node.condition.left != null and TC_generic_struct_def(tc, Ty_base_name(TC_denotes(tc, node.condition))) != null
+        return TC_written_ty(tc, node.condition)
+    end
+    // `T { n: 1 }` is the type this instance binds `T` to.
+    return TC_inst_ty(tc, TC_ty(tc, node.lexeme))
+end
+
+@doc(
+    purpose: "The Result type a constructor call builds — `Ok(x)` in a `-> Result<i64>` function is a `Result<i64>` — or null."
+    why: "A bare `Ok`/`Error` takes its type argument from the Result its slot declares, else from the innermost enclosing body's declared return (TC_bare_result_ctx_ty; E_RESULT_CTX enforces that one of them is a Result), so that declaration IS its type. An explicit `Ok<Vec<i64>>(v)` arrives under its instance's C name (`Ok_Vec_i64`) with the arguments it wrote still on the callee node, and its type is read off those — never off the mangled name, which cannot be reversed."
+)
+fn TC_result_ctor_type(tc: *TypeChecker, node: *ASTNode) -> *Ty
+    const name: string = node.lexeme
+    if name.eq("Ok") or name.eq("Error")
+        const ret: *Ty = TC_bare_result_ctx_ty(tc, node)
+        if Ty_value_base(ret).eq("Result") == false return null end
+        return ret
+    end
+    if TC_fail_is_any_ctor(node) == false return null end
+    const targ: *ASTNode = TC_generic_call_targs(node)
+    if targ == null return null end
+    return Ty_generic(tc.arena, "Result", TC_written_tys(tc, targ), 0)
+end
+
+@doc(
+    purpose: "Record the payload slot of a Result CONSTRUCTOR: `Ok(x)`'s operand flows into the Result's payload type, `Error(m)`'s into `string`."
+    why: "The payload of `return Ok(n)` is where a value meets the function's declared `Result<T>` — the same meeting a `return n` has with a plain `-> T`, one call deeper. It has no row of its own in the conversion table, and recording it is what lets that position be judged like the others."
+)
+fn TC_note_result_ctor_slot(tc: *TypeChecker, node: *ASTNode)
+    const name: string = node.lexeme
+    if ASTNode_is_error_ctor(node)
+        TC_note_slot(tc, TC_error_text(node), "string")
+        return
+    end
+    if node.children.length != 1 return end
+    if TC_fail_is_ctor(node, "Error")
+        TC_note_slot(tc, node.children[0], "string")
+        return
+    end
+    if TC_fail_is_ctor(node, "Ok") == false return end
+    const payload: *Ty = TC_result_ctor_payload(tc, node)
+    if payload == null or Ty_is_named(payload, "void") return end
+    TC_note_slot_ty(tc, node.children[0], payload)
+end
+
+// The payload type of the Result constructor call @field(node) builds — `i64`
+// for `Ok(x)` in a `-> Result<i64>` function — or null.
+fn TC_result_ctor_payload(tc: *TypeChecker, node: *ASTNode) -> *Ty
+    const rt: *Ty = TC_result_ctor_type(tc, node)
+    if rt == null or rt.args.length != 1 return null end
+    return rt.args[0]
+end
+
+// The declared return type of a closure literal, null for anything else.
+fn TC_closure_ret_type(tc: *TypeChecker, n: *ASTNode) -> *Ty
+    if n == null or n.type != NodeType.FunctionLiteral return null end
+    return TC_denotes(tc, n.condition)
+end
+
+// The operand of a `&x`, or the node itself.
+fn TC_addr_operand(n: *ASTNode) -> *ASTNode
+    if n != null and n.type == NodeType.UnaryOp and n.lexeme.eq("&") return n.right end
+    return n
+end
+
+// EVIDENCE(ast-kept): a kept type answers outside an instance walk
+// EVIDENCE(ast-instance): a kept type answers only outside an instance walk
+// EVIDENCE(ast-null): an arm that does not model a shape answers null
+@doc(
+    purpose: "Resolve an expression's SOURCE-LEVEL type, or null when it cannot be pinned down."
+    why: "Mirrors codegen's decision tree arm-for-arm but over typechecker state, so the two stay recognisably the same shape without sharing state that is populated at different times."
+    why: "Returns null — never a guess — for every shape it does not model. Callers treat null as assignable to anything, so an unresolved type can only ever cost a MISSED error, never a false one on valid code. @field(node)"
+    why: "An arm that builds a type from another — `&e`, `*p`, `alloc` — builds it on the tree (Ty_with_ptrs, Ty_pointee); an arm whose answer is a spelling — a type a name denotes, a generated helper's fixed signature — reads it through TC_ty, the typechecker's one parse per spelling."
+)
+fn TC_resolve_expr_type(tc: *TypeChecker, node: *ASTNode) -> *Ty
+    // Inside an instance walk the answer is already in the instance's terms:
+    // every spelling it is built from was read into them where it was written
+    // (TC_inst_ty), so it is never substituted again here.
+    if node == null return null end
+    if tc.inst == null and node.type_kept
+        if tc.types_again == null return node.value_ty end
+        if tc.types_again.asking == false return TC_ask_type_again(tc, node) end
+    end
+    if node.memo == null or node.memo.dep_type == null return TC_resolve_expr_type_raw(tc, node) end
+    // An expression the template walk gave a dependent type has that type there,
+    // and each instance walk binds it to the type it has in the instance.
+    if tc.inst == null return node.memo.dep_type end
+    const t: *Ty = TC_resolve_expr_type_raw(tc, node)
+    TemplateInstances_bind_dependent(tc, node.memo.dep_type, t)
+    return t
+end
+
+@doc(
+    purpose: "The type of @field(node), a part read out of an operand of type @field(of) — `*e`, `e.f`, `e[i]`, `e?`: the type @field(known) read off @field(of), or, in a template walk over an operand typed by a type parameter, a DEPENDENT type (TC_dependent_type)."
+    why: "What `*x` is on an `x: T` is a function of the instantiation, as what `x.abs()` returns is. With no type in the template walk, every operator over it was E_TYPE_UNRESOLVED in a generic whose every instance is right (`**x` at `T = **i64`), and the hint's annotation could not be written: the type has no spelling in terms of `T`. As one more parameter it is judged where it has a type, in each instance."
+)
+fn TC_part_type(tc: *TypeChecker, node: *ASTNode, known: *Ty, of: *Ty) -> *Ty
+    if known != null or tc.inst != null or TC_ty_is_param_base(tc, of) == false return known end
+    return TC_dependent_type(tc, node)
+end
+
+
+// Is @field(t) a type parameter of the template being walked (TC_type_is_param)
+// — a plain name, no pointer and no arguments?
+fn TC_ty_is_param(tc: *TypeChecker, t: *Ty) -> bool
+    if t == null or t.ptrs > 0 or t.args.length > 0 return false end
+    return TC_type_is_param(tc, t)
+end
+
+// Is @field(t) a type parameter of the generic being walked, or a type that is written with one?
+fn TC_ty_names_param(tc: *TypeChecker, t: *Ty) -> bool
+    if t == null return false end
+    if t.args.length == 0 return TC_type_is_param(tc, t) end
+    for i in 0 .. t.args.length
+        if TC_ty_names_param(tc, t.args[i]) return true end
+    end
+    return false
+end
+
+@doc(
+    purpose: "The type receiver call @field(node) returns: its callee's declared return, a generic's with the call's binding substituted, or a type helper's — or, in a template walk, the dependent type of a call whose receiver is typed by a type parameter, or is one (TC_dependent_type); \"\" when none resolves."
+    why: "A receiver typed by a type parameter names no declaration in the template walk (TC_call_declaration), so nothing above answers for it; it is asked last, after the receiver's type is resolved once for the callee's name."
+)
+fn TC_method_call_type(tc: *TypeChecker, node: *ASTNode) -> *Ty
+    if node == null or node.lexeme.length == 0 return null end
+    // A value receiver's type is resolved once, here, for the callee's name and
+    // the dependent-type question alike.
+    const ns: string = TC_namespace_call_name(tc, node)
+    mut rt: *Ty = null
+    mut name: string = ns
+    if ns.length == 0
+        rt = TC_resolve_expr_type(tc, node.left)
+        name = TC_value_call_name(tc, node, rt)
+    end
+    // `T.make(n)`: the function is the instance's, and so is what it returns.
+    if name.length == 0 and tc.generic_params.length > 0 and tc.inst == null and TC_call_on_param_namespace(tc, node)
+        return TC_dependent_type(tc, node)
+    end
+    if name.length == 0 return null end
+    const r: *Ty = FnSigRegistry_ret(tc.fn_sigs, name)
+    if r != null return r end
+    // (A template that a value's method is of is asked below, by its place: `x.send()` on an
+    // i64 is `send_i64` in the C, which another template may have for its own name.)
+    if (ns.length > 0 or FnSigRegistry_has(tc.fn_sigs, name)) and TC_noreturn_kind(tc, name) == TC_NORET_RESULT return TC_implicit_ret_node(tc).denotes end
+    const gr: *Ty = TC_generic_call_ret(tc, node)
+    if gr != null return gr end
+    const ur: *Ty = TC_ufcs_generic_ret(tc, node, name)
+    if ur != null return ur end
+    const hr: string = TC_type_helper_ret(tc, name)
+    if hr.length > 0 return TC_ty(tc, hr) end
+    // `T.alloc(a)` where this instance binds `T` to a generic struct's instance.
+    if tc.inst != null and TC_generic_alloc_owner(tc, name) >= 0 and node.left != null
+        const owner: *Ty = TC_inst_ty(tc, Ty_named(tc.arena, node.left.lexeme))
+        return Ty_with_ptrs(tc.arena, owner, owner.ptrs + 1)
+    end
+    // Only a template walk has type parameters to be dependent on.
+    if tc.generic_params.length == 0 or tc.inst != null return null end
+    if node.left != null and ns.length == 0 and TC_ty_is_param_base(tc, rt) return TC_dependent_type(tc, node) end
+    return null
+end
+
+@doc(
+    purpose: "The type of field access @field(node) (`.`, `?.`) whose receiver `node.left` has the type @field(recv) — resolved by the caller, once: a `Type.Member`, a union variant member, `u.payload`, a Result's field, a discriminant, a declared field, a preamble struct's field."
+    why: "Every reading of the field takes the receiver's type from @field(recv) and none from the receiver expression, so typing a field chain reads each link once. Two of these readings used to resolve the receiver again on their own — the variant member and the generic owner's arguments — and each link of `b.next.next…` then typed the link below it at least twice: 2^N, 0.3 s at twenty links, unfinished at forty."
+    why: "The `[]` arm reads the receiver of a subscripted field through this too (TC_index_recv), so `v.data[0]` resolves `v` once for both the field's type and whether it is a container's buffer."
+)
+fn TC_field_access_type(tc: *TypeChecker, node: *ASTNode, recv: *Ty) -> *Ty
+    if node.right == null return null end
+    // `Shape.Circle` / `Door.Open` asked before the walk resolved it
+    // (TC_resolve_member) types as what the resolution will produce.
+    const mv: string = TC_member_value_type(tc, node)
+    if mv.length > 0 return TC_ty(tc, mv) end
+    // `Enum.Member` names a constant of that enum. The left side is a
+    // TYPE, not a value, so it resolves to nothing as a receiver — and
+    // it is one only when no value binds the name, the rule every other
+    // `Type.Member` is read by (TC_member_owner_kind). Asking the enum
+    // registry alone typed std/vec.blz's `v.data` as the enum `v`.
+    if TC_member_owner_kind(tc, node.left).eq("enum")
+        return TC_ty(tc, node.left.lexeme)
+    end
+    const um: *Ty = TC_union_member_type(tc, node, recv)
+    if um != null return um end
+    if recv == null return null end
+    // `.` and `?.` read a field through at most one pointer level (E_FIELD_DEREF):
+    // a deeper pointer resolves to no field type.
+    if recv.ptrs > 1 return null end
+    // `u.payload` — through a value or a pointer alike — is the union's
+    // payload member.
+    if node.right.lexeme.eq("payload")
+        const ru: string = recv.base
+        if StringSet_contains(tc.unions, ru) and TC_union_has_payload(tc, ru)
+            return TC_ty(tc, TC_payload_member_type(tc, ru))
+        end
+    end
+    const rf: string = TC_result_field_type(tc, recv, node.right.lexeme)
+    if rf.length > 0 return TC_ty(tc, rf) end
+    const tf: string = TC_tag_field_type(tc, recv.base, node.right.lexeme)
+    if tf.length > 0 return TC_ty(tc, tf) end
+    const df: *Ty = TC_field_type_of(tc, recv, recv.base, node.right.lexeme)
+    if df != null return df end
+    // A preamble struct (`string`) has no declaration for the lookups above to
+    // find, so its table is asked last: only a receiver nothing declares reaches it.
+    const pf: *Ty = TC_ty(tc, TC_preamble_field_type(Ty_canonical(tc.ty_print, tc.arena, Ty_pointee(tc.arena, recv)), node.right.lexeme))
+    return TC_part_type(tc, node, pf, recv)
+end
+
+// The type of `*e`, the node @field(node), whose operand has type @field(inner).
+fn TC_deref_type(tc: *TypeChecker, node: *ASTNode, inner: *Ty) -> *Ty
+    if Ty_points_at_value(inner) return Ty_pointee(tc.arena, inner) end
+    return TC_part_type(tc, node, null, inner)
+end
+
+fn TC_resolve_expr_type_raw(tc: *TypeChecker, node: *ASTNode) -> *Ty
+    if node == null return null end
+    // A call that takes a closure has the type of the completed call.
+    if node.type == NodeType.FunctionCall or node.type == NodeType.MethodCall or node.type == NodeType.Pipeline TC_settle_closures(tc, node) end
+    const t: NodeType = node.type
+
+    if t == NodeType.StringLiteral return TC_ty(tc, "string") end
+    if t == NodeType.InterpolatedString return TC_ty(tc, "string") end
+    // `alloc Foo {...}` is a pointer to the literal it allocates.
+    if t == NodeType.AllocExpr
+        const lit: *Ty = TC_resolve_expr_type(tc, node.left)
+        if lit == null return null end
+        return Ty_with_ptrs(tc.arena, lit, lit.ptrs + 1)
+    end
+    // `old(e)` inside an `ensure` is `e`'s value on entry — the same type.
+    if t == NodeType.OldExpr return TC_resolve_expr_type(tc, node.condition) end
+    // `checked(e)` is a `Result<T>`, `wrapping(e)` a `T` (tc_overflow.blz).
+    if t == NodeType.OverflowForm return TC_ovf_type(tc, node) end
+
+    if t == NodeType.NumberLiteral
+        if Lexer_lexemeIsFloat(node.lexeme) return TC_ty(tc, "f64") end
+        return TC_ty(tc, "i64")
+    end
+
+    if t == NodeType.Identifier
+        if node.lexeme.eq("true") or node.lexeme.eq("false")
+            return TC_ty(tc, "bool")
+        end
+        // `null` gets its own pseudo-type so it can be accepted for any pointer
+        // and rejected everywhere else.
+        if node.lexeme.eq("null") return TC_ty(tc, "null") end
+        if node.lexeme.eq("_") return null end
+        mut sym: *Symbol = Scope_lookup(tc.current_scope, node.lexeme)
+        if sym == null
+            // `ambient` binds no symbol — it names the injected arena of an
+            // `allocs` function or the innermost `with arena` block's, and both
+            // lower to an `Arena*` (CodeGen_resolve_ambient). Where neither is
+            // in scope it is L013, reported by the expression pass.
+            // EVIDENCE(ast-same): ambient is typed by the enclosing function and with block
+            if node.lexeme.eq("ambient") and (tc.current_fn_is_allocs or tc.with_arena_depth > 0) return TC_ty(tc, "Arena*") end
+            return null
+        end
+        // A union variant's bare name is its TAG constant — the value
+        // `u.tag` is compared against — typed like a machine's state constant.
+        if sym.ty == null and sym.kind == SymbolKind.Function
+            if UnionVariantRegistry_parent(tc.union_variants_reg, node.lexeme).length > 0 return TC_ty(tc, "i64") end
+        end
+        // A closure parameter names no value — read as one it is E_FN_VALUE,
+        // where it is read — so it has no type for a slot to be compared with:
+        // answering its `fn(...)` type made the same mistake a second, less
+        // useful E_ARG_TYPE.
+        if Ty_names_fn_phantom(sym.ty) return null end
+        return sym.ty
+    end
+
+    if t == NodeType.UnaryOp
+        if node.lexeme.eq("&")
+            const inner: *Ty = TC_resolve_expr_type(tc, node.right)
+            if inner == null return null end
+            return Ty_with_ptrs(tc.arena, inner, inner.ptrs + 1)
+        end
+        if node.lexeme.eq("*")
+            const inner: *Ty = TC_resolve_expr_type(tc, node.right)
+            return TC_deref_type(tc, node, inner)
+        end
+        if node.lexeme.eq("not") or node.lexeme.eq("!") return TC_ty(tc, "bool") end
+        // `e?` has the type of `e`'s PAYLOAD. Without it the canonical way to
+        // consume a fallible call — `const n = f(x)?` — bound a name the
+        // checker knew nothing about, and every expression built on it went
+        // unresolved in turn. Mirrors the `?` arm of CodeGen_resolve_expr_type.
+        if node.lexeme.eq("?")
+            const form: *ASTNode = node.right
+            if form != null and form.type == NodeType.OverflowForm return TC_ty(tc, TC_result_payload_of(tc, form)) end
+            const of: *Ty = TC_canonical_value_type(tc, form)
+            return TC_part_type(tc, node, TC_ty(tc, TC_result_payload_ty(tc, of)), of)
+        end
+        if node.lexeme.eq("-")
+            // Performed in the type its operand has as a number, as a binary
+            // operator is: an enum is the `i64` it is at the value level
+            // (TC_enum_as_int_tree), so `-c` is judged where it flows.
+            const inner: *Ty = TC_enum_as_int_tree(tc, TC_resolve_expr_type(tc, node.right))
+            if TC_ty_is_numeric(inner) return inner end
+            if TC_ty_is_param(tc, inner) return TC_part_type(tc, node, null, inner) end
+            return null
+        end
+        return null
+    end
+
+    if t == NodeType.BinaryOp
+        const op: string = node.lexeme
+        // Subscript: an element of a Vec or a string, or one deref of a raw
+        // pointer (tc_bounds.blz) — mirrors CodeGen_resolve_expr_type, which the
+        // dot form's receiver resolution reads.
+        if op.eq("[]")
+            return TC_index_elem_type(tc, node)
+        end
+        // Field access: resolve the receiver once, then read the field off it.
+        if op.eq(".") or op.eq("->") or op.eq("?.")
+            if node.right == null return null end
+            return TC_field_access_type(tc, node, TC_resolve_expr_type(tc, node.left))
+        end
+        if op.eq("==") or op.eq("!=") or op.eq("<") or op.eq(">") or op.eq("<=") or op.eq(">=")
+            return TC_ty(tc, "bool")
+        end
+        if op.eq("and") or op.eq("or")
+            return TC_ty(tc, "bool")
+        end
+        if op.eq("??") return TC_coalesce_type(tc, node) end
+        if TC_is_arith_op(op)
+            const lt: *Ty = TC_resolve_expr_type(tc, node.left)
+            const rt: *Ty = TC_resolve_expr_type(tc, node.right)
+            const at: *Ty = TC_arith_type_of(tc, op, node.left, node.right, lt, rt)
+            // Performed in a type only the instance knows (`x + n` on an `x: T`
+            // and an `n: i64`; `x + 1`, an i64 where T is an enum), it has a
+            // dependent one: with none recorded, codegen would emit it with no
+            // overflow check.
+            if at != null and TC_ty_is_param(tc, at) == false return at end
+            return TC_part_type(tc, node, TC_part_type(tc, node, null, lt), rt)
+        end
+        // A shift is performed in its LEFT operand's type: the count only says
+        // how far, it never widens or narrows the value being shifted.
+        if op.eq("<<") or op.eq(">>")
+            // An enum is shifted as the `i64` it is at the value level, as it is added.
+            const st: *Ty = TC_enum_as_int_tree(tc, TC_resolve_expr_type(tc, node.left))
+            if TC_ty_is_param(tc, st) return TC_part_type(tc, node, null, st) end
+            // `f << n` on an `n: T` is refused in the instance, which knows its count
+            // (TC_check_operator), so what type it has is the instance's to say too.
+            if TC_ty_is_numeric(st) == false or Ty_is_float(st.base)
+                return TC_part_type(tc, node, null, TC_resolve_expr_type(tc, node.right))
+            end
+            if TC_is_untyped_const(node.left) return TC_ty(tc, "i64") end
+            return st
+        end
+        return null
+    end
+
+    if t == NodeType.FunctionCall
+        // A braces-init node (`Point { x: 0 }`) is FunctionCall-shaped with
+        // @field(condition) set as the struct-literal marker (mirrors
+        // TypeChecker_struct_init_type). Its type is the one it writes —
+        // `Pair<i64>` for a generic one, whose node carries the instance's C
+        // name — never a function's return.
+        if TC_call_is_struct_literal(node) return TC_struct_literal_ty(tc, node) end
+        // A call to a CLOSURE PARAMETER (`body(x)` where `body: fn(i64) -> i64`)
+        // returns what its phantom signature declares — carried on the
+        // parameter's Symbol when it was bound (TC_record_closure_param_sig).
+        // The binding is asked first: it shadows a function of its name.
+        if TC_call_through_binding(tc, node)
+            const csig: *ASTNode = TC_closure_param_sig(tc, node.lexeme)
+            if csig == null return null end
+            return TC_written_ty(tc, csig.condition)
+        end
+        const r: *Ty = FnSigRegistry_ret(tc.fn_sigs, node.lexeme)
+        if r != null and Ty_base_is_type_slot(r.base) return TC_type_intrinsic_ret(tc, node, r) end
+        if r != null return r end
+        // An intrinsic that copies its operand yields the operand's type.
+        if node.children.length > 0 and Intrinsic_returns_operand(&tc.intrinsics, node.lexeme) return TC_resolve_expr_type(tc, node.children[0]) end
+        if TC_noreturn_kind(tc, TC_written_template_name(tc, node)) == TC_NORET_RESULT return TC_implicit_ret_node(tc).denotes end
+        const rc: *Ty = TC_result_ctor_type(tc, node)
+        if rc != null return rc end
+        // A helper codegen SYNTHESIZES for a declared type (`UserId_hash`,
+        // `Node_alloc`) is declared nowhere a registry reads, so its return is
+        // the one its generator fixes.
+        const hr: string = TC_type_helper_ret(tc, node.lexeme)
+        if hr.length > 0 return TC_ty(tc, hr) end
+        const ia: *Ty = TC_instance_alloc_ret(tc, node)
+        if ia != null return ia end
+        // A generic call returning its bare type parameter with none written
+        // (`min(9, 2)`, `return abs(n)`) has nothing for the substituted return
+        // above to substitute: its type is the argument it performs.
+        const dr: *Ty = TC_bare_param_ret(tc, node)
+        if dr != null return dr end
+        // A generic instantiation is absent from FnSigRegistry (its signature is
+        // per-instantiation), so it used to resolve to "" — silent, but also
+        // blind: `const n = p.length()` told the checker nothing. The
+        // template's declared return with the call site's type arguments
+        // substituted IS concrete, so it resolves like any other call result.
+        const gr: *Ty = TC_generic_call_ret(tc, node)
+        if gr != null return gr end
+        const dg: *Ty = TC_deduced_generic_ret(tc, node)
+        if dg != null return dg end
+        // A union variant CONSTRUCTOR (`Shape_Circle(5)`) is a preamble macro,
+        // so neither registry above has an entry — the variant registry
+        // already knows its parent (mirrors TypeChecker_struct_init_type).
+        // Without this, `match Shape_Circle(5)` resolved to "" and every arm's
+        // pattern went unchecked against it.
+        const vp: string = UnionVariantRegistry_parent(tc.union_variants_reg, node.lexeme)
+        if vp.length > 0 return TC_ty(tc, vp) end
+        // The NO-payload constructor `Verdict_Pass_()`: the registry is keyed
+        // on the bare variant, the trailing underscore is codegen's spelling
+        // (TC_is_synthesized_callee admits it the same way).
+        if node.lexeme.endsWith("_")
+            return TC_ty(tc, UnionVariantRegistry_parent(tc.union_variants_reg, node.lexeme.slice(tc.arena, 0, node.lexeme.length - 1)))
+        end
+        return null
+    end
+
+    // A method call's type is its callee's declared return type. TC_ufcs_call_name
+    // resolves BOTH spellings — a namespace receiver and a value receiver — where
+    // this used to ask only TC_namespace_call_name and answer "" for every call on
+    // a value. That blinded the checker to a CHAINED call: with the receiver
+    // untyped, TC_ufcs_call_name returned "" one level up, so E_ARITY, E_ARG_TYPE
+    // and E_UNUSED_RESULT all silently skipped it — the dot form losing exactly the
+    // checks it was given.
+    // A pipeline's value is what its right-hand CALL returns. Mirrors the
+    // Pipeline arm of CodeGen_resolve_expr_type.
+    if t == NodeType.Pipeline return TC_resolve_expr_type(tc, node.right) end
+
+    if t == NodeType.MethodCall
+        // `Shape.Circle(5)` before the walk resolved it: the union.
+        const mvc: string = TC_member_value_type(tc, node)
+        if mvc.length > 0 return TC_ty(tc, mvc) end
+        const it: *Ty = TC_iter_terminal_type(tc, node)
+        if it != null return it end
+        return TC_method_call_type(tc, node)
+    end
+
+    return null
+end
+
+// TC_type_is_known of a type: only a plain name (no pointer, no arguments) is
+// one a registry can know by name.
+fn TC_ty_is_known(tc: *TypeChecker, t: *Ty) -> bool
+    return TC_type_is_known(tc, Ty_plain_name(t))
+end
+
+@doc(
+    purpose: "Can the compiler say what this type NAME denotes?"
+    why: "The nominal gate in TC_types_assignable asks this of both sides and rejects only when both answer yes, so the honesty of the answer is what keeps the gate free of false positives. Five families, each read off an oracle that already exists rather than a fresh list: a builtin scalar, a type declared in this compilation unit, a machine's state type (declared by its machine, TC_machine_state_type), a generic struct TEMPLATE declared in it (`Vec`, `HashMap`, a user `Pair`), and `Result`."
+    why: "The template is asked for by the BASE name, which is what TC_types_assignable compares after dropping type arguments. Omitting it — TypeChecker_decl_kind does not look inside a GenericDef — made every generic container an unknown type, so `return v` from `-> i64` with `v: Vec<i64>`, and a `Vec` value passed where `*Vec<i64>` is declared, were judged assignable and reached GCC. A mangled instantiation (`Vec_i64`) is not claimed: it is a C spelling, nothing here can prove it names the same type as a base `Vec` it might be compared against, so it stays in the silent bucket."
+    why: "`Result` is named because this file ALREADY treats it as a known name — TC_result_field_type answers for its fields by matching that exact lexeme. It is a preamble type, so TypeChecker_decl_kind can no more see it than StructRegistry can."
+    why: "So is every other struct the runtime declares — `Arena` first — whose typedef tools/preamble_fields.sh derives into src/preamble_fields.blz: the field table that answers for its fields says what the name denotes. Unknown, a `*Arena` slot was one no check judged: an integer stored into a `*Arena` field or assigned to a `*Arena` binding, and a `*Node` passed where `*Arena` is declared, reached the C compiler as an incompatible conversion (#796)."
+)
+fn TC_type_is_known(tc: *TypeChecker, name: string) -> bool
+    if TypeChecker_is_scalar_field_type(name) return true end
+    if name.eq("Result") return true end
+    if PreambleFields_names(name).length > 0 return true end
+    if TC_state_type_machine(tc, name).length > 0 return true end
+    return TC_type_decl_kind(tc, name).length > 0
+end
+
+// What kind of declaration a type's BASE name is — "struct", "enum", "union",
+// "machine", "resource", "generic struct", or "" when this unit declares none.
+// TypeChecker_decl_kind plus the generic struct TEMPLATE (`Vec`, a user `Pair`)
+// it cannot see inside its GenericDef: the same two oracles TC_type_is_known
+// asks, so a type that gate calls known is one this can name.
+fn TC_type_decl_kind(tc: *TypeChecker, base: string) -> string
+    const k: string = TypeChecker_decl_kind(tc, base)
+    if k.length > 0 return k end
+    if TC_generic_struct_def(tc, base) != null return "generic struct" end
+    return ""
+end
+
+@doc(
+    purpose: "Assignability for a slot that is NOT a call argument — a binding, an assignment, a struct field, a `return`, a `??` default, a constructor payload."
+    why: "TC_types_assignable admits a VALUE `Arena` where `*Arena` is declared because codegen gives an `Arena` value its address wherever `*Arena` is declared — a call argument (CodeGen_autoref_arena_arg) and, since #390, a field, a binding, an assignment and a store — so it is admitted here too. Nothing emits the `&` for any other value: `n.next = v` with `v: Node` into a `*Node` field, `const p: *Node = v`, `return v` from a `-> *Node` function were judged assignable and reached GCC as \"incompatible types\" — and an implicit `&` there would have been worse, the address of a local stored past its scope. So outside an argument a value never satisfies a pointer slot. An operand whose type is not known here (a type parameter) keeps the unknown-is-assignable rule."
+)
+fn TC_value_slot_assignable(tc: *TypeChecker, declared: *Ty, actual: *Ty) -> bool
+    if declared != null and declared.ptrs > 0 and actual != null and Ty_is_named(actual, "null") == false
+        // The one value codegen gives its address in every slot: an `Arena`
+        // where `*Arena` is declared (#390), judged by TC_types_assignable's
+        // auto-ref rule like an argument.
+        const autoref: bool = declared.ptrs == 1 and Ty_is_named(Ty_pointee(tc.arena, declared), "Arena") and Ty_is_named(actual, "Arena")
+        if actual.ptrs == 0 and autoref == false and TC_type_is_known(tc, actual.base) return false end
+    end
+    return TC_types_assignable(tc, declared, actual)
+end
+
+// Is a slot's DECLARED type one this unit can name, looking through pointer
+// stars and type arguments? The value-type checks at an assignment and a struct
+// field ask this before judging, so a type parameter stays silent — but it asked
+// it of the pointer spelling (`Node*`), which no declaration names, so every
+// pointer-typed target was silently skipped: `n.next = v` with `v` a struct
+// VALUE reached GCC. The canonical spelling of a generic (`Vec<i64>`) is no
+// declaration's name either; its base is, and an argument that is a type
+// parameter is left to TC_types_assignable, which is silent on it. A `*void` is a
+// type like any other: `void` names no value, and a pointer to it is a pointer, to
+// no other type (#1056).
+fn TC_slot_type_is_known(tc: *TypeChecker, t: *Ty) -> bool
+    if t != null and t.ptrs > 0 and t.base.eq("void") return true end
+    return TC_type_is_known(tc, Ty_base_name(t))
+end
+
+@doc(
+    purpose: "Do two types of one generic base name the same instantiation — is every type argument of @field(d) the one @field(a) carries at that position?"
+    why: "Two instantiations of one template are distinct C types (`Vec_i64` and `Vec_string`), so a `Vec<string>*` passed where `Vec<i64>*` is declared reached GCC as 'incompatible pointer type'. An argument is compared as a TYPE, exactly: numeric width counts here, because `Vec<i32>` is not `Vec<i64>` however a single i32 value would convert."
+    why: "Silent — true — wherever either side names a type this unit cannot say anything about (a template's own parameter, an unresolved name) or the two lists differ in shape: arity and pointer levels are someone else's diagnostic, and a missing argument is missing information. So this can only turn a GCC error into a Blitz one."
+)
+fn TC_type_args_agree(tc: *TypeChecker, d: *Ty, a: *Ty) -> bool
+    if d == null or a == null return true end
+    if d.args.length != a.args.length return true end
+    for i in 0 .. d.args.length
+        if TC_same_type(tc, d.args[i], a.args[i]) == false return false end
+    end
+    return true
+end
+
+// Can the type-argument comparison (TC_same_type) say what @field(t) denotes —
+// a type TC_type_is_known names, or `void`?
+fn TC_type_arg_is_known(tc: *TypeChecker, t: *Ty) -> bool
+    if Ty_is_named(t, "void") return true end
+    return TC_type_is_known(tc, t.base)
+end
+
+// Is @field(t) the pre-mangled `Result_void` spelling of `Result<void>` — no
+// type arguments, its stars aside?
+fn TC_is_mangled_result_void(t: *Ty) -> bool
+    return t != null and t.args.length == 0 and t.base.eq(TY_RESULT_VOID_C)
+end
+
+// @field(t) with a pre-mangled `Result_void` read as the `Result<void>` it
+// names (TC_is_mangled_result_void), its stars kept; any other type as it is.
+fn TC_unmangle_result_void(tc: *TypeChecker, t: *Ty) -> *Ty
+    if TC_is_mangled_result_void(t) == false return t end
+    return Ty_with_ptrs(tc.arena, Ty_applied(tc.arena, TY_RESULT, Ty_named(tc.arena, "void")), t.ptrs)
+end
+
+// Is `d` the same type as `a` — by identity, recursing into type
+// arguments? The question every position that names a TYPE rather than holding
+// a value asks: a type argument (TC_type_args_agree) and a pointer's pointee
+// (TC_types_assignable). A name unknown on either side is TC_unknown_type_passes'.
+//
+// `void` is a type here: as a type argument it names the payload-less instance
+// (`Result<void>`, the C struct `Result_void`), which is no other instance.
+fn TC_same_type(tc: *TypeChecker, d: *Ty, a: *Ty) -> bool
+    if d == null or a == null return true end
+    if Ty_eq(d, a) return true end
+    if TC_type_arg_is_known(tc, d) == false or TC_type_arg_is_known(tc, a) == false return TC_unknown_type_passes(tc) end
+    if d.base.eq(a.base) == false return false end
+    if d.ptrs != a.ptrs return false end
+    return TC_type_args_agree(tc, d, a)
+end
+
+// Do the closure types @field(d) and @field(a) have one signature (TC_same_type
+// at each of its positions)? Silent when either carries none.
+fn TC_fn_signatures_agree(tc: *TypeChecker, d: *Ty, a: *Ty) -> bool
+    if d.args.length == 0 or a.args.length == 0 return true end
+    if d.args.length != a.args.length return false end
+    for i in 0 .. d.args.length
+        if TC_same_type(tc, d.args[i], a.args[i]) == false return false end
+    end
+    return true
+end
+
+@doc(
+    purpose: "The type of the closure literal @field(lit): its written parameter types and its written return (Ty_fn_signature), in the walk's terms; null when a parameter's type is not written."
+    why: "A closure literal is the one value of a closure type, so an argument slot `fn(i64) -> i64` is judged against it like any value against its slot. It resolved to no type at all, so the slot took a closure of any signature and the generated C decided (#971)."
+    why: "Only where the slot it fills takes a closure — the slot its position announced before walking it (ASTNode.slot_ty) — and the literal was not refused there (TypeChecker.refused_closures: a piped call's argument has a closure slot it cannot fill, #989). Anywhere else the closure's POSITION is the mistake, and the literal reports that itself (E_CLOSURE_STORE), naming the fix; answering a type there made the same mistake a second, less useful E_ARG_TYPE."
+)
+fn TC_closure_literal_ty(tc: *TypeChecker, lit: *ASTNode) -> *Ty
+    if Ty_names_fn_phantom(lit.slot_ty) == false return null end
+    for i in 0 .. tc.refused_closures.length
+        if tc.refused_closures[i] == lit return null end
+    end
+    mut params: Vec<*Ty> = Vec_new<*Ty>(tc.arena, lit.children.length)
+    for i in 0 .. lit.children.length
+        mut cp: *ASTNode = lit.children[i]
+        if cp == null or cp.condition == null return null end
+        const pt: *Ty = TC_written_ty(tc, cp.condition)
+        if pt == null return null end
+        params.push(pt)
+    end
+    return Ty_fn_signature(tc.arena, params, TC_written_ty(tc, lit.condition))
+end
+
+@doc(
+    purpose: "Is a value of type `actual` assignable where `declared` is expected?"
+    why: "\"\" on either side answers YES: unknown is silent, so this can never reject valid code it merely failed to understand. Every other rule is deliberately permissive in one direction only."
+    why: "Numeric width is IGNORED — an i64 literal into an f64 slot is ordinary Blitz, matching the coarse stance TC_arg_type_class already took. That is a rule about a VALUE meeting a slot; a type ARGUMENT is not a value, so `Vec<i64>*` and `Vec<i32>*` are compared by TC_type_args_agree as the two different C types they are. Nor is a POINTEE: `*i64` meets `*u8` only through a pointer cast C rejects, so two pointers are compared by TC_same_type on what they point at, and `ptr` alone takes a pointer to anything."
+    why: "A generic type's arguments decide only when both sides carry them. The actual side carries them wherever TC_canonical_value_type can read them — a binding's Symbol, a field's declaration, a call's declared return, through `&` and `*` — and is a bare base elsewhere, which is missing information and stays silent."
+)
+fn TC_types_assignable(tc: *TypeChecker, declared: *Ty, actual: *Ty) -> bool
+    // Inside an instance walk both sides arrive in the instance's terms — each
+    // was read into them where it was written (TC_inst_ty) — so neither is
+    // substituted here: a second pass would rebind a type argument spelled like
+    // one of the template's parameters.
+    // Unknown on either side: stay silent.
+    if declared == null return true end
+    if actual == null return true end
+    if Ty_eq(declared, actual) return true end
+    // A bare type parameter on either side — the template walk's `T`, whatever
+    // it will be bound to — is a type this walk cannot vouch for, so it is
+    // unknown, and that is decided BEFORE any kind rule below: the string rule
+    // and the pointer-into-value rule answered NO for `const x: T = s` and
+    // `return p`, valid in the instance that binds `T` to `string` or `*A`,
+    // while a struct or an integer reached the nominal gate's "unknown". Each
+    // instance walk judges the bound pair (TC_type_is_param is false there).
+    // A POINTER to a type parameter is not unknown: `*T` is a pointer whatever
+    // `T` is, and the pointer rules below answer the same for every binding.
+    if declared.ptrs == 0 and TC_type_is_param(tc, declared) return true end
+    if actual.ptrs == 0 and TC_type_is_param(tc, actual) return true end
+    // The registries record a declared `Result<void>` return (and a machine
+    // event's) pre-mangled, as `Result_void`, a name
+    // no other check can see inside. It is the Result `Result<void>`, and is
+    // compared as one: against `Result<i64>` by its type argument, against an
+    // `i64` by its base.
+    if TC_is_mangled_result_void(declared) or TC_is_mangled_result_void(actual)
+        return TC_types_assignable(tc, TC_unmangle_result_void(tc, declared), TC_unmangle_result_void(tc, actual))
+    end
+    // Two closure types: the same signature, position by position — a
+    // parameter type and the return are types, not values, so nothing is
+    // converted through them (`fn(i32)` is not `fn(i64)`), and a different
+    // length is a different parameter count (Ty_fn_signature). A closure type
+    // whose signature is not known here carries none and stays silent.
+    if Ty_names_fn_phantom(declared) and Ty_names_fn_phantom(actual)
+        return TC_fn_signatures_agree(tc, declared, actual)
+    end
+    // Type arguments decide only when BOTH sides carry them. A slot's declared
+    // type is canonical (`Vec<i64>*`); a value's is canonical wherever the
+    // checker can read its arguments (TC_canonical_value_type), and a bare base
+    // (`Vec*`) where it cannot — which is missing information, not a different
+    // type, so it stays silent and the bases alone are compared.
+    if declared.args.length > 0 or actual.args.length > 0
+        if declared.args.length > 0 and actual.args.length > 0
+            if TC_type_args_agree(tc, declared, actual) == false return false end
+        elif declared.base.eq(actual.base) and TC_unknown_type_passes(tc) == false
+            return false
+        end
+        return TC_types_assignable(tc, Ty_without_args(tc.arena, declared), Ty_without_args(tc.arena, actual))
+    end
+    // From here on neither side has arguments: each is a base and its stars.
+    // No declared return type / void: nothing to check.
+    if Ty_is_named(declared, "void") return true end
+
+    // A closure-typed slot (`fn(...) -> R`, the closure phantom) takes a
+    // closure, and a closure fills no other slot: codegen monomorphizes the
+    // callee per closure it is passed, so a value of any type this unit can
+    // name there left no instance to emit, and the C named an undeclared
+    // function (#797). An operand whose type is not known here (a type
+    // parameter) keeps the unknown-is-assignable rule.
+    const d_fn: bool = Ty_is_fn_phantom(declared.base)
+    const a_fn: bool = Ty_is_fn_phantom(actual.base)
+    if d_fn and a_fn == false
+        if Ty_is_named(actual, "null") or actual.ptrs > 0 return false end
+        return TC_type_is_known(tc, actual.base) == false and TC_unknown_type_passes(tc)
+    end
+    if a_fn and d_fn == false
+        if declared.ptrs > 0 return false end
+        return TC_type_is_known(tc, declared.base) == false and TC_unknown_type_passes(tc)
+    end
+
+    const d_ptr: bool = declared.ptrs > 0
+    const a_ptr: bool = actual.ptrs > 0
+
+    // `ptr` is the untyped pointer: any pointer (and `null`) converts to it.
+    if Ty_is_named(declared, "ptr") and (a_ptr or Ty_is_named(actual, "null"))
+        TC_note_ptr_conversion(tc, actual)
+        return true
+    end
+    // `null` is the one value admitted for any pointer and nothing else.
+    if Ty_is_named(actual, "null") return d_ptr end
+    if Ty_is_named(declared, "null") return a_ptr end
+
+    // A pointer meets a pointer slot only when both point at the SAME type.
+    // The pointee is a type, not a value: nothing is converted through a
+    // pointer, so the value rules below (width-blind numbers, enum/integer,
+    // the Arena auto-ref) say nothing about it. Judging the pointees with them
+    // admitted `*i64` where `*u8` is declared — two numbers — and the call
+    // reached GCC as "incompatible pointer types". `ptr`, above, is the one
+    // slot that takes a pointer to anything.
+    if d_ptr and a_ptr
+        return TC_same_type(tc, Ty_pointee(tc.arena, declared), Ty_pointee(tc.arena, actual))
+    end
+    // AUTO-REF: a VALUE where a pointer is declared is legal Blitz — codegen
+    // emits the `&` (see test_arena_value_autoref.blz: the canonical
+    // `mut arena = Arena.new(...)` composes with the `*Arena` stdlib,
+    // consistent with the spawn auto-ref and the UFCS receiver). Modelling this
+    // is not optional politeness: without it the check rejects the documented
+    // form, which the suite caught immediately.
+    //
+    // It is Arena's alone. CodeGen_autoref_arena_arg is the one place codegen
+    // emits that `&`, and it fires for an `Arena` value only: a struct value
+    // passed where `*Node` is declared was admitted here and reached GCC as
+    // "incompatible type for argument 1". A value of any other known type is
+    // not a pointer, in an argument or anywhere else.
+    if d_ptr and a_ptr == false
+        const pointee: *Ty = Ty_pointee(tc.arena, declared)
+        // The rule is "a value is admitted only where it IS the pointee that
+        // codegen auto-refs", read for every pointee alike: an `Arena` value
+        // meets `*Arena`, and any other type this unit can name — an integer,
+        // a string, a struct — does not meet it, exactly as it does not meet
+        // `*Bag`. Judging the argument against the pointee's own name instead
+        // let `Arena` (a preamble type no declaration names) accept anything.
+        // A `*T` takes an `Arena` value exactly when `T` is bound to `Arena`.
+        if pointee.ptrs == 0 and TC_type_is_param(tc, pointee) and Ty_is_named(actual, "Arena") return true end
+        if TC_type_is_known(tc, actual.base) and (Ty_is_named(pointee, "Arena") == false or Ty_is_named(actual, "Arena") == false)
+            return false
+        end
+        return TC_types_assignable(tc, pointee, actual)
+    end
+    // A pointer does NOT satisfy a value slot — there is no auto-deref, and
+    // by-value transfer (a param typed `Arena`, not `*Arena`) is a distinct,
+    // deliberate signature.
+    if a_ptr return false end
+
+    // Width-blind numeric compatibility, with ONE direction excluded.
+    //
+    // Width and signedness between two INTEGER types are judged elsewhere, on
+    // purpose: an integer conversion is legal or not depending on the VALUE when
+    // the value is a constant, and on whether a `checked`/`wrapping` form governs
+    // it — neither of which a pair of type names can say. The D4 walk
+    // (tc_intconv.blz) reads the recorded (value_ty, slot_ty) pair of every
+    // slot instead. This predicate keeps answering the question it can: is this
+    // the right KIND of type. An i64 into an f64 slot is ordinary Blitz. A FLOAT into an INTEGER
+    // slot is not a width change at all — it discards the fraction. It was
+    // silently accepted in every position the resolver could see: `const x: i64
+    // = 1.5` bound 1, `const x: u8 = 300.9` bound 44, and an argument and a
+    // return did the same. In C the cast is worse than lossy — converting a
+    // value whose integral part does not fit is UNDEFINED (C99 6.3.1.4).
+    //
+    // Rejecting it is only reasonable because there is a checked way to say it:
+    // `x.toInt()` (toInt_f64, std/math.blz) returns Result<i64> and reports NaN
+    // and out-of-range instead of inventing a number.
+    if TC_is_numeric_type(declared.base) and TC_is_numeric_type(actual.base)
+        if Ty_is_float(actual.base) and Ty_is_float(declared.base) == false
+            return false
+        end
+        return true
+    end
+
+    // An enum IS an integer at the value level: it lowers to a C enum, the
+    // derivers cast it with `(i64)`, and an f-string `:x` spec renders its
+    // number — so `String.fromInt(a, node->type)` is ordinary Blitz, not a
+    // mistake. Both directions, because nothing in the language treats an enum
+    // as a closed set at the value level (@derive(Show) documents the
+    // out-of-range fallback), and a one-way rule would be an asymmetry the
+    // semantics do not support.
+    if TC_is_numeric_type(declared.base) and TC_is_enumerated(tc, actual.base) return true end
+    // (Into a machine's state no number goes. An integer is told by the conversion walk, TC_d4_state_slot.)
+    if TC_is_enumerated(tc, declared.base) and TC_is_numeric_type(actual.base) return TC_state_type_machine(tc, declared.base).length == 0 or Ty_is_float(actual.base) == false end
+
+    // `string` is only itself (its C form is a struct, not a char*).
+    if declared.base.eq("string") or actual.base.eq("string") return false end
+
+    // Anything else that is not spelled identically is out of this v1's reach —
+    // stay silent rather than risk a false positive on a shape not modelled.
+    //
+    // NOMINAL EQUALITY. Everything reaching this point is: both sides non-empty
+    // and unequal, neither `null` or `void`, neither a pointer (those recursed
+    // above), not both numeric, and neither `string`. What is left is two type
+    // NAMES.
+    //
+    // Reject only when the compiler can say what BOTH names denote and the two
+    // differ. The conservatism is the point: TC_type_is_known answers NO for a
+    // generic type parameter, an unmodelled preamble type and anything else it
+    // cannot vouch for, so "I do not know" still returns true. That preserves
+    // the invariant at the top of this file — "" means UNKNOWN, and a resolver
+    // that guessed would produce false positives on valid code, which is worse
+    // than a missed error — in a template's walk, or a program a diagnostic refuses
+    // (TC_unknown_type_passes).
+    //
+    // This gate asked TypeChecker_decl_kind ALONE, which speaks only for
+    // declarations in this compilation unit. A builtin scalar is never one, so
+    // every mismatch pairing a builtin with a named type — `i64` against
+    // `Result`, `i64` against a struct — landed in the "I do not know" bucket
+    // although both names were fully known, and reached GCC as "incompatible
+    // types when initializing". Completing the oracle is what closed that.
+    //
+    // MEASURED in both directions before being enabled, because a flip here can
+    // break the bootstrap. A probe build that COUNTED what this would reject,
+    // without rejecting, reported ZERO new rejections across 613 files — src/
+    // (the compiler compiling itself), test/, std/, examples/, benchmark/,
+    // tools/ — the sole event being test_typecheck_rejects.blz's own
+    // `Foo <- Bar`. It still runs on a file that already has a diagnostic (the
+    // error collector continues), which is how that erroring file reported.
+    // The FIRST run of that probe, before the enum rule above, found exactly one
+    // real false positive — `String.fromInt(a, node->type)` in src/parser_test.blz
+    // — which is where the enum/integer compatibility came from. And it is not
+    // vacuous: the same probe fires on `takes_foo(&some_bar)`, on enum-vs-enum
+    // and on struct-vs-enum, so it covers the class rather than one example.
+    if TC_type_is_known(tc, declared.base) and TC_type_is_known(tc, actual.base)
+        return false
+    end
+
+    // Anything else is a name this unit cannot say anything about.
+    return TC_unknown_type_passes(tc)
+end
+
+@doc(
+    purpose: "May a value pass where its type, or the slot's, is a name this unit knows nothing about?"
+    why: "In a template's walk such a name is a type parameter, and each instance's walk judges the type it is bound to. Outside one, an author's unknown name is E_UNKNOWN_TYPE where it is written, and a mismatch on top would restate it. With neither, the name is one the compiler lost: `alloc T { n: 1 }` was still a `*T` in the instance that binds `T`, and filled a `*Num` whatever it was bound to (#1752). That is a mismatch, never a yes."
+)
+fn TC_unknown_type_passes(tc: *TypeChecker) -> bool
+    if tc.inst == null and tc.generic_params.length > 0 return true end
+    return tc.reported > 0
+end
+
+@doc(
+    purpose: "Is a match SCRUTINEE of type `scrutinee_type` compatible with a pattern that REQUIRES `required`?"
+    why: "A STRICTER sibling of TC_types_assignable, not a reuse of it — match codegen emits `.tag`/`.payload` and struct-field reads with a plain `.`, never `->`, so there is no function-call-argument auto-ref to model. TC_types_assignable's `d_ptr and a_ptr == false` rule would admit a `*Shape` scrutinee against a `Shape`-variant pattern, which is exactly the shape that reaches GCC as `'s' is a pointer; did you mean to use '->'?` — so pointer-ness is compared as part of identity here, never stripped."
+    why: "Numeric/enum width-blindness is kept, because it is not about pointers: an i64 literal pattern against an enum scrutinee (or the reverse) is the same bridge TC_types_assignable already draws, and CLAUDE.md documents an enum as an integer at the value level. `string` composes with nothing else, matching TC_types_assignable's own stance."
+)
+fn TC_match_type_compatible(tc: *TypeChecker, scrutinee_type: *Ty, required: *Ty) -> bool
+    if scrutinee_type == null return true end
+    if required == null return true end
+    // A type parameter's scrutinee is the instance's to judge.
+    if TC_ty_is_param(tc, scrutinee_type) return true end
+    if Ty_eq(scrutinee_type, required) return true end
+    if TC_ty_is_numeric(scrutinee_type) and TC_ty_is_numeric(required) return true end
+    if TC_ty_is_numeric(scrutinee_type) and TC_is_enumerated(tc, required.base) return true end
+    if TC_is_enumerated(tc, scrutinee_type.base) and TC_ty_is_numeric(required) return true end
+    return false
+end
+
+// Is @field(t) a numeric scalar VALUE — a plain integer or float type, not a
+// pointer to one?
+fn TC_ty_is_numeric(t: *Ty) -> bool
+    if t == null or t.ptrs > 0 or t.args.length > 0 return false end
+    return TC_is_numeric_type(t.base)
+end
+
+@doc(
+    purpose: "Can this expression be MISSING — i.e. is it a legal left side for `??`?"
+    why: "`??` substitutes for an absent value, and codegen dispatches on exactly two ways a value can be absent (BLITZ_COALESCE_RESULT vs BLITZ_COALESCE_PTR) with no third branch — so an expression answering NO here is one the lowering cannot express, and it reached GCC inside a macro the author never wrote."
+    why: "Asks the EXPRESSION, not only its type, because an optional chain is the case where the two disagree: `u.address?.zip` has type `string` and can still be absent — the leaf field's type says nothing about whether the chain reached it. The canonical `user?.address?.zip ?? \"unknown\"` in CLAUDE.md is precisely this shape, and a type-only predicate rejected it. Measured over 809 .blz: 7 files, all of them this form."
+    why: "A Result is admitted in every spelling that reaches this point — the annotated form with its arguments (`Result<i64>`), the bare base, the pre-mangled `Result_void` — because the question is asked of its base (TC_ty_is_result); a program's own `Result_set` is a struct, and a pointer to a Result is a pointer, admitted above as every pointer is."
+)
+fn TC_coalesce_lhs_ok(tc: *TypeChecker, node: *ASTNode, t: *Ty) -> bool
+    // An optional chain is absent-capable by CONSTRUCTION: the `?` in `?.` is
+    // the null test, so the value is missing whenever the chain short-circuits,
+    // whatever the leaf field's type happens to be.
+    if node != null and node.type == NodeType.BinaryOp and node.lexeme.eq("?.") return true end
+    if t == null return true end
+    if t.ptrs > 0 return true end
+    if Ty_is_named(t, "null") return true end
+    return TC_ty_is_result(tc, t)
+end
+
+// @field(t) as a diagnostic names it: the author's spelling (Ty_source), and
+// `<unresolved>` for null, so a message never contains a bare "".
+fn TC_ty_display(tc: *TypeChecker, t: *Ty) -> string
+    if t == null return "<unresolved>" end
+    return Ty_source(tc.arena, t)
+end
+
+@doc(
+    purpose: "The return of a type-taking intrinsic (`arenaAllocTyped(a, n, T)` is a `T*`): its declared `__type__` return with the TYPE argument written in."
+    why: "The type argument is the only thing that says what such a call yields, so it is read from the argument the parser read as the callee's `__type__` parameter (ASTNode_type_arg — in a pipeline's right-hand call that is not the parameter's own position) — the type node the parser built there, in the instance's terms (TC_written_ty), so `*Node` gives `Node**` and `Vec<i64>` gives `Vec<i64>*` — never guessed. Null when that argument is not a written type. @field(node)"
+)
+fn TC_type_intrinsic_ret(tc: *TypeChecker, node: *ASTNode, ret: *Ty) -> *Ty
+    const i: i64 = ASTNode_type_arg(node)
+    if i < 0 or i >= node.children.length return null end
+    mut a: *ASTNode = node.children[i]
+    if a == null or a.type != NodeType.Identifier return null end
+    const at: *Ty = TC_written_ty(tc, a)
+    return Ty_with_ptrs(tc.arena, at, at.ptrs + ret.ptrs)
+end

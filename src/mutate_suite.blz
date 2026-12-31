@@ -1,0 +1,637 @@
+// --- `blitz mutate --suite`: the compiler judged by its own suite (#163) ---
+//
+// A function of the compiler is exercised by the compiler compiling programs,
+// not by a `main` of its own: the evidence for a mutant of the compiler is the
+// test suite (`blz test`: every native test, in-module test and api test, run
+// with the mutant compiler), the compiler compiling itself, and the in-module
+// test files whose program contains the mutated function. Judged that way, one
+// mutant used to cost a rebuilt compiler and a suite run — about 72 s of 12
+// cores, 59 machine-days for the 71,163 mutants of src/main.blz. Two things make
+// it hours:
+//
+//   SCHEMATA   one compiler build carries every mutant of the scope behind a
+//              switch (mutate_schemata.blz, codegen_schemata.blz), so a mutant
+//              costs runs, not a rebuild;
+//   REACH      the suite runs ONCE with that build recording which switches
+//              each test reaches (BLITZ_MUTANT_COVER). A mutant is run only
+//              against the tests that reach it — a test that never executes
+//              the mutated site cannot tell it from the compiler — cheapest
+//              test first, in rounds that double the tests each surviving
+//              mutant gets (1, 2, 4, …), so a mutant stops costing at its
+//              first kill and only a survivor pays for every test that
+//              reaches it.
+//
+// THE UNITS.
+//   a suite test     the test runner runs it, as `blz test` does, with the
+//                    schemata build as the compiler (BLITZ_SUITE_COMPILER) and
+//                    one mutant on (its plan, BLITZ_PLAN_VAR=BLITZ_MUTANT); it
+//                    fails → killed (`test:<name>`), runs past its limit →
+//                    killed (timeout).
+//   self-compile     the build compiles the root (`run <root> <out.c>`): a
+//                    crash, a different exit status or different diagnostics →
+//                    killed. Different C with the same verdict is not a kill —
+//                    the suite judges emission — and is recorded on the mutant.
+//   a module test    an in-module test file (`src/*_test.blz`) built as a
+//                    schemata of the same plan, so the module it tests carries
+//                    the mutant itself: a test that passed failing → killed.
+// Every unit runs unmutated first, with the coverage on; one that does not
+// pass then is no evidence (reported), and the self-compile must emit the C
+// the compiler running `mutate` emits (E_MUTATE_SCHEMATA otherwise). A mutant
+// the schemata cannot carry has no switch and no reach: it is built alone and
+// judged by every unit (Mutate_suite_alone).
+//
+// Defines: MutUnit, Mutate_suite, Mutate_suite_units, Mutate_suite_plan,
+//          Mutate_suite_cover, Mutate_unit_of_file, Mutate_self_cmd,
+//          Mutate_judge_self, Mutate_kill, Mutate_sort_by_cost, Mutate_suite_alone,
+//          Mutate_position_in
+
+import "src/diag_ablate.blz"
+import "src/mutate.blz"
+import "src/mutate_schemata.blz"
+import "src/parser.blz"
+import "std/os.blz"
+import "std/path.blz"
+
+// What a unit is (MutUnit.kind).
+const MUT_UNIT_SUITE: i64 = 0
+const MUT_UNIT_SELF: i64 = 1
+const MUT_UNIT_MODULE: i64 = 2
+
+@doc(
+    purpose: "One unit of `--suite` evidence: its @field(name) (a test's basename, `self-compile`, `module.<basename>` — the BLITZ_DIAG_UNIT its coverage is filed under), its @field(kind) (MUT_UNIT_*), @field(path) (the test; for a module unit the schemata binary), the wall time of its unmutated run in @field(ms), whether that run passed (@field(ok)), and for a module unit its own @field(mctx) — the test file's units and their baseline verdicts."
+)
+struct MutUnit
+    name: string
+    kind: i64
+    path: string
+    ms: i64
+    ok: bool
+    mctx: *MutCtx
+end
+
+// The coverage unit a file `<unit>.<pid>` of a coverage directory belongs to.
+fn Mutate_unit_of_file(arena: *Arena, name: string) -> string
+    const dot: i64 = name.lastIndexOf(".")
+    if dot <= 0 return name end
+    return name.slice(arena, 0, dot)
+end
+
+@doc(
+    purpose: "The paths of the suite's units — what `blz test` runs — read from the test runner itself (BLITZ_TEST_LIST) of the checkout @field(home)."
+    why: "The runner's discovery is the suite: listing it from the runner keeps one definition of which tests there are."
+)
+@path(home)
+fn Mutate_suite_units(arena: *Arena, ctx: *MutCtx, home: string) -> Vec<string>
+    mut out: Vec<string> = Vec.new(arena, 1400)
+    const list: string = f"{ctx.work}/units.list"
+    Mutate_sh(arena, f"BLITZ_TEST_LIST=\"{list}\" bash \"{home}/blitz.sh\" test > /dev/null 2>&1")
+    const r: Result<string> = File.read(arena, list)
+    if r.ok == false return out end
+    const lines: Vec<string> = r.value.split(arena, "\n")
+    for i in 0 .. lines.length
+        if lines[i].length > 0 and (File.exists(arena, lines[i]) ?? false) out.push(lines[i]) end
+    end
+    return out
+end
+
+@doc(
+    purpose: "Run the plan @field(lines) (`<value>\\t<test path>[\\t<seconds>]`) through the test runner of @field(home) with the compiler @field(bin) and the extra variables @field(env); answer one `<verdict>\\t<ms>` per line, in order (`unrun\\t0` where the runner gave none)."
+    why: "The runner runs every pair exactly as `blz test` runs that test, in parallel, each in a directory of its own (BLITZ_ABLATE_PLAN): a mutant is judged by the suite's own rules — goldens, expected diagnostics, api scripts — never by a second copy of them."
+)
+@path(home)
+fn Mutate_suite_plan(arena: *Arena, ctx: *MutCtx, home: string, bin: string, env: string, lines: *Vec<string>, tag: string) -> Vec<string>
+    mut out: Vec<string> = Vec.new(arena, lines.length)
+    if lines.length == 0 return out end
+    mut sb = StringBuilder.new(arena, 96 * lines.length + 16)
+    for i in 0 .. lines.length
+        sb.append(lines[i])
+        sb.append("\n")
+    end
+    const plan: string = f"{ctx.work}/{tag}.tsv"
+    const w: Result<void> = File.write(plan, sb.build())
+    if w.ok == false
+        for i in 0 .. lines.length
+            out.push("unrun\t0")
+        end
+        return out
+    end
+    const res: string = f"{ctx.work}/{tag}.out"
+    // BLITZ_SUITE_PASSED_C: a native test the mutant compiler gives the very C
+    // it passed with unmutated passes again, and is not compiled or run.
+    Mutate_sh(arena, f"{env} BLITZ_SUITE_PASSED_C=\"{ctx.work}/passed_c\" BLITZ_ABLATE_PLAN=\"{plan}\" BLITZ_PLAN_VAR=BLITZ_MUTANT BLITZ_SUITE_COMPILER=\"{bin}\" BLITZ_TEST_JOBS={ctx.jobs} bash \"{home}/blitz.sh\" test > \"{res}\" 2>&1")
+    const r: Result<string> = File.read(arena, res)
+    mut got: Vec<string> = Vec.new(arena, lines.length)
+    if r.ok
+        const ls: Vec<string> = r.value.split(arena, "\n")
+        for i in 0 .. ls.length
+            if ls[i].startsWith("ABLATE\t") == false continue end
+            const f: Vec<string> = ls[i].split(arena, "\t")
+            if f.length >= 5
+                got.push(f"{f[3]}\t{f[4]}")
+            elif f.length == 4
+                got.push(f"{f[3]}\t0")
+            end
+        end
+    end
+    for i in 0 .. lines.length
+        if i < got.length out.push(got[i]) else out.push("unrun\t0") end
+    end
+    return out
+end
+
+@doc(
+    purpose: "The shell command of one self-compile: the build @field(bin) compiles @field(ctx)'s root to `<out>.c` under the variables @field(env) and a wall-clock limit of @field(limit) seconds, printing `rc <status>` and then `c same` or `c differs` against @field(base_c) (none when @field(base_c) is \"\"), the C itself removed after."
+)
+fn Mutate_self_cmd(arena: *Arena, ctx: *MutCtx, bin: string, env: string, limit: i64, out: string, base_c: string) -> string
+    mut cmp: string = ""
+    if base_c.length > 0 cmp = f"; if cmp -s \"{base_c}\" \"{out}.c\"; then echo c same; else echo c differs; fi; rm -f \"{out}.c\"" end
+    return f"( ulimit -v {MUTATE_MEM_KB * 4} 2>/dev/null; BLITZ_DIAG_UNIT=self-compile {env} exec timeout -k 2 {limit} \"{bin}\" run \"{ctx.root}\" \"{out}.c\" < /dev/null > \"{out}.out\" 2> \"{out}.err\" ); echo \"rc $?\"{cmp}"
+end
+
+@doc(
+    purpose: "Judge the self-compile of mutant @field(m) left at `<out>.*` against the unmutated one (@field(base_rc), @field(base_out), @field(base_err)): killed (`self-compile`) on a timeout, another exit status or other diagnostics; a different C is noted on the mutant. True when it killed."
+)
+fn Mutate_judge_self(arena: *Arena, m: *Mutant, out: string, base_rc: i64, base_out: string, base_err: string) -> bool
+    const st: string = File.read(arena, f"{out}.status") ?? ""
+    const lines: Vec<string> = st.split(arena, "\n")
+    mut rc: i64 = -1
+    mut c_differs: bool = false
+    for i in 0 .. lines.length
+        if lines[i].startsWith("rc ") rc = lines[i].slice(arena, 3, lines[i].length).trim(arena).toInt() ?? -1 end
+        if lines[i].eq("c differs") c_differs = true end
+    end
+    const so: string = File.read(arena, f"{out}.out") ?? ""
+    const se: string = File.read(arena, f"{out}.err") ?? ""
+    Mutate_sh(arena, f"rm -f \"{out}.status\" \"{out}.out\" \"{out}.err\" \"{out}.c\"")
+    if c_differs Mutate_add_by(arena, m, "self-compile:emits-other-c") end
+    if rc == 124 or rc == 137
+        Mutate_kill(arena, m, "timeout", "self-compile", "the self-compile ran past its limit and was ended")
+        return true
+    end
+    if rc != base_rc
+        Mutate_kill(arena, m, "test", "self-compile", f"the self-compile exited {rc}, not {base_rc}: {Mutate_line1(arena, se)}")
+        return true
+    end
+    if so.eq(base_out) == false or se.eq(base_err) == false
+        Mutate_kill(arena, m, "test", "self-compile", f"the self-compile printed other diagnostics: {Mutate_line1(arena, se.concat(arena, so))}")
+        return true
+    end
+    return false
+end
+
+// Record that @who killed @m, for @reason, the first kill setting the outcome.
+fn Mutate_kill(arena: *Arena, m: *Mutant, reason: string, who: string, detail: string)
+    Mutate_add_by(arena, m, who)
+    if m.outcome.eq("killed")
+        if reason.eq("timeout") m.reason = reason end
+        return
+    end
+    m.outcome = "killed"
+    m.reason = reason
+    m.detail = detail
+end
+
+// Sort @order (unit indices) by the units' unmutated wall time, cheapest first.
+fn Mutate_sort_by_cost(order: *Vec<i64>, units: *Vec<MutUnit>)
+    // Insertion sort: each list is a mutant's reach, at most the suite.
+    for i in 1 .. order.length
+        const x: i64 = order[i]
+        mut j: i64 = i - 1
+        loop
+            if j < 0 break end
+            if units[order[j]].ms <= units[x].ms break end
+            order[j + 1] = order[j]
+            j = j - 1
+        end
+        order[j + 1] = x
+    end
+end
+
+@doc(
+    purpose: "Read the coverage directory @field(dir) (one file `<unit>.<pid>` per process, a byte per id) into, for each id 0 .. @field(n), the units of @field(units) that reached its switch — only units whose unmutated run passed."
+    why: "A unit whose file cannot be read may have reached any switch, so it counts as having reached all, and so does every unit where the directory cannot be listed (as in @Mutate_cover_union)."
+)
+@path(dir)
+fn Mutate_suite_cover(arena: *Arena, dir: string, n: i64, units: *Vec<MutUnit>) -> Vec<Vec<i64>>
+    mut idx: HashMap<string, i64> = HashMap.new(arena, units.length * 2 + 16)
+    for u in 0 .. units.length
+        idx.insert(units[u].name, u)
+    end
+    mut seen: Vec<Vec<bool>> = Vec.new(arena, units.length)
+    for u in 0 .. units.length
+        seen.push(Vec.new(arena, 0))
+    end
+    const listed: Result<Vec<string>> = Mutate_ls(arena, dir)
+    for u in 0 .. units.length
+        if listed.ok == false and units[u].ok seen[u] = Vec.filled(arena, n, true) end
+    end
+    const names: Vec<string> = listed ?? Vec.new(arena, 0)
+    mut scratch = Arena.new(1024 * 1024)
+    defer scratch.destroy()
+    for i in 0 .. names.length
+        const u: i64 = idx.get(Mutate_unit_of_file(&scratch, names[i])) ?? -1
+        if u < 0 or units[u].ok == false
+            scratch.reset()
+            continue
+        end
+        if seen[u].length == 0 seen[u] = Vec.filled(arena, n, false) end
+        const r: Result<string> = File.read(&scratch, f"{dir}/{names[i]}")
+        if r.ok
+            mut top: i64 = r.value.length
+            if top > n top = n end
+            for k in 0 .. top
+                if r.value[k] == 49 seen[u][k] = true end
+            end
+        else
+            seen[u] = Vec.filled(arena, n, true)
+        end
+        scratch.reset()
+    end
+    mut reach: Vec<Vec<i64>> = Vec.new(arena, n)
+    for id in 0 .. n
+        reach.push(Vec.new(arena, 0))
+    end
+    for u in 0 .. units.length
+        if seen[u].length == 0 continue end
+        for id in 0 .. n
+            if seen[u][id] reach[id].push(u) end
+        end
+    end
+    return reach
+end
+
+@doc(
+    purpose: "Judge the mutants @field(todo) of the compiler @field(ctx) names by its own suite (the steps above), recording in @field(rep) how; false with @field(ctx).err set when the suite cannot be run against a schemata build."
+    why: "A mutant ends killed by the first unit that fails with it on, survived when every unit that reaches its switch passed, `unreached` when none does, and invalid when its own front end refuses it. One the schemata could not carry (a pass replaced its node, gcc refused its line) has no switch and so no reach: it is built on its own and judged by every unit (Mutate_suite_alone) — the old cost, paid only for it."
+)
+fn Mutate_suite(ctx: *MutCtx, targets: *Vec<MutTarget>, target_of: *HashMap<string, i64>, mutants: *Vec<Mutant>, todo: *Vec<i64>, rep: *MutReport) -> bool
+    const arena: *Arena = ctx.arena
+    const home: string = OS.getenv(arena, "BLITZ_HOME")
+    if home.length == 0 or (File.exists(arena, f"{home}/blitz.sh") ?? false) == false or Mutate_shell_safe(home) == false
+        const msg: string = "E_MUTATE_SUITE: --suite runs this checkout's test suite, found through BLITZ_HOME (set by `blz`); it is unset, names no checkout with a blitz.sh, or holds a shell metacharacter"
+        if Ablate_drops_msg(arena, "Mutate", msg) == false
+            ctx.err = msg
+            return false
+        end
+    end
+    const t0: i64 = Time.monotonicMillis()
+    Mutate_sh(arena, f"mkdir -p \"{ctx.work}/passed_c\"")
+    // 1-2. Validity, then one compiler build carrying the valid mutants.
+    mut members: Vec<i64> = Mutate_validate(ctx, targets, target_of, mutants, todo)
+    rep.notes.push(f"validity: {todo.length - members.length} of {todo.length} mutants refused by their own front end ({(Time.monotonicMillis() - t0) / 1000}s)")
+    if members.length == 0 return true end
+    mut rest: Vec<i64> = Vec.new(arena, 8)
+    const t1: i64 = Time.monotonicMillis()
+    mut sb: MutSchemaBin = Mutate_schemata_build(ctx, ctx.root, "run", targets, target_of, mutants, &members, &rest, "-O1", "compiler")
+    if sb.ok == false
+        ctx.err = f"E_MUTATE_SCHEMATA: the compiler's schemata build failed: {sb.note}"
+        return false
+    end
+    for id in 0 .. sb.ids.length
+        if sb.ids[id] >= 0 rep.in_schemata = rep.in_schemata + 1 end
+    end
+    rep.notes.push(f"schemata: one compiler build carries {rep.in_schemata} mutants, {rest.length} could not be carried ({(Time.monotonicMillis() - t1) / 1000}s)")
+    const cov: string = f"{ctx.work}/cover"
+    Mutate_sh(arena, f"mkdir -p \"{cov}\"")
+    const cover_env: string = f"BLITZ_MUTANT_COVER={sb.schema}:{cov}"
+    const off: string = f"{sb.schema}:-1"
+
+    // 3. The units, and their unmutated runs with the coverage on.
+    const t2: i64 = Time.monotonicMillis()
+    mut units: Vec<MutUnit> = Vec.new(arena, 1400)
+    const paths: Vec<string> = Mutate_suite_units(arena, ctx, home)
+    if paths.length == 0
+        ctx.err = f"E_MUTATE_SUITE: the test runner of {home} listed no tests (BLITZ_TEST_LIST)"
+        return false
+    end
+    mut plan: Vec<string> = Vec.new(arena, paths.length)
+    for i in 0 .. paths.length
+        units.push(MutUnit { name: Path_basename(arena, paths[i]), kind: MUT_UNIT_SUITE, path: paths[i], ms: 0, ok: false, mctx: null })
+        plan.push(f"{off}\t{paths[i]}")
+    end
+    // Self-compile: the compiler running `mutate`, then the schemata build.
+    const ref: string = f"{ctx.work}/self_ref"
+    const base: string = f"{ctx.work}/self_base"
+    mut jobs: Vec<string> = Vec.new(arena, 2)
+    jobs.push(Mutate_job(arena, Mutate_self_cmd(arena, ctx, ctx.self, "", 600, ref, ""), ref))
+    jobs.push(Mutate_job(arena, Mutate_self_cmd(arena, ctx, sb.bin, cover_env, 600, base, ""), base))
+    const ts: i64 = Time.monotonicMillis()
+    Mutate_batch(arena, ctx, "base", &jobs)
+    const self_ms: i64 = Time.monotonicMillis() - ts
+    // Module test files: each built as a schemata of the same plan.
+    mut mods: Vec<string> = Vec.new(arena, 32)
+    for i in 0 .. paths.length
+        if paths[i].endsWith(".blz") and paths[i].contains("/test/") == false mods.push(paths[i]) end
+    end
+    mut builds: Vec<string> = Vec.new(arena, mods.length)
+    for k in 0 .. mods.length
+        const mb: string = f"{ctx.work}/mod{k}"
+        builds.push(Mutate_job(arena, Mutate_schemata_cmd(arena, ctx, mods[k], "test", f"{sb.bin}.plan", mb, "-O0"), mb))
+    end
+    Mutate_batch(arena, ctx, "modbuild", &builds)
+    const ref_c: Result<string> = File.read(arena, f"{ref}.c")
+    const base_c: Result<string> = File.read(arena, f"{base}.c")
+    const base_st: string = File.read(arena, f"{base}.status") ?? ""
+    if ref_c.ok == false or base_c.ok == false or ref_c.value.eq(base_c.value) == false
+        const msg: string = f"E_MUTATE_SCHEMATA: the compiler's schemata build with no mutant on does not emit the C this compiler emits for {ctx.root} ({base_st.trim(arena)}), so it is not the compiler"
+        if Ablate_drops_msg(arena, "Mutate", msg) == false
+            ctx.err = msg
+            return false
+        end
+    end
+    mut base_rc: i64 = -1
+    if base_st.startsWith("rc ") base_rc = base_st.slice(arena, 3, base_st.length).trim(arena).toInt() ?? -1 end
+    const base_out: string = File.read(arena, f"{base}.out") ?? ""
+    const base_err: string = File.read(arena, f"{base}.err") ?? ""
+    units.push(MutUnit { name: "self-compile", kind: MUT_UNIT_SELF, path: f"{base}.c", ms: self_ms, ok: base_rc == 0, mctx: null })
+    // The module builds that carry a switch are module units.
+    mut mod_jobs: Vec<string> = Vec.new(arena, mods.length)
+    mut mod_units: Vec<i64> = Vec.new(arena, mods.length)
+    for k in 0 .. mods.length
+        const mb: string = f"{ctx.work}/mod{k}"
+        const st: string = (File.read(arena, f"{mb}.status") ?? "").trim(arena)
+        if st.eq("ok") == false
+            if st.eq("gcc") rep.notes.push(f"module {mods[k]}: gcc refused its schemata build: {Mutate_line1(arena, File.read(arena, f"{mb}.gcc") ?? "")}") end
+            continue
+        end
+        const front: string = File.read(arena, f"{mb}.front") ?? ""
+        if front.count("unemitted\t") >= sb.ids.length continue end
+        // Its own context: the test file's units, read off its parse.
+        mut mc: *MutCtx = MutCtx.alloc(arena)
+        raw(mc[0]) = Mutate_ctx(arena, mods[k])
+        mc.mode = "test"
+        mc.work = ctx.work
+        mc.self = ctx.self
+        mc.timeout_s = 10
+        const src: Result<string> = File.read(arena, mods[k])
+        if src.ok
+            mut p: Parser = Parser_new_program(arena, src.value, true, mods[k])
+            const ast: *ASTNode = Parser_parseProgram(&p)
+            if p.has_error == false Mutate_units(mc, ast) end
+        end
+        const name: string = f"module.{Path_basename(arena, mods[k])}"
+        mod_units.push(units.length)
+        units.push(MutUnit { name: name, kind: MUT_UNIT_MODULE, path: mb, ms: 0, ok: false, mctx: mc })
+        const out: string = f"{ctx.work}/modbase{k}"
+        mod_jobs.push(Mutate_job(arena, Mutate_run_cmd(arena, mc, mb, out, f"BLITZ_DIAG_UNIT={name} {cover_env}"), out))
+    end
+    const tm: i64 = Time.monotonicMillis()
+    Mutate_batch(arena, ctx, "modbase", &mod_jobs)
+    const mod_ms: i64 = Time.monotonicMillis() - tm
+    for j in 0 .. mod_units.length
+        mut u: *MutUnit = &units[mod_units[j]]
+        mut run: MutRun = Mutate_collect(arena, f"{ctx.work}/modbase{j}")
+        if run.status.startsWith("rc ")
+            u.mctx.base_verdicts = Mutate_verdicts(arena, u.mctx, run.stdout)
+            u.ok = true
+        end
+        u.ms = mod_ms
+    end
+    // The suite, once, unmutated, with the coverage on.
+    const verdicts: Vec<string> = Mutate_suite_plan(arena, ctx, home, sb.bin, cover_env, &plan, "cover")
+    mut failing: i64 = 0
+    for i in 0 .. paths.length
+        const f: Vec<string> = verdicts[i].split(arena, "\t")
+        units[i].ok = f[0].eq("survived")
+        units[i].ms = f[1].toInt() ?? 0
+        if units[i].ok == false
+            failing = failing + 1
+            rep.notes.push(f"no evidence: {units[i].name} does not pass unmutated ({f[0]})")
+        end
+    end
+    rep.notes.push(f"units: {units.length} ({paths.length} suite tests, the self-compile, {mod_units.length} module test files); {failing} do not pass unmutated; coverage run {(Time.monotonicMillis() - t2) / 1000}s")
+
+    // 4. Reach, then rounds: each surviving mutant's next tests, cheapest first.
+    const reach: Vec<Vec<i64>> = Mutate_suite_cover(arena, cov, sb.ids.length, &units)
+    mut alive: Vec<i64> = Vec.new(arena, sb.ids.length)
+    mut next: Vec<i64> = Vec.filled(arena, sb.ids.length, 0)
+    mut reached_n: i64 = 0
+    for id in 0 .. sb.ids.length
+        const i: i64 = sb.ids[id]
+        if i < 0 continue end
+        if reach[id].length == 0
+            mutants[i].outcome = "survived"
+            mutants[i].reason = "unreached"
+            mutants[i].detail = "no test, no self-compile and no module test reaches this site"
+            continue
+        end
+        mut order: Vec<i64> = reach[id]
+        Mutate_sort_by_cost(&order, &units)
+        reached_n = reached_n + 1
+        alive.push(id)
+    end
+    const t3: i64 = Time.monotonicMillis()
+    mut batch: i64 = 1
+    mut round: i64 = 0
+    mut pairs_total: i64 = 0
+    loop
+        if alive.length == 0 break end
+        round = round + 1
+        mut suite_lines: Vec<string> = Vec.new(arena, alive.length * batch)
+        mut suite_who: Vec<i64> = Vec.new(arena, alive.length * batch)
+        mut suite_unit: Vec<i64> = Vec.new(arena, alive.length * batch)
+        mut cmds: Vec<string> = Vec.new(arena, alive.length)
+        mut cmd_who: Vec<i64> = Vec.new(arena, alive.length)
+        mut cmd_unit: Vec<i64> = Vec.new(arena, alive.length)
+        for a in 0 .. alive.length
+            const id: i64 = alive[a]
+            const order: Vec<i64> = reach[id]
+            mut taken: i64 = 0
+            loop
+                if taken >= batch or next[id] >= order.length break end
+                const u: i64 = order[next[id]]
+                next[id] = next[id] + 1
+                taken = taken + 1
+                const env: string = f"BLITZ_MUTANT={sb.schema}:{id}"
+                mut limit: i64 = (units[u].ms * 10 + 999) / 1000
+                if limit < 20 limit = 20 end
+                if units[u].kind == MUT_UNIT_SUITE
+                    suite_lines.push(f"{sb.schema}:{id}\t{units[u].path}\t{limit}")
+                    suite_who.push(id)
+                    suite_unit.push(u)
+                elif units[u].kind == MUT_UNIT_SELF
+                    const out: string = f"{ctx.work}/s{id}"
+                    cmds.push(Mutate_job(arena, Mutate_self_cmd(arena, ctx, sb.bin, env, limit, out, units[u].path), out))
+                    cmd_who.push(id)
+                    cmd_unit.push(u)
+                else
+                    const out: string = f"{ctx.work}/u{id}_{u}"
+                    cmds.push(Mutate_job(arena, Mutate_run_cmd(arena, units[u].mctx, units[u].path, out, env), out))
+                    cmd_who.push(id)
+                    cmd_unit.push(u)
+                end
+            end
+        end
+        pairs_total = pairs_total + suite_lines.length + cmds.length
+        Mutate_batch(arena, ctx, f"r{round}_", &cmds)
+        for k in 0 .. cmds.length
+            const id: i64 = cmd_who[k]
+            const u: i64 = cmd_unit[k]
+            mut m: *Mutant = &mutants[sb.ids[id]]
+            if units[u].kind == MUT_UNIT_SELF
+                Mutate_judge_self(arena, m, f"{ctx.work}/s{id}", base_rc, base_out, base_err)
+            else
+                mut run: MutRun = Mutate_collect(arena, f"{ctx.work}/u{id}_{u}")
+                mut one: Mutant = Mutant { decl: m.decl, fname: m.fname, file: m.file, ordinal: m.ordinal, line: m.line, op: m.op, before: m.before, after: m.after, outcome: "", reason: "", by: Vec.new(arena, 2), detail: "", cached: false }
+                Mutate_judge(arena, units[u].mctx, &one, &run)
+                if one.outcome.eq("killed")
+                    for b in 0 .. one.by.length
+                        Mutate_kill(arena, m, one.reason, f"{units[u].name}:{one.by[b]}", one.detail)
+                    end
+                end
+            end
+        end
+        const vs: Vec<string> = Mutate_suite_plan(arena, ctx, home, sb.bin, "", &suite_lines, f"round{round}")
+        for k in 0 .. suite_lines.length
+            const v: string = vs[k].split(arena, "\t")[0]
+            mut m: *Mutant = &mutants[sb.ids[suite_who[k]]]
+            if v.eq("caught")
+                Mutate_kill(arena, m, "test", f"test:{units[suite_unit[k]].name}", f"{units[suite_unit[k]].name} fails")
+            elif v.eq("crashed")
+                // The mutant compiler died under the test (a stop, a signal): a
+                // mutant the suite cannot run through is killed, as a mutant the
+                // suite rejects is.
+                Mutate_kill(arena, m, "test", f"test:{units[suite_unit[k]].name}", f"the compiler dies under {units[suite_unit[k]].name}")
+            elif v.eq("timeout")
+                Mutate_kill(arena, m, "timeout", f"test:{units[suite_unit[k]].name}", f"{units[suite_unit[k]].name} ran past its limit")
+            elif v.eq("survived") == false
+                rep.notes.push(f"the runner gave no verdict for {units[suite_unit[k]].name} with mutant {Mutate_id(arena, m)} ({v})")
+            end
+        end
+        // Who is still alive, and has tests left?
+        mut still: Vec<i64> = Vec.new(arena, alive.length)
+        for a in 0 .. alive.length
+            const id: i64 = alive[a]
+            mut m: *Mutant = &mutants[sb.ids[id]]
+            if m.outcome.eq("killed") continue end
+            if next[id] >= reach[id].length
+                m.outcome = "survived"
+                m.reason = "reached"
+                m.detail = f"{reach[id].length} units reach this site and every one passes with it"
+                continue
+            end
+            still.push(id)
+        end
+        rep.notes.push(f"round {round}: {suite_lines.length + cmds.length} runs for {alive.length} mutants, {alive.length - still.length} settled, {(Time.monotonicMillis() - t3) / 1000}s so far")
+        alive = still
+        batch = batch * 2
+    end
+    rep.notes.push(f"reach: {reached_n} mutants reached by some unit; {pairs_total} mutant runs in {round} rounds, {(Time.monotonicMillis() - t3) / 1000}s")
+    if rest.length > 0
+        const t4: i64 = Time.monotonicMillis()
+        Mutate_suite_alone(ctx, home, targets, target_of, mutants, &rest, &units, base_rc, base_out, base_err)
+        rep.own_builds = rest.length
+        rep.notes.push(f"own builds: {rest.length} mutants the schemata could not carry, each built alone and judged by every unit ({(Time.monotonicMillis() - t4) / 1000}s)")
+    end
+    return true
+end
+
+@doc(
+    purpose: "Judge each mutant of @field(rest) — ones the compiler's schemata could not carry — on a compiler built with it alone: every suite unit of @field(units) that passed unmutated, run with that compiler; the self-compile against the unmutated one (@field(base_rc), @field(base_out), @field(base_err)); and every module unit, its test file built with the mutant alone."
+    why: "A mutant with no switch has no coverage, so no unit can be ruled out: it is judged by all of them, the way the suite judges a change — the cost the schemata exists to avoid, paid only for the mutants it cannot carry. Its own build refusing it (gcc) makes it invalid, as for any mutant."
+)
+@path(home)
+fn Mutate_suite_alone(ctx: *MutCtx, home: string, targets: *Vec<MutTarget>, target_of: *HashMap<string, i64>, mutants: *Vec<Mutant>, rest: *Vec<i64>, units: *Vec<MutUnit>, base_rc: i64, base_out: string, base_err: string)
+    const arena: *Arena = ctx.arena
+    mut builds: Vec<string> = Vec.new(arena, rest.length)
+    for k in 0 .. rest.length
+        const i: i64 = rest[k]
+        const ti: i64 = target_of.get(mutants[i].decl) ?? -1
+        if ti < 0 continue end
+        const b: string = f"{ctx.work}/alone{i}"
+        builds.push(Mutate_job(arena, Mutate_build_cmd(arena, ctx, targets[ti].index, targets[ti].member, mutants[i].ordinal, b), b))
+    end
+    Mutate_batch(arena, ctx, "alone", &builds)
+    for k in 0 .. rest.length
+        const i: i64 = rest[k]
+        mut m: *Mutant = &mutants[i]
+        const b: string = f"{ctx.work}/alone{i}"
+        const st: string = (File.read(arena, f"{b}.status") ?? "").trim(arena)
+        if st.eq("front") or st.eq("gcc")
+            mut run: MutRun = Mutate_collect(arena, b)
+            Mutate_judge(arena, ctx, m, &run)
+            continue
+        end
+        // The suite, every unit that passed unmutated, with this compiler.
+        mut lines: Vec<string> = Vec.new(arena, units.length)
+        mut which: Vec<i64> = Vec.new(arena, units.length)
+        mut jobs: Vec<string> = Vec.new(arena, 8)
+        mut job_units: Vec<i64> = Vec.new(arena, 8)
+        for u in 0 .. units.length
+            if units[u].ok == false continue end
+            mut limit: i64 = (units[u].ms * 10 + 999) / 1000
+            if limit < 20 limit = 20 end
+            if units[u].kind == MUT_UNIT_SUITE
+                lines.push(f"-\t{units[u].path}\t{limit}")
+                which.push(u)
+            elif units[u].kind == MUT_UNIT_SELF
+                jobs.push(Mutate_job(arena, Mutate_self_cmd(arena, ctx, b, "", limit, f"{b}_self", units[u].path), f"{b}_self"))
+                job_units.push(u)
+            else
+                // The module's test file, built with this mutant alone: its
+                // function is found in that program by file, line and name.
+                const mc: *MutCtx = units[u].mctx
+                const pos: Vec<i64> = Mutate_position_in(arena, mc.root, m)
+                if pos[0] < 0 continue end
+                const mb: string = f"{b}_m{u}"
+                const both: string = Mutate_build_cmd(arena, mc, pos[0], pos[1], m.ordinal, mb).concat(arena, "; ").concat(arena, Mutate_run_cmd(arena, mc, mb, mb, ""))
+                jobs.push(Mutate_job(arena, both, mb))
+                job_units.push(u)
+            end
+        end
+        Mutate_batch(arena, ctx, f"alone{i}_", &jobs)
+        for j in 0 .. jobs.length
+            const u: i64 = job_units[j]
+            if units[u].kind == MUT_UNIT_SELF
+                Mutate_judge_self(arena, m, f"{b}_self", base_rc, base_out, base_err)
+            else
+                mut run: MutRun = Mutate_collect(arena, f"{b}_m{u}")
+                mut one: Mutant = Mutant { decl: m.decl, fname: m.fname, file: m.file, ordinal: m.ordinal, line: m.line, op: m.op, before: m.before, after: m.after, outcome: "", reason: "", by: Vec.new(arena, 2), detail: "", cached: false }
+                Mutate_judge(arena, units[u].mctx, &one, &run)
+                if one.outcome.eq("killed")
+                    for x in 0 .. one.by.length
+                        Mutate_kill(arena, m, one.reason, f"{units[u].name}:{one.by[x]}", one.detail)
+                    end
+                end
+            end
+        end
+        const vs: Vec<string> = Mutate_suite_plan(arena, ctx, home, b, "", &lines, f"alone{i}")
+        for x in 0 .. lines.length
+            const v: string = vs[x].split(arena, "\t")[0]
+            if v.eq("caught") Mutate_kill(arena, m, "test", f"test:{units[which[x]].name}", f"{units[which[x]].name} fails") end
+            if v.eq("crashed") Mutate_kill(arena, m, "test", f"test:{units[which[x]].name}", f"the compiler dies under {units[which[x]].name}") end
+            if v.eq("timeout") Mutate_kill(arena, m, "timeout", f"test:{units[which[x]].name}", f"{units[which[x]].name} ran past its limit") end
+        end
+        if m.outcome.eq("killed") == false
+            m.outcome = "survived"
+            m.reason = "alone"
+            m.detail = "built alone (the schemata could not carry it) and judged by every unit; every one passes with it"
+        end
+        Mutate_sh(arena, f"rm -f \"{b}\" \"{b}.c\" \"{b}.status\" \"{b}.front\" \"{b}.gcc\"")
+    end
+end
+
+@doc(
+    purpose: "Where the function mutant @field(m) changes sits in the program rooted at @field(root): `[index, member]` as Mutate_target_fn reads them, or `[-1, -1]` when that program has no such function."
+    why: "A position is a fact of one program; the function is named, in any program that contains it, by its file, first line and name."
+)
+@path(root)
+fn Mutate_position_in(arena: *Arena, root: string, m: *Mutant) -> Vec<i64>
+    mut out: Vec<i64> = Vec.new(arena, 2)
+    out.push(-1)
+    out.push(-1)
+    const src: Result<string> = File.read(arena, root)
+    if src.ok == false return out end
+    mut p: Parser = Parser_new_program(arena, src.value, true, root)
+    const ast: *ASTNode = Parser_parseProgram(&p)
+    if p.has_error return out end
+    const all: Vec<MutTarget> = Mutate_targets(arena, ast, root)
+    for t in 0 .. all.length
+        if all[t].fname.eq(m.fname) and Mutate_same_file(arena, all[t].file, m.file)
+            out[0] = all[t].index
+            out[1] = all[t].member
+            return out
+        end
+    end
+    return out
+end

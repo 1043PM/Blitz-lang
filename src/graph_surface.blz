@@ -1,0 +1,526 @@
+// --- `blitz graph surface` — the `pub` surface of source files, one line per declaration ---
+//
+// What a program outside a file can name in it, and nothing else: every
+// top-level declaration that carries `pub`, with the part of it a caller
+// depends on. Read off the PARSED declaration, so a comment, a `@doc`, a body,
+// a parameter's name or the spacing of a line is not part of the answer, and a
+// change to one of them is not a change to the surface.
+//
+//   blitzc graph surface <file.blz>...
+//
+// One line per declaration, `<file> <kind> <name>` TAB `<signature>`:
+//
+//   std/io.blz fn File_read	(Arena*, @path string) -> Result<string> performs fs
+//   std/vec.blz struct Vec	<T> { data: T*, length: i64, capacity: i64, arena: Arena* }
+//   std/math.blz const MATH_PI	: f64
+//
+// The text before the TAB is the declaration's identity (the file is part of
+// it: a name that moves to another file is no longer where an `import` finds
+// it); the text after is what the declaration promises. Types are canonical
+// (TC_canonical_type), a function's effects are sorted, and a parameter governed
+// by a capability grant carries its `@path` / `@host` mark, one a `@writes`
+// annotation marks carries `@writes` after it (`@path @writes string`), one
+// a `@release` annotation marks carries `@release`, and one a `@keeps`,
+// `@frees` or `@until` annotation marks carries that; `@keeps(none)`,
+// `@frees(none)` and `@from(none)` follow the effects.
+//
+// A `pub` declaration of a kind with no structural rendering here (a machine,
+// a protocol) is described by the hash of its source span: any edit to it reads
+// as a change, which is the safe direction. A `pub` declaration that cannot be
+// described at all is an error — the surface is never silently short an entry.
+//
+//   blitzc graph surface --fields <file.blz>...
+//
+// what a value of each `pub` struct can do, and of each field's type: the list a
+// field more is judged by, as it takes a property away where it alone lacks it.
+//
+// The consumer is tools/std_surface.sh, which keeps std/'s surface in
+// std/surface.txt and fails `blz check` when an entry a language line promised
+// is removed or changed on that line.
+//
+// Defines: GraphSurface_main
+
+import "src/tc_error_kind.blz"
+import "src/cli_flags.blz"
+import "src/effect_kinds.blz"
+import "src/parser.blz"
+import "src/typechecker.blz"
+import "src/tc_copy.blz"
+import "src/tc_ffi.blz"
+import "src/tc_registries.blz"
+import "src/tc_transit.blz"
+import "src/tc_typeresolve.blz"
+import "src/graph.blz"
+import "src/graph_uses.blz"
+import "src/contract_verifier.blz"
+import "src/doc_emit.blz"
+import "src/pkg_qualify.blz"
+import "src/ty.blz"
+import "std/iter.blz"
+
+@doc(
+    purpose: "The effect list @field(effects) (`net,fs`) in one order: the set Effect_set_sorted reads, joined with `, `."
+    why: "`performs net, fs` and `performs fs, net` declare the same set, so they are one signature."
+)
+fn GraphSurface_effects(arena: *Arena, effects: string) -> string
+    return Effect_set_sorted(arena, effects).replace(arena, ",", ", ")
+end
+
+@doc(
+    purpose: "What a caller of the function @field(f) depends on: parameter types in order (with their marks: grant, `@writes`, `@release`, `@takes` and the rest), the return type, `allocs`, and the declared effects."
+    why: "A parameter's NAME is not in it: no call spells one, so renaming it breaks nothing. The three states of the effect clause stay distinct — no clause (unchecked), a bare `performs` (pure), a list — because moving between them changes which callers compile under an `allow` line."
+)
+fn GraphSurface_fn(tc: *TypeChecker, f: *ASTNode) -> string
+    mut out: string = "("
+    for i in 0 .. f.children.length
+        if i > 0 out = out.concat(tc.arena, ", ") end
+        mut prm: *ASTNode = f.children[i]
+        if prm == null or prm.condition == null
+            out = out.concat(tc.arena, "?")
+            continue
+        end
+        if ASTNode_releases(prm)
+            out = out.concat(tc.arena, "@release ")
+        end
+        if ASTNode_grant(prm).length > 0
+            out = out.concat(tc.arena, "@").concat(tc.arena, ASTNode_grant(prm)).concat(tc.arena, " ")
+        end
+        if ASTNode_writes(prm)
+            out = out.concat(tc.arena, "@writes ")
+        end
+        if ASTNode_keeps_forever(prm)
+            out = out.concat(tc.arena, "@keeps_forever ")
+        elif ASTNode_keeps(prm)
+            out = out.concat(tc.arena, "@keeps ")
+        end
+        if ASTNode_frees(prm)
+            out = out.concat(tc.arena, "@frees ")
+        end
+        if ASTNode_until(prm)
+            out = out.concat(tc.arena, "@until ")
+        end
+        if ASTNode_takes(prm)
+            out = out.concat(tc.arena, "@takes ")
+        end
+        out = out.concat(tc.arena, TC_source_type(tc, prm.condition))
+    end
+    out = out.concat(tc.arena, ")")
+    if f.condition != null
+        out = out.concat(tc.arena, " -> ").concat(tc.arena, TC_source_type(tc, f.condition))
+        const set: string = TC_error_set_text(tc.arena, f)
+        if set.length > 0 out = out.slice(tc.arena, 0, out.length - 1).concat(tc.arena, set).concat(tc.arena, ">") end
+    end
+    if f.is_allocs out = out.concat(tc.arena, " allocs") end
+    if f.is_store
+        out = out.concat(tc.arena, " performs")
+        if f.scope.length > 0
+            out = out.concat(tc.arena, " ").concat(tc.arena, GraphSurface_effects(tc.arena, f.scope))
+        end
+    end
+    // What a body-less declaration states of its C when it names no parameter:
+    // unstated is the other reading (it keeps, it frees), so the statement is
+    // part of what a caller is judged by.
+    if ASTNode_keeps_said(f) and ASTNode_marks_none(f, true) out = out.concat(tc.arena, " @keeps(none)") end
+    if ASTNode_frees_said(f) and ASTNode_marks_none(f, false) out = out.concat(tc.arena, " @frees(none)") end
+    if ASTNode_from_none(f) out = out.concat(tc.arena, " @from(none)") end
+    return out
+end
+
+@doc(
+    purpose: "The members of the struct, resource, enum or union @field(d) in declaration order: `{ name: type, ... }`, `{ A, B }`, `{ A(T), B }`; a struct's derivers and its `@owner` follow."
+    why: "Field and variant names ARE the surface (a program writes them), and so is their order (a destructure and a match read it). A `@derive` list is too: each deriver is a function the struct's users call."
+)
+fn GraphSurface_members(tc: *TypeChecker, d: *ASTNode) -> string
+    mut out: string = "{"
+    for i in 0 .. d.children.length
+        mut m: *ASTNode = d.children[i]
+        if m == null continue end
+        if i > 0 out = out.concat(tc.arena, ",") end
+        out = out.concat(tc.arena, " ").concat(tc.arena, m.lexeme)
+        if m.condition != null
+            if d.type == NodeType.UnionDef
+                out = out.concat(tc.arena, "(").concat(tc.arena, TC_source_type(tc, m.condition)).concat(tc.arena, ")")
+            elif d.type != NodeType.EnumDef
+                out = out.concat(tc.arena, ": ").concat(tc.arena, TC_source_type(tc, m.condition))
+            end
+        end
+    end
+    out = out.concat(tc.arena, " }")
+    if (d.type == NodeType.StructDef or d.type == NodeType.ResourceDef) and d.scope.length > 0
+        out = out.concat(tc.arena, " derive(").concat(tc.arena, d.scope).concat(tc.arena, ")")
+    end
+    if ASTNode_owner_noclone(d)
+        out = out.concat(tc.arena, " @owner(noclone)")
+    elif ASTNode_owner(d)
+        out = out.concat(tc.arena, " @owner")
+    end
+    return out
+end
+
+@doc(
+    purpose: "The kind the surface line of the top-level declaration @field(c) names it by: its id kind (Graph_kind_of), a file-scope binding's `const`, `decl` for none."
+)
+fn GraphSurface_kind(c: *ASTNode) -> string
+    mut d: *ASTNode = c
+    if c.type == NodeType.GenericDef and c.body != null d = c.body end
+    mut kind: string = Graph_kind_of(d)
+    if d.type == NodeType.VariableDecl kind = d.scope end
+    if kind.length == 0 kind = "decl" end
+    return kind
+end
+
+@doc(
+    purpose: "What the top-level declaration @field(c) promises, the text after the TAB of its surface line — its signature, members or type, or the hash of its span (read from @field(lines), its file's lines) — or \"\" when it cannot be described."
+    why: "One place decides what each kind of declaration promises. A kind with no rendering of its own is described by the hash of its span rather than left out, so the list is total; the empty answer is for a declaration with no span to hash, which the caller reports."
+)
+fn GraphSurface_promise(tc: *TypeChecker, lines: *GraphLines, c: *ASTNode) -> string
+    mut d: *ASTNode = c
+    mut tparams: string = ""
+    if c.type == NodeType.GenericDef and c.body != null
+        d = c.body
+        tparams = "<".concat(tc.arena, c.lexeme).concat(tc.arena, "> ")
+        if d.type == NodeType.FunctionDef tparams = "<".concat(tc.arena, c.lexeme).concat(tc.arena, ">") end
+    end
+    if d.type == NodeType.FunctionDef
+        return tparams.concat(tc.arena, GraphSurface_fn(tc, d))
+    elif d.type == NodeType.StructDef or d.type == NodeType.ResourceDef or d.type == NodeType.EnumDef or d.type == NodeType.UnionDef
+        return tparams.concat(tc.arena, GraphSurface_members(tc, d))
+    elif d.type == NodeType.VariableDecl
+        if d.condition != null return ": ".concat(tc.arena, TC_source_type(tc, d.condition)) end
+        return ": (inferred)"
+    end
+    if ASTNode_span_start(c) <= 0 or ASTNode_end_line(c) < ASTNode_span_start(c) return "" end
+    return "source#".concat(tc.arena, Graph_hash16(tc.arena, Graph_span_canonical(tc.arena, &lines.items, lines.length, ASTNode_span_start(c), ASTNode_end_line(c))))
+end
+
+@doc(
+    purpose: "The surface line of the `pub` top-level declaration @field(c) of @field(file), or \"\" when it cannot be described."
+)
+fn GraphSurface_entry(tc: *TypeChecker, file: string, lines: *GraphLines, c: *ASTNode) -> string
+    const sig: string = GraphSurface_promise(tc, lines, c)
+    if sig.length == 0 return "" end
+    mut d: *ASTNode = c
+    if c.type == NodeType.GenericDef and c.body != null d = c.body end
+    mut out: string = file.concat(tc.arena, " ").concat(tc.arena, GraphSurface_kind(c)).concat(tc.arena, " ")
+    return out.concat(tc.arena, Graph_name_of(tc.arena, d)).concat(tc.arena, "\t").concat(tc.arena, sig)
+end
+
+@doc(
+    purpose: "Print the surface lines of @field(file)'s own `pub` declarations; 1 when the file cannot be read or parsed, or a `pub` declaration cannot be described."
+    why: "Parse only, as `graph dump` is: a signature is what the declaration SAYS, which the parser already holds, so the answer does not wait on the file's imports typechecking. Declarations the parser attributes to an imported file are not this file's."
+)
+@path(file)
+fn GraphSurface_file(arena: *Arena, tc: *TypeChecker, file: string) -> i64
+    mut fr: Result<string> = File.read(arena, file)
+    if fr.ok == false
+        eprintln("graph surface: cannot read ".concat(arena, file))
+        return 1
+    end
+    // Not JSON mode: a diagnostic is printed as the parser prints it for every
+    // text command, so a file that does not parse is answered with why.
+    mut p: Parser = Parser_new_program(arena, fr.value, false, file)
+    mut ast: *ASTNode = Parser_parseProgram(&p)
+    if p.has_error
+        eprintln("graph surface: ".concat(arena, file).concat(arena, " does not parse"))
+        return 1
+    end
+    mut lines: GraphLines = Graph_split_lines(arena, fr.value)
+    mut current_file: string = file
+    for ci in 0 .. ast.children.length
+        const c: *ASTNode = ast.children[ci]
+        if c.type == NodeType.FileBoundary
+            current_file = c.lexeme
+            continue
+        end
+        if current_file.eq(file) == false continue end
+        if c.is_pub == false continue end
+        const entry: string = GraphSurface_entry(tc, file, &lines, c)
+        if entry.length == 0
+            eprintln("graph surface: ".concat(arena, file).concat(arena, ": a `pub` declaration on line ").concat(arena, String.fromInt(arena, c.line)).concat(arena, " has no source span to describe it by"))
+            return 1
+        end
+        println(entry)
+    end
+    return 0
+end
+
+@doc(
+    purpose: "The contracts of the declaration named @field(name) as the contract verifier @field(cv) certified them, each `; <require|ensure> <predicate> (<status>)` — the status `graph query … contracts` reports (proven, runtime, …) — in the order it recorded them; \"\" for none."
+    why: "A signature does not say what a function guarantees, and whether a clause is proven or only checked at run time is a verifier fact no text search can see. Read off the same record `graph query contracts` reads (DocEmit_owned_by: a machine's clauses are its events'), so the two cannot disagree."
+)
+fn GraphSurface_contracts(cv: *ContractVerifier, name: string) -> string
+    const arena: *Arena = cv.arena
+    mut out: string = ""
+    for i in 0 .. cv.clause_fns.length
+        if DocEmit_owned_by(cv.clause_fns[i], name)
+            out = out.concat(arena, f"; {cv.clause_kinds[i]} {PkgQ_demangle_source(arena, cv.clause_preds[i])} ({cv.clause_status[i]})")
+        end
+    end
+    return out
+end
+
+// "1 file", "<n> files".
+fn GraphSurface_files(arena: *Arena, n: i64) -> string
+    if n == 1 return "1 file" end
+    return f"{n} files"
+end
+
+// @part as a share of @whole, to one decimal: `43.2%`; `-` for an empty whole.
+fn GraphSurface_share(arena: *Arena, part: i64, whole: i64) -> string
+    if whole <= 0 return "-" end
+    const tenths: i64 = (part * 1000 + whole / 2) / whole
+    return f"{tenths / 10}.{tenths % 10}%"
+end
+
+@doc(
+    purpose: "What a program can do with a value of the type @field(t) for what it holds, as words in one order: `channel` (it crosses a `Channel`), `copy` (a deep copy of it can be made), `plain` (it holds no address, so it outlives every arena)."
+    why: "Each is the question its own rule asks — L007, E_NO_COPY and E_SPAWN_RESOURCE, what an address is — put to the same function, so a type the rule comes to judge in another way is printed in that way. The three go through a value's members at every depth: a struct has one when its marks and all its fields allow it."
+)
+fn GraphSurface_can(tc: *TypeChecker, t: *Ty) -> string
+    const a: *Arena = tc.arena
+    mut out: string = ""
+    mut visiting: Vec<string> = Vec.new(a, 4)
+    if TC_transit_fault(tc, t, "", &visiting).length == 0 out = out.concat(a, " channel") end
+    const copied: CopyScan = TC_copy_scan(tc, t, "")
+    if copied.why == CopyFault.None out = out.concat(a, " copy") end
+    if TC_carries_pointer(tc, t, StringSet.new(a, 8)) == false out = out.concat(a, " plain") end
+    return out
+end
+
+@doc(
+    purpose: "The `--fields` mode for one file: for each `pub` struct @field(file) declares, a line `<file> struct <name>` TAB what a value of it can do (GraphSurface_can), and one `<file> struct <name>.<field>` TAB the same for each field's type. 1 when the file does not typecheck."
+    why: "Unlike the `pub` mode it needs the file's imports: what a field's type can do is read off its declaration, wherever that is."
+)
+@path(file)
+fn GraphSurface_fields(arena: *Arena, file: string) -> i64
+    const fr: Result<string> = File.read(arena, file)
+    if fr.ok == false
+        eprintln(f"graph surface: cannot read {file}")
+        return 1
+    end
+    mut p: Parser = Parser_new_program(arena, fr.value, false, file)
+    mut ast: *ASTNode = Parser_parseProgram(&p)
+    if p.has_error
+        eprintln(f"graph surface: {file} does not parse")
+        return 1
+    end
+    mut tc: TypeChecker = TypeChecker.new(arena, false)
+    TypeChecker_check(&tc, ast)
+    if tc.has_error
+        eprintln(f"graph surface: {file} does not typecheck")
+        return 1
+    end
+    mut current_file: string = file
+    for ci in 0 .. ast.children.length
+        const c: *ASTNode = ast.children[ci]
+        if c.type == NodeType.FileBoundary current_file = c.lexeme end
+        if c.is_pub == false or current_file.eq(file) == false continue end
+        mut d: *ASTNode = c
+        mut t: *Ty = Ty_named(arena, c.lexeme)
+        if c.type == NodeType.GenericDef and c.body != null
+            d = c.body
+            mut args: Vec<*Ty> = Vec.new(arena, 2)
+            const params: Vec<string> = c.lexeme.split(arena, ",")
+            for i in 0 .. params.length
+                args.push(Ty_named(arena, params[i].trim(arena)))
+            end
+            t = Ty_generic(arena, d.lexeme, args, 0)
+        end
+        if d.type != NodeType.StructDef and d.type != NodeType.ResourceDef continue end
+        const name: string = Graph_name_of(arena, d)
+        const head: string = f"{file} {GraphSurface_kind(c)} {name}"
+        println(f"{head}\t{GraphSurface_can(&tc, t)}")
+        for i in 0 .. d.children.length
+            const m: *ASTNode = d.children[i]
+            if m == null or m.condition == null continue end
+            println(f"{head}.{m.lexeme}\t{GraphSurface_can(&tc, TC_denotes(&tc, m.condition))}")
+        end
+    end
+    return 0
+end
+
+@doc(
+    purpose: "The `--program=` mode: the REAL surface of the files of the program @field(root) — every declaration a file makes that code in another file of the program uses (GraphUses), `pub` or not — one line per declaration for the files named in @field(only) (every file of the program when none is), or with @field(summary) one row per file: its lines, its declarations, how many are on its real surface. 1 when the program does not parse or typecheck, a file named is not one of the program's, a declaration cannot be described, or a reference resolved to no declaration."
+    why: "A module is a directory, so inside one `pub` marks nothing: all of `src/` is one module, and its files expose to each other what they expose, unmarked. The surface the rest of the program depends on is read off name resolution over the whole program, which is why the mode takes a root and typechecks its whole import closure — a use in a file the named file does not import is still a use."
+    why: "Lines are sorted, so two runs diff to exactly what entered or left a surface; each carries how many other files use the declaration, so a function one file calls is told apart from one every file calls. A reference this pass could not place is reported on stderr and fails the run: the surface is never silently short."
+)
+@path(root)
+fn GraphSurface_program(arena: *Arena, root: string, only: *Vec<string>, summary: bool) -> i64
+    mut fr: Result<string> = File.read(arena, root)
+    if fr.ok == false
+        eprintln(f"graph surface: cannot read {root}")
+        return 1
+    end
+    mut p: Parser = Parser_new_program(arena, fr.value, false, root)
+    mut ast: *ASTNode = Parser_parseProgram(&p)
+    if p.has_error
+        eprintln(f"graph surface: {root} does not parse")
+        return 1
+    end
+    mut tc: TypeChecker = TypeChecker.new(arena, false)
+    TypeChecker_check(&tc, ast)
+    if tc.has_error
+        eprintln(f"graph surface: {root} does not typecheck")
+        return 1
+    end
+    mut cv: ContractVerifier = ContractVerifier.new(arena, false)
+    ContractVerifier_check(&cv, ast, tc.instances, tc.effects_reg)
+    const u: *GraphUses = GraphUses_build(&tc, ast, root)
+    for i in 0 .. only.length
+        if u.file_seen.has(only[i]) == false
+            eprintln(f"graph surface: {only[i]} is not a file of the program {root} (its files are named as its imports name them)")
+            return 1
+        end
+    end
+    mut rc: i64 = 0
+    if summary
+        GraphSurface_summary(arena, u, only)
+    else
+        rc = GraphSurface_program_lines(arena, &tc, &cv, u, only)
+    end
+    for i in 0 .. u.unresolved.length
+        eprintln(f"graph surface: {u.unresolved[i]}")
+    end
+    if summary
+        eprintln(f"graph surface: {u.refs} references bound to a declaration, {u.builtins} to the language, {u.unresolved.length} to none")
+    end
+    if u.unresolved.length > 0 rc = 1 end
+    return rc
+end
+
+// Is @file one of @only, or is @only empty (every file)?
+fn GraphSurface_selected(only: *Vec<string>, file: string) -> bool
+    if only.length == 0 return true end
+    for i in 0 .. only.length
+        if only[i].eq(file) return true end
+    end
+    return false
+end
+
+@doc(
+    purpose: "Print, sorted, the real-surface line of every declaration of the selected files (@field(only)) that another file of the program uses: `<file> <kind> <name>` TAB its promise (GraphSurface_promise) with its contracts (GraphSurface_contracts) TAB how many other files use it. 1 when one cannot be described."
+    why: "The same head and promise as the `pub` mode prints, so the two read alike; the name is the one its author wrote (PkgQ_source_name), never a module-qualified C name."
+)
+fn GraphSurface_program_lines(arena: *Arena, tc: *TypeChecker, cv: *ContractVerifier, u: *GraphUses, only: *Vec<string>) -> i64
+    mut out: Vec<string> = Vec.new(arena, 256)
+    mut lines_file: string = ""
+    mut lines: GraphLines = Graph_split_lines(arena, "")
+    for i in 0 .. u.nodes.length
+        if u.users[i] == 0 continue end
+        const file: string = u.files[i]
+        if GraphSurface_selected(only, file) == false continue end
+        if file.eq(lines_file) == false
+            mut fr: Result<string> = File.read(arena, u.path_of.get(file) ?? file)
+            if fr.ok == false
+                eprintln(f"graph surface: cannot read {file}")
+                return 1
+            end
+            lines = Graph_split_lines(arena, fr.value)
+            lines_file = file
+        end
+        const c: *ASTNode = u.nodes[i]
+        const promise: string = GraphSurface_promise(tc, &lines, c)
+        if promise.length == 0
+            eprintln(f"graph surface: {file}: the declaration on line {c.line} has no source span to describe it by")
+            return 1
+        end
+        const name: string = PkgQ_source_name(arena, u.names[i])
+        const clauses: string = GraphSurface_contracts(cv, u.names[i])
+        out.push(f"{file} {GraphSurface_kind(c)} {name}\t{promise}{clauses}\t{GraphSurface_files(arena, u.users[i])}")
+    end
+    Vec_sort<string>(&out, fn(x: string, y: string) -> i64 return x.cmp(y) end)
+    for i in 0 .. out.length
+        println(out[i])
+    end
+    return 0
+end
+
+@doc(
+    purpose: "Print one row per selected file of the program (@field(only); all when empty), sorted by file: `<file>` TAB its line count TAB its declarations TAB how many are on its real surface TAB that share; then a `total` row over the rows printed."
+    why: "The comparison the surface exists for is between files, and a file's size and its surface are two different numbers: a long file can expose little and a short one much."
+)
+fn GraphSurface_summary(arena: *Arena, u: *GraphUses, only: *Vec<string>)
+    mut files: Vec<string> = Vec.new(arena, u.program_files.length)
+    for i in 0 .. u.program_files.length
+        if GraphSurface_selected(only, u.program_files[i]) files.push(u.program_files[i]) end
+    end
+    Vec_sort<string>(&files, fn(x: string, y: string) -> i64 return x.cmp(y) end)
+    mut decls: HashMap<string, i64> = HashMap.new(arena, files.length * 2 + 8)
+    mut surf: HashMap<string, i64> = HashMap.new(arena, files.length * 2 + 8)
+    for i in 0 .. u.nodes.length
+        const f: string = u.files[i]
+        decls.insert(f, (decls.get(f) ?? 0) + 1)
+        if u.users[i] > 0 surf.insert(f, (surf.get(f) ?? 0) + 1) end
+    end
+    println("file\tlines\tdecls\tsurface\tshare")
+    mut tl: i64 = 0
+    mut td: i64 = 0
+    mut ts: i64 = 0
+    for i in 0 .. files.length
+        const f: string = files[i]
+        mut nl: i64 = 0
+        mut fr: Result<string> = File.read(arena, u.path_of.get(f) ?? f)
+        if fr.ok nl = fr.value.count("\n") end
+        const nd: i64 = decls.get(f) ?? 0
+        const ns: i64 = surf.get(f) ?? 0
+        tl = tl + nl
+        td = td + nd
+        ts = ts + ns
+        println(f"{f}\t{nl}\t{nd}\t{ns}\t{GraphSurface_share(arena, ns, nd)}")
+    end
+    println(f"total\t{tl}\t{td}\t{ts}\t{GraphSurface_share(arena, ts, td)}")
+end
+
+// Entry point. argv: 0=prog 1=graph 2=surface, then <file>... and the flags of
+// `graph surface` (src/cli_flags.blz), in any order.
+@doc(
+    purpose: "The `graph surface` command: the `pub` surface of every file named, one line per declaration, in file then declaration order; with `--fields`, what each `pub` struct and each of its fields can do (GraphSurface_fields); with `--program=<root.blz>`, the real surface of the program's files (GraphSurface_program)."
+    why: "Several files in one process, so the caller that wants a whole directory's surface starts the compiler once. Sorting is the caller's in the `pub` mode: it prints what each file says in the order it says it. `--summary` is a view of the real surface only: the `pub` mode has no program to count users in."
+)
+fn GraphSurface_main(arena: *Arena) -> i64
+    const usage: string = "[--fields] <file.blz>... | --program=<root.blz> [--summary] [<file.blz>...]"
+    const cl: CliArgs = Cli_parse(arena, "graph surface", 3)
+    mut program: string = ""
+    mut summary: bool = false
+    mut fields: bool = false
+    mut problem: string = ""
+    for fi in 0 .. cl.flags.length
+        if problem.length > 0 break end
+        problem = cl.problems[fi]
+        if problem.length == 0 and cl.flags[fi].eq("--program=<root.blz>")
+            program = cl.values[fi]
+            if program.length == 0 problem = "E_FLAG_VALUE: --program=<root.blz> takes the file a program is compiled from" end
+        end
+        if problem.length == 0 and cl.flags[fi].eq("--summary") summary = true end
+        if problem.length == 0 and cl.flags[fi].eq("--fields") fields = true end
+    end
+    if problem.length == 0 and summary and program.length == 0
+        problem = "E_FLAG_VALUE: --summary counts a program's real surface: it needs --program=<root.blz>"
+    end
+    if problem.length == 0 and fields and program.length > 0
+        problem = "E_FLAG_VALUE: --fields is of the `pub` structs of the files named: it does not go with --program="
+    end
+    if problem.length == 0 problem = Cli_extra(arena, &cl, cl.positionals.length, usage) end
+    if Cli_refuses(arena, problem)
+        eprintln(problem)
+        return 1
+    end
+    if program.length > 0
+        return GraphSurface_program(arena, program, &cl.positionals, summary)
+    end
+    if cl.positionals.length < 1
+        eprintln(f"usage: blitzc graph surface {usage}")
+        return 1
+    end
+    mut tc: TypeChecker = TypeChecker.new(arena, true)
+    for ai in 0 .. cl.positionals.length
+        mut rc: i64 = 0
+        if fields
+            rc = GraphSurface_fields(arena, cl.positionals[ai])
+        else
+            rc = GraphSurface_file(arena, &tc, cl.positionals[ai])
+        end
+        if rc != 0 return rc end
+    end
+    return 0
+end

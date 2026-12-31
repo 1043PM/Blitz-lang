@@ -1,0 +1,942 @@
+// =========================================================================
+// ovf_calls.blz — the range pass's facts across a call (a pass before codegen)
+// =========================================================================
+// The range pass (ovf_range.blz) proves that an integer operation's check
+// cannot fire from facts about its operands. Inside one declaration those are
+// literals, constants, loop variables and bindings; this file adds the facts
+// that cross a call, in both directions. Declining is always sound: every
+// rule below withdraws its fact when what it rests on is not established.
+//
+// A CALL'S RESULT lies in its callee's SUMMARY: the hull of the values the
+// callee's own `return`s hand back, met with every `ensure result <rel> e` it
+// declares (a false `ensure` stops the program in every build). A call that
+// completes returned through one of those `return`s, so its value is in the
+// summary. A summary is computed once per callee, from the callee alone — its
+// parameters carry only their `require` facts — so it holds at every call; a
+// callee asked for while its own summary is being computed (recursion) has
+// none. A function carrying a schemata build's mutants has none either: its
+// emitted body is not the one written.
+//
+// A PARAMETER lies in the hull of the ARGUMENTS of every call of its function,
+// when every call of it is one the walk adds. The program is one compilation
+// unit and a named function is only ever called (E_FN_VALUE), so each call
+// that runs a function is a call node of this tree — except a call the
+// emitted program makes that no node spells (ASTNode_emitted_n) and `main`, which
+// the runtime calls: those functions take no parameter fact (OvfFn.hidden).
+// The declarations are proven callers-first (OvfCalls_order), and a
+// function's parameters are read only when the calls whose arguments were
+// added number exactly the calls a scan of the WHOLE tree counted — so a call
+// the walk never reaches (in a contract, a struct invariant, a function in a
+// call cycle proven after its callee, a mutated function) withdraws the fact
+// instead of being missed. A `require` on a parameter bounds it too: a false
+// one stops the program before the body runs.
+//
+// A SELF-RECURSIVE function is a loop: each activation's parameters are the
+// arguments of the call that made it — an entry call, or a self-call of its
+// parent activation. So a parameter every self-call passes on unchanged keeps
+// its entry hull; a first statement `if p <rel> E ... return ... end`, every
+// self-call passing `p - e` (or `p + e`), e >= 1, bounds `p` past it and the
+// depth of the recursion the way a guarded loop's guard bounds its passes
+// (OvfRange_guard); and a parameter every self-call passes as itself or as
+// `k ± e` is a counter (OvfRange_write's rule): at depth at most M it lies in
+// its entry hull plus at most M steps.
+//
+// A parameter's fact is a fact by name, so it is taken only for a name bound
+// once in the declaration, never written and never pointed at — the
+// conditions every fact of the range pass rests on.
+//
+// Defines: OvfProg, OvfCalls_new, OvfCalls_scan, OvfCalls_order,
+//   OvfCalls_root_fn, OvfCalls_walk_root, OvfCalls_site, OvfCalls_result
+
+import "src/decl_index.blz"
+import "src/ovf_range.blz"
+import "src/parser.blz"
+import "src/scc.blz"
+import "src/tc_emitted.blz"
+import "src/ty.blz"
+import "src/typechecker.blz"
+
+@doc(
+    purpose: "What the range pass knows about one function @field(def) across its calls."
+    why: "@field(sites) counts the call nodes of the whole tree that name it, @field(self_sites) those it makes itself; @field(hulled) counts the calls the callers-first walk has added, and @field(hulls) is the hull of their arguments per parameter slot. @field(hidden) is set when something no call node spells calls it. @field(sum) is its summary (OvfCalls_summaries): the one a walk of the callee alone gives, which holds for every call. @field(site_ids) are the call sites counted into its parameter facts, @field(askers) the positions in the order of the roots whose walk read its result, and @field(pos) its own position (-1: no root). @field(ctx_sum) is the summary its own walk gives once @field(has_ctx) — the walk that read its parameter facts, so it holds for every call that was counted into them, which is every call when they were taken (OvfCalls_walk_root). @field(callees) and the t_ fields are the call graph and its component search (OvfCalls_order). @field(wanted) is set when some call of it has an integer for its value, the only calls whose summary is read."
+)
+struct OvfFn
+    def: *ASTNode
+    hidden: bool
+    sites: i64
+    self_sites: i64
+    hulled: i64
+    hulls: Vec<OvfIv>
+    callees: Vec<i64>
+    sum: OvfIv
+    has_ctx: bool
+    ctx_sum: OvfIv
+    site_ids: Vec<i64>
+    askers: Vec<i64>
+    pos: i64
+    wanted: bool
+end
+
+@doc(
+    purpose: "The program's call facts for one run of the range pass: every function a call names (@field(fns)), each callee name resolved once (@field(resolved)), the component search's state, and which callees each root's walk asked for a result (@field(asks)), all in @field(arena)."
+    why: "A summary's walk is not kept here: it leaves nothing but its interval, and the next one works in what it worked in (OvfRange_ctx_again). @field(asks) holds, for root k of the order, the callee indices its callers-first walk read a result of, at @field(ask_lo)[k] .. @field(ask_hi)[k]: the rounds after it re-prove a root only where one of them has since got a tighter summary. Each counted call site keeps its arguments' intervals (@field(site_iv) from @field(site_base), @field(site_done) once evaluated; the callee @field(site_fn), the position of the root that walks it @field(site_pos)), so a parameter fact can be rebuilt from its sites when a later walk narrows one, with no call counted twice. @field(dirty) marks the positions a round walks again."
+)
+struct OvfProg
+    tc: *TypeChecker
+    decls: *DeclIndex
+    arena: *Arena
+    fns: Vec<*OvfFn>
+    by_def: HashMap<string, i64>
+    resolved: HashMap<string, i64>
+    scc: Scc
+    asks: Vec<i64>
+    ask_lo: Vec<i64>
+    ask_hi: Vec<i64>
+    site_fn: Vec<i64>
+    site_pos: Vec<i64>
+    site_base: Vec<i64>
+    site_iv: Vec<OvfIv>
+    site_done: Vec<bool>
+    dirty: Vec<bool>
+end
+
+@doc(
+    purpose: "The self-recursion plan of the declaration being walked: the bound @field(m) on the depth of its recursion, and the counters — parameter slots (@field(slots)), their bindings (@field(ids)), entry hulls and the hull of the steps every self-call adds (@field(steps), @field(stepped): one seen)."
+    why: "The steps are read at each self-call during the walk, with the facts in scope there, and a counter's arguments (@field(moves), with their counter in @field(arg_of)) are proven only after the walk, once every self-call's step is known (@field(seen) of @field(sites)): a chain of activations can take its steps from any of them."
+)
+struct OvfRec
+    m: i64
+    sites: i64
+    seen: i64
+    slots: Vec<i64>
+    ids: Vec<i64>
+    entry: Vec<OvfIv>
+    steps: Vec<OvfIv>
+    stepped: Vec<bool>
+    moves: Vec<*ASTNode>
+    arg_of: Vec<i64>
+end
+
+fn OvfCalls_new(tc: *TypeChecker, arena: *Arena) -> OvfProg
+    return OvfProg {
+        tc: tc,
+        decls: DeclIndex_for(tc),
+        arena: arena,
+        fns: Vec.new(arena, 256),
+        by_def: HashMap.new(arena, 512),
+        resolved: HashMap.new(arena, 1024),
+        scc: Scc_new(arena, 0),
+        asks: Vec.new(arena, 1024),
+        ask_lo: Vec.new(arena, 256),
+        ask_hi: Vec.new(arena, 256),
+        site_fn: Vec.new(arena, 1024),
+        site_pos: Vec.new(arena, 1024),
+        site_base: Vec.new(arena, 1024),
+        site_iv: Vec.new(arena, 2048),
+        site_done: Vec.new(arena, 2048),
+        dirty: Vec.new(arena, 256)
+    }
+end
+
+// ── Functions, and the calls that name them ───────────────────────────────
+
+// The index in @field(prog) of the function declared by @field(d), made on
+// first use; -1 when an earlier declaration holds its name.
+fn OvfCalls_fn_of(prog: *OvfProg, d: *ASTNode) -> i64
+    const known: Result<i64> = prog.by_def.get(d.lexeme)
+    if known.ok
+        if prog.fns[known.value].def == d return known.value end
+        return -1
+    end
+    mut f: *OvfFn = OvfFn.alloc(prog.arena)
+    f.def = d
+    f.hulls = Vec.filled(prog.arena, d.children.length, OvfRange_none())
+    f.callees = Vec.new(prog.arena, 4)
+    f.sum = OvfRange_none()
+    f.has_ctx = false
+    f.ctx_sum = OvfRange_none()
+    f.site_ids = Vec.new(prog.arena, 2)
+    f.askers = Vec.new(prog.arena, 2)
+    f.pos = -1
+    // The runtime calls `main`; no node of the tree spells that call.
+    f.hidden = d.lexeme.eq("main")
+    const fi: i64 = prog.fns.length
+    Vec_push<*OvfFn>(&prog.fns, f)
+    prog.by_def.insert(d.lexeme, fi)
+    return fi
+end
+
+@doc(
+    purpose: "The function a callee NAME resolves to (DeclIndex_resolve_callable), as an index into @field(prog), or -1 for a name no function with a body declares."
+    why: "The scan that counts a function's calls and the walk that adds them resolve through this one function, so they count the same call nodes."
+)
+fn OvfCalls_resolve(prog: *OvfProg, name: string) -> i64
+    if name.length == 0 return -1 end
+    const known: Result<i64> = prog.resolved.get(name)
+    if known.ok return known.value end
+    mut fi: i64 = -1
+    const d: *ASTNode = DeclIndex_resolve_callable(prog.decls, name)
+    if d != null and d.type == NodeType.FunctionDef and d.body != null fi = OvfCalls_fn_of(prog, d) end
+    prog.resolved.insert(name, fi)
+    return fi
+end
+
+// The function the declaration @field(r) the range pass analyses is, or -1:
+// a transition, a `test`, a declaration whose name an earlier one holds.
+fn OvfCalls_root_fn(prog: *OvfProg, r: *ASTNode) -> i64
+    if r.type != NodeType.FunctionDef or r.body == null return -1 end
+    const d: Result<*ASTNode> = prog.decls.callables.get(r.lexeme)
+    if d.ok == false or d.value != r return -1 end
+    return OvfCalls_fn_of(prog, r)
+end
+
+@doc(
+    purpose: "Count every call node under @field(tree) per function it names, the ones a function makes of itself apart, record the call graph's edges, and mark the functions the emitted program calls where no call node spells it."
+    why: "Covers the WHOLE tree — contracts, invariants, mutated functions — not only what the range proof walks: a parameter fact is taken only when the walk added exactly the calls counted here, so a call it never reaches withdraws the fact. The function a call is counted for is the one whose declaration encloses it (-1 for none), fixed at the outermost declaration the range pass analyses as one (OvfRange_is_root), exactly as the walk is."
+)
+fn OvfCalls_scan(prog: *OvfProg, tree: *ASTNode, unresolved: *HashMap<string, bool>)
+    const roots: u64 = AST_kind_bit(NodeType.FunctionDef) | AST_kind_bit(NodeType.TransitionDef) | AST_kind_bit(NodeType.TestDef)
+    mut walk: ASTWalk = ASTWalk.new(prog.arena, roots | AST_call_kinds())
+    mut within: ASTWalk = ASTWalk.new(prog.arena, AST_call_kinds())
+    walk.from(tree)
+    loop
+        const n: *ASTNode = walk.next()
+        if n == null return end
+        if (AST_kind_bit(n.type) & roots) == 0
+            OvfCalls_scan_node(prog, n, -1, unresolved)
+            continue
+        end
+        walk.skip()
+        const at: i64 = OvfCalls_root_fn(prog, n)
+        within.from(n)
+        loop
+            const c: *ASTNode = within.next()
+            if c == null break end
+            OvfCalls_scan_node(prog, c, at, unresolved)
+        end
+    end
+end
+
+fn OvfCalls_scan_node(prog: *OvfProg, n: *ASTNode, at: i64, unresolved: *HashMap<string, bool>)
+    const t: NodeType = n.type
+    if n.annex != null and n.annex.emits.length + n.annex.inst_emits.length > 0
+        const emitted: i64 = ASTNode_emitted_n(n)
+        for e in 0 .. emitted
+            const hi: i64 = OvfCalls_resolve(prog, ASTNode_emitted_at(prog.arena, n, e))
+            if hi >= 0
+                mut hf: *OvfFn = prog.fns[hi]
+                hf.hidden = true
+            end
+        end
+    end
+    if t == NodeType.FunctionCall or t == NodeType.MethodCall
+        // Every declaration the call names — one per instance of a generic
+        // body whose receiver is typed by a type parameter. A receiver call
+        // that names none is answered by its method name (OvfCalls_hide).
+        const nc: i64 = ASTNode_callees_n(n)
+        const of_int: bool = Ty_int_width(Ty_int_name(n.value_ty)) != 0
+        if t == NodeType.MethodCall and nc == 0 and unresolved.has(n.lexeme) == false unresolved.insert(n.lexeme, true) end
+        for c in 0 .. nc
+            const fi: i64 = OvfCalls_resolve(prog, ASTNode_callees_at(n, c))
+            if fi >= 0
+                mut f: *OvfFn = prog.fns[fi]
+                f.sites = f.sites + 1
+                if of_int f.wanted = true end
+                if fi == at
+                    f.self_sites = f.self_sites + 1
+                elif at >= 0
+                    mut caller: *OvfFn = prog.fns[at]
+                    caller.callees.push(fi)
+                end
+            end
+        end
+    end
+end
+
+@doc(
+    purpose: "Mark every function something calls where no call node of the tree spells the call: a callee of a body the compiler generates (EffectRegistry.generated), and every function a receiver call that names no declaration may name."
+    why: "A receiver typed by a type parameter names one declaration per instance, which the instance walks record (ASTNode_callees_n) and OvfCalls_scan reads; a receiver call that still names none — an instance no walk reached — may call any function its receiver can resolve to: `<Type>_m`, a numeric receiver's `m_<type>`, or a template `m` (TC_value_call_name, TC_scalar_method_symbol), read off the method's name, a superset of what it calls. @field(unresolved) holds those method names, collected by OvfCalls_scan."
+)
+fn OvfCalls_hide(prog: *OvfProg, unresolved: *HashMap<string, bool>)
+    const gen: Vec<string> = prog.tc.effects_reg.generated
+    for u in 0 .. gen.length
+        if gen[u].length == 0 continue end
+        const names: Vec<string> = gen[u].split(prog.arena, ",")
+        for k in 0 .. names.length
+            const fi: i64 = OvfCalls_resolve(prog, TC_edge_name(names[k]))
+            if fi >= 0
+                mut f: *OvfFn = prog.fns[fi]
+                f.hidden = true
+            end
+        end
+    end
+    if unresolved.length == 0 return end
+    for fi in 0 .. prog.fns.length
+        mut f: *OvfFn = prog.fns[fi]
+        const name: string = f.def.lexeme
+        if unresolved.has(name)
+            f.hidden = true
+            continue
+        end
+        // The method name after the first `_` (`<Type>_m`), or before the
+        // last (`m_<type>`).
+        const us: i64 = name.indexOf("_")
+        if us > 0 and unresolved.has(name.slice(prog.arena, us + 1, name.length)) f.hidden = true end
+        const ls: i64 = name.lastIndexOf("_")
+        if ls > 0 and unresolved.has(name.slice(prog.arena, 0, ls)) f.hidden = true end
+    end
+end
+
+// ── The order: callers first ──────────────────────────────────────────────
+
+@doc(
+    purpose: "The order to prove @field(roots) in, as indices into it: the declarations that are no function first, then the functions callers-first."
+    why: "A function's parameter facts are complete once every caller is proven; callers-first is a topological order of the call graph's components, so that holds for every function outside a cycle. Inside a cycle some caller comes after it, and the count check (OvfCalls_walk_root) withdraws the fact."
+)
+fn OvfCalls_order(prog: *OvfProg, roots: *Vec<*ASTNode>) -> Vec<i64>
+    mut out: Vec<i64> = Vec.new(prog.arena, roots.length + 1)
+    mut fn_at: Vec<i64> = Vec.new(prog.arena, roots.length + 1)
+    for k in 0 .. roots.length
+        const fi: i64 = OvfCalls_root_fn(prog, roots[k])
+        fn_at.push(fi)
+        if fi < 0 out.push(k) end
+    end
+    mut root_of: Vec<i64> = Vec.filled(prog.arena, prog.fns.length, -1)
+    for k in 0 .. roots.length
+        if fn_at[k] >= 0 root_of[fn_at[k]] = k end
+    end
+    prog.scc = Scc_new(prog.arena, prog.fns.length)
+    for fi in 0 .. prog.fns.length
+        Scc_search(&prog.scc, fi, fn(v: i64) -> Vec<i64> return prog.fns[v].callees end)
+    end
+    mut i: i64 = prog.scc.comps.length - 1
+    loop
+        if i < 0 break end
+        const k: i64 = root_of[prog.scc.comps[i]]
+        if k >= 0 out.push(k) end
+        i = i - 1
+    end
+    return out
+end
+
+// ── A call's result ───────────────────────────────────────────────────────
+
+@doc(
+    purpose: "The interval the value of the call @field(e) lies in: its callee's summary, or no bound."
+    why: "A call through a binding of the frame (a closure parameter) calls whatever it is handed, so it has no summary whatever function shares its name (OvfRange_calls_binding)."
+)
+fn OvfCalls_result(ctx: *OvfCtx, e: *ASTNode) -> OvfIv
+    if ctx.prog == null return OvfRange_none() end
+    if OvfRange_calls_binding(e) return OvfRange_none() end
+    // The hull of every declaration's summary the call names (one per
+    // instance of a generic body whose receiver is typed by a type
+    // parameter); none when it names none, or one without a summary. Each
+    // summary is met with what that declaration's own walk says of its result
+    // (OvfFn.ctx_sum) once it has one, and the root asking is recorded, so it
+    // is proven again when that result narrows (OvfCalls_stale).
+    const nc: i64 = ASTNode_callees_n(e)
+    if nc == 0 return OvfRange_none() end
+    mut iv: OvfIv = OvfRange_none()
+    for c in 0 .. nc
+        const fi: i64 = OvfCalls_resolve(ctx.prog, ASTNode_callees_at(e, c))
+        if fi < 0 return OvfRange_none() end
+        if ctx.hull ctx.prog.asks.push(fi) end
+        const f: *OvfFn = ctx.prog.fns[fi]
+        mut one: OvfIv = f.sum
+        if f.has_ctx and fi != ctx.fnx one = OvfRange_meet(one, f.ctx_sum) end
+        if c == 0
+            iv = one
+        else
+            iv = OvfRange_hull(iv, one)
+        end
+    end
+    return iv
+end
+
+@doc(
+    purpose: "Is @field(e) a call the walked function @field(ctx) makes of itself, by its name?"
+    why: "A `return` of such a call hands back what a deeper activation returned, so it adds no value to the function's own result hull: by induction on the depth of the recursion, every activation that returns returns through one of its other `return`s. The hull is read with the facts of the function's own walk, which hold at every activation — the only parameter facts a self-recursive function takes are those of parameters every self-call passes on unchanged (OvfCalls_walk_root)."
+)
+fn OvfCalls_is_self_call(ctx: *OvfCtx, e: *ASTNode) -> bool
+    if e == null or e.type != NodeType.FunctionCall or ctx.prog == null or ctx.fnx < 0 return false end
+    if OvfRange_calls_binding(e) return false end
+    // A call naming several declarations (one per instance of a generic body)
+    // is not only a call of itself, so its result counts.
+    if ASTNode_callees_n(e) != 1 return false end
+    return OvfCalls_resolve(ctx.prog, ASTNode_callees_at(e, 0)) == ctx.fnx
+end
+
+// Is @field(a) a tighter bound than @field(b) — one more value excluded?
+fn OvfCalls_tighter(a: OvfIv, b: OvfIv) -> bool
+    if a.ok == false return false end
+    return b.ok == false or a.lo > b.lo or a.hi < b.hi
+end
+
+@doc(
+    purpose: "Did a callee whose result root @field(k)'s callers-first walk read get a tighter summary since — its own walk's (OvfFn.ctx_sum) over the one a walk of it alone gives?"
+    why: "A caller is walked before its callees (callers-first, so that their parameter facts are complete when they are walked), so the summary its walk read was the one that holds without them; a callee's own walk, with them, can bound its result tighter. Only a root that read such a result can prove more by being walked again."
+)
+fn OvfCalls_stale(prog: *OvfProg, k: i64) -> bool
+    for i in prog.ask_lo[k] .. prog.ask_hi[k]
+        const f: *OvfFn = prog.fns[prog.asks[i]]
+        if f.has_ctx and OvfCalls_tighter(f.ctx_sum, f.sum) return true end
+    end
+    return false
+end
+
+// Every function's askers: the positions whose first walk read its result.
+fn OvfCalls_askers(prog: *OvfProg)
+    for k in 0 .. prog.ask_lo.length
+        for i in prog.ask_lo[k] .. prog.ask_hi[k]
+            mut f: *OvfFn = prog.fns[prog.asks[i]]
+            const n: i64 = f.askers.length
+            if n == 0 or f.askers[n - 1] != k f.askers.push(k) end
+        end
+    end
+end
+
+@doc(
+    purpose: "The binding `result` is in the `ensure` chain @field(chain) (ASTNode.binding_id; the typechecker binds it for the clauses alone), 0 when no clause names it."
+    why: "A clause bounds the binding its `result` resolves to, so the summary asks for that binding's facts as every other fact is asked for, by identity."
+)
+fn OvfCalls_result_binding(chain: *ASTNode) -> i64
+    mut c: *ASTNode = chain
+    loop
+        if c == null break end
+        const id: i64 = OvfCalls_binding_named(c.condition, "result")
+        if id != 0 return id end
+        c = c.right
+    end
+    return 0
+end
+
+// The binding the first Identifier spelled @field(name) under @field(n) names, 0 for none.
+fn OvfCalls_binding_named(n: *ASTNode, name: string) -> i64
+    if n == null return 0 end
+    if n.type == NodeType.Identifier and n.binding_id != 0 and n.lexeme.eq(name) return n.binding_id end
+    mut id: i64 = OvfCalls_binding_named(n.left, name)
+    if id == 0 id = OvfCalls_binding_named(n.right, name) end
+    if id == 0 id = OvfCalls_binding_named(n.condition, name) end
+    for i in 0 .. n.children.length
+        if id == 0 id = OvfCalls_binding_named(n.children[i], name) end
+    end
+    return id
+end
+
+@doc(
+    purpose: "Record what the walk @field(ctx) of function @field(fi)'s own declaration @field(d) says its result is: the hull of its `return`s met with its `ensure`, met with what an earlier walk of it said."
+    why: "The walk read the parameter facts its callers' arguments give where every call was counted into them (OvfCalls_walk_root), so the hull holds for every call; where they were not taken it read the same facts a walk of it alone does, and is no tighter. Every walk's answer holds, so a later one only narrows it."
+)
+fn OvfCalls_record_ctx(prog: *OvfProg, fi: i64, ctx: *OvfCtx, d: *ASTNode)
+    mut iv: OvfIv = OvfRange_none()
+    if ctx.rets_any iv = ctx.rets end
+    iv = OvfRange_meet(iv, OvfCalls_clause_fact(ctx, d.alt_body, OvfCalls_result_binding(d.alt_body)))
+    mut f: *OvfFn = prog.fns[fi]
+    if f.has_ctx iv = OvfRange_meet(f.ctx_sum, iv) end
+    f.ctx_sum = iv
+    f.has_ctx = true
+end
+
+@doc(
+    purpose: "Compute the summary (OvfFn.sum) of every function some call reads one of: the hull of the values its `return`s hand back, met with what its `ensure` clauses say of `result`; no bound where the function carries mutants."
+    why: "In the order of the call graph's components, callees first (@field(prog).scc.comps), so a callee's summary is there when a caller's walk reads it, and no walk starts another: how many functions call one another in a row is no depth of the compiler's own stack (#1832). Inside a cycle a member that comes later has none yet, and its call has no bound."
+)
+fn OvfCalls_summaries(prog: *OvfProg)
+    mut ctx: OvfCtx = OvfRange_ctx_new(prog.tc, prog.arena)
+    for i in 0 .. prog.scc.comps.length
+        const fi: i64 = prog.scc.comps[i]
+        if prog.fns[fi].wanted OvfCalls_summary(prog, fi, &ctx) end
+    end
+end
+
+@doc(
+    purpose: "The summary of function @field(fi), by a walk of its declaration alone, in the context @field(ctx)."
+    why: "Its parameters with their `require` facts only, so the summary holds for every call. The walk marks what it proves in the callee, as the callee's own walk would from no more facts; it adds no call's arguments (OvfCtx.hull is false). What its callers pass is read by the callee's own walk (OvfCalls_record_ctx), and the callers that asked are proven again from that (OvfRange_mark_program)."
+)
+fn OvfCalls_summary(prog: *OvfProg, fi: i64, ctx: *OvfCtx)
+    mut f: *OvfFn = prog.fns[fi]
+    const d: *ASTNode = f.def
+    if d.annex != null and d.annex.mut_kind == MUT_SITE_ROOT return end
+    OvfRange_ctx_again(ctx)
+    ctx.prog = prog
+    ctx.rets_on = true
+    OvfRange_collect(ctx, d, 0)
+    OvfCalls_require_facts(ctx, d)
+    const promised: OvfIv = OvfCalls_clause_fact(ctx, d.alt_body, OvfCalls_result_binding(d.alt_body))
+    const kept: i64 = ctx.facts.length
+    OvfRange_walk(ctx, d.body)
+    if ctx.early
+        OvfRange_rewind(ctx, kept)
+        OvfRange_walk(ctx, d.body)
+    end
+    mut iv: OvfIv = OvfRange_none()
+    if ctx.rets_any iv = ctx.rets end
+    f.sum = OvfRange_meet(iv, promised)
+end
+
+// ── Contract clauses ──────────────────────────────────────────────────────
+
+// The values of a name that satisfies `name <rel> b` for some b in @field(b).
+fn OvfCalls_rel_iv(rel: i64, b: OvfIv) -> OvfIv
+    if b.ok == false return OvfRange_none() end
+    if rel == OVF_REL_EQ return b end
+    if rel == OVF_REL_LE return OvfRange_iv(OVF_RANGE_I64_MIN, b.hi) end
+    if rel == OVF_REL_GE return OvfRange_iv(b.lo, OVF_RANGE_I64_MAX) end
+    if rel == OVF_REL_LT
+        const top: Result<i64> = checked(b.hi - 1)
+        if top.ok return OvfRange_iv(OVF_RANGE_I64_MIN, top.value) end
+        return OvfRange_none()
+    end
+    if rel == OVF_REL_GT
+        const bottom: Result<i64> = checked(b.lo + 1)
+        if bottom.ok return OvfRange_iv(bottom.value, OVF_RANGE_I64_MAX) end
+    end
+    return OvfRange_none()
+end
+
+// The interval the condition @field(c) bounds the binding @field(id) by, where
+// it holds: each conjunct of an `and` that compares it with a bound.
+fn OvfCalls_cond_fact(ctx: *OvfCtx, c: *ASTNode, id: i64) -> OvfIv
+    if c == null or id == 0 return OvfRange_none() end
+    if c.type == NodeType.BinaryOp and c.lexeme.eq("and")
+        return OvfRange_meet(OvfCalls_cond_fact(ctx, c.left, id), OvfCalls_cond_fact(ctx, c.right, id))
+    end
+    const all: i64 = OVF_REL_EQ | OVF_REL_LT | OVF_REL_LE | OVF_REL_GT | OVF_REL_GE
+    const r: OvfRel = OvfRange_relation(c, all, id)
+    if r.rel == 0 return OvfRange_none() end
+    return OvfCalls_rel_iv(r.rel, OvfRange_eval(ctx, r.bound))
+end
+
+@doc(
+    purpose: "The interval a `require` or `ensure` chain @field(chain) bounds the binding @field(id) by: the meet of what each clause says of it."
+    why: "Every clause holds where it is checked — a `require` when the body starts, an `ensure` when it returns — or the program stops there. Each bound is evaluated with the facts in scope, which hold at the function's entry."
+)
+fn OvfCalls_clause_fact(ctx: *OvfCtx, chain: *ASTNode, id: i64) -> OvfIv
+    mut iv: OvfIv = OvfRange_none()
+    mut c: *ASTNode = chain
+    loop
+        if c == null break end
+        iv = OvfRange_meet(iv, OvfCalls_cond_fact(ctx, c.condition, id))
+        c = c.right
+    end
+    return iv
+end
+
+// Is the parameter @field(p) one a fact can be about: never written, never
+// pointed at?
+fn OvfCalls_param_ok(ctx: *OvfCtx, p: *ASTNode) -> bool
+    const v: *OvfVar = OvfRange_var(ctx, p.binding_id)
+    return v != null and v.writes == 0 and v.escapes == false
+end
+
+// Add @field(iv) as a fact about the binding @field(id), met with the one in
+// scope; it is @field(stable) when both hold wherever the binding is in scope.
+fn OvfCalls_push(ctx: *OvfCtx, id: i64, iv: OvfIv, stable: bool)
+    if iv.ok == false or id == 0 return end
+    const at: i64 = OvfRange_fact_at(ctx, id)
+    mut fact: OvfIv = iv
+    mut both: bool = stable
+    if at >= 0
+        fact = OvfRange_meet(ctx.facts[at].iv, iv)
+        both = stable and ctx.facts[at].stable
+    end
+    ctx.facts.push(OvfFact { id: id, iv: fact, stable: both })
+end
+
+// Every parameter of @field(d) its `require` clauses bound.
+fn OvfCalls_require_facts(ctx: *OvfCtx, d: *ASTNode)
+    if d.left == null return end
+    for k in 0 .. d.children.length
+        const p: *ASTNode = d.children[k]
+        if p == null or p.type != NodeType.Identifier continue end
+        if OvfCalls_param_ok(ctx, p) == false continue end
+        OvfCalls_push(ctx, p.binding_id, OvfCalls_clause_fact(ctx, d.left, p.binding_id), true)
+    end
+end
+
+// ── A function's own walk ─────────────────────────────────────────────────
+
+@doc(
+    purpose: "Add the arguments of the call @field(n) to its callee's parameter facts — or, for a call the walked function makes of itself, read the steps of its counters (OvfRec)."
+    why: "Only on the callers-first walk (OvfCtx.hull), so each call node is added once. Each argument's interval is the one the facts in scope give it here, as the operands of an operation are."
+)
+fn OvfCalls_site(ctx: *OvfCtx, n: *ASTNode)
+    if ctx.prog == null return end
+    if ctx.update
+        OvfCalls_site_again(ctx, n)
+        return
+    end
+    if ctx.hull == false return end
+    // Each declaration the call names takes its arguments (one per instance
+    // of a generic body whose receiver is typed by a type parameter).
+    for c in 0 .. ASTNode_callees_n(n)
+        const fi: i64 = OvfCalls_resolve(ctx.prog, ASTNode_callees_at(n, c))
+        if fi >= 0 OvfCalls_site_of(ctx, n, fi) end
+    end
+end
+
+@doc(
+    purpose: "OvfCalls_site for the declaration @field(fi), one the call @field(n) names: count the call and keep its arguments' intervals as a site of @field(fi)."
+    why: "The sites of one call node are made one per declaration it names, in the order the callee set lists them, every one but a call the walked function makes of itself — a function some call no node spells reaches (OvfFn.hidden) gets one with no slots — so they are consecutive, and the node keeps the first (ASTAnnex.ovf_site): a later walk finds each by stepping through the same set the same way (OvfCalls_site_again)."
+)
+fn OvfCalls_site_of(ctx: *OvfCtx, n: *ASTNode, fi: i64)
+    mut prog: *OvfProg = ctx.prog
+    if fi == ctx.fnx
+        OvfCalls_self_site(ctx, n)
+        return
+    end
+    mut f: *OvfFn = prog.fns[fi]
+    f.hulled = f.hulled + 1
+    const site: i64 = prog.site_fn.length
+    prog.site_fn.push(fi)
+    prog.site_pos.push(ctx.pos)
+    prog.site_base.push(prog.site_iv.length)
+    mut annex: *ASTAnnex = ASTNode_annex(prog.tc.arena, n)
+    if annex.ovf_site == 0 annex.ovf_site = site + 1 end
+    // A function something else calls takes no fact: its site keeps nothing.
+    if f.hidden return end
+    f.site_ids.push(site)
+    for k in 0 .. f.hulls.length
+        // A slot that already has no bound keeps none whatever this argument
+        // is: it is read only when a later walk of this site needs it.
+        if f.hulled > 1 and f.hulls[k].ok == false
+            prog.site_iv.push(OvfRange_none())
+            prog.site_done.push(false)
+            continue
+        end
+        const a: *ASTNode = ASTNode_call_operand(n, k)
+        mut iv: OvfIv = OvfRange_none()
+        if a != null iv = OvfRange_eval(ctx, a) end
+        prog.site_iv.push(iv)
+        prog.site_done.push(true)
+        if f.hulled == 1
+            f.hulls[k] = iv
+        else
+            f.hulls[k] = OvfRange_hull(f.hulls[k], iv)
+        end
+    end
+end
+
+@doc(
+    purpose: "On a walk after the first (OvfCtx.update), narrow the arguments call site @field(n) keeps to what the facts in scope give them now, and rebuild its callee's parameter facts from its sites where one narrowed, marking the callee's root to be walked again."
+    why: "Each kept interval held at the site when it was read, and so does the one read now, so the site keeps what both say. A parameter fact is the hull of its sites' intervals, rebuilt from all of them, so no site is counted twice and none is missed (the count check of the first walk still decides whether the facts are taken). A slot a site did not read on the first walk has no bound until it is read; rebuilding asks its root to be walked again so that it is."
+)
+fn OvfCalls_site_again(ctx: *OvfCtx, n: *ASTNode)
+    if n.annex == null or n.annex.ovf_site == 0 return end
+    mut site: i64 = n.annex.ovf_site - 1
+    for c in 0 .. ASTNode_callees_n(n)
+        const fi: i64 = OvfCalls_resolve(ctx.prog, ASTNode_callees_at(n, c))
+        if fi >= 0 and fi != ctx.fnx
+            if ctx.prog.fns[fi].hidden == false OvfCalls_site_narrow(ctx, n, site) end
+            site = site + 1
+        end
+    end
+end
+
+// Narrow the intervals site @field(site) of the call @field(n) keeps to what
+// the facts in scope give its arguments now (OvfCalls_site_again).
+fn OvfCalls_site_narrow(ctx: *OvfCtx, n: *ASTNode, site: i64)
+    mut prog: *OvfProg = ctx.prog
+    const fi: i64 = prog.site_fn[site]
+    mut f: *OvfFn = prog.fns[fi]
+    const base: i64 = prog.site_base[site]
+    for k in 0 .. f.hulls.length
+        const a: *ASTNode = ASTNode_call_operand(n, k)
+        mut iv: OvfIv = OvfRange_none()
+        if a != null iv = OvfRange_eval(ctx, a) end
+        const kept: OvfIv = prog.site_iv[base + k]
+        if prog.site_done[base + k] iv = OvfRange_meet(kept, iv) end
+        if prog.site_done[base + k] == false or OvfCalls_tighter(iv, kept)
+            prog.site_iv[base + k] = iv
+            prog.site_done[base + k] = true
+            OvfCalls_rebuild(prog, fi, k)
+        end
+    end
+end
+
+// Rebuild slot @field(k) of function @field(fi)'s parameter facts from its
+// sites, marking its root to be walked again where the fact narrowed.
+fn OvfCalls_rebuild(prog: *OvfProg, fi: i64, k: i64)
+    mut f: *OvfFn = prog.fns[fi]
+    mut iv: OvfIv = OvfRange_none()
+    for s in 0 .. f.site_ids.length
+        const site: i64 = f.site_ids[s]
+        const at: i64 = prog.site_base[site] + k
+        if prog.site_done[at] == false
+            prog.dirty[prog.site_pos[site]] = true
+            return
+        end
+        if s == 0
+            iv = prog.site_iv[at]
+        else
+            iv = OvfRange_hull(iv, prog.site_iv[at])
+        end
+        if iv.ok == false return end
+    end
+    if OvfCalls_tighter(iv, f.hulls[k])
+        f.hulls[k] = OvfRange_meet(f.hulls[k], iv)
+        if f.pos >= 0 prog.dirty[f.pos] = true end
+    end
+end
+
+// The increment of an argument @field(a) passed for the parameter binding
+// @field(p): `e` of `p + e` / `e + p` / `p - e` (@field(sub) set for the
+// last), null when it is none of those.
+fn OvfCalls_step_of(a: *ASTNode, p: i64, sub: *bool) -> *ASTNode
+    raw(sub[0]) = false
+    if a == null or a.type != NodeType.BinaryOp or a.left == null or a.right == null return null end
+    const l_is_p: bool = OvfRange_names(a.left, p)
+    if a.lexeme.eq("+")
+        if l_is_p return a.right end
+        if OvfRange_names(a.right, p) return a.left end
+        return null
+    end
+    if a.lexeme.eq("-") and l_is_p
+        raw(sub[0]) = true
+        return a.right
+    end
+    return null
+end
+
+// Is @field(a) the parameter binding @field(p) itself?
+fn OvfCalls_is_name(a: *ASTNode, p: i64) -> bool
+    return OvfRange_names(a, p)
+end
+
+fn OvfCalls_self_site(ctx: *OvfCtx, n: *ASTNode)
+    if ctx.rec == null or ctx.apart > 0 return end
+    mut rec: *OvfRec = ctx.rec
+    rec.seen = rec.seen + 1
+    for c in 0 .. rec.slots.length
+        const a: *ASTNode = ASTNode_call_operand(n, rec.slots[c])
+        mut e: OvfIv = OvfRange_iv(0, 0)
+        if OvfCalls_is_name(a, rec.ids[c]) == false
+            mut sub_slot: bool = false
+            const step: *ASTNode = OvfCalls_step_of(a, rec.ids[c], &sub_slot)
+            e = OvfRange_none()
+            if step != null e = OvfRange_eval(ctx, step) end
+            if sub_slot e = OvfRange_neg(e) end
+            Vec_push<*ASTNode>(&rec.moves, a)
+            rec.arg_of.push(c)
+        end
+        if rec.stepped[c]
+            rec.steps[c] = OvfRange_hull(rec.steps[c], e)
+        else
+            rec.steps[c] = e
+            rec.stepped[c] = true
+        end
+    end
+end
+
+// Does the call @field(n) name the function @field(fi) — any of the
+// declarations it names (ASTNode_callees_n)?
+fn OvfCalls_names_fn(prog: *OvfProg, n: *ASTNode, fi: i64) -> bool
+    for c in 0 .. ASTNode_callees_n(n)
+        if OvfCalls_resolve(prog, ASTNode_callees_at(n, c)) == fi return true end
+    end
+    return false
+end
+
+// Append to @field(out) every call under @field(n) of function @field(fi) the
+// walk reads with the declaration's facts: none inside a closure body, a
+// deferred expression or a spawned literal.
+fn OvfCalls_self_calls(prog: *OvfProg, n: *ASTNode, fi: i64, out: *Vec<*ASTNode>)
+    if n == null return end
+    const t: NodeType = n.type
+    if t == NodeType.FunctionLiteral or t == NodeType.DeferStmt or t == NodeType.SpawnExpr return end
+    if (t == NodeType.FunctionCall or t == NodeType.MethodCall) and OvfCalls_names_fn(prog, n, fi)
+        Vec_push<*ASTNode>(out, n)
+    end
+    if n.left != null OvfCalls_self_calls(prog, n.left, fi, out) end
+    if n.right != null OvfCalls_self_calls(prog, n.right, fi, out) end
+    if n.condition != null OvfCalls_self_calls(prog, n.condition, fi, out) end
+    if n.body != null OvfCalls_self_calls(prog, n.body, fi, out) end
+    if n.alt_body != null OvfCalls_self_calls(prog, n.alt_body, fi, out) end
+    for i in 0 .. n.children.length
+        const c: *ASTNode = n.children[i]
+        if c != null OvfCalls_self_calls(prog, c, fi, out) end
+    end
+end
+
+@doc(
+    purpose: "Read the statement @field(g) as the guard of a self-recursive function over its parameter @field(p) — `if p <rel> E ... end` ending in a `return` — where every self-call passes `p - e` (@field(down)) or `p + e`, e in @field(e), and `p` enters in @field(entry). Fills the interval of `p` past the guard (@field(region)) and returns the bound on the recursion's depth, -1 when it is no such guard."
+    why: "Every path through the guard's body ends in its `return`, so an activation goes past it only with `p` in the region, and only one that went past it makes a self-call (none is in the guard or before it). Each self-call moves `p` by at least e.lo toward E, so a chain of activations is a guarded loop's passes (OvfRange_guard_span). E is evaluated with the facts in scope at the function's entry, which hold at every activation."
+)
+fn OvfCalls_guard(ctx: *OvfCtx, g: *ASTNode, p: i64, entry: OvfIv, e: OvfIv, down: bool, region: *OvfIv) -> i64
+    if g == null or g.type != NodeType.IfStmt or g.alt_body != null or g.body == null return -1 end
+    if g.body.children.length == 0 return -1 end
+    const last: *ASTNode = g.body.children[g.body.children.length - 1]
+    if last == null or last.type != NodeType.ReturnStmt return -1 end
+    const r: OvfRel = OvfRange_relation(g.condition, OvfRange_exit_rels(down), p)
+    if r.rel == 0 return -1 end
+    const span: OvfSpan = OvfRange_guard_span(r.rel, OvfRange_eval(ctx, r.bound), entry, e, down)
+    if span.ok == false or span.passes < 0 return -1 end
+    raw(region[0]) = span.region
+    return span.passes
+end
+
+@doc(
+    purpose: "Walk the body of the declaration @field(d) with the facts its parameters carry in: their `require` clauses; when every call of its function was added, the hull of their arguments; and, when it calls itself, what its recursion plan proves (OvfCalls_guard, OvfRec)."
+    why: "The entry hull describes the activations the program's other calls make; a self-call's arguments are proven from it only where the recursion is a loop: the self-calls the walk reads are all of them (OvfCalls_self_calls finds the scan's count), none is in the guard, and each parameter is passed on as itself, a counter, or the guard's step."
+)
+fn OvfCalls_walk_root(ctx: *OvfCtx, d: *ASTNode)
+    OvfCalls_require_facts(ctx, d)
+    const body: *ASTNode = d.body
+    if ctx.fnx < 0 or ctx.prog == null
+        OvfRange_walk(ctx, body)
+        return
+    end
+    const prog: *OvfProg = ctx.prog
+    const f: *OvfFn = prog.fns[ctx.fnx]
+    const outside: i64 = f.sites - f.self_sites
+    if f.hidden or outside <= 0 or f.hulled != outside
+        OvfRange_walk(ctx, body)
+        return
+    end
+    if f.self_sites == 0
+        for k in 0 .. d.children.length
+            const p: *ASTNode = d.children[k]
+            if p != null and p.type == NodeType.Identifier and OvfCalls_param_ok(ctx, p)
+                OvfCalls_push(ctx, p.binding_id, f.hulls[k], true)
+            end
+        end
+        OvfRange_walk(ctx, body)
+        return
+    end
+    // The self-calls, read statement by statement: `first` is the first
+    // top-level statement holding one.
+    mut sites: Vec<*ASTNode> = Vec.new(ctx.arena, 4)
+    mut first: i64 = body.children.length
+    for i in 0 .. body.children.length
+        if body.children[i] == null continue end
+        OvfCalls_self_calls(prog, body.children[i], ctx.fnx, &sites)
+        if sites.length > 0 and first == body.children.length first = i end
+    end
+    if sites.length != f.self_sites or body.children.length == 0
+        OvfRange_walk(ctx, body)
+        return
+    end
+    // Classify each parameter over every self-call: passed as itself at all
+    // of them (invariant), or as itself or `p ± e` (a counter).
+    mut counters: Vec<i64> = Vec.new(ctx.arena, 4)
+    for k in 0 .. d.children.length
+        const p: *ASTNode = d.children[k]
+        if p == null or p.type != NodeType.Identifier or OvfCalls_param_ok(ctx, p) == false continue end
+        mut same: bool = true
+        mut counts: bool = true
+        for s in 0 .. sites.length
+            const a: *ASTNode = ASTNode_call_operand(sites[s], k)
+            if OvfCalls_is_name(a, p.binding_id) == false
+                same = false
+                mut sub_slot: bool = false
+                if OvfCalls_step_of(a, p.binding_id, &sub_slot) == null counts = false end
+            end
+        end
+        if same
+            OvfCalls_push(ctx, p.binding_id, f.hulls[k], true)
+        elif counts
+            counters.push(k)
+        end
+    end
+    // The guard: the first top-level statement with no self-call at or before
+    // it that reads as one, over a counter every self-call moves the same way
+    // by e >= 1 — its steps read with the facts that hold at every activation
+    // (the ones pushed so far).
+    mut gk: i64 = -1
+    mut gi: i64 = -1
+    mut region: OvfIv = OvfRange_none()
+    mut depth: i64 = -1
+    for i in 0 .. body.children.length - 1
+        if i >= first or gk >= 0 break end
+        for c in 0 .. counters.length
+            if gk >= 0 break end
+            const k: i64 = counters[c]
+            const pid: i64 = d.children[k].binding_id
+            mut e: OvfIv = OvfRange_none()
+            mut down: bool = false
+            mut moves: bool = true
+            for s in 0 .. sites.length
+                mut sub_slot: bool = false
+                const step: *ASTNode = OvfCalls_step_of(ASTNode_call_operand(sites[s], k), pid, &sub_slot)
+                if step == null
+                    moves = false
+                else
+                    const se: OvfIv = OvfRange_eval(ctx, step)
+                    if s == 0
+                        e = se
+                        down = sub_slot
+                    else
+                        e = OvfRange_hull(e, se)
+                        if sub_slot != down moves = false end
+                    end
+                end
+            end
+            if moves
+                const entry: OvfIv = OvfRange_meet(f.hulls[k], OvfCalls_clause_fact(ctx, d.left, pid))
+                const m: i64 = OvfCalls_guard(ctx, body.children[i], pid, entry, e, down, &region)
+                if m >= 0
+                    gk = k
+                    gi = i
+                    depth = m
+                end
+            end
+        end
+    end
+    if gk >= 0
+        mut rec: *OvfRec = OvfRec.alloc(ctx.arena)
+        rec.m = depth
+        rec.sites = sites.length
+        rec.slots = Vec.new(ctx.arena, 4)
+        rec.ids = Vec.new(ctx.arena, 4)
+        rec.entry = Vec.new(ctx.arena, 4)
+        rec.steps = Vec.new(ctx.arena, 4)
+        rec.stepped = Vec.new(ctx.arena, 4)
+        rec.moves = Vec.new(ctx.arena, 8)
+        rec.arg_of = Vec.new(ctx.arena, 8)
+        for c in 0 .. counters.length
+            const k: i64 = counters[c]
+            if k == gk continue end
+            const pid: i64 = d.children[k].binding_id
+            const entry: OvfIv = OvfRange_meet(f.hulls[k], OvfCalls_clause_fact(ctx, d.left, pid))
+            if entry.ok == false continue end
+            rec.slots.push(k)
+            rec.ids.push(pid)
+            rec.entry.push(entry)
+            rec.steps.push(OvfRange_none())
+            rec.stepped.push(false)
+        end
+        ctx.rec = rec
+    end
+    // Past the guard, its parameter lies in the region.
+    const mark: i64 = ctx.facts.length
+    for i in 0 .. body.children.length
+        // Not before the guard: unstable.
+        if gk >= 0 and i == gi + 1 OvfCalls_push(ctx, d.children[gk].binding_id, region, false) end
+        OvfRange_walk(ctx, body.children[i])
+    end
+    ctx.facts.truncate(mark)
+    if ctx.rec != null and ctx.rec.seen == ctx.rec.sites OvfCalls_prove_counters(ctx.rec) end
+    ctx.rec = null
+end
+
+@doc(
+    purpose: "Prove each counter argument a self-call passes: at most @field(rec).m self-calls lie between an entry and any activation, each adding a step in the counter's step hull, so the argument — the entry plus at most m steps — lies in entry + [min(elo, m*elo), max(ehi, m*ehi)]."
+    why: "The same bound as a counter's write in a loop (OvfRange_write), the depth of the recursion standing for the loop's pass count."
+)
+fn OvfCalls_prove_counters(rec: *OvfRec)
+    for i in 0 .. rec.moves.length
+        const c: i64 = rec.arg_of[i]
+        const e: OvfIv = rec.steps[c]
+        if e.ok == false continue end
+        mut m: i64 = rec.m
+        if m < 1 m = 1 end
+        const lo_m: Result<i64> = checked(m * e.lo)
+        const hi_m: Result<i64> = checked(m * e.hi)
+        if lo_m.ok == false or hi_m.ok == false continue end
+        mut lo_step: i64 = e.lo
+        if lo_m.value < lo_step lo_step = lo_m.value end
+        mut hi_step: i64 = e.hi
+        if hi_m.value > hi_step hi_step = hi_m.value end
+        OvfRange_prove(rec.moves[i], OvfRange_add(rec.entry[c], OvfRange_iv(lo_step, hi_step)))
+    end
+end

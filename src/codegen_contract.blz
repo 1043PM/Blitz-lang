@@ -1,0 +1,578 @@
+// =========================================================================
+// codegen_contract.blz — a contract clause, and the caller's site
+// =========================================================================
+// R69: a `require` states what the CALLER must guarantee and an
+// `ensure` what the FUNCTION guarantees, so a violation of either is a defect of
+// the program — and a defect stops at its site (Golden Rule 3), through the
+// same stop as an integer overflow or an index out of bounds. Two things make
+// the stop actionable, and both are this file's:
+//
+//   - the REPORT (D3): `precondition: n <= v.length (5 <= 3) — v.truncate(5) at
+//     f.blz:12`. The predicate and the site are built at compile time; the two
+//     operand values of an integer comparison are formatted on the failing path
+//     only (`__blitz_contract_stop_vals`, lib/preamble.h).
+//   - the CALLER'S SITE (D4): a `require` names the call that broke it, not the
+//     callee. Every function-like declaration with a `require` — a function, a
+//     generic instance, a machine event, a closure, a closure-HOF instance —
+//     takes a hidden trailing C parameter `const char* __blitz_site`, and every
+//     call the compiler emits to it passes the text of the call the author
+//     wrote. The property is read off the declaration (it has a `require`), and
+//     every signature and every call reads it from here, so a call path cannot
+//     disagree with the signature it calls.
+//   - a std/ body takes its caller's site too, by the same parameter: std/ is
+//     the runtime written in Blitz, so a check it makes on a value its caller
+//     handed it — a string's generation, an arena's liveness, through its own
+//     reads and the runtime calls it makes — names the caller's line, as a
+//     runtime C function does (lib/preamble.h, __BLZ_HERE). Its caller passes
+//     `__BLZ_HERE` (`<file>:<line>`); its body names `__blitz_site` in every
+//     such check and hands it on to what it calls (CodeGen_body_site_open).
+//     Its bounds and overflow checks keep std's line: those are std's own
+//     defects, and a caller's obligation is a `require`, which names the call.
+//
+// Defines: CodeGen_fn_site_kind, CodeGen_fn_takes_site, CodeGen_emit_site_param,
+//          CodeGen_site_register, CodeGen_callee_site_kind, CodeGen_live_site,
+//          CodeGen_body_site_open, CodeGen_body_site_close,
+//          CodeGen_register_site_callees, CodeGen_callee_c_name,
+//          CodeGen_callee_takes_site,
+//          CodeGen_call_site_text, CodeGen_site_literal, CodeGen_emit_site_arg,
+//          CodeGen_contract_int_compare, CodeGen_emit_contract_check,
+//          CodeGen_contract_report_word, CodeGen_emit_contract_trace,
+//          CodeGen_emit_require_checks, CodeGen_ensure_site,
+//          CodeGen_emit_ensure_check, CodeGen_emit_site_local,
+//          CodeGen_emit_hook_proto, CodeGen_hook_call
+
+import "src/codegen.blz"
+import "src/codegen_function.blz"
+import "src/codegen_generics.blz"
+import "src/codegen_literal.blz"
+import "src/cg_registries.blz"
+import "src/codegen_overflow.blz"
+import "src/codegen_typeresolve.blz"
+import "src/contract_verifier.blz"
+import "src/ffi_registry.blz"
+import "src/parser.blz"
+import "src/tc_typeresolve.blz"
+import "src/trace_mode.blz"
+import "src/ty.blz"
+
+// What a callee takes as its caller's site: nothing; `<file>:<line>` of the
+// call (`__BLZ_HERE`), which a std/ body's checks name; or the call as written
+// and its `<file>:<line>`, which a `require`'s report quotes.
+const SITE_NONE: i64 = 0
+const SITE_LINE: i64 = 1
+const SITE_CALL: i64 = 2
+
+@doc(
+    purpose: "The caller's site the function-like declaration @field(f) — a FunctionDef, a generic template's body, a closure literal or a machine TransitionDef — takes: SITE_CALL when it declares a `require`, SITE_LINE when it is a std/ body (ASTAnnex.std_site), SITE_NONE otherwise."
+    why: "The one property the hidden `__blitz_site` parameter is keyed on. Every one of those node kinds keeps its `require` chain on `left`; a simple transition (`on go: A -> B`) keeps its source state there instead, which is never a RequireClause, so it answers no without a special case."
+)
+fn CodeGen_fn_site_kind(f: *ASTNode) -> i64
+    if f == null return SITE_NONE end
+    mut c: *ASTNode = f.left
+    loop
+        if c == null break end
+        if c.type == NodeType.RequireClause return SITE_CALL end
+        c = c.right
+    end
+    if f.annex != null and f.annex.std_site return SITE_LINE end
+    return SITE_NONE
+end
+
+// Does @field(f) take its caller's site (CodeGen_fn_site_kind)?
+fn CodeGen_fn_takes_site(f: *ASTNode) -> bool
+    return CodeGen_fn_site_kind(f) != SITE_NONE
+end
+
+@doc(
+    purpose: "Mark the FunctionDef @field(f), declared in the file @field(file), as a std/ body when it is one: declared in std/ with a body of its own — no FFI declaration (CodeGen_is_ffi_builtin) and no `@extern`, each a C function that names its caller's site itself."
+)
+fn CodeGen_mark_std_site(cg: *CodeGen, f: *ASTNode, file: string)
+    if f == null or f.type != NodeType.FunctionDef return end
+    if ASTNode_is_extern(f) or CodeGen_is_ffi_builtin(f.lexeme) return end
+    if CodeGen_file_is_std(cg, file) == false return end
+    ASTNode_annex(cg.arena, f).std_site = true
+end
+
+// Record that the callee emitted as @field(name) takes its caller's site of
+// kind @field(kind); a name registered twice keeps the richer kind.
+fn CodeGen_site_register(cg: *CodeGen, name: string, kind: i64)
+    if kind == SITE_NONE return end
+    const had: Result<i64> = cg.site.site_kinds.get(name)
+    if had.ok and had.value >= kind return end
+    cg.site.site_kinds.insert(name, kind)
+end
+
+@doc(
+    purpose: "Emit the hidden trailing `const char* __blitz_site` parameter of @field(f) when it declares a `require`; `first` says no parameter precedes it."
+    why: "Every signature emitter — prototype and definition, plain, generic, impl, machine event, closure helper, closure-HOF instance — appends it through here, so a forward declaration and its definition cannot disagree about it."
+)
+fn CodeGen_emit_site_param(cg: *CodeGen, f: *ASTNode, first: bool)
+    if CodeGen_fn_takes_site(f) == false return end
+    if first == false CodeGen_emit(cg, ", ") end
+    CodeGen_emit(cg, "const char* __blitz_site")
+end
+
+@doc(
+    purpose: "Record the C name of every callee that takes the caller's site: each function and impl method with a `require`, each machine event with one, and each generic instance whose template has one."
+    why: "A call is emitted by C NAME — the plain, receiver, namespace and pipeline forms each resolve the name their own way — so the question every call path asks is keyed on the name, and the answer is derived from the declarations once, before anything calls them. The instances are complete here: the collect pass registered every one, and an instance registered later would have no prototype or body either. Runs before the type phase, whose derived helpers (a `@derive(Destroy)` deep wrapper) already call user functions."
+)
+fn CodeGen_register_site_callees(cg: *CodeGen, program: *ASTNode)
+    // Each declaration's file, read off the flat AST's file boundaries: a
+    // std/ body is known by where it was declared, not by its name.
+    mut file: string = ""
+    for i in 0 .. program.children.length
+        const c: *ASTNode = program.children[i]
+        if c.type == NodeType.FileBoundary
+            file = c.lexeme
+            continue
+        end
+        if c.type == NodeType.FunctionDef
+            CodeGen_mark_std_site(cg, c, file)
+            CodeGen_site_register(cg, c.lexeme, CodeGen_fn_site_kind(c))
+        end
+        if c.type == NodeType.ImplementDef
+            for k in 0 .. c.children.length
+                CodeGen_mark_std_site(cg, c.children[k], file)
+                CodeGen_site_register(cg, c.children[k].lexeme, CodeGen_fn_site_kind(c.children[k]))
+            end
+        end
+        if c.type == NodeType.MachineDef
+            for k in 0 .. c.children.length
+                const t: *ASTNode = c.children[k]
+                if t.type == NodeType.TransitionDef
+                    CodeGen_site_register(cg, c.lexeme.concat(cg.arena, "_").concat(cg.arena, t.lexeme), CodeGen_fn_site_kind(t))
+                end
+            end
+        end
+    end
+    for ti in 0 .. cg.generic_store.templates.length
+        const tmpl: *ASTNode = cg.generic_store.templates[ti]
+        if tmpl != null and tmpl.body != null
+            CodeGen_mark_std_site(cg, tmpl.body, cg.generic_store.files[ti])
+        end
+    end
+    for gi in 0 .. cg.instantiations.names.length
+        const ti: i64 = CodeGen_template_index_by_name(cg, cg.instantiations.names[gi])
+        if ti < 0 continue end
+        const tmpl: *ASTNode = cg.generic_store.templates[ti]
+        if tmpl == null or tmpl.body == null or tmpl.body.type != NodeType.FunctionDef continue end
+        CodeGen_site_register(cg, CodeGen_mangle_generic_func(cg, tmpl.body.lexeme, cg.instantiations.arg_tys[gi]), CodeGen_fn_site_kind(tmpl.body))
+    end
+end
+
+@doc(
+    purpose: "The C name a call's callee node @field(callee) is emitted as: an identifier's lexeme — rebuilt under the substitution when it is a generic call written inside a template (`Vec_T_truncate` is `Vec_i64_truncate` in the i64 instance) — or a dotted namespace callee flattened (`String.concat` is `String_concat`)."
+    why: "The name the call path is about to emit is the name its site question must be asked about, so this mirrors the two emitters (CodeGen_visit_expr's Identifier arm and CodeGen_flatten_name) rather than resolving the callee some other way."
+)
+fn CodeGen_callee_c_name(cg: *CodeGen, callee: *ASTNode) -> string
+    if callee == null return "" end
+    if callee.type == NodeType.Identifier
+        return CodeGen_written_generic_name(cg, callee)
+    end
+    return CodeGen_callee_flat_name(cg.arena, callee)
+end
+
+// The caller's site the callee emitted as the C name @field(cname) takes.
+fn CodeGen_callee_site_kind(cg: *CodeGen, cname: string) -> i64
+    if cname.length == 0 return SITE_NONE end
+    return cg.site.site_kinds.get(cname) ?? SITE_NONE
+end
+
+// Does the callee emitted as the C name @field(cname) take the caller's site?
+fn CodeGen_callee_takes_site(cg: *CodeGen, cname: string) -> bool
+    return CodeGen_callee_site_kind(cg, cname) != SITE_NONE
+end
+
+@doc(
+    purpose: "The call @field(call) as the author wrote it, followed by ` at <file>:<line>` — the text a violated `require` names as its site. Not yet escaped for C."
+    why: "Rendered by ContractVerifier_expr_str, the one renderer `blz doc`, `graph query` and every other report use. A generic call written with type arguments reaches here pre-mangled (`Vec_i64_truncate`, a name the author never wrote), so its template and arguments are put back: `Vec_truncate<i64>(&v, 5)`."
+)
+fn CodeGen_call_site_text(cg: *CodeGen, call: *ASTNode) -> string
+    mut text: string = ContractVerifier_expr_str(cg.arena, call)
+    if call.type == NodeType.FunctionCall and call.left != null and call.left.type == NodeType.Identifier and call.left.left != null
+        const ti: i64 = CodeGen_generic_fn_call_template(cg, call)
+        if ti >= 0
+            mut s: string = cg.generic_store.names[ti].concat(cg.arena, "<")
+            mut a: *ASTNode = call.left.left
+            mut first: bool = true
+            loop
+                if a == null break end
+                if first == false s = s.concat(cg.arena, ", ") end
+                s = s.concat(cg.arena, ContractVerifier_type_str(cg.arena, a))
+                first = false
+                a = a.right
+            end
+            s = s.concat(cg.arena, ">(")
+            for i in 0 .. call.children.length
+                if i > 0 s = s.concat(cg.arena, ", ") end
+                s = s.concat(cg.arena, ContractVerifier_expr_str(cg.arena, call.children[i]))
+            end
+            text = s.concat(cg.arena, ")")
+        end
+    end
+    return CodeGen_at_site(cg, text, call.line)
+end
+
+// `<text> at <file>:<line>` — the one spelling of a site, in the file being
+// emitted.
+fn CodeGen_at_site(cg: *CodeGen, text: string, line: i64) -> string
+    mut m: string = text.concat(cg.arena, " at ")
+    m = m.concat(cg.arena, cg.site.src_label)
+    return m.concat(cg.arena, ":").concat(cg.arena, String.fromInt(cg.arena, line))
+end
+
+// @field(text) as a C string literal, quotes included.
+fn CodeGen_site_literal(cg: *CodeGen, text: string) -> string
+    return "\"".concat(cg.arena, CodeGen_c_str_body(cg, text)).concat(cg.arena, "\"")
+end
+
+@doc(
+    purpose: "Emit the site argument of @field(call) when the callee it emits takes one (@field(kind), not SITE_NONE); `first` says no argument precedes it. Inside a std/ body it is the site that body was handed; otherwise `__BLZ_HERE` for a SITE_LINE callee and the call's text for a SITE_CALL one."
+    why: "The call half of D4: every call path emits its own arguments and then asks this, with the callee's answer read off CodeGen_callee_site_kind (or, for a closure helper or a closure-HOF instance, off its own declaration)."
+)
+fn CodeGen_emit_site_arg(cg: *CodeGen, kind: i64, call: *ASTNode, first: bool)
+    // A std/ body's site comes from its call-site macro (CodeGen_emit_site_macro),
+    // at every call, however it was emitted.
+    if kind != SITE_CALL return end
+    if first == false CodeGen_emit(cg, ", ") end
+    // A std/ body hands on the site it was handed: the call the author wrote.
+    if cg.site.body_std
+        CodeGen_emit(cg, "__blitz_site")
+        return
+    end
+    CodeGen_emit(cg, CodeGen_site_literal(cg, CodeGen_call_site_text(cg, call)))
+end
+
+@doc(
+    purpose: "Emit the site argument of the closure-HOF call @field(call) to an instance of @field(kind) (CodeGen_fn_site_kind of the HOF); `first` says no argument precedes it."
+    why: "An instance's site sits between its parameters and the captures that follow them, so no call-site macro can append it: the one path that calls an instance passes it — `__BLZ_HERE` for a std/ HOF, the call's text for one with a `require`, and inside a std/ body the site that body was handed."
+)
+fn CodeGen_emit_hof_site_arg(cg: *CodeGen, kind: i64, call: *ASTNode, first: bool)
+    if kind == SITE_NONE return end
+    if first == false CodeGen_emit(cg, ", ") end
+    if cg.site.body_std
+        CodeGen_emit(cg, "__blitz_site")
+    elif kind == SITE_LINE
+        CodeGen_emit(cg, "__BLZ_HERE")
+    else
+        CodeGen_emit(cg, CodeGen_site_literal(cg, CodeGen_call_site_text(cg, call)))
+    end
+end
+
+@doc(
+    purpose: "The name the C head — prototype or definition — of @field(f), emitted as @field(name), spells: `(name)` for a std/ body (SITE_LINE), whose call-site macro would otherwise expand there; @field(name) otherwise."
+)
+fn CodeGen_head_name(cg: *CodeGen, f: *ASTNode, name: string) -> string
+    if CodeGen_fn_site_kind(f) != SITE_LINE return name end
+    return "(".concat(cg.arena, name).concat(cg.arena, ")")
+end
+
+@doc(
+    purpose: "After the prototype of @field(f), emitted as @field(name), define its call-site macro when it is a std/ body: `#define name(...) name(__VA_ARGS__, __BLZ_HERE)`, or `#define name() name(__BLZ_HERE)` when @field(none_before) says no parameter precedes the site."
+    why: "The macro is what makes a std/ body's site the caller's at EVERY call — the ones a call path emits, and the ones codegen writes as text (an f-string's StringBuilder calls, a map key's String_eq, a derived helper's) — exactly as a runtime C function's same-name macro does (lib/preamble.h, __BLZ_HERE). `__BLZ_HERE` is the call's line in the program's code and `__blitz_site` inside a std/ body (CodeGen_body_site_open). A call path never adds the site itself (CodeGen_emit_site_arg), so no call can pass it twice."
+)
+fn CodeGen_emit_site_macro(cg: *CodeGen, f: *ASTNode, name: string, none_before: bool)
+    if CodeGen_fn_site_kind(f) != SITE_LINE return end
+    if none_before
+        CodeGen_emit_line(cg, "#define ".concat(cg.arena, name).concat(cg.arena, "() ").concat(cg.arena, name).concat(cg.arena, "(__BLZ_HERE)"))
+    else
+        CodeGen_emit_line(cg, "#define ".concat(cg.arena, name).concat(cg.arena, "(...) ").concat(cg.arena, name).concat(cg.arena, "(__VA_ARGS__, __BLZ_HERE)"))
+    end
+end
+
+@doc(
+    purpose: "The site argument, as a C expression, of a string's generation check at @field(node): the read's own `<file>:<line>` literal, or `__blitz_site` in a std/ body, which names its caller's."
+    why: "Every emitted string check — a read, an index, a string `match`'s hoisted test, a loop's hoisted test — takes its site from here, so no check in a std/ body can name std's line by its own path."
+)
+fn CodeGen_live_site(cg: *CodeGen, node: *ASTNode) -> string
+    if cg.site.body_std return "__blitz_site" end
+    return "\"".concat(cg.arena, CodeGen_c_str_body(cg, CodeGen_site_text(cg, node.line))).concat(cg.arena, "\"")
+end
+
+@doc(
+    purpose: "Start the C function whose body is emitted next: its temporaries and labels are numbered from 0. Returns the numbers to put back at CodeGen_names_close."
+    why: "A number counted through the program makes the text of every later function depend on this one, and a build from units compiles again each file whose text changed (codegen_units.blz). What is emitted between two bodies counts on from where it was, whatever the bodies held."
+)
+fn CodeGen_names_open(cg: *CodeGen) -> CgNames
+    const saved: CgNames = cg.site.names
+    cg.site.names = CgNames {}
+    return saved
+end
+
+fn CodeGen_names_close(cg: *CodeGen, saved: CgNames)
+    cg.site.names = saved
+end
+
+@doc(
+    purpose: "Number the second copy of a statement that is emitted twice in one C function, once without its checks: from @field(first), the numbers before the first copy, so that both copies and all that follows have the names they would have with one."
+    why: "The storages of literals and the snapshots of operands count on instead: a storage is declared ahead of the statement its literal is in (CodeGen_lits_close), and one that lies ahead of both copies may not take the same name twice."
+)
+fn CodeGen_names_again(cg: *CodeGen, first: CgNames)
+    cg.site.names = CgNames { ...first, lit: cg.site.names.lit, ord: cg.site.names.ord }
+end
+
+@doc(
+    purpose: "Open the body of the function-like declaration @field(f): when it is a std/ body, its checks name the site its caller handed it (`__blitz_site`) — the emitted ones through CodeGen_live_site and CodeGen_emit_site_arg, and the runtime calls it makes through `__BLZ_HERE`, which every runtime function's call-site macro expands and which is redefined to `__blitz_site` for the body. Returns the state to restore at CodeGen_body_site_close."
+    why: "One switch per body, at the one point every function-like body emitter shares (after its `require` checks), so a std/ body cannot name std's line by forgetting it. A body nested in another (a spawn literal) saves and restores the outer state."
+)
+fn CodeGen_body_site_open(cg: *CodeGen, f: *ASTNode) -> bool
+    const saved: bool = cg.site.body_std
+    const now: bool = f != null and f.annex != null and f.annex.std_site
+    if now != saved CodeGen_switch_here(cg, now) end
+    cg.site.body_std = now
+    return saved
+end
+
+@doc(
+    purpose: "The head of a helper codegen generates — a derived Equal, Hash, Show or Clone, a deep clone — which takes its caller's site as a std/ body does: `<ret> (<name>)(<params>, const char* __blitz_site)`. @field(params) is the helper's own, never empty."
+    why: "A generated helper is code the author did not write, run on values the author handed it: its checks name the author's call, exactly as a std/ body's (SITE_LINE). Every helper's prototype, definition and call-site macro is written from here, so a prototype and its definition cannot disagree."
+)
+fn CodeGen_gen_head(cg: *CodeGen, ret: string, name: string, params: string) -> string
+    return ret.concat(cg.arena, " (").concat(cg.arena, name).concat(cg.arena, ")(").concat(cg.arena, params).concat(cg.arena, ", const char* __blitz_site)")
+end
+
+// The prototype of a generated helper (CodeGen_gen_head) and its call-site
+// macro, which every call — the program's, a std/ body's, another helper's —
+// expands into one passing `__BLZ_HERE`.
+fn CodeGen_emit_gen_proto(cg: *CodeGen, ret: string, name: string, params: string)
+    CodeGen_emit_line(cg, CodeGen_gen_head(cg, ret, name, params).concat(cg.arena, ";"))
+    CodeGen_emit_line(cg, "#define ".concat(cg.arena, name).concat(cg.arena, "(...) ").concat(cg.arena, name).concat(cg.arena, "(__VA_ARGS__, __BLZ_HERE)"))
+end
+
+// Open the definition of a generated helper: its head, and its checks naming
+// the site its caller handed it (CodeGen_body_site_open's switch). Returns the
+// state CodeGen_close_gen restores.
+fn CodeGen_open_gen(cg: *CodeGen, ret: string, name: string, params: string) -> bool
+    CodeGen_emit_line(cg, CodeGen_gen_head(cg, ret, name, params).concat(cg.arena, " {"))
+    const saved: bool = cg.site.body_std
+    if saved == false CodeGen_switch_here(cg, true) end
+    cg.site.body_std = true
+    return saved
+end
+
+// Close a generated helper CodeGen_open_gen opened.
+fn CodeGen_close_gen(cg: *CodeGen, saved: bool)
+    CodeGen_body_site_close(cg, saved)
+    CodeGen_emit_line(cg, "}")
+end
+
+// Close a body CodeGen_body_site_open opened: restore the state @field(saved).
+fn CodeGen_body_site_close(cg: *CodeGen, saved: bool)
+    if cg.site.body_std != saved CodeGen_switch_here(cg, saved) end
+    cg.site.body_std = saved
+end
+
+// Point `__BLZ_HERE` at the caller's site (@field(caller): a std/ body's
+// `__blitz_site`) or back at the line of the call (lib/preamble.h,
+// __BLZ_HERE_SRC). A directive starts its own line.
+fn CodeGen_switch_here(cg: *CodeGen, caller: bool)
+    CodeGen_emit_line(cg, "")
+    CodeGen_emit_line(cg, "#undef __BLZ_HERE")
+    if caller
+        CodeGen_emit_line(cg, "#define __BLZ_HERE __blitz_site")
+    else
+        CodeGen_emit_line(cg, "#define __BLZ_HERE __BLZ_HERE_SRC")
+    end
+end
+
+@doc(
+    purpose: "The trailing site argument (`, \"<what> at <file>:<line>\"`) of a call the COMPILER writes in a body on the author's behalf to the author's function @field(cname) — an f-string calling a hand-written `Foo_toString`, an `assertEq` its `Foo_equal` — or \"\" when that function declares no `require`: a std/ body's site is added by its call-site macro."
+    why: "No author wrote such a call, so its precondition names the construct that caused it (@field(what), at @field(line)). Every one of these hooks takes its subject first, so the site always follows an argument."
+)
+fn CodeGen_hook_site_arg(cg: *CodeGen, cname: string, what: string, line: i64) -> string
+    if CodeGen_callee_site_kind(cg, cname) != SITE_CALL return "" end
+    return ", ".concat(cg.arena, CodeGen_site_literal(cg, CodeGen_at_site(cg, what, line)))
+end
+
+// The prototype the COMPILER writes for the author's cleanup hook @field(cname)
+// of the type @field(owner) (`Foo_destroy`, a resource's `Foo_close`), as the
+// author's definition will be: with the caller's site when that takes one.
+fn CodeGen_emit_hook_proto(cg: *CodeGen, cname: string, owner: string)
+    CodeGen_emit4(cg, "Result_void (", cname, ")(", owner)
+    CodeGen_emit(cg, "* self")
+    if CodeGen_callee_takes_site(cg, cname) CodeGen_emit(cg, ", const char* __blitz_site") end
+    CodeGen_emit_line(cg, ");")
+end
+
+@doc(
+    purpose: "The call the COMPILER writes of the author's cleanup hook @field(cname) on the object at the C pointer @field(at), with the site the hook takes, if any: @field(what) and where it is declared (@field(line)) for one that declares a `require`, that place alone for a std/ body."
+    why: "The hook is declared by CodeGen_emit_hook_proto, and that prototype decides what the call hands over, for every kind of site: asked of a `require` alone, a resource of std/ was closed with one argument too few (#1951). The name stands in parentheses, so C reads the function itself: a std/ body's call-site macro is defined with its own prototype, which one of these calls comes before and another after."
+)
+fn CodeGen_hook_call(cg: *CodeGen, cname: string, at: string, what: string, line: i64) -> string
+    mut site: string = ""
+    match CodeGen_callee_site_kind(cg, cname)
+        case SITE_CALL => site = CodeGen_at_site(cg, what, line)
+        case SITE_LINE => site = CodeGen_site_text(cg, line)
+        case _ => site = ""
+    end
+    mut out: string = "(".concat(cg.arena, cname).concat(cg.arena, ")(").concat(cg.arena, at)
+    if site.length > 0 out = out.concat(cg.arena, ", ").concat(cg.arena, CodeGen_site_literal(cg, site)) end
+    return out.concat(cg.arena, ")")
+end
+
+@doc(
+    purpose: "Declare the local `__blitz_site` a function-like body with a `require` reads when NOTHING calls it with one: `main`, whose caller is the program's start, and a spawn literal, whose caller is the `spawn` statement. @field(text) names that construct."
+    why: "The require checks read `__blitz_site` unconditionally, so the name exists in every body that has them — as a parameter where a caller passes it, as this local where the construct that runs the body is known at compile time."
+)
+fn CodeGen_emit_site_local(cg: *CodeGen, f: *ASTNode, text: string)
+    if CodeGen_fn_takes_site(f) == false return end
+    CodeGen_indent(cg)
+    CodeGen_emit3(cg, "const char* __blitz_site = ", CodeGen_site_literal(cg, text), ";")
+    CodeGen_emit_line(cg, "")
+end
+
+@doc(
+    purpose: "Is @field(cond) a comparison of two INTEGER operands — the one predicate shape whose report carries the operand values (D3)?"
+    why: "Read off the types the typechecker recorded, under the generic substitution in force. A comparison of anything else — a float, a pointer, a bool, an enum — still stops; its report just has no values to print."
+)
+fn CodeGen_contract_int_compare(cg: *CodeGen, cond: *ASTNode) -> bool
+    if cond == null or cond.type != NodeType.BinaryOp return false end
+    if TC_is_comparison_op(cond.lexeme) == false return false end
+    if Ty_int_bits(CodeGen_recorded_ty(cg, cond.left)) == 0 return false end
+    return Ty_int_bits(CodeGen_recorded_ty(cg, cond.right)) > 0
+end
+
+@doc(
+    purpose: "Emit the check of one contract clause of @field(kind) (\"require\", \"ensure\" or \"invariant\") whose predicate is @field(cond), written @field(text): when it is false, stop with `<word>: <predicate> [(<lhs> <op> <rhs>)] — <site>`. @field(site_c) is a C expression naming the site. Under `--trace=contracts` its trace event is emitted first."
+    why: "The ONE emitter every contract check goes through — a function's and a generic instance's `require`, a machine event's `require` and `ensure`, a `return`'s and a fall-through's `ensure`, a closure's, a spawn literal's, a struct's `invariant` — so a violation reads the same wherever it is declared. It used to be four copies of an `Error` return, one per emitter, which is also how the closure paths came to have none at all."
+    why: "The trace is emitted HERE, not by the sites, so a check cannot exist without its event: `--trace=contracts` once traced only some sites because each site called the tracer itself, and two forgot (the trace-contract-coverage debt). The event names the declaration from cg.site.contract_fn, the one name the emitter in force records, so the trace and the stop name the same thing."
+    why: "The predicate text is supplied rather than rendered here because a struct invariant rewrites its fields to `self` before its check, and both the report and the event must show the predicate as written."
+    why: "An integer comparison is decided at 64 bits first, where those show it true (CodeGen_emit_wide_fails); otherwise what follows decides it, on the values already read. A traced check, and one CodeGen_wide_narrows leaves whole, are evaluated as follows alone."
+    why: "An integer comparison evaluates each operand ONCE, exactly, into a 128-bit temporary, compares those, and hands both to the stop — so the values printed are the values compared, and a predicate with a side effect in an operand runs it once. Every integer of 64 bits or fewer is exact in 128, so the comparison is the mathematical one, the stance a predicate already takes (R63 D5). Any other predicate is emitted as before, in the \"contract\" mode."
+    why: "A predicate is a statement about mathematical integers — the verifier proves it over them — and it must not fail on its OWN arithmetic: `ensure result + result >= a` is true at result = i64 MAX, but in 64 bits its left side has no value, so the check either wrapped and reported a violation the function never committed, or (exact-or-stop) stopped the program on a contract the function satisfies. Every operand of 64 bits or fewer is exact in __blitz_i128, and so is any sum, difference or single product of two of them, which is every predicate shape the corpus has. A predicate whose arithmetic exceeds even 128 bits (a product of three 64-bit values) stops with its site — the exact value exists but cannot be computed here, and a wrong answer is the one thing this may not give."
+    why: "Only the arithmetic a COMPARISON reads is widened. Arithmetic whose value flows anywhere else — a call argument, an index — must have a value of its own type, so it is exact-or-stop like any other operation in the program."
+)
+fn CodeGen_emit_contract_check(cg: *CodeGen, cond: *ASTNode, kind: string, text: string, site_c: string)
+    const traced: bool = CodeGen_contract_traced(cg)
+    const head: string = CodeGen_c_str_body(cg, CodeGen_contract_report_word(kind).concat(cg.arena, ": ").concat(cg.arena, text))
+    const prev: string = cg.site.ovf_mode
+    cg.site.ovf_mode = "contract"
+    // The check is the clause's lowering: its C is the clause's line, and the
+    // emitter's own line is given back after it.
+    const outer_line: i64 = cg.site.line
+    // The checks of the post-condition exit follow its label.
+    const lits: CgLitMark = CodeGen_lits_open(cg)
+    CodeGen_map_line(cg, cond)
+    CodeGen_indent(cg)
+    if CodeGen_contract_int_compare(cg, cond)
+        const k: string = CodeGen_ovf_fresh(cg)
+        const l: string = "__blz_cl".concat(cg.arena, k)
+        const r: string = "__blz_cr".concat(cg.arena, k)
+        mut cmp: string = "__blitz_i128_cmp(".concat(cg.arena, l).concat(cg.arena, ", ").concat(cg.arena, r).concat(cg.arena, ") ").concat(cg.arena, cond.lexeme).concat(cg.arena, " 0")
+        // The exact evaluation is asked only where 64 bits do not show the clause true (CodeGen_emit_wide_fails).
+        // (A traced check tells its two values whatever its verdict.)
+        const first: bool = traced == false and CodeGen_wide_narrows(cg, cond.left, cond.right)
+        const held: i64 = cg.site.wide_leaf.length
+        if first
+            CodeGen_emit(cg, "{ ")
+            CodeGen_emit_wide_leaves(cg, cond.left)
+            CodeGen_emit_wide_leaves(cg, cond.right)
+            const bad: string = CodeGen_emit_wide_fails(cg, cond.left, cond.lexeme, cond.right)
+            CodeGen_emit3(cg, "if (!__BLZ_CONTRACT_SURE(", bad, ")) ")
+            cmp = "__BLZ_CONTRACT_EXACT(".concat(cg.arena, cmp).concat(cg.arena, ")")
+        end
+        CodeGen_emit3(cg, "{ __blitz_i128 ", l, " = ")
+        CodeGen_emit_wide(cg, cond.left)
+        CodeGen_emit3(cg, "; __blitz_i128 ", r, " = ")
+        CodeGen_emit_wide(cg, cond.right)
+        CodeGen_emit(cg, "; ")
+        if traced
+            CodeGen_emit_contract_trace(cg, cond, kind, text, cmp, l, r)
+        end
+        CodeGen_emit4(cg, "if (__builtin_expect(!(", cmp, "), 0)) __blitz_contract_stop_vals(\"", head)
+        CodeGen_emit4(cg, "\", ", l, ", \"", cond.lexeme)
+        CodeGen_emit4(cg, "\", ", r, ", ", site_c)
+        CodeGen_emit(cg, "); }")
+        if first CodeGen_emit(cg, " }") end
+        CodeGen_emit_line(cg, "")
+        cg.site.wide_leaf.truncate(held)
+        cg.site.wide_name.truncate(held)
+    elif traced
+        // The verdict is computed ONCE and feeds both the event and the check.
+        const v: string = "__blz_cv".concat(cg.arena, CodeGen_ovf_fresh(cg))
+        CodeGen_emit3(cg, "{ bool ", v, " = (")
+        CodeGen_visit_expr(cg, cond)
+        CodeGen_emit(cg, "); ")
+        CodeGen_emit_contract_trace(cg, cond, kind, text, v, "", "")
+        CodeGen_emit3(cg, "if (__builtin_expect(!", v, ", 0)) __blitz_contract_stop(\"")
+        CodeGen_emit3(cg, head, "\", ", site_c)
+        CodeGen_emit_line(cg, "); }")
+    else
+        CodeGen_emit(cg, "if (__builtin_expect(!(")
+        CodeGen_visit_expr(cg, cond)
+        CodeGen_emit3(cg, "), 0)) __blitz_contract_stop(\"", head, "\", ")
+        CodeGen_emit_line(cg, site_c.concat(cg.arena, ");"))
+    end
+    CodeGen_lits_close(cg, lits, true)
+    cg.site.line = outer_line
+    cg.site.ovf_mode = prev
+end
+
+// The word a violation's report opens with, for a clause of this kind.
+fn CodeGen_contract_report_word(kind: string) -> string
+    match kind
+        case "require" => return "precondition"
+        case "ensure"  => return "postcondition"
+        case _         => return kind
+    end
+end
+
+@doc(
+    purpose: "The `--trace=contracts` event for one clause of @field(kind), written @field(text), whose predicate is @field(cond) and whose verdict is the C expression @field(verdict_c) — the value its check tests, so the predicate is evaluated once — emitted inside the check when that mode is in force for the declaration carrying the clause (cg.site.contract_decl) — program-wide, or by a `trace contracts <name>` naming it. @field(lhs_c) and @field(rhs_c) are the check's two integer operand temporaries, or \"\" when it has none."
+    why: "Called only by CodeGen_emit_contract_check, the one emitter of a check. The event's `fn` is cg.site.contract_fn — the declaration that carries the clause, as its author wrote it (`pick`, not the instance `pick_i64`; `Door.open`, not `Door_open`; a struct's name for its invariant; a closure described by what it is passed to), the same name a violation's stop reports. A C name is a detail of the target the author never wrote."
+    why: "The event's `at` is the clause's own line in the file being emitted, spelled by CodeGen_site_text — the one builder of a site, so a std clause reads `std/<file>.blz:<line>` exactly as a stop names it, and a reader separates the program's clauses from std's on the record itself."
+)
+fn CodeGen_emit_contract_trace(cg: *CodeGen, cond: *ASTNode, kind: string, text: string, verdict_c: string, lhs_c: string, rhs_c: string)
+    CodeGen_emit_trace_contract(cg, cg.site.contract_fn, kind, text, CodeGen_site_text(cg, cond.line), verdict_c, lhs_c, rhs_c)
+end
+
+// Is `--trace=contracts` in force for the declaration carrying the clause being emitted?
+fn CodeGen_contract_traced(cg: *CodeGen) -> bool
+    return CodeGen_traces_decl(cg, TRACE_CONTRACTS, cg.site.contract_decl)
+end
+
+@doc(
+    purpose: "Emit the check of every `require` of the function-like declaration @field(f), each naming the caller's site the body received in `__blitz_site`."
+    why: "A precondition is what the CALLER owed, so its report names the call that broke it (D4) — the callee's own line would point the reader at code that is correct."
+)
+fn CodeGen_emit_require_checks(cg: *CodeGen, f: *ASTNode)
+    mut req: *ASTNode = f.left
+    loop
+        if req == null break end
+        if req.type == NodeType.RequireClause
+            CodeGen_emit_contract_check(cg, req.condition, "require", ContractVerifier_expr_str(cg.arena, req.condition), "__blitz_site")
+        end
+        req = req.right
+    end
+end
+
+@doc(
+    purpose: "The site a violated `ensure` @field(clause) names, as a C string literal: the function that broke its promise and the clause's own line."
+    why: "A postcondition is the FUNCTION's promise, so the line to fix is in it (D3) — no caller is involved. The function is the name the emitter in force recorded in cg.site.contract_fn: the declaration's own name, not a mangled instance."
+)
+fn CodeGen_ensure_site(cg: *CodeGen, clause: *ASTNode) -> string
+    mut m: string = cg.site.contract_fn.concat(cg.arena, " at ")
+    m = m.concat(cg.arena, cg.site.src_label)
+    m = m.concat(cg.arena, ":").concat(cg.arena, String.fromInt(cg.arena, clause.line))
+    return CodeGen_site_literal(cg, m)
+end
+
+@doc(
+    purpose: "Snapshot, at body entry, every `old(e)` the `ensure` clauses of @field(f) read."
+    why: "The one prologue every function-like emitter runs before the body — a function, a generic instance, a closure helper, a closure-HOF instance — so an `old()` means the entry value wherever the ensure is declared."
+)
+fn CodeGen_emit_old_captures(cg: *CodeGen, f: *ASTNode)
+    mut ens: *ASTNode = f.alt_body
+    loop
+        if ens == null break end
+        if ens.type == NodeType.EnsureClause
+            CodeGen_capture_old_exprs(cg, ens.condition)
+        end
+        ens = ens.right
+    end
+end
+
+// Emit the check of one `ensure` @field(clause).
+fn CodeGen_emit_ensure_check(cg: *CodeGen, clause: *ASTNode)
+    CodeGen_emit_contract_check(cg, clause.condition, "ensure", ContractVerifier_expr_str(cg.arena, clause.condition), CodeGen_ensure_site(cg, clause))
+end

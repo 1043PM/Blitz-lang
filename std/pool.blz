@@ -1,0 +1,241 @@
+// std/pool.blz — Generic Pool<T> with generational keys
+//
+// A "slotmap" / "generational arena" data structure for per-object reclamation
+// inside an arena. Use when you have heterogeneous-lifetime objects that
+// cycle in/out faster than the parent arena's reset cadence:
+//   - Connection pool (open/close many connections over a long-running service)
+//   - Cache entries (insert/evict with stable handles)
+//   - Game-engine entities (spawn/despawn many actors)
+//   - Pub/sub subscribers
+//
+// Every value gets a `PoolKey<T> { index, generation }`. Pool_remove bumps the
+// slot's generation, so any old key referring to that slot returns Error on
+// subsequent get/remove. This catches stale-key bugs at runtime.
+//
+// Memory: all storage allocated inside the supplied arena. No malloc/free,
+// no GC. When the parent arena resets, the whole pool is gone with it.
+//
+
+import "std/error.blz"
+import "std/io.blz"
+
+@doc(
+    purpose: "A fixed-capacity slot map with generational keys, backed by an arena."
+    why: "For objects that cycle in and out faster than the arena resets — connections, entities,"
+    why: "cache entries. Per-slot generations turn a stale key into an Error instead of an alias."
+)
+@owner
+pub generic struct Pool<T>
+    slots: *T              // backing storage (capacity entries)
+    generations: *u64      // per-slot generation counter (capacity entries)
+    occupied: *bool        // per-slot occupancy flag (capacity entries)
+    freeList: *i64        // stack of free slot indices (capacity entries)
+    freeTop: i64          // count of currently-free slots (top of freeList)
+    length: i64            // occupied slot count, maintained by insert/remove
+    capacity: i64               // total slot capacity
+    poolId: i64           // unique per-arena instance id (from Arena_nextPoolId); stamped into every key so a stale key from a DIFFERENT pool instance (incl. one created before Memory_reset_arena re-used the memory) is caught instead of silently aliasing a reused slot
+end
+
+@doc(
+    purpose: "A handle to one Pool slot: pool identity, slot index, and generation."
+    why: "A value type, so it is safe to store anywhere a raw pointer would dangle. The pool id"
+    why: "makes a key reject ANY pool but its issuer — including one re-created in the same arena."
+)
+pub generic struct PoolKey<T>
+    index: i64
+    generation: u64
+    poolId: i64           // the issuing pool's instance id (see Pool.poolId)
+end
+
+@doc(
+    purpose: "A key no pool issued: every `get`, `remove` and `contains` answers it as it answers a stale key."
+    why: "A binding needs a value before the insert that gives it its key has run — the default of a `??`, a field of a record being filled in — and a key's fields are set only by std. Its pool id is one no pool has (ids count up from zero), so it cannot name a slot of any pool, whichever is made next."
+)
+pub generic fn PoolKey_none<T>() -> PoolKey<T>
+    return PoolKey<T> { index: 0 - 1, generation: 0, poolId: 0 - 1 }
+end
+
+// Pool's capacity is a REAL LIMIT (CLAUDE.md), not a sizing hint like Vec's or
+// HashMap's — 0 is a legitimate, meaningful value (a pool with no slots, always
+// "full") and Pool_new returns Pool<T> by value, so there is no Result to
+// report a bad hint through. A negative count has no such meaning at all — a
+// pool cannot have -1 slots — and reaching the allocator with it aborts with an
+// allocation-size overflow, so ONLY the negative case is floored, to 0, leaving
+// an explicit capacity of 0 exactly as documented.
+pub const POOL_MIN_CAPACITY: i64 = 0
+
+@doc(
+    purpose: "Allocate a fresh Pool<T> of `capacity` slots, all free."
+    why: "Generation 0 is reserved as the never-used sentinel, so a zero-valued PoolKey — the one"
+    why: "a zeroed struct field hands you — always fails get/remove instead of aliasing slot 0."
+    why: "Capacity is a real limit, not a hint: an explicit 0 stays 0 (a pool with no slots, so"
+    why: "Pool_insert reports Error(LimitError.PoolFull) immediately). Only a NEGATIVE capacity — which"
+    why: "has no meaning for a slot count — is floored to POOL_MIN_CAPACITY (0), since it would"
+    why: "otherwise reach the arena allocator as a negative byte count and abort."
+)
+pub generic fn Pool_new<T>(arena: *Arena, capacity: i64) -> Pool<T>
+    mut cap: i64 = capacity
+    if cap < POOL_MIN_CAPACITY cap = POOL_MIN_CAPACITY end
+    mut free: *i64 = __arena_alloc_uncleared(arena, cap, i64)
+    // Initialize freeList with slot indices in reverse so the first
+    // insert pops slot 0 (most natural debugging order).
+    for i in 0 .. cap
+        raw(free[i]) = cap - 1 - i
+    end
+    mut gens: *u64 = __arena_alloc_uncleared(arena, cap, u64)
+    mut occ: *bool = __arena_alloc_uncleared(arena, cap, bool)
+    for i in 0 .. cap
+        raw(gens[i]) = 0
+        raw(occ[i]) = false
+    end
+    // The slots are not cleared: one is read only while it is occupied, and an
+    // insert writes it before the key that reads it exists.
+    return Pool<T> {
+        slots: __arena_alloc_uncleared(arena, cap, T),
+        generations: gens,
+        occupied: occ,
+        freeList: free,
+        freeTop: cap,
+        length: 0,
+        capacity: cap,
+        poolId: Arena_nextPoolId(arena)
+    }
+end
+
+@doc(
+    purpose: "Store `value` in a free slot and return the key that identifies it."
+    why: "The key is the ONLY handle to the slot, so this is a query and must-use — losing it"
+    why: "strands the entry for the arena's lifetime. Error when full; propagate with `?`."
+)
+@takes(value)
+pub generic fn Pool_insert<T>(p: *Pool<T>, value: T) -> Result<PoolKey<T>, LimitError.PoolFull>
+    if p.freeTop == 0
+        return Error(LimitError.PoolFull, "pool full")
+    end
+    p.freeTop = p.freeTop - 1
+    const idx: i64 = raw(p.freeList[p.freeTop])
+    raw(p.generations[idx]) = raw(p.generations[idx]) + 1
+    raw(p.occupied[idx]) = true
+    p.length = p.length + 1
+    raw(p.slots[idx]) = value
+    return Ok<PoolKey<T>>(PoolKey<T> { index: idx, generation: raw(p.generations[idx]), poolId: p.poolId })
+end
+
+@doc(
+    purpose: "Copy the value at `key` out of the pool."
+    why: "By value, so the result outlives any later remove — a borrowed pointer would dangle the"
+    why: "moment the slot was reused. Error on a stale generation or an empty slot."
+)
+pub generic fn Pool_get<T>(p: *Pool<T>, key: PoolKey<T>) -> Result<T, LookupError.NoSuchKey>
+    if key.index < 0 or key.index >= p.capacity
+        return Error(LookupError.NoSuchKey, "PoolKey index out of range")
+    end
+    if key.poolId != p.poolId
+        return Error(LookupError.NoSuchKey, "PoolKey belongs to a different pool instance (e.g. used after Memory_reset_arena re-created the pool)")
+    end
+    if raw(p.occupied[key.index]) == false
+        return Error(LookupError.NoSuchKey, "PoolKey points to freed slot")
+    end
+    if raw(p.generations[key.index]) != key.generation
+        return Error(LookupError.NoSuchKey, "PoolKey generation stale (slot was reused)")
+    end
+    return Ok(raw(p.slots[key.index]))
+end
+
+@doc(
+    purpose: "Overwrite the value at `key`."
+    why: "A command: the Result carries failure only, since `value` is already the caller's."
+    why: "A stale key is an Error, never a silent write into whatever now occupies the slot."
+)
+@takes(value)
+pub generic fn Pool_set<T>(p: *Pool<T>, key: PoolKey<T>, value: T) -> Result<void, LookupError.NoSuchKey>
+    if key.index < 0 or key.index >= p.capacity
+        return Error(LookupError.NoSuchKey, "PoolKey index out of range")
+    end
+    if key.poolId != p.poolId
+        return Error(LookupError.NoSuchKey, "PoolKey belongs to a different pool instance (e.g. used after Memory_reset_arena re-created the pool)")
+    end
+    if raw(p.occupied[key.index]) == false
+        return Error(LookupError.NoSuchKey, "PoolKey points to freed slot")
+    end
+    if raw(p.generations[key.index]) != key.generation
+        return Error(LookupError.NoSuchKey, "PoolKey generation stale (slot was reused)")
+    end
+    raw(p.slots[key.index]) = value
+    return Ok()
+end
+
+// Remove the value at the given key. Bumps the slot's generation so any
+@doc(
+    purpose: "Free the slot at `key` and invalidate every outstanding key to it."
+    why: "Freeing bumps the slot's generation, which is what makes a leftover key fail rather than"
+    why: "alias whatever the next insert puts there — the use-after-free this design exists to stop."
+    why: "A command: the Result is a failure channel; an Ok(true) would be a constant, never information."
+)
+pub generic fn Pool_remove<T>(p: *Pool<T>, key: PoolKey<T>) -> Result<void, LookupError.NoSuchKey>
+    if key.index < 0 or key.index >= p.capacity
+        return Error(LookupError.NoSuchKey, "PoolKey index out of range")
+    end
+    if key.poolId != p.poolId
+        return Error(LookupError.NoSuchKey, "PoolKey belongs to a different pool instance (e.g. used after Memory_reset_arena re-created the pool)")
+    end
+    if raw(p.occupied[key.index]) == false
+        return Error(LookupError.NoSuchKey, "PoolKey points to already-freed slot")
+    end
+    if raw(p.generations[key.index]) != key.generation
+        return Error(LookupError.NoSuchKey, "PoolKey generation stale (slot was reused)")
+    end
+    raw(p.occupied[key.index]) = false
+    raw(p.generations[key.index]) = raw(p.generations[key.index]) + 1
+    raw(p.freeList[p.freeTop]) = key.index
+    p.freeTop = p.freeTop + 1
+    p.length = p.length - 1
+    return Ok()
+end
+
+// Borrow the slot at `key` for the duration of a closure call.
+// The closure receives a `*T` pointing AT the slot, so it can read or mutate the
+@doc(
+    purpose: "Borrow the slot at `key` as a *T for `body`, and return whatever it computes."
+    why: "The read-or-mutate-in-place path, where Pool_get would copy the whole value out."
+    why: "The borrow cannot escape: a closure is not a first-class value in Blitz, so the *T"
+    why: "cannot be stored past the call — which is the whole reason handing one out is safe."
+    why: "A stale key errors WITHOUT running the closure, so side effects do not fire on a dead slot."
+)
+pub generic fn Pool_with<T, R>(p: *Pool<T>, key: PoolKey<T>, body: fn(*T) -> R) -> Result<R, LookupError.NoSuchKey>
+    if key.index < 0 or key.index >= p.capacity
+        return Error(LookupError.NoSuchKey, "PoolKey index out of range")
+    end
+    if key.poolId != p.poolId
+        return Error(LookupError.NoSuchKey, "PoolKey belongs to a different pool instance (e.g. used after Memory_reset_arena re-created the pool)")
+    end
+    if raw(p.occupied[key.index]) == false
+        return Error(LookupError.NoSuchKey, "PoolKey points to freed slot")
+    end
+    if raw(p.generations[key.index]) != key.generation
+        return Error(LookupError.NoSuchKey, "PoolKey generation stale (slot was reused)")
+    end
+    return Ok<R>(body(&raw(p.slots[key.index])))
+end
+
+@doc(
+    purpose: "A copy of @field(p) in @field(arena) that shares no memory with it: the same slots, each live value copied as deeply, and the same keys."
+    why: "The pool's identity goes with it, and each slot's generation, so a key @field(p) issued finds the same value in the copy."
+    why: "A free slot holds what was removed from it, which is no part of the pool: it is not read, and the copy's is left as it was allocated, since an element's zero may be a value its type refuses."
+)
+pub generic fn Pool_clone<T>(p: *Pool<T>, arena: *Arena) -> Pool<T>
+    mut out: Pool<T> = Pool_new<T>(arena, p.capacity)
+    for i in 0 .. p.capacity
+        raw(out.generations[i]) = raw(p.generations[i])
+        raw(out.occupied[i]) = raw(p.occupied[i])
+        raw(out.freeList[i]) = raw(p.freeList[i])
+        if raw(p.occupied[i])
+            const item: T = __deep_clone_into(raw(p.slots[i]), arena)
+            raw(out.slots[i]) = item
+        end
+    end
+    out.freeTop = p.freeTop
+    out.length = p.length
+    out.poolId = p.poolId
+    return out
+end

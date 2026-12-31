@@ -1,0 +1,482 @@
+// =========================================================================
+// tc_intconv.blz — integer conversions and mixed operands
+// =========================================================================
+// R63 D4, three rules, one walk:
+//   (1) an implicit integer conversion is allowed only when it preserves every
+//       value (narrower->wider of one signedness; unsigned->STRICTLY wider
+//       signed). Anything else is E_INT_CONVERT, naming `checked(n)` and
+//       `wrapping(n)` — unless it is written inside one of those forms, which
+//       governs it. A compile-time constant is judged by its VALUE instead.
+//       An integer into an enum's slot is one too where an i64 doesn't hold
+//       it: an enum has its members for values, and what makes an integer one
+//       is `checked(n)` (TC_d4_enum_slot). Into a machine's state none goes,
+//       in a form or not (TC_d4_state_slot).
+//   (2) an arithmetic or comparison operator whose integer operands differ in
+//       signedness is E_MIXED_SIGN when the type they meet in cannot hold both
+//       — i.e. unless the unsigned one is strictly narrower (a u8 meets an i64
+//       exactly; a u64 and an i64 have no common type). An untyped constant
+//       operand adapts to the typed side and must fit it (a negative one never
+//       fits an unsigned side).
+//   (3) a constant expression that overflows is E_CONST_RANGE wherever it is,
+//       locals included.
+//
+// WHY ONE WALK OVER RECORDED TYPES. Step 1 made every implicit conversion
+// visible as a value node whose value_ty and slot_ty differ, at every slot
+// kind the typechecker judges. So the rule is read off the AST once per
+// top-level declaration, after the declaration's own checks have recorded both
+// fields — never re-derived per position, and never missing a position because
+// nobody wired a hook into it. A node whose type did not resolve records "" and
+// is skipped: unresolved means unknown, never a guess.
+//
+// Defines: TC_d4_flush, TC_d4_check, TC_d4_walk, TC_d4_is_const, TC_d4_fold_fits, TC_int_conv_kind,
+//          TC_d4_locals
+
+import "src/contract_verifier.blz"
+import "src/lexer.blz"
+import "src/parser.blz"
+import "src/pkg_qualify.blz"
+import "src/tc_const.blz"
+import "src/tc_members.blz"
+import "src/tc_overflow.blz"
+import "src/tc_registries.blz"
+import "src/tc_templates.blz"
+import "src/tc_typeresolve.blz"
+import "src/ty.blz"
+import "src/typechecker.blz"
+
+// The names a declaration binds LOCALLY. A global const referenced by name is
+// a compile-time constant only when no local of the same name can shadow it;
+// the walk runs after the declaration's scopes have closed, so the question is
+// answered from the declaration itself. Collecting more names than strictly
+// shadow is the safe direction: a name found here is treated as a typed
+// operand, which is judged by the stricter rule.
+fn TC_d4_locals(tc: *TypeChecker, d: *ASTNode)
+    tc.d4_binds.from(d)
+    loop
+        const n: *ASTNode = tc.d4_binds.next()
+        if n == null return end
+        if n.type == NodeType.VariableDecl or n.type == NodeType.ForStmt
+            tc.d4_locals.insert(n.lexeme, tc.d4_gen)
+            continue
+        end
+        for i in 0 .. n.children.length
+            const p: *ASTNode = n.children[i]
+            if p != null and p.type == NodeType.Identifier tc.d4_locals.insert(p.lexeme, tc.d4_gen) end
+        end
+    end
+end
+
+// Is @field(name) a local of the declaration the D4 walk is on?
+fn TC_d4_is_local(tc: *TypeChecker, name: string) -> bool
+    return (tc.d4_locals.get(name) ?? -1) == tc.d4_gen
+end
+
+@doc(
+    purpose: "Is @field(n) an integer expression the compiler knows at compile time — literals, unshadowed global integer consts, and `- + * / % << >> & | ^` over them?"
+    why: "D4 judges a constant by its VALUE: `const b: u8 = 255` is exact and allowed, `const b: u8 = 300` cannot be. A global const is a folded value too (tc_const), so it counts — unless a local of the same name might shadow it (TC_d4_is_local), or its recorded type is not the one it was declared with."
+)
+fn TC_d4_is_const(tc: *TypeChecker, n: *ASTNode) -> bool
+    if n == null return false end
+    if n.type == NodeType.NumberLiteral return Lexer_lexemeIsFloat(n.lexeme) == false end
+    if n.type == NodeType.Identifier
+        if TC_d4_is_local(tc, n.lexeme) return false end
+        const gi: i64 = GlobalConstRegistry_find(tc.global_consts, n.lexeme)
+        if gi < 0 return false end
+        if tc.global_consts.fold_kind[gi].eq("i64") == false return false end
+        return Ty_int_width(Ty_plain_name(tc.global_consts.ctypes[gi])) > 0
+    end
+    if n.type == NodeType.UnaryOp and n.lexeme.eq("-") return TC_d4_is_const(tc, n.right) end
+    if n.type == NodeType.BinaryOp and TC_d4_const_op(n.lexeme)
+        return TC_d4_is_const(tc, n.left) and TC_d4_is_const(tc, n.right)
+    end
+    return false
+end
+
+// An UNTYPED constant — literals and operations over them, no named const. It
+// has no type of its own until it meets one, so it adapts to a typed operand;
+// a named const is typed by its declaration and meets the other side as any
+// typed value does.
+fn TC_d4_untyped(tc: *TypeChecker, n: *ASTNode) -> bool
+    if TC_d4_is_const(tc, n) == false return false end
+    return TC_is_untyped_const(n)
+end
+
+fn TC_d4_const_op(op: string) -> bool
+    if TC_is_arith_op(op) return true end
+    return op.eq("<<") or op.eq(">>")
+end
+
+// True when a constant contains an OPERATION (so it has something to fold and
+// can overflow), rather than being a lone literal or name.
+fn TC_d4_has_op(n: *ASTNode) -> bool
+    if n == null return false end
+    return n.type == NodeType.BinaryOp or n.type == NodeType.UnaryOp
+end
+
+@doc(
+    purpose: "Fold constant @field(n) in type @field(ctx) and report when it overflows or does not fit; the folded text, or \"\" when it was rejected."
+    why: "One folder for every constant: the top-level const evaluator (tc_const), run in the context type's signedness, so a local constant and a global one overflow by the same rule. The result must then FIT the context type — `200 + 100` folds to 300 exactly, and 300 is not a u8. Untyped constant expressions are evaluated exactly and only the result is judged, which is Go's rule for constants."
+)
+fn TC_d4_fold_fits(tc: *TypeChecker, n: *ASTNode, ctx: string, what: string) -> string
+    mut names: Vec<string> = Vec.new(tc.arena, 1)
+    mut states: Vec<i64> = Vec.new(tc.arena, 1)
+    mut kind_slot: string = ""
+    mut kind: *string = &kind_slot
+    mut value_slot: string = ""
+    mut value: *string = &value_slot
+    raw(kind[0]) = ""
+    raw(value[0]) = ""
+    TypeChecker_const_eval_node(tc, n, tc.program, &names, &states, 0, kind, value, n.line, Ty_is_unsigned(ctx) == false)
+    if raw(kind[0]).length == 0 return "" end
+    if raw(kind[0]).eq("i64") == false return raw(value[0]) end
+    if TypeChecker_const_fits(tc, raw(value[0]), ctx) return raw(value[0]) end
+    mut m: string = "E_CONST_RANGE: the constant `".concat(tc.arena, ContractVerifier_expr_str(tc.arena, n))
+    m = m.concat(tc.arena, "` is ")
+    m = m.concat(tc.arena, raw(value[0]))
+    m = m.concat(tc.arena, ", which does not fit ")
+    m = m.concat(tc.arena, ctx)
+    m = m.concat(tc.arena, what)
+    if raw(value[0]).startsWith("-") and Ty_is_unsigned(ctx)
+        m = m.concat(tc.arena, " — an unsigned type holds no negative values.")
+    else
+        m = m.concat(tc.arena, " (max magnitude ")
+        m = m.concat(tc.arena, TypeChecker_int_limit(ctx, raw(value[0]).startsWith("-")))
+        m = m.concat(tc.arena, ").")
+    end
+    TypeChecker_error(tc, m, n.line)
+    return ""
+end
+
+@doc(
+    purpose: "Check one top-level declaration against R63 D4 — conversions, mixed signedness, constant overflow."
+    why: "Run once per declaration, after its visit, from the same loop as the overflow forms' diagnostics: by then every value node carries the type it was resolved to and the slot it flows into. A template body is walked from INSIDE its template walk instead (TC_d4_check_template), so its diagnostics are held and named like the walk's others; a pair that still spells a type parameter is not an integer pair and is left alone. A top-level const is skipped: tc_const already folds and range-checks its initializer against its annotation."
+)
+fn TC_d4_flush(tc: *TypeChecker, decl: *ASTNode)
+    if decl == null return end
+    if decl.type == NodeType.GenericDef or decl.type == NodeType.FileBoundary return end
+    if decl.type == NodeType.VariableDecl return end
+    TC_d4_check(tc, decl)
+end
+
+@doc(
+    purpose: "Walk @field(n) against R63 D4, its local names (TC_d4_locals) stamped with a generation of its own."
+    why: "The names are read only while this walk runs, so every walk shares one table (TypeChecker.d4_locals) and a new generation empties it at no cost: a set made per declaration and per template body stayed in the compile's arena until the program was written — 12 MB of the compiler's own self-compile, against one table of the program's distinct local names."
+)
+fn TC_d4_check(tc: *TypeChecker, n: *ASTNode)
+    tc.d4_gen = tc.d4_gen + 1
+    TC_d4_locals(tc, n)
+    TC_d4_walk(tc, n, 0)
+end
+
+@doc(
+    purpose: "A type the walk reads off a node — the value type or slot type the template walk recorded (@field(t)) — in the terms of the walk it runs in, with an enum read as its integer."
+    why: "A template's nodes keep the template's spelling: a slot declared `T` records `T`. Inside an instance walk the type parameters are bound (TC_inst_ty), so the same pair reads `u64` into `i64` there and is judged; read as written it was `u64` into `T`, which no rule of this file judges — E_INT_CONVERT was never asked at a slot typed by a type parameter. Every read of a recorded type in the walk goes through here, so no rule reads one unbound."
+)
+fn TC_d4_ty(tc: *TypeChecker, t: *Ty) -> string
+    return TC_enum_as_int_ty(tc, TC_inst_ty(tc, t))
+end
+
+// What governs a conversion: nothing (0), or the innermost form around it.
+const D4_WRAPPING: i64 = 1
+const D4_CHECKED: i64 = 2
+
+// Is an integer of the type @field(from) refused in a slot of the type @field(to), an enum's?
+// One that an i64 holds flows in unasked still, a constant too: that is #2055.
+fn TC_int_into_enum(tc: *TypeChecker, from: *Ty, to: *Ty) -> bool
+    if from == null or to == null or Ty_int_bits(from) == 0 or TC_int_conv_preserves(from.base, "i64") return false end
+    return to.ptrs == 0 and to.args.length == 0 and StringSet_contains(tc.enums, to.base)
+end
+
+@doc(
+    purpose: "Is @field(n) an integer that flows into the slot of an enum where it may not? Reports E_INT_CONVERT, and answers whether an integer flows into such a slot: rule (1) has then nothing to say of it."
+    why: "An enum's values are its members, and a `match` over them has no arm for another. An integer becomes one by `checked(n)`, a Result, which asks the members (CodeGen_emit_ovf_conversion): what the environment gives is a value with an Error. A constant is refused under it too: the program knows which member it means, and writes it. There is no integer modulo an enum's members, so `wrapping` makes none."
+    why: "Read in the instance's terms (TC_inst_ty), so an integer into a template's `T` is judged where `T` is an enum, a `0` as well."
+)
+fn TC_d4_enum_slot(tc: *TypeChecker, n: *ASTNode, governed: i64) -> bool
+    if n.slot_ty == null or n.value_ty == null return false end
+    const slot: *Ty = TC_inst_ty(tc, n.slot_ty)
+    if slot == null or StringSet_contains(tc.enums, slot.base) == false return false end
+    // What flows in: the integer in a `wrapping`, where an instance makes the form's own type the enum.
+    mut it: *ASTNode = n
+    if n.type == NodeType.OverflowForm and n.lexeme.eq("wrapping") and n.children.length == 1 and TC_ovf_into_enum(tc, n) == false it = n.children[0] end
+    const from: *Ty = TC_inst_ty(tc, it.value_ty)
+    if n.type != NodeType.OverflowForm and governed != D4_CHECKED
+        if governed == D4_WRAPPING or TC_d4_is_const(tc, n) or TC_int_into_enum(tc, from, slot) == false return false end
+    // (What a form gives, or `checked` asks, is judged whatever its width: `wrapping(n)` makes no member.)
+    elif TC_ovf_into_enum(tc, it) == false
+        return false
+    end
+    // One around arithmetic gives an integer that flows in unasked as one without a form does (#2055).
+    if n.type == NodeType.OverflowForm and n.children.length == 1 and TC_ovf_governed(tc, n.lexeme, n.children[0]) != null return false end
+    const name: string = Ty_source(tc.arena, slot)
+    const src: string = ContractVerifier_expr_str(tc.arena, n)
+    mut m: string = "E_INT_CONVERT: `".concat(tc.arena, src)
+    if TC_d4_is_const(tc, n)
+        TC_d4_enum_const(tc, n, slot.base)
+        return true
+    end
+    if governed == D4_CHECKED return true end
+    // `wrapping(ONE)` is told as `ONE` is: a `checked` around it would be refused too.
+    if n.type == NodeType.OverflowForm and n.children.length == 1 and TC_d4_is_const(tc, n.children[0])
+        TC_d4_enum_const(tc, n.children[0], slot.base)
+        return true
+    end
+    m = m.concat(tc.arena, "` is ").concat(tc.arena, Ty_source(tc.arena, from)).concat(tc.arena, " and flows into a slot of type ").concat(tc.arena, name)
+    m = m.concat(tc.arena, ", whose values are its members (").concat(tc.arena, TC_member_list(tc, "enum", slot.base)).concat(tc.arena, "): an integer may be none of them. ")
+    mut inner: string = src
+    if n.type == NodeType.OverflowForm and n.children.length == 1
+        inner = ContractVerifier_expr_str(tc.arena, n.children[0])
+        m = m.concat(tc.arena, "There is no `wrapping` into an enum. ")
+    end
+    m = m.concat(tc.arena, "`checked(").concat(tc.arena, inner).concat(tc.arena, ")` is an Error where it is none (a Result<").concat(tc.arena, name)
+    m = m.concat(tc.arena, ">, or a ").concat(tc.arena, name).concat(tc.arena, " through `?` / `??`).")
+    TypeChecker_error(tc, m, n.line)
+    return true
+end
+
+// E_INT_CONVERT for the constant @field(n) in a slot of the enum @field(owner):
+// its value, and the member that the program means by it.
+fn TC_d4_enum_const(tc: *TypeChecker, n: *ASTNode, owner: string)
+    const value: string = TC_d4_fold_fits(tc, n, "i64", "")
+    if value.length == 0 return end
+    TC_enum_const_refused(tc, ContractVerifier_expr_str(tc.arena, n), value, owner, n.line, "")
+end
+
+// The same for a constant already folded to @field(value), written @field(src);
+// @field(place) is what to say of where the member is written.
+fn TC_enum_const_refused(tc: *TypeChecker, src: string, value: string, owner: string, line: i64, place: string)
+    const name: string = PkgQ_source_name(tc.arena, owner)
+    mut m: string = "E_INT_CONVERT: the constant `".concat(tc.arena, src).concat(tc.arena, "`")
+    if src.eq(value) == false m = m.concat(tc.arena, ", ").concat(tc.arena, value).concat(tc.arena, ",") end
+    m = m.concat(tc.arena, " flows into a slot of type ").concat(tc.arena, name).concat(tc.arena, ", whose values are its members. ")
+    const def: *ASTNode = TC_enum_lookup(tc, owner)
+    mut member: string = ""
+    if def != null
+        for i in 0 .. def.children.length
+            if String.fromInt(tc.arena, i).eq(value) member = def.children[i].lexeme end
+        end
+    end
+    if member.length > 0
+        m = m.concat(tc.arena, "Write the member: `").concat(tc.arena, name).concat(tc.arena, ".").concat(tc.arena, member).concat(tc.arena, "`").concat(tc.arena, place).concat(tc.arena, ".")
+    else
+        m = m.concat(tc.arena, "None is ").concat(tc.arena, value).concat(tc.arena, ": they are ").concat(tc.arena, TC_member_list(tc, "enum", owner)).concat(tc.arena, ".")
+    end
+    TypeChecker_error(tc, m, line)
+end
+
+// Is an integer of the type @field(from) in a slot of the type @field(to), a machine's state's? None may be, whatever its width.
+fn TC_int_into_state(tc: *TypeChecker, from: *Ty, to: *Ty) -> bool
+    if tc.machines.items.length == 0 or to == null or to.ptrs > 0 or Ty_int_bits(from) == 0 return false end
+    return TC_state_type_machine(tc, to.base).length > 0
+end
+
+@doc(
+    purpose: "Is @field(n) an integer, a constant too, that flows into a slot of a machine's state: the `state` of its literal, or a binding of `m.state` that is assigned? Reports E_INT_CONVERT, and answers whether it is: rule (1) has then nothing to say of it."
+    why: "A machine is in one of its states, and `Door { state: 7 }` was in none: no arm of a `match` over it is taken, and no event fires. A state is reached by an event or named in a literal, so no form makes an integer one, and `checked` and `wrapping` are not offered. Read in the instance's terms (TC_inst_ty)."
+)
+fn TC_d4_state_slot(tc: *TypeChecker, n: *ASTNode) -> bool
+    if tc.machines.items.length == 0 or n.slot_ty == null or n.value_ty == null return false end
+    const slot: *Ty = TC_inst_ty(tc, n.slot_ty)
+    const from: *Ty = TC_inst_ty(tc, n.value_ty)
+    if TC_int_into_state(tc, from, slot) == false return false end
+    const of: string = TC_state_type_machine(tc, slot.base)
+    mut m: string = "E_INT_CONVERT: `".concat(tc.arena, ContractVerifier_expr_str(tc.arena, n))
+    m = m.concat(tc.arena, "` is ").concat(tc.arena, Ty_source(tc.arena, from)).concat(tc.arena, " and flows into a slot of type ").concat(tc.arena, Ty_source(tc.arena, slot))
+    m = m.concat(tc.arena, ": a machine's state is reached by an event, or named where the machine is built, `").concat(tc.arena, of).concat(tc.arena, " { state: ").concat(tc.arena, of).concat(tc.arena, ".<State> }`. No integer is one. To take up a state that was stored, ask which it is and name it in each arm.")
+    TypeChecker_error(tc, m, n.line)
+    return true
+end
+
+fn TC_d4_walk(tc: *TypeChecker, n: *ASTNode, governed: i64)
+    if n == null return end
+    // A closure literal is a function: its body is outside every form, the way
+    // the codegen region is.
+    if n.type == NodeType.FunctionLiteral
+        TC_d4_walk_children(tc, n, 0)
+        return
+    end
+    const is_told: bool = TC_d4_state_slot(tc, n) or TC_d4_enum_slot(tc, n, governed)
+    // A form governs the conversions written inside it; the form's own value
+    // took its target from the slot (TC_ovf_adapt), so it converts nothing.
+    if n.type == NodeType.OverflowForm
+        if n.lexeme.eq("checked") TC_d4_walk_children(tc, n, D4_CHECKED) else TC_d4_walk_children(tc, n, D4_WRAPPING) end
+        return
+    end
+    const slot: string = TC_d4_ty(tc, n.slot_ty)
+    const is_const: bool = TC_d4_is_const(tc, n)
+    // (1) a value flowing into an integer slot.
+    if is_told
+        if is_const return end
+    elif Ty_int_width(slot) > 0
+        if is_const
+            TC_d4_fold_fits(tc, n, slot, ", the type of the slot it flows into")
+            return
+        end
+        TC_d4_conversion(tc, n, slot, governed)
+    elif is_const
+        // (3) a constant with no integer slot. A float slot converts it to a
+        // float, which T047's table already judges; anything else is folded in
+        // its own type — the recorded one when a typed const is part of it, i64
+        // for an untyped one — and must not overflow it.
+        // A lone literal is not folded here: with no slot and no typed operand
+        // it has no type to overflow (the lexer already bounds it to u64, and
+        // C gives a wide one its unsigned suffix).
+        if n.slot_ty != null and Ty_int_width(slot) == 0 return end
+        if TC_d4_has_op(n)
+            mut own: string = TC_d4_ty(tc, n.value_ty)
+            if Ty_int_width(own) == 0 own = "i64" end
+            TC_d4_fold_fits(tc, n, own, "")
+        end
+        return
+    end
+    // (2) operands of one arithmetic or comparison operator.
+    if n.type == NodeType.BinaryOp and TC_d4_sign_op(n.lexeme)
+        const lc: bool = TC_d4_untyped(tc, n.left)
+        const rc: bool = TC_d4_untyped(tc, n.right)
+        const lt: string = TC_d4_ty(tc, n.left.value_ty)
+        const rt: string = TC_d4_ty(tc, n.right.value_ty)
+        if lc and rc == false
+            TC_d4_operand_const(tc, n.left, rt, n)
+            TC_d4_walk(tc, n.right, governed)
+            return
+        end
+        if rc and lc == false
+            TC_d4_operand_const(tc, n.right, lt, n)
+            TC_d4_walk(tc, n.left, governed)
+            return
+        end
+        // The operands meet in one type — C's usual arithmetic conversion at
+        // Blitz's widths — and that meeting is itself an implicit conversion,
+        // judged by rule (1): it is an error exactly when it can change either
+        // operand. A u8 against an i64 meets in i64 and is exact; a u64 against
+        // an i64 meets in u64, where -5 becomes 18446744073709551611.
+        if lc == false and rc == false and Ty_int_width(lt) > 0 and Ty_int_width(rt) > 0
+            const meet: string = TC_usual_arith_type(lt, rt)
+            if TC_int_conv_preserves(lt, meet) == false or TC_int_conv_preserves(rt, meet) == false
+                TC_d4_mixed_sign(tc, n, lt, rt)
+            end
+        end
+    end
+    TC_d4_walk_children(tc, n, governed)
+end
+
+fn TC_d4_walk_children(tc: *TypeChecker, n: *ASTNode, governed: i64)
+    TC_d4_walk(tc, n.left, governed)
+    TC_d4_walk(tc, n.right, governed)
+    TC_d4_walk(tc, n.condition, governed)
+    TC_d4_walk(tc, n.body, governed)
+    TC_d4_walk(tc, n.alt_body, governed)
+    for i in 0 .. n.children.length
+        TC_d4_walk(tc, n.children[i], governed)
+    end
+end
+
+// The operators whose two operands must agree in signedness: arithmetic,
+// bitwise and comparison. A shift is not one — its count only says how far,
+// and never meets the shifted value in one type.
+fn TC_d4_sign_op(op: string) -> bool
+    if TC_is_arith_op(op) return true end
+    return TC_is_comparison_op(op)
+end
+
+// An untyped constant operand adapts to the typed side and must fit it. A
+// float typed side converts it to a float, which cannot overflow here.
+fn TC_d4_operand_const(tc: *TypeChecker, c: *ASTNode, other: string, op: *ASTNode)
+    if Ty_is_float(other) return end
+    if Ty_int_width(other) == 0
+        // No typed side to adapt to: an operation is folded alone, as in any
+        // other position without one.
+        if TC_d4_has_op(c) TC_d4_fold_fits(tc, c, "i64", "") end
+        return
+    end
+    mut what: string = ", the type of the other operand of `".concat(tc.arena, op.lexeme)
+    what = what.concat(tc.arena, "`")
+    TC_d4_fold_fits(tc, c, other, what)
+end
+
+// What the implicit conversion of @field(from) to @field(to), which may not keep the value, does to it.
+fn TC_int_conv_kind(from: string, to: string) -> string
+    if Ty_int_width(to) >= Ty_int_width(from) return "changes its sign interpretation" end
+    return "narrows it"
+end
+
+fn TC_d4_conversion(tc: *TypeChecker, n: *ASTNode, to: string, governed: i64)
+    const from: string = TC_d4_ty(tc, n.value_ty)
+    if Ty_int_width(from) == 0 return end
+    if governed > 0 return end
+    if TC_int_conv_preserves(from, to)
+        if Ty_int_width(to) > Ty_int_width(from) TC_d4_widened_op(tc, n, from, to) end
+        return
+    end
+    const src: string = ContractVerifier_expr_str(tc.arena, n)
+    mut m: string = "E_INT_CONVERT: `".concat(tc.arena, src)
+    m = m.concat(tc.arena, "` is ")
+    m = m.concat(tc.arena, from)
+    m = m.concat(tc.arena, " and flows into a slot of type ")
+    m = m.concat(tc.arena, to)
+    m = m.concat(tc.arena, ": the implicit conversion ")
+    m = m.concat(tc.arena, TC_int_conv_kind(from, to))
+    m = m.concat(tc.arena, ", so it can change the value. Say which conversion you mean: `checked(")
+    m = m.concat(tc.arena, src)
+    m = m.concat(tc.arena, ")` is an Error when the value does not fit (a Result<")
+    m = m.concat(tc.arena, to)
+    m = m.concat(tc.arena, ">, or a ")
+    m = m.concat(tc.arena, to)
+    m = m.concat(tc.arena, " through `?` / `??`), and `wrapping(")
+    m = m.concat(tc.arena, src)
+    m = m.concat(tc.arena, ")` keeps the low ")
+    m = m.concat(tc.arena, String.fromInt(tc.arena, Ty_int_width(to)))
+    m = m.concat(tc.arena, " bits. If the value can never be out of range, give it the slot's type where it is made.")
+    TypeChecker_error(tc, m, n.line)
+end
+
+fn TC_d4_mixed_sign(tc: *TypeChecker, n: *ASTNode, lt: string, rt: string)
+    mut m: string = "E_MIXED_SIGN: `".concat(tc.arena, ContractVerifier_expr_str(tc.arena, n))
+    m = m.concat(tc.arena, "` mixes ")
+    m = m.concat(tc.arena, lt)
+    m = m.concat(tc.arena, " and ")
+    m = m.concat(tc.arena, rt)
+    m = m.concat(tc.arena, ". An operation between a signed and an unsigned integer has no single right answer — C converts the signed side, so `-5 < 3` compares false and `-5 + 3` is 18446744073709551614 when the 3 is a u64. Bring one operand to the other's type first, in a binding that says how: `const k: ")
+    m = m.concat(tc.arena, lt)
+    m = m.concat(tc.arena, " = checked(<the ")
+    m = m.concat(tc.arena, rt)
+    m = m.concat(tc.arena, " operand>)?` (or `wrapping(...)` to reinterpret).")
+    TypeChecker_error(tc, m, n.line)
+end
+
+@doc(
+    purpose: "Reject an operation whose result is implicitly WIDENED: `const p: u64 = a * b` on two u32 runs a u32 multiplication and widens its result (E_WIDENED_OP)."
+    why: "The widening itself preserves every value, which is why D4 allows it for a value — but for an OPERATION the conversion comes too late: the arithmetic already ran at the operands' width, while the wider slot says the author expected the wider arithmetic. That is the classic `width * height * 4` shape (CWE-190), and C, Java and C# all accept it silently. Only the operators whose exact result can exceed their type count (`+ - * <<`, unary `-`); `/ % & | ^ >>` cannot grow, so widening their result is exact."
+    why: "Inside `checked(...)` / `wrapping(...)` it is allowed: the form states what the narrower operation does when it overflows, which is exactly the decision this diagnostic asks for."
+)
+fn TC_d4_widened_op(tc: *TypeChecker, n: *ASTNode, from: string, to: string)
+    mut grows: bool = false
+    if n.type == NodeType.BinaryOp
+        grows = n.lexeme.eq("+") or n.lexeme.eq("-") or n.lexeme.eq("*") or n.lexeme.eq("<<")
+    end
+    if n.type == NodeType.UnaryOp and n.lexeme.eq("-") grows = true end
+    if grows == false return end
+    const src: string = ContractVerifier_expr_str(tc.arena, n)
+    mut m: string = "E_WIDENED_OP: `".concat(tc.arena, src)
+    m = m.concat(tc.arena, "` is performed in ")
+    m = m.concat(tc.arena, from)
+    m = m.concat(tc.arena, " and only its RESULT is widened to ")
+    m = m.concat(tc.arena, to)
+    m = m.concat(tc.arena, " — an overflow happens at ")
+    m = m.concat(tc.arena, from)
+    m = m.concat(tc.arena, ", before the wider slot is reached. Widen an operand instead (bind one first: `const w: ")
+    m = m.concat(tc.arena, to)
+    m = m.concat(tc.arena, " = x`), or say what the narrower operation does on overflow: `checked(")
+    m = m.concat(tc.arena, src)
+    m = m.concat(tc.arena, ")` / `wrapping(")
+    m = m.concat(tc.arena, src)
+    m = m.concat(tc.arena, ")`.")
+    TypeChecker_error(tc, m, n.line)
+end
+
+// The D4 walk over a template body, run inside its template walk (type
+// parameters opaque) and inside each instance walk (bound, TC_d4_ty).
+fn TC_d4_check_template(tc: *TypeChecker, body: *ASTNode)
+    if body == null return end
+    TC_d4_check(tc, body)
+end

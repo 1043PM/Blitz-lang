@@ -1,0 +1,701 @@
+// Immutability enforcement — may this name be written, and may it be handed to
+// something that writes?
+//
+// One concept, two positions of the SAME rule: a `const` protects what it
+// NAMES. Written inline that is a write to the binding or into its storage at
+// any depth; written as a call it is passing the binding to a slot the callee
+// writes through. The carve-out is shared too — a `const` that IS a pointer
+// names the pointer, not the pointee (C's `T* const`).
+//
+// The property a call site needs cannot be read off a Blitz signature:
+// `Vec_push(v: *Vec<T>, ...)` and `Vec_at(v: *Vec<T>, ...)` declare the same
+// receiver, and there is no `&self`/`&mut self`. It is derived from callee
+// BODIES by the summary in tc_mutparams.blz, which this file drives (the
+// fixpoint) and consumes (the call-site check). That file is the data; this
+// one is the policy.
+
+import "src/contract_verifier.blz"
+import "src/decl_index.blz"
+import "src/ffi_registry.blz"
+import "src/parser.blz"
+import "src/scope.blz"
+import "src/tc_address.blz"
+import "src/tc_bounds.blz"
+import "src/tc_call.blz"
+import "src/tc_hints.blz"
+import "src/tc_inferred.blz"
+import "src/tc_mutparams.blz"
+import "src/tc_result_fields.blz"
+import "src/tc_templates.blz"
+import "src/tc_typeresolve.blz"
+import "src/ty.blz"
+import "src/typechecker.blz"
+
+@doc(
+    purpose: "The name whose mutation mask a call site should be judged against: the template for a generic call, the written name otherwise."
+    why: "A generic call arrives PRE-MANGLED (`Vec_i64_push`) while the summary is keyed by the template (`Vec_push`), because mutation is a property of the one shared body. Reversing the mangling by string surgery is ambiguous between neighbours, so the existing template resolver is asked instead — the same one E_ARG_TYPE uses, so the two cannot disagree about which template a call names."
+)
+fn TypeChecker_mut_callee_name(tc: *TypeChecker, node: *ASTNode) -> string
+    if node == null return "" end
+    // A UFCS call names its callee through the RECEIVER's type, so resolving it
+    // is TC_ufcs_call_name's job — the same resolver E_ARITY and E_ARG_TYPE use
+    // on this node, so no third notion of "which function is this" exists.
+    // The DECLARATION, not the instance — the same answer the call records for
+    // the summary's own walk (TC_call_declaration), so `n.abs()` is judged
+    // against `abs` here exactly as its edge is read there.
+    if node.type == NodeType.MethodCall return TC_call_declaration(tc, node, TC_ufcs_call_name(tc, node)) end
+    return TC_call_declaration(tc, node, node.lexeme)
+end
+
+// Which callee slot the receiver occupies, or -1 when the call has no receiver
+// (a plain call, or the namespace form whose arguments already fill the slots
+// — a type parameter's `T.alloc(a)` included, in the template walk that names
+// no declaration for it as in each instance walk that does).
+fn TypeChecker_mut_recv_slot(tc: *TypeChecker, node: *ASTNode, callee: string) -> i64
+    if node == null or node.type != NodeType.MethodCall return 0 - 1 end
+    if TC_namespace_call_name(tc, node).length > 0 or TC_call_on_param_namespace(tc, node) return 0 - 1 end
+    return TC_ufcs_receiver_slot(tc, node, callee)
+end
+
+// The calls one body makes that name a declaration the walks resolved
+// (ASTNode_callees_n), in walk order — the only nodes the parameter-mutation
+// fixpoint reads.
+fn TypeChecker_mutparams_calls(walk: *ASTWalk, body: *ASTNode, out: *Vec<*ASTNode>)
+    walk.from(body)
+    loop
+        const node: *ASTNode = walk.next()
+        if node == null return end
+        if (node.type == NodeType.FunctionCall or node.type == NodeType.MethodCall) and ASTNode_callees_n(node) > 0
+            out.push(node)
+        end
+        // What the emitted program calls here with no call node to say so hands the
+        // address of a value on as a written call does (ASTAnnex.emit_calls).
+        if node.annex != null
+            for i in 0 .. node.annex.emit_calls.length
+                out.push(node.annex.emit_calls[i])
+            end
+            for i in 0 .. node.annex.own_calls.length
+                out.push(node.annex.own_calls[i])
+            end
+        end
+    end
+end
+
+// A body whose mask the fixpoint solves: a function as written, or one instance of
+// a generic, under the name the registry knows it by (MutParams_unit) and the key
+// its walk ran under (TC_instance_key, "" as written). Its body's place among the
+// bodies, and where the instances its calls make begin.
+struct WriteUnit
+    name: string
+    key: string
+    body: i64
+    first: i64
+    // The locals of its body that hold an address a parameter holds, read in its
+    // bindings (MutParams_reach).
+    reach: *MutReach
+end
+
+@doc(
+    purpose: "Close the parameter-mutation summary under calls: propagate the calls of each body — of each instance of it, for a generic — into its mask until no mask changes."
+    why: "Direct writes alone let a one-line wrapper launder the property — `Bucket_add` calling `Vec_push(&b.items, x)` would report itself pure. Mutation is transitive, so the summary has to be a FIXPOINT, not a single pass: a wrapper over a wrapper needs the inner one settled first, and source order does not supply that."
+    why: "Each body's calls are collected ONCE — the AST does not change between rounds — and the fixpoint is a worklist over the reverse call edges, as the effect inference's is: a function is recomputed only when the mask of a name it calls grew, and a mask that grows re-enqueues exactly the functions that call that name (MutParams_propagate_call reads a callee's mask by that name and nothing else). Re-walking every body every round cost 8.3 M node visits per self-compile. A mask bit only ever goes 0 → 1, so the least fixpoint is unique whatever order the work is done in, and the loop ends when the queue does: there is no round count to cap, and a cap would be a fixed bound with a silent skip — an under-approximation, which for this summary means a missed rejection rather than a loud failure."
+    why: "Whether a generic writes through a parameter typed `T` is a question of the instance: `set<T>(x: T)` storing `x.f` writes the caller's storage where `T` is `*H` and its own copy where `T` is `H`, and one that hands `x` on does what the instance it calls does. So each instance is a unit of its own, its calls read as its walk resolved them (TemplateInstances.inst_calls, ASTNode_callee_in), and the template as written is one more, which answers for a call no instance was read for. One mask for the template missed every write through a `T` (#1081)."
+)
+fn TypeChecker_mutparams_fixpoint(tc: *TypeChecker, tree: *ASTNode)
+    if tree == null return end
+    // What a type is made of, for which locals hold an address (MutParams_reaches).
+    tc.decls = DeclIndex_of(tc.arena, tc.decls, tree)
+    // The bodies, and the calls each holds, as one flat list: calls of fns[f] are
+    // calls[starts[f] .. starts[f + 1]].
+    mut fns: Vec<*ASTNode> = Vec.new(tc.arena, 256)
+    mut calls: Vec<*ASTNode> = Vec.new(tc.arena, 4096)
+    mut starts: Vec<i64> = Vec.new(tc.arena, 257)
+    mut fn_at: HashMap<string, i64> = HashMap.new(tc.arena, 1024)
+    const bodies: Vec<*ASTNode> = TC_fn_bodies(tc.arena, tree)
+    for i in 0 .. bodies.length
+        const fndef: *ASTNode = bodies[i]
+        if fndef.children.length == 0 continue end
+        _ = fn_at.insert(fndef.lexeme, fns.length)
+        fns.push(fndef)
+        starts.push(calls.length)
+        TypeChecker_mutparams_calls(&tc.every, fndef.body, &calls)
+    end
+    starts.push(calls.length)
+    // The units whose masks are solved: every body as written, then every
+    // instance of a generic one. Per call of a unit, in the order of its body's
+    // calls, the instance it makes there, plus one (0 for none): the calls of
+    // unit u are calls[starts[units[u].body]] onwards, their instances
+    // makes[units[u].first] onwards.
+    mut units: Vec<WriteUnit> = Vec.new(tc.arena, fns.length + 64)
+    mut makes: Vec<i64> = Vec.new(tc.arena, calls.length + calls.length / 8 + 16)
+    mut made: i64 = TC_mark_inst_calls(tc, 0, 0)
+    mut walk: *ReachWalk = ReachWalk_new(tc.arena)
+    for f in 0 .. fns.length
+        const reach: *MutReach = TC_record_unit_mask(tc, fns[f], null, fns[f].lexeme, walk)
+        units.push(WriteUnit { name: fns[f].lexeme, key: "", body: f, first: makes.length, reach: reach })
+        TC_push_makes(&calls, starts[f], starts[f + 1], &makes)
+    end
+    TC_unmark_inst_calls(tc, 0, made)
+    // Each instance's name in the registry, by its position.
+    mut none: Vec<string> = Vec.new(tc.arena, 0)
+    mut names: *Vec<string> = &none
+    if tc.instances != null
+        names = &tc.instances.unit_names
+        for k in 0 .. tc.instances.inst_tmpl.length
+            names.push("")
+            const t: i64 = tc.instances.inst_tmpl[k]
+            if t < 0 or tc.instances.inst_is_struct[k] continue end
+            const f: i64 = fn_at.get(tc.instances.inst_names[k]) ?? -1
+            if f < 0 continue end
+            const g: *ASTNode = tc.instances.tmpl_nodes[t]
+            names[k] = MutParams_unit(tc.arena, fns[f].lexeme, &tc.instances.inst_arg_tys[k])
+            _ = tc.instances.unit_at.insert(names[k], k)
+            const key: string = TC_instance_key(tc.arena, g.lexeme, &tc.instances.inst_arg_tys[k])
+            mut bind: *TyBindings = TC_instance_bindings(tc, g.lexeme, &tc.instances.inst_arg_tys[k])
+            bind.deps = tc.instances.deps.get(key) ?? null
+            const reach: *MutReach = TC_record_unit_mask(tc, g.body, bind, names[k], walk)
+            units.push(WriteUnit { name: names[k], key: key, body: f, first: makes.length, reach: reach })
+            const first: i64 = made
+            made = TC_mark_inst_calls(tc, tc.instances.inst_walk_ids[k], first)
+            TC_push_makes(&calls, starts[f], starts[f + 1], &makes)
+            TC_unmark_inst_calls(tc, first, made)
+        end
+    end
+    // Reverse edges: the units that call each name.
+    mut callers: HashMap<string, Vec<i64>> = HashMap.new(tc.arena, units.length * 2 + 16)
+    for u in 0 .. units.length
+        const b: i64 = units[u].body
+        for k in starts[b] .. starts[b + 1]
+            const inst: i64 = makes[units[u].first + k - starts[b]]
+            for c in 0 .. WriteUnit_callees(&units[u], calls[k], inst)
+                const callee: string = WriteUnit_callee(&units[u], calls[k], inst, c, names)
+                if callee.length == 0 continue end
+                mut list: Vec<i64> = callers.get(callee) ?? Vec.new(tc.arena, 4)
+                list.push(u)
+                _ = callers.insert(callee, list)
+            end
+        end
+    end
+    mut queue: Vec<i64> = Vec.new(tc.arena, units.length + 1)
+    mut queued: Vec<bool> = Vec.filled(tc.arena, units.length, true)
+    for u in 0 .. units.length
+        queue.push(u)
+    end
+    mut head: i64 = 0
+    loop
+        if head >= queue.length break end
+        const u: i64 = queue[head]
+        head = head + 1
+        queued[u] = false
+        const b: i64 = units[u].body
+        const fndef: *ASTNode = fns[b]
+        const name: string = units[u].name
+        mut mask: Vec<i64> = MutParams_mask_to_vec(tc.arena, tc.mut_params, name, fndef.children.length)
+        mut grew: bool = false
+        for k in starts[b] .. starts[b + 1]
+            const call: *ASTNode = calls[k]
+            const inst: i64 = makes[units[u].first + k - starts[b]]
+            for c in 0 .. WriteUnit_callees(&units[u], call, inst)
+                const callee: string = WriteUnit_callee(&units[u], call, inst, c, names)
+                if MutParams_propagate_call(tc.mut_params, fndef, units[u].reach, call, callee, WriteUnit_recv(&units[u], call, inst, c), &mask) grew = true end
+            end
+        end
+        if grew == false continue end
+        MutParamRegistry_set(tc.arena, tc.mut_params, name, MutParams_vec_to_mask(tc.arena, &mask))
+        const who: Result<Vec<i64>> = callers.get(name)
+        if who.ok
+            for c in 0 .. who.value.length
+                const v: i64 = who.value[c]
+                if queued[v] == false
+                    queued[v] = true
+                    queue.push(v)
+                end
+            end
+        end
+    end
+end
+
+// Mark on each generic call the walk numbered @field(walk) met the instance it
+// makes there (ASTAnnex.makes_inst). The walk's calls are one run of
+// TemplateInstances.inst_calls that begins at @field(first) or later; answers
+// where it ends.
+fn TC_mark_inst_calls(tc: *TypeChecker, walk: i64, first: i64) -> i64
+    if tc.instances == null return 0 end
+    mut i: i64 = first
+    loop
+        if i >= tc.instances.inst_calls.length or tc.instances.inst_calls[i].walk > walk break end
+        if tc.instances.inst_calls[i].walk == walk
+            ASTNode_annex(tc.arena, tc.instances.inst_calls[i].call).makes_inst = tc.instances.inst_calls[i].inst + 1
+        end
+        i = i + 1
+    end
+    return i
+end
+
+fn TC_unmark_inst_calls(tc: *TypeChecker, first: i64, end_at: i64)
+    for i in first .. end_at
+        ASTNode_annex(tc.arena, tc.instances.inst_calls[i].call).makes_inst = 0
+    end
+end
+
+// Push onto @field(makes), for each of the calls @field(lo) .. @field(hi), the
+// instance it is marked with (TC_mark_inst_calls).
+fn TC_push_makes(calls: *Vec<*ASTNode>, lo: i64, hi: i64, makes: *Vec<i64>)
+    for k in lo .. hi
+        const call: *ASTNode = calls[k]
+        if call.annex == null
+            makes.push(0)
+        else
+            makes.push(call.annex.makes_inst)
+        end
+    end
+end
+
+// How many callees the call @field(call) of unit @field(u) has: the instance it
+// makes there (@field(inst), 0 for none) is the one; a call an instance's body
+// makes of any other declaration has one too; and a body as written has those
+// of all its instances (ASTNode_callees_n).
+fn WriteUnit_callees(u: *WriteUnit, call: *ASTNode, inst: i64) -> i64
+    // An emitted call one instance's walk decided is that instance's alone.
+    if call.annex != null and call.annex.is_emitted and call.annex.emit_key.length > 0
+        if call.annex.emit_key.eq(AS_WRITTEN_EMITS) return 1 end
+        if call.annex.emit_key.eq(u.key) return 1 end
+        return 0
+    end
+    if inst > 0 or u.key.length > 0 return 1 end
+    return ASTNode_callees_n(call)
+end
+
+// The name in the registry of the @field(c)-th of them; "" for none.
+fn WriteUnit_callee(u: *WriteUnit, call: *ASTNode, inst: i64, c: i64, names: *Vec<string>) -> string
+    if inst > 0 and names[inst - 1].length > 0 return names[inst - 1] end
+    if u.key.length > 0 return ASTNode_callee_in(call, u.key) end
+    return ASTNode_callees_at(call, c)
+end
+
+// And its receiver's slot, -1 for none.
+fn WriteUnit_recv(u: *WriteUnit, call: *ASTNode, inst: i64, c: i64) -> i64
+    if inst > 0 or u.key.length > 0 return ASTNode_callee_recv_in(call, u.key) end
+    return ASTNode_callees_recv_at(call, c)
+end
+
+// Record what the body @field(fndef) writes through, read in the bindings
+// @field(bind) (null as written) under the name @field(unit), and answer the
+// locals of it that hold an address a parameter holds.
+fn TC_record_unit_mask(tc: *TypeChecker, fndef: *ASTNode, bind: *TyBindings, unit: string, walk: *ReachWalk) -> *MutReach
+    walk.params.clear()
+    for i in 0 .. fndef.children.length
+        walk.params.push(TC_subst_or_self(tc, TC_denotes(tc, fndef.children[i].condition), bind))
+    end
+    // By name and through a local: MutParams_reach reads both.
+    ReachWalk_fill(&walk.wrote, fndef.children.length)
+    if walk.body != fndef
+        ReachWalk_clear(walk)
+        ReachWalk_visit(walk, fndef.body)
+        walk.body = fndef
+    end
+    const reach: *MutReach = MutParams_reach(tc.arena, tc.decls, fndef, bind, walk, &walk.wrote)
+    MutParams_record_written(tc.arena, tc.mut_params, unit, &walk.wrote)
+    return reach
+end
+
+// Every function declaration of @field(tree) with a body, in order: top-level, a
+// generic's, and an `implement` block's members.
+fn TC_fn_bodies(arena: *Arena, tree: *ASTNode) -> Vec<*ASTNode>
+    mut out: Vec<*ASTNode> = Vec.new(arena, tree.children.length)
+    for i in 0 .. tree.children.length
+        TC_push_fn_bodies(tree.children[i], &out)
+    end
+    return out
+end
+
+// Push onto @field(out) the function declarations with a body that the top-level
+// declaration @field(child) is or holds. A declaration whose body is C (an FFI or
+// `@extern` binding) has its mask from what it states (MutParams_record_bodyless),
+// not from the empty block it is written with.
+fn TC_push_fn_bodies(child: *ASTNode, out: *Vec<*ASTNode>)
+    if child == null return end
+    if child.type == NodeType.FunctionDef and child.body != null
+        if CodeGen_is_ffi_decl(child) return end
+        out.push(child)
+    elif child.type == NodeType.GenericDef and child.body != null and child.body.type == NodeType.FunctionDef and child.body.body != null
+        out.push(child.body)
+    elif child.type == NodeType.ImplementDef
+        for m in 0 .. child.children.length
+            const meth: *ASTNode = child.children[m]
+            if meth != null and meth.type == NodeType.FunctionDef and meth.body != null out.push(meth) end
+        end
+    end
+end
+
+fn TC_subst_or_self(tc: *TypeChecker, t: *Ty, bind: *TyBindings) -> *Ty
+    if bind == null or t == null return t end
+    return Ty_subst(tc.arena, t, bind)
+end
+
+@doc(
+    purpose: "Reject handing a `const` binding to a call slot the callee writes through."
+    why: "Same sentence as the direct rule, one position over: a `const` protects what it NAMES, and passing it somewhere that writes into it is a write. Blitz signatures cannot express the difference — `Vec_push(v: *Vec<T>, …)` and `Vec_at(v: *Vec<T>, …)` declare the SAME receiver — so the property is read off the callee's BODY by the mutation summary rather than declared, and no read-only pointer spelling has to enter the language."
+    why: "The carve-out is the one the direct rule already has: a `const` that IS a pointer names the pointer, so handing it to a mutating slot mutates the pointee, which it never protected."
+    why: "Silence on anything unresolved — an unknown callee, an argument not rooted in a name, a root whose type does not resolve. The summary answers false for a name it never analyzed, so a caller is never rejected on an unanalyzed callee."
+)
+fn TypeChecker_check_const_receiver(tc: *TypeChecker, node: *ASTNode)
+    if node == null return end
+    // A pipeline's call is judged once the slot its piped value fills is known
+    // (TC_check_const_pipe).
+    if node == tc.pipeline_rhs return end
+    const callee: string = TypeChecker_mut_callee_name(tc, node)
+    if callee.length == 0 return end
+    // -1 = no receiver slot: a plain call, or the namespace form, where the
+    // written arguments already fill the callee's slots one for one.
+    const recv_slot: i64 = TypeChecker_mut_recv_slot(tc, node, callee)
+
+    if recv_slot >= 0 and node.left != null
+        TypeChecker_const_arg_at(tc, node, node.left, callee, recv_slot)
+    end
+    for i in 0 .. node.children.length
+        mut slot: i64 = i
+        // The receiver already occupies its slot, so every written argument at
+        // or past it shifts by one. Below it (the arena of an arena-first
+        // string method) the numbering is unchanged.
+        if recv_slot >= 0 and i >= recv_slot
+            slot = i + 1
+        end
+        TypeChecker_const_arg_at(tc, node, node.children[i], callee, slot)
+    end
+end
+
+// TypeChecker_check_const_receiver for the call @field(call) a pipeline pipes
+// into: the piped value is an argument like the written ones, which it shifts
+// (TC_record_pipe, ASTNode_call_operand).
+fn TC_check_const_pipe(tc: *TypeChecker, call: *ASTNode)
+    const callee: string = TypeChecker_mut_callee_name(tc, call)
+    if callee.length == 0 or ASTNode_piped(call) == null return end
+    for slot in 0 .. ASTNode_call_slots(call)
+        TypeChecker_const_arg_at(tc, call, ASTNode_call_operand(call, slot), callee, slot)
+    end
+end
+
+// The unit the call @field(call) of the declaration @field(callee) is judged
+// against: the instance it makes, where its type arguments are read and name no
+// type parameter of the template being walked, else the declaration.
+fn TC_mut_unit_of_call(tc: *TypeChecker, call: *ASTNode, callee: string) -> string
+    if TC_generic_index_by_name(tc, callee) < 0 return callee end
+    mut nm_slot: string = ""
+    const targs: Vec<*Ty> = TC_instance_of_call(tc, call, &nm_slot)
+    if nm_slot.length == 0 or targs.length == 0 return callee end
+    for i in 0 .. targs.length
+        if TC_type_is_param(tc, targs[i]) return callee end
+    end
+    return MutParams_unit(tc.arena, nm_slot, &targs)
+end
+
+// E_ASSIGN_CONST for the `const` binding @field(name), handed to slot
+// @field(slot) of @field(unit), when that writes through it.
+fn TC_judge_const_arg(tc: *TypeChecker, name: string, unit: string, reason: string, slot: i64, line: i64)
+    if MutParamRegistry_mutates(tc.mut_params, unit, slot) == false return end
+    TCHint_const_receiver(tc, name, MutParams_unit_decl(unit), reason, line)
+end
+
+// The binding half is read here, through the scope only the body pass has;
+// whether the callee writes the slot is the mutation summary's answer, which
+// exists once inference has run — until then the check is held.
+fn TypeChecker_const_arg_at(tc: *TypeChecker, call: *ASTNode, arg: *ASTNode, callee: string, slot: i64)
+    if arg == null return end
+    TC_check_result_arg(tc, call, arg, callee, slot)
+    // (A type parameter's value is a pointer in one instance and not in another:
+    // each instance judges it.)
+    const own: *Ty = TC_resolve_expr_type(tc, arg)
+    if own != null and TC_ty_is_param(tc, own) == false and TC_receiver_takes_address(tc, arg, TC_callee_param_ty(tc, callee, slot)) and TC_expr_is_place(tc, arg) == false and TC_result_field_under(tc, arg) == null
+        if tc.inferred TC_judge_copy_write(tc, call, callee, slot) else TC_hold(tc, HeldKind.CopyWrite, call, callee, "", "", slot) end
+    end
+    TC_ask_const_back(tc, TC_const_ways(tc, arg, false), call, callee, slot, call.line)
+    mut root: *ASTNode = MutParams_arg_root(arg)
+    if root == null return end
+    mut sym: *Symbol = Scope_lookup(tc.current_scope, root.lexeme)
+    if sym == null return end
+    if sym.kind != SymbolKind.Constant return end
+    mut target: *Symbol = sym
+    if sym.const_target != null
+        target = sym.const_target
+    else
+        const rt: *Ty = TC_resolve_expr_type(tc, root)
+        if rt == null or rt.ptrs > 0 return end
+        // A type parameter's value is a pointer in one instance and not in another:
+        // each instance judges it.
+        if TC_ty_is_param(tc, rt) return end
+    end
+    const unit: string = TC_mut_unit_of_call(tc, call, callee)
+    if tc.inferred == false
+        TC_hold(tc, HeldKind.ConstArg, call, unit, target.name, target.imm_reason, slot)
+        return
+    end
+    TC_judge_const_arg(tc, target.name, unit, target.imm_reason, slot, call.line)
+end
+
+// Is @field(e) a `*` of an operand that is no pointer to a value? That is T044's
+// to report
+// (Ty_points_at_value, TC_check_unary_operator), and the write through it lands
+// nowhere.
+fn TC_deref_of_value(tc: *TypeChecker, e: *ASTNode) -> bool
+    if e.type != NodeType.UnaryOp or e.lexeme.eq("*") == false return false end
+    return Ty_points_at_value(TC_resolve_expr_type(tc, e.right)) == false
+end
+
+// One storage hop toward the root of a place or pointer expression: `&`, `.`,
+// `?.`, `->`, `[]`, `*`, or a pointer-offset `+`/`-`.
+fn TC_const_storage_hop(tc: *TypeChecker, e: *ASTNode) -> *ASTNode
+    if e == null return null end
+    if e.type == NodeType.UnaryOp and e.lexeme.eq("&") return e.right end
+    const hop: *ASTNode = MutParams_hop(e)
+    if hop != null return hop end
+    if e.type == NodeType.BinaryOp and (e.lexeme.eq("+") or e.lexeme.eq("-"))
+        const lt: *Ty = TC_resolve_expr_type(tc, e.left)
+        if lt != null and lt.ptrs > 0 return e.left end
+        const rt: *Ty = TC_resolve_expr_type(tc, e.right)
+        if rt != null and rt.ptrs > 0 return e.right end
+    end
+    return null
+end
+
+// Net pointer dereferences crossed by hop @field(e): `+1` for `*`, `[]`, or
+// `.`/`?.`/`->` on a single-level pointer; `-1` for `&`; `0` otherwise.
+fn TC_const_hop_deref(tc: *TypeChecker, e: *ASTNode) -> i64
+    if e == null return 0 end
+    if e.type == NodeType.UnaryOp
+        if e.lexeme.eq("*") return 1 end
+        if e.lexeme.eq("&") return 0 - 1 end
+        return 0
+    end
+    if e.type == NodeType.BinaryOp
+        if e.lexeme.eq("[]") return 1 end
+        if e.lexeme.eq(".") or e.lexeme.eq("->") or e.lexeme.eq("?.")
+            const bt: *Ty = TC_resolve_expr_type(tc, e.left)
+            if bt != null and bt.ptrs == 1 return 1 end
+        end
+    end
+    return 0
+end
+
+// If @field(e) is `&<place>` rooted in a `const` value (or aliases another
+// `const` pointer binding already carrying one — `const p = &s`, `const q = p`,
+// `const pp = &p`), return that `const` value symbol; null otherwise.
+fn TC_const_addr_target(tc: *TypeChecker, e: *ASTNode) -> *Symbol
+    if e == null return null end
+    mut cur: *ASTNode = e
+    mut took_addr: bool = false
+    loop
+        if cur == null return null end
+        if cur.type == NodeType.Identifier break end
+        if cur.type == NodeType.UnaryOp and cur.lexeme.eq("&")
+            took_addr = true
+            cur = cur.right
+            continue
+        end
+        if TC_deref_of_value(tc, cur) return null end
+        cur = TC_const_storage_hop(tc, cur)
+    end
+    mut sym: *Symbol = Scope_lookup(tc.current_scope, cur.lexeme)
+    if sym == null or sym.kind != SymbolKind.Constant return null end
+    if sym.const_target != null return sym.const_target end
+    if took_addr == false return null end
+    const rt: *Ty = TC_resolve_expr_type(tc, cur)
+    if rt == null or rt.ptrs > 0 return null end
+    if TC_ty_is_param(tc, rt) return null end
+    return sym
+end
+
+// DEBT(payload-address-held): held by a `mut` binding or in a value, it is not followed.
+@doc(
+    purpose: "The ways the pointer @field(e) may have come back from a call that was handed the address of a `const` value, or of a Result's payload: a call (`id(&n)`), a `const` binding one was put in, and an offset, a `?` or a part of either. With @field(lent), @field(e) is an operand a call takes by address, and a `const` value it names is a way of its own, with no call. Null for none."
+    why: "`const p = &n` then `*p = 2` is refused, and the same address through a function that answers its argument was not (#1848). A call whose result is no pointer gives back a copy, or a value that holds more than the address: which of its parts it is, nothing here says (#1092)."
+)
+fn TC_const_ways(tc: *TypeChecker, e: *ASTNode, lent: bool) -> *ConstBack
+    if lent
+        const named: *Symbol = TC_const_addr_target(tc, e)
+        if named != null
+            mut own: *ConstBack = ConstBack.alloc(tc.arena)
+            own.target = named
+            return own
+        end
+    end
+    mut cur: *ASTNode = e
+    loop
+        if cur == null return null end
+        if cur.type == NodeType.Identifier
+            const sym: *Symbol = Scope_lookup(tc.current_scope, cur.lexeme)
+            if sym == null or sym.kind != SymbolKind.Constant return null end
+            return sym.const_back
+        end
+        if cur.type == NodeType.Pipeline cur = cur.right end
+        if cur.type == NodeType.FunctionCall or cur.type == NodeType.MethodCall break end
+        if cur.type == NodeType.UnaryOp and cur.lexeme.eq("?")
+            cur = cur.right
+        else
+            cur = TC_const_storage_hop(tc, cur)
+        end
+    end
+    const callee: string = TypeChecker_mut_callee_name(tc, cur)
+    if callee.length == 0 or TC_call_is_struct_literal(cur) return null end
+    mut out: *ConstBack = null
+    const recv: i64 = TypeChecker_mut_recv_slot(tc, cur, callee)
+    for i in 0 - 1 .. cur.children.length
+        mut arg: *ASTNode = cur.left
+        mut slot: i64 = recv
+        if i >= 0
+            arg = cur.children[i]
+            slot = i
+            if recv >= 0 and i >= recv slot = i + 1 end
+        end
+        if slot < 0 or arg == null continue end
+        out = TC_const_way_through(tc, cur, callee, slot, arg, out)
+    end
+    const piped: *ASTNode = ASTNode_piped(cur)
+    if piped != null out = TC_const_way_through(tc, cur, callee, ASTNode_piped_at(cur), piped, out) end
+    return out
+end
+
+// The ways @field(rest), and before them those the operand @field(arg), in slot
+// @field(slot) of the call @field(call) of @field(callee), brings.
+fn TC_const_way_through(tc: *TypeChecker, call: *ASTNode, callee: string, slot: i64, arg: *ASTNode, rest: *ConstBack) -> *ConstBack
+    const at: *Ty = TC_resolve_expr_type(tc, arg)
+    const by_address: bool = TC_receiver_takes_address(tc, arg, TC_callee_param_ty(tc, callee, slot))
+    if by_address == false and (at == null or at.ptrs == 0) return rest end
+    mut place: *ASTNode = arg
+    if arg.type == NodeType.UnaryOp and arg.lexeme.eq("&") place = arg.right end
+    mut way: *ConstBack = null
+    const link: *ASTNode = TC_result_field_under(tc, place)
+    if link != null
+        // (Of `ok` and `error`, TC_check_result_arg reports the address itself.)
+        if link.right.lexeme.eq("value") == false or TC_declares_result(tc) or (by_address == false and place == arg) return rest end
+        way = ConstBack.alloc(tc.arena)
+        const what: string = "`".concat(tc.arena, ContractVerifier_expr_str(tc.arena, place)).concat(tc.arena, "` is written here, through the address that `")
+        way.payload = TC_result_message(tc, place, link, what.concat(tc.arena, TC_fn_shown(tc, callee)).concat(tc.arena, "` hands back"))
+    elif by_address
+        way = TC_const_way_named(tc, arg)
+    else
+        way = TC_const_ways(tc, arg, true)
+    end
+    mut out: *ConstBack = rest
+    loop
+        if way == null return out end
+        mut made: *ConstBack = ConstBack.alloc(tc.arena)
+        made.target = way.target
+        made.payload = way.payload
+        made.call = call
+        made.slot = slot
+        made.inner = way
+        made.next = out
+        out = made
+        way = way.next
+    end
+end
+
+// The way of a place the call takes the address of: the `const` value it is
+// rooted in.
+fn TC_const_way_named(tc: *TypeChecker, place: *ASTNode) -> *ConstBack
+    mut addr: *ASTNode = ASTNode.new(tc.arena, NodeType.UnaryOp, "&", place.line)
+    addr.right = place
+    return TC_const_ways(tc, addr, true)
+end
+
+// A write asked of the ways it may land in a `const` value: through slot
+// @field(slot) of a call of @field(callee), or, when that is "", a store on
+// line @field(line).
+struct ConstBackAsk
+    way: *ConstBack
+    unit: string
+    callee: string
+    slot: i64
+    line: i64
+end
+
+// Ask whether a way of @field(way) is one, where @field(at) writes through
+// slot @field(slot) of @field(callee), or stores ("").
+fn TC_ask_const_back(tc: *TypeChecker, way: *ConstBack, at: *ASTNode, callee: string, slot: i64, line: i64)
+    if way == null return end
+    mut unit: string = ""
+    if callee.length > 0 unit = TC_mut_unit_of_call(tc, at, callee) end
+    tc.const_backs.push(ConstBackAsk { way: way, unit: unit, callee: callee, slot: slot, line: line })
+    const i: i64 = tc.const_backs.length - 1
+    if tc.inferred
+        TC_judge_const_back(tc, i)
+    else
+        TC_hold(tc, HeldKind.ConstBack, at, "", "", "", i)
+    end
+end
+
+// E_ASSIGN_CONST, or E_READONLY_FIELD for a payload, for the write @field(i) of
+// tc.const_backs, when every call of one of its ways hands back what it was handed.
+fn TC_judge_const_back(tc: *TypeChecker, i: i64)
+    const ask: ConstBackAsk = tc.const_backs[i]
+    if ask.unit.length > 0 and MutParamRegistry_mutates(tc.mut_params, ask.unit, ask.slot) == false and TC_address_row(tc, ask.unit, ask.slot).wrote == false return end
+    mut way: *ConstBack = ask.way
+    loop
+        if way == null return end
+        if TC_const_back_holds(tc, way) break end
+        way = way.next
+    end
+    if way.payload.length > 0
+        TypeChecker_error(tc, "E_READONLY_FIELD: ".concat(tc.arena, way.payload), ask.line)
+    elif ask.unit.length > 0
+        TCHint_const_receiver(tc, way.target.name, ask.callee, way.target.imm_reason, ask.line)
+    else
+        TCHint_assignment_const_storage(tc, way.target.name, way.target.imm_reason, ask.line)
+    end
+end
+
+fn TC_const_back_holds(tc: *TypeChecker, way: *ConstBack) -> bool
+    const here: *AddrUnit = TC_address_here(tc)
+    mut w: *ConstBack = way
+    loop
+        if w == null or w.call == null return true end
+        if TC_address_row(tc, AddrUnit_calls(tc, here, w.call), w.slot).back == ADDR_NONE return false end
+        w = w.inner
+    end
+end
+
+// DEBT(const-held-address): inline `&` and `const` pointer bindings to
+// `&<const>` are checked, while a rebindable `mut` local (`mut p = &c`) or a
+// pointer loaded out of a `const` container/Result (`m = got.value`, `p = v.data`
+// then `m.f = 1`) is not judged, nor handed to a call that writes through it.
+// Following those is the open question on #1092.
+@doc(
+    purpose: "Reject a write that reaches anything a `const` binding names (`p.x = 1`, `o.link.n = 1`, `(*(&s)).n = 2`, or through a `const` pointer binding initialized from `&<const>`)."
+    why: "One sentence covers it: a `const` protects what it NAMES, and taking the address of a `const` value — inline (`&s`) or held by a `const` pointer binding (`const p = &s`, `const q = p`) — still addresses that `const`'s storage, while dereferencing past `&` (`*(&e)`, `(&e).f`, `(&e)[0]`) reaches the operand's storage. A `const` pointer to `mut` storage (`const p: *Node = &m`) still names the pointer, not the pointee, so `p.id = 1` stays legal."
+    why: "Depth-independence is what keeps this consistent with the parameter-mutation summary that decides `const v` + `v.push(7)`: the caller cannot see which hops a callee takes, so a rule that stopped at the first pointer would permit through a helper exactly what it forbids written inline. One rule, both positions."
+    why: "Resolution failure is SILENCE, never a guess: a root whose type does not resolve returns without a diagnostic, so an unannotated `const` that nothing pins down keeps compiling rather than being rejected on a hunch. The check can miss; it cannot false-positive."
+)
+fn TypeChecker_reject_const_storage_write(tc: *TypeChecker, lhs: *ASTNode)
+    if lhs == null return end
+    if TC_deref_of_value(tc, lhs) return end
+    mut net_deref: i64 = TC_const_hop_deref(tc, lhs)
+    mut cur: *ASTNode = TC_const_storage_hop(tc, lhs)
+    loop
+        if cur == null return end
+        if cur.type == NodeType.Identifier break end
+        if cur.type == NodeType.FunctionCall or cur.type == NodeType.MethodCall or cur.type == NodeType.Pipeline or (cur.type == NodeType.UnaryOp and cur.lexeme.eq("?"))
+            if net_deref > 0 TC_ask_const_back(tc, TC_const_ways(tc, cur, false), lhs, "", 0, lhs.line) end
+            return
+        end
+        if TC_deref_of_value(tc, cur) return end
+        net_deref = net_deref + TC_const_hop_deref(tc, cur)
+        cur = TC_const_storage_hop(tc, cur)
+    end
+
+    mut sym: *Symbol = Scope_lookup(tc.current_scope, cur.lexeme)
+    if sym == null return end
+    if sym.kind != SymbolKind.Constant return end
+    if sym.const_target != null and net_deref > 0
+        TCHint_assignment_const_storage(tc, sym.const_target.name, sym.const_target.imm_reason, lhs.line)
+        return
+    end
+    if net_deref > 0 TC_ask_const_back(tc, sym.const_back, lhs, "", 0, lhs.line) end
+    const rt: *Ty = TC_resolve_expr_type(tc, cur)
+    if rt == null return end
+    if rt.ptrs > 0 and net_deref > 0 return end
+    // A type parameter's value is a pointer in one instance and not in another:
+    // each instance judges it.
+    if TC_ty_is_param(tc, rt) return end
+    TCHint_assignment_const_storage(tc, cur.lexeme, sym.imm_reason, lhs.line)
+end

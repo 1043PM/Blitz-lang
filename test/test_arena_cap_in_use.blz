@@ -1,0 +1,171 @@
+// A cap counts bytes IN USE — every byte the bump pointer passed since the last
+// reset — never the room a chunk holds beyond them. A container that outgrows
+// its chunk takes a chunk with room for the next doubling (the growth reserve,
+// lib/preamble.h), and that room is no byte any allocation got: a cap that
+// charged it refused an allocation that fits, while the growth inside it went
+// uncounted. The numbers below are exact for a 64 KB chunk and a Vec<i64>: the
+// first chunk holds the buffer up to 64 KB, the doubling to 128 KB takes a
+// chunk of 256 KB and the one to 256 KB extends in place inside it.
+
+// ── headroom costs no cap anything ──────────────────────────────────────────
+
+test "a later allocation the cap admits is not refused by the headroom a growth took"
+    mut a = Arena.new(65536)
+    defer a.destroy()
+    a.setGrowthCap(40 * 1024 * 1024)
+    a.setOomPolicy(1)
+    mut v: Vec<i64> = Vec.new(&a, 8)
+    for i in 0 .. 1048576
+        v.push(i)?
+    end
+    // In use (13.3 MiB): 64 KB + 256 KB + 1 MB + 4 MB left behind by the
+    // doublings, and the 8 MB buffer in a 16 MB chunk. A cap counting what the
+    // arena holds counted that chunk whole — 20.4 MiB — and the 20 MiB block
+    // below past 40.
+    assertEq(a.footprint(), 13959168)?
+    const block: *u8 = a.tryAllocBytes(20 * 1024 * 1024)
+    assertTrue(block != null)?
+    assertEq(a.footprint(), 13959168 + 20971520)?
+    assertFalse(a.overflowed())?
+end
+
+test "growth inside the headroom extends in place, with no cap set"
+    mut a = Arena.new(65536)
+    defer a.destroy()
+    mut v: Vec<i64> = Vec.new(&a, 8)
+    for i in 0 .. 16384
+        v.push(i)?
+    end
+    // The 128 KB buffer is the first allocation of a 256 KB chunk.
+    const at: *i64 = v.data
+    assertEq(a.footprint(), 65536 + 131072)?
+    v.push(16384)?
+    assertTrue(v.data == at)?
+    assertEq(v.capacity, 32768)?
+    assertEq(a.footprint(), 65536 + 262144)?
+    assertEq(v[16384], 16384)?
+end
+
+// ── a cap reached by growth inside the headroom: refused there ─────────────
+// The same Vec, with a cap set 64 KB above what is in use once its buffer is
+// 128 KB: the doubling to 256 KB would fit the chunk, but not the cap.
+
+test "a fallible growth inside the headroom is refused at the cap under OomPolicy.Fail"
+    mut a = Arena.new(65536)
+    defer a.destroy()
+    a.setOomPolicy(1)
+    mut v: Vec<i64> = Vec.new(&a, 8)
+    for i in 0 .. 16384
+        v.push(i)?
+    end
+    const at: *i64 = v.data
+    a.setGrowthCap(a.footprint() + 65536)
+    const r = v.push(16384)
+    assertFalse(r.ok)?
+    assertEq(r.error, "oom")?
+    assertEq(v.length, 16384)?
+    assertTrue(v.data == at)?
+    assertEq(a.footprint(), 65536 + 131072)?
+    assertTrue(a.overflowed())?
+end
+
+test "a small allocation into the headroom is refused at the cap under OomPolicy.Fail"
+    mut a = Arena.new(65536)
+    defer a.destroy()
+    a.setOomPolicy(1)
+    mut v: Vec<i64> = Vec.new(&a, 8)
+    for i in 0 .. 16384
+        v.push(i)?
+    end
+    a.setGrowthCap(a.footprint() + 64)
+    const fits: *u8 = a.tryAllocBytes(64)
+    assertTrue(fits != null)?
+    const past: *u8 = a.tryAllocBytes(1)
+    assertTrue(past == null)?
+    assertEq(a.footprint(), 65536 + 131072 + 64)?
+    assertTrue(a.overflowed())?
+end
+
+test "a non-fallible growth inside the headroom marks the arena at the cap under OomPolicy.Fail"
+    mut a = Arena.new(65536)
+    defer a.destroy()
+    a.setOomPolicy(1)
+    mut sb: StringBuilder = StringBuilder.new(&a, 65536)
+    const kb: string = "x".repeat(&a, 1024)
+    // The builder's 64 KB buffer fills the first chunk; `kb` is in the 128 KB
+    // growth's chunk, so the growth is measured from 64 KB + 1 KB + 128 KB.
+    for i in 0 .. 128
+        sb.append(kb)
+    end
+    assertEq(sb.capacity, 131072)?
+    a.setGrowthCap(a.footprint() + 65536)
+    assertFalse(a.overflowed())?
+    sb.append(kb)
+    assertTrue(a.overflowed())?
+    assertEq(sb.length, 129 * 1024)?
+end
+
+test "a fallible growth inside the headroom stops at the cap under OomPolicy.Abort" stops "had 196608 bytes in use and needed 262144 more, past its growth cap of 262144 bytes"
+    mut a = Arena.new(65536)
+    defer a.destroy()
+    mut v: Vec<i64> = Vec.new(&a, 8)
+    for i in 0 .. 16384
+        v.push(i)?
+    end
+    a.setGrowthCap(a.footprint() + 65536)
+    v.push(16384)?
+end
+
+test "a growth inside the headroom stops at the hard cap" stops "Arena hard cap exceeded! Requested: 262144, In use: 196608, Hard Cap: 262144"
+    mut a = Arena.new(65536)
+    defer a.destroy()
+    a.setOomPolicy(1)
+    mut v: Vec<i64> = Vec.new(&a, 8)
+    for i in 0 .. 16384
+        v.push(i)?
+    end
+    a.setHardCap(a.footprint() + 65536)
+    v.push(16384)?
+end
+
+// ── what footprint() and peak() report ─────────────────────────────────────
+
+test "footprint() is the bytes in use, never a chunk's unused room"
+    mut a = Arena.new(1024)
+    defer a.destroy()
+    assertEq(a.footprint(), 0)?
+    const small: *u8 = a.allocBytes(100)
+    assertEq(a.footprint(), 100)?
+    // Past the 1024-byte chunk: a chunk of its own. The first chunk's
+    // 924-byte tail is no byte any allocation got.
+    const big: *u8 = a.allocBytes(2048)
+    assertEq(a.footprint(), 2148)?
+    assertEq(a.peak(), 2148)?
+    a.reset()
+    assertEq(a.footprint(), 0)?
+    assertEq(a.peak(), 2148)?
+    assertEq(a.chunkSize(), 1024)?
+end
+
+// ── a reset loop ───────────────────────────────────────────────────────────
+
+test "a reset loop under a cap: the same bytes in use every round, none after its reset"
+    mut a = Arena.new(65536)
+    defer a.destroy()
+    // 14 MiB: above the 13.3 MiB each round puts in use, below the 20.4 MiB
+    // of chunks it holds.
+    a.setGrowthCap(14 * 1024 * 1024)
+    a.setOomPolicy(1)
+    for r in 0 .. 6
+        mut v: Vec<i64> = Vec.new(&a, 8)
+        for i in 0 .. 1048576
+            v.push(i + r)?
+        end
+        assertEq(v[1048575], 1048575 + r)?
+        assertEq(a.footprint(), 13959168)?
+        a.reset()
+        assertEq(a.footprint(), 0)?
+    end
+    assertFalse(a.overflowed())?
+    assertEq(a.peak(), 13959168)?
+end

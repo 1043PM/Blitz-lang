@@ -1,0 +1,844 @@
+// TypeChecker sub-registries — extracted from src/typechecker.blz to keep the
+// TypeChecker struct under the field budget. Each registry owns its own columns
+// + helpers.
+//
+// All helpers follow the same shape:
+//   *_new(arena, cap) -> *Registry   — allocate + zero
+//   *_add(reg, ...)                  — push
+//   *_contains / *_lookup            — read-side accessors
+//
+// Every registry is parallel columns held in Vec: an entry occupies index i of
+// each column, so the lengths are equal by construction and a `_count` helper
+// reads whichever column an entry always carries.
+
+import "src/parser.blz"
+import "src/std_unread.blz"
+import "src/ty.blz"
+
+// ── NameIndex ──────────────────────────────────────────────────────────────
+// Open-addressed name → entry-index side table, shared by the registries below
+// whose lookups run hot. It indexes an EXISTING `names` column rather than
+// owning storage, so a registry keeps its insertion-ordered parallel columns
+// (`blitz api` walks EffectRegistry's) and only gains two fields.
+//
+// It takes the column as a *Vec<string> rather than a raw pointer plus a
+// separately-passed count. The count was the argument most able to disagree
+// with the array it described — a rebuild called with a stale one would index
+// the wrong prefix and every later lookup would silently miss — and a Vec
+// carries its own length, so that disagreement is no longer expressible.
+//
+// `slots` stays a plain *i64. It is a FIXED-size table whose every slot is live
+// from allocation (initialized to -1 and probed by hash), not a sequence that
+// is appended to, so a Vec's len would describe nothing about it.
+//
+// Slot capacity is a power of two and kept under half full, so a probe always
+// terminates on an empty slot. A duplicate name keeps the FIRST index — the
+// linear scans this replaces returned the first match too.
+
+fn NameIndex_cap_for(entries: i64) -> i64
+    mut c: i64 = 16
+    loop
+        if c >= entries * 4 break end
+        c = c * 2
+    end
+    return c
+end
+
+// Slot holding `name`, or the first empty slot when it is absent — the caller
+// tells the two apart by testing `slots[s] < 0`.
+fn NameIndex_probe(names: *Vec<string>, slots: *Vec<i64>, slot_cap: i64, name: string) -> i64
+    const mask: i64 = slot_cap - 1
+    mut s: i64 = name.keyHash() & mask
+    loop
+        const e: i64 = slots[s]
+        if e < 0 return s end
+        if String.eq(names[e], name) return s end
+        s = (s + 1) & mask
+    end
+end
+
+// Entry index for `name`, or -1 when it is absent.
+fn NameIndex_find(names: *Vec<string>, slots: *Vec<i64>, slot_cap: i64, name: string) -> i64
+    return slots[NameIndex_probe(names, slots, slot_cap, name)]
+end
+
+// Build (or rebuild, after a capacity change) the table over every entry of
+// `names`.
+fn NameIndex_build(arena: *Arena, names: *Vec<string>, slot_cap: i64) -> Vec<i64>
+    mut slots: Vec<i64> = Vec.filled(arena, slot_cap, 0)
+    for i in 0 .. slot_cap
+        slots[i] = -1
+    end
+    for i in 0 .. names.length
+        const s: i64 = NameIndex_probe(names, &slots, slot_cap, names[i])
+        if slots[s] < 0
+            slots[s] = i
+        end
+    end
+    return slots
+end
+
+// ── StringSet ──────────────────────────────────────────────────────────────
+// Used by struct/machine/enum/union sets in TypeChecker.
+
+struct StringSet
+    items: Vec<string>
+    // Membership, by hash: every name in @field(items).
+    members: HashMap<string, i64>
+end
+
+fn StringSet_new(arena: *Arena, cap: i64) -> *StringSet
+    mut s: *StringSet = Arena.allocStringSet(arena)
+    s.items = Vec_new<string>(arena, cap)
+    s.members = HashMap.new(arena, cap * 2 + 16)
+    return s
+end
+
+fn StringSet_add(arena: *Arena, s: *StringSet, name: string)
+    s.items.push(name)
+    if s.members.has(name) == false s.members.insert(name, 1) end
+end
+
+fn StringSet_contains(s: *StringSet, name: string) -> bool
+    return s.members.has(name)
+end
+
+// ── UnionVariantRegistry ───────────────────────────────────────────────────
+// Tracks union variants (`Foo_Bar`), the parent union, and the payload type
+// (null if the variant has no payload). The payload is the FULL type
+// (`Vec<i64>`, `Vec<i64>*`), never the bare base: `Vec<i64>` and `Vec<string>`
+// are different payloads, and a reader that compares two of them (the
+// or-pattern rule) must be able to tell them apart.
+
+struct UnionVariantRegistry
+    variants: Vec<string>
+    parents: Vec<string>
+    payloads: Vec<*Ty>
+    // Where each name is in the columns above: its first entry.
+    index: HashMap<string, i64>
+end
+
+fn UnionVariantRegistry_new(arena: *Arena, cap: i64) -> *UnionVariantRegistry
+    mut r: *UnionVariantRegistry = Arena.allocUnionVariantRegistry(arena)
+    r.variants = Vec_new<string>(arena, cap)
+    r.parents = Vec_new<string>(arena, cap)
+    r.payloads = Vec.new(arena, cap)
+    r.index = HashMap.new(arena, cap)
+    return r
+end
+
+fn UnionVariantRegistry_add(arena: *Arena, r: *UnionVariantRegistry, full_name: string, parent: string, payload: *Ty)
+    if r.index.has(full_name) == false r.index.insert(full_name, r.variants.length) end
+    r.variants.push(full_name)
+    r.parents.push(parent)
+    r.payloads.push(payload)
+end
+
+// The union a variant belongs to, by the variant's full name ("Foo_Bar" -> "Foo").
+// "" when nothing by that name is a variant. The parents column was already
+// recorded and had no reader; a variant CONSTRUCTOR call is how a union-typed
+// binding gets written without an annotation (`const s = Shape_Circle(5)`), and
+// that is the only place the binding's type can be recovered from — the
+// constructor is a preamble macro, so FnSigRegistry has no entry for it.
+fn UnionVariantRegistry_parent(r: *UnionVariantRegistry, full_name: string) -> string
+    const idx: i64 = r.index.get(full_name) ?? -1
+    if idx < 0 return "" end
+    return r.parents[idx]
+end
+
+// Look up the payload type for a variant by its full name ("Foo_Bar").
+// Returns null if the variant has no payload or is not found.
+fn UnionVariantRegistry_payload(r: *UnionVariantRegistry, full_name: string) -> *Ty
+    const idx: i64 = r.index.get(full_name) ?? -1
+    if idx < 0 return null end
+    return r.payloads[idx]
+end
+
+// ── EffectRegistry ─────────────────────────────────────────────────────────
+// Maps function name → declared effects (`performs` clause) + the file the
+// function was declared in. Used by effect-subset checking and `blitz api` JSON.
+
+// The three parallel columns stay insertion-ordered (`blitz api` walks them to
+// list every function carrying an effect); `slots` is the NameIndex over them.
+// Effect inference alone issues ~32k lookups over ~840 entries on the compiler's
+// own source, which a linear scan turned into ~15M string compares.
+struct EffectRegistry
+    names: Vec<string>
+    effects: Vec<string>
+    files: Vec<string>
+    slots: Vec<i64>
+    slot_cap: i64
+    // The call edges effect inference read (TypeChecker_infer_effects): the
+    // callees of inference unit u are unit_edges[unit_starts[u] ..
+    // unit_starts[u + 1]], and unit_index maps a unit's name to the first unit
+    // carrying it — kept so a later reader of the same graph (the grant, D1's
+    // check) does not walk every body again.
+    unit_edges: Vec<string>
+    unit_starts: Vec<i64>
+    unit_index: HashMap<string, i64>
+    // The calls the bodies the compiler GENERATES make (TC_generated_units:
+    // derived helpers, invariant checkers, container intrinsics), one
+    // comma-joined list per inference unit, "" for a unit the program
+    // declares — the callers no call node of the tree spells, kept for the
+    // passes that must know every caller of a function (ovf_calls.blz).
+    generated: Vec<string>
+    // Whom a name that it doesn't have is said to (StdReach_ask), or null.
+    reach: *StdReach
+end
+
+fn EffectRegistry_new(arena: *Arena, cap: i64) -> *EffectRegistry
+    mut r: *EffectRegistry = Arena.allocEffectRegistry(arena)
+    r.names = Vec_new<string>(arena, cap)
+    r.effects = Vec_new<string>(arena, cap)
+    r.files = Vec_new<string>(arena, cap)
+    r.slot_cap = NameIndex_cap_for(cap)
+    r.slots = NameIndex_build(arena, &r.names, r.slot_cap)
+    r.unit_edges = Vec_new<string>(arena, 1)
+    r.unit_starts = Vec_new<i64>(arena, 1)
+    r.unit_index = HashMap.new(arena, 1)
+    r.generated = Vec_new<string>(arena, 1)
+    r.reach = null
+    return r
+end
+
+// EffectRegistry_has, for whoever gives the name its effects when it has none, so that nothing is lost by a no.
+fn EffectRegistry_filled(r: *EffectRegistry, name: string) -> bool
+    return NameIndex_find(&r.names, &r.slots, r.slot_cap, name) >= 0
+end
+
+// The entry of @field(name), or -1.
+fn EffectRegistry_at(r: *EffectRegistry, name: string) -> i64
+    const at: i64 = NameIndex_find(&r.names, &r.slots, r.slot_cap, name)
+    if at < 0 and r.reach != null StdReach_ask(r.reach, name) end
+    return at
+end
+
+fn EffectRegistry_add(arena: *Arena, r: *EffectRegistry, name: string, effects: string, file: string)
+    r.names.push(name)
+    r.effects.push(effects)
+    r.files.push(file)
+    if r.names.length * 2 >= r.slot_cap
+        r.slot_cap = r.slot_cap * 2
+        r.slots = NameIndex_build(arena, &r.names, r.slot_cap)
+    else
+        const s: i64 = NameIndex_probe(&r.names, &r.slots, r.slot_cap, name)
+        if r.slots[s] < 0
+            r.slots[s] = r.names.length - 1
+        end
+    end
+end
+
+// Overwrite an entry's effect set. Used by effect inference, which widens a
+// function's set to include everything its callees perform.
+fn EffectRegistry_set(r: *EffectRegistry, name: string, effects: string) -> bool
+    const e: i64 = NameIndex_find(&r.names, &r.slots, r.slot_cap, name)
+    if e < 0 return false end
+    r.effects[e] = effects
+    return true
+end
+
+fn EffectRegistry_has(r: *EffectRegistry, name: string) -> bool
+    return EffectRegistry_at(r, name) >= 0
+end
+
+fn EffectRegistry_get(r: *EffectRegistry, name: string) -> string
+    const e: i64 = EffectRegistry_at(r, name)
+    if e < 0 return "" end
+    return r.effects[e]
+end
+
+// ── VisibilityRegistry ─────────────────────────────────────────────────────
+// Maps a top-level declaration name → the file that declared it + whether it
+// carried `pub`. Keyed by NAME because Blitz's namespace is flat: one name is
+// one declaration program-wide (E_DUP_FN enforces it), so a name determines its
+// declaring module without a per-file table.
+//
+// Same three-parallel-column + NameIndex shape as EffectRegistry above, and for
+// the same reason: the visibility check runs once per resolved reference, so a
+// linear scan over ~1.1k entries would be a per-call string-compare sweep.
+// Stores the declaring MODULE (a canonical directory), not the raw file path:
+// module identity is file identity, and one directory reaches the typechecker
+// under several spellings. Canonicalizing once per file at its FileBoundary
+// keeps the per-reference check a plain string compare — `Path_canonical` is a
+// realpath syscall and `performs fs`, neither of which belongs on a path walked
+// once per resolved name.
+struct VisibilityRegistry
+    names: Vec<string>
+    modules: Vec<string>
+    pubs: Vec<i64>            // 1 = declared `pub`, 0 = private to its module
+    slots: Vec<i64>
+    slot_cap: i64
+    // Whom a name that it doesn't have is said to (StdReach_ask), or null.
+    reach: *StdReach
+end
+
+fn VisibilityRegistry_new(arena: *Arena, cap: i64) -> *VisibilityRegistry
+    // The auto-generated allocator, not an `Arena.allocX` preamble macro: this
+    // runs once per compilation, so the macro's only advantage (skipping the
+    // zero-init memset on the parser's hot path) buys nothing, and it would
+    // cost a three-place FFI registration plus a two-step bootstrap.
+    mut r: *VisibilityRegistry = VisibilityRegistry_alloc(arena)
+    r.names = Vec_new<string>(arena, cap)
+    r.modules = Vec_new<string>(arena, cap)
+    r.pubs = Vec_new<i64>(arena, cap)
+    r.slot_cap = NameIndex_cap_for(cap)
+    r.slots = NameIndex_build(arena, &r.names, r.slot_cap)
+    r.reach = null
+    return r
+end
+
+// The entry of @field(name), or -1.
+fn VisibilityRegistry_at(r: *VisibilityRegistry, name: string) -> i64
+    const at: i64 = NameIndex_find(&r.names, &r.slots, r.slot_cap, name)
+    if at < 0 and r.reach != null StdReach_ask(r.reach, name) end
+    return at
+end
+
+fn VisibilityRegistry_add(arena: *Arena, r: *VisibilityRegistry, name: string, module: string, is_pub: bool)
+    r.names.push(name)
+    r.modules.push(module)
+    mut flag: i64 = 0
+    if is_pub flag = 1 end
+    r.pubs.push(flag)
+    if r.names.length * 2 >= r.slot_cap
+        r.slot_cap = r.slot_cap * 2
+        r.slots = NameIndex_build(arena, &r.names, r.slot_cap)
+    else
+        const s: i64 = NameIndex_probe(&r.names, &r.slots, r.slot_cap, name)
+        if r.slots[s] < 0
+            r.slots[s] = r.names.length - 1
+        end
+    end
+end
+
+// The module that declared `name`, or "" when the name is not a registered
+// top-level declaration. "" is the unknown-is-silent answer every caller
+// treats as "no visibility opinion" — an FFI stub, a synthesized callee, or a
+// local all land here and must never be reported as private.
+fn VisibilityRegistry_module(r: *VisibilityRegistry, name: string) -> string
+    const e: i64 = VisibilityRegistry_at(r, name)
+    if e < 0 return "" end
+    return r.modules[e]
+end
+
+fn VisibilityRegistry_is_pub(r: *VisibilityRegistry, name: string) -> bool
+    const e: i64 = VisibilityRegistry_at(r, name)
+    if e < 0 return true end
+    return r.pubs[e] == 1
+end
+
+// ── CapabilityRegistry ─────────────────────────────────────────────────────
+// Per-module capability constraints (path/host glob patterns), and the
+// declarations they constrain: `grants` maps a function name to one grant kind
+// per declared parameter slot ("" for a slot with none), from
+// `@path(...)` / `@host(...)` / `@exec(...)` (TC_register_grants), as written
+// or as inferred on a private function (TC_infer_marks); `writes` holds the
+// functions whose declaration marks a `@path` parameter `@writes(...)`;
+// `release_decls` the declarations a `@release(...)` parameter's type names,
+// each to the first function that marks one (the handle's release, named in
+// E_OPAQUE_FIELD);
+// `carry_slots` / `carry_fns` / `carry_rows` what each function's parameters
+// could carry (TC_marks_slots), by name, confirmed by the declaration node.
+
+struct CapabilityRegistry
+    files: Vec<string>
+    grant_kinds: Vec<string>  // a grant kind: "path" or "host"
+    patterns: Vec<string>   // glob pattern
+    grants: HashMap<string, string>
+    writes: HashMap<string, bool>
+    release_decls: HashMap<string, string>
+    carry_slots: HashMap<string, i64>
+    carry_fns: Vec<*ASTNode>
+    carry_rows: Vec<string>
+end
+
+fn CapabilityRegistry_new(arena: *Arena, cap: i64) -> *CapabilityRegistry
+    mut r: *CapabilityRegistry = Arena.allocCapabilityRegistry(arena)
+    r.files = Vec_new<string>(arena, cap)
+    r.grant_kinds = Vec_new<string>(arena, cap)
+    r.patterns = Vec_new<string>(arena, cap)
+    r.grants = HashMap.new(arena, 64)
+    r.writes = HashMap.new(arena, 16)
+    r.release_decls = HashMap.new(arena, 8)
+    r.carry_slots = HashMap.new(arena, 256)
+    r.carry_fns = Vec.new(arena, 256)
+    r.carry_rows = Vec.new(arena, 256)
+    return r
+end
+
+fn CapabilityRegistry_add(arena: *Arena, r: *CapabilityRegistry, file: string, cap_type: string, pattern: string)
+    r.files.push(file)
+    r.grant_kinds.push(cap_type)
+    r.patterns.push(pattern)
+end
+
+// ── ModuleRegistry ─────────────────────────────────────────────────────────
+// Tracks files seen via FileBoundary + their `allow` declarations.
+// `register` dedups by file path: a second call for the same file with
+// has_allow=true merges the new allows into the existing entry.
+
+struct ModuleRegistry
+    files: Vec<string>
+    allows: Vec<string>       // comma-separated allowed effects
+    has_allow: Vec<i64>       // 1 if file has an allow decl, 0 otherwise
+end
+
+fn ModuleRegistry_new(arena: *Arena, cap: i64) -> *ModuleRegistry
+    mut r: *ModuleRegistry = Arena.allocModuleRegistry(arena)
+    r.files = Vec_new<string>(arena, cap)
+    r.allows = Vec_new<string>(arena, cap)
+    r.has_allow = Vec_new<i64>(arena, cap)
+    return r
+end
+
+fn ModuleRegistry_register(arena: *Arena, r: *ModuleRegistry, file: string, allows: string, has_allow: bool)
+    for i in 0 .. r.files.length
+        if String.eq(r.files[i], file)
+            if has_allow
+                if r.has_allow[i] == 1 and r.allows[i].length > 0 and allows.length > 0
+                    mut merged: string = String.concat(arena, r.allows[i], ",")
+                    r.allows[i] = merged.concat(arena, allows)
+                else
+                    r.allows[i] = allows
+                end
+                r.has_allow[i] = 1
+            end
+            return
+        end
+    end
+    r.files.push(file)
+    r.allows.push(allows)
+    if has_allow
+        r.has_allow.push(1)
+    else
+        r.has_allow.push(0)
+    end
+end
+
+fn ModuleRegistry_get_allow(r: *ModuleRegistry, file: string, out_has_allow: *i64) -> string
+    for i in 0 .. r.files.length
+        if String.eq(r.files[i], file)
+            raw(out_has_allow[0]) = r.has_allow[i]
+            return r.allows[i]
+        end
+    end
+    raw(out_has_allow[0]) = 0
+    return ""
+end
+
+// ── GenericTemplateRegistry ────────────────────────────────────────────────
+// Registered generic template names with their expected param count.
+//
+// `is_fn` separates `generic fn` templates from `generic struct` ones. The two
+// mangle differently at a call site and the unknown-callee check reverses each
+// mangling, so conflating them would make it accept anything sharing a generic
+// struct's prefix (every `Vec_*` name, hallucinated ones included).
+
+// The four signature columns mirror FnSigRegistry's, which deliberately holds
+// no generic entry (a generic's signature is per-instantiation, so a plain-call
+// lookup on one would be wrong). They are read only AFTER the call site's type
+// arguments have been bound to `type_params`, which is what turns a
+// per-instantiation signature into a concrete one:
+//   type_params — the declared type-parameter names, comma-joined ("T", "K,V").
+//                 Same string the GenericDef node carries as its lexeme.
+//   params      — declared value-parameter types, positionally, each a FULL
+//                 type spelled BEFORE substitution (`v: *Vec<T>, x: T` gives
+//                 `Vec<T>*`, `T`); null for an unannotated parameter, read as
+//                 "unresolved" (GenericTemplateRegistry_param).
+//   rets        — the declared return type, whole and before substitution
+//                 (TypeChecker_declared_ret: `Vec<T>*` for `-> *Vec<T>`,
+//                 `Result<void>`); null for none.
+//   arities     — declared value-parameter count, -1 when the entry carries no
+//                 trustworthy parameter list (a `generic struct`, whose
+//                 children are FIELDS rather than parameters).
+struct GenericTemplateRegistry
+    names: Vec<string>
+    param_counts: Vec<i64>
+    is_fn: Vec<i64>
+    type_params: Vec<string>
+    params: Vec<Vec<*Ty>>
+    rets: Vec<*Ty>
+    arities: Vec<i64>
+    // Parameters 0 and 1 as a receiver call reads them (RecvSig).
+    recv_sigs: Vec<*RecvSig>
+    // Name -> the FIRST entry of that name; the first that is a function; the
+    // first and the last that is a generic struct.
+    first: HashMap<string, i64>
+    first_fn: HashMap<string, i64>
+    first_struct: HashMap<string, i64>
+    last_struct: HashMap<string, i64>
+    // The next function registered under the entry's own name, or -1.
+    next_fn: Vec<i64>
+    // The length of each entry's TC_method_head, read for all of them at once
+    // when a question finds fewer than there are entries (TC_method_head_len).
+    heads: Vec<i64>
+    // The bits (GenericTemplateRegistry_bit) of the templates' names.
+    firsts: u64
+    // Where a lookup writes the declared name it reads off a C name.
+    key: StringBuilder
+    // Whom a name that it doesn't have is said to (StdReach_ask), or null.
+    reach: *StdReach
+end
+
+fn GenericTemplateRegistry_new(arena: *Arena, cap: i64) -> *GenericTemplateRegistry
+    mut r: *GenericTemplateRegistry = Arena.allocGenericTemplateRegistry(arena)
+    r.names = Vec_new<string>(arena, cap)
+    r.param_counts = Vec_new<i64>(arena, cap)
+    r.is_fn = Vec_new<i64>(arena, cap)
+    r.type_params = Vec_new<string>(arena, cap)
+    r.params = Vec.new(arena, cap)
+    r.rets = Vec.new(arena, cap)
+    r.arities = Vec_new<i64>(arena, cap)
+    r.recv_sigs = Vec.new(arena, cap)
+    r.first = HashMap.new(arena, cap * 2 + 16)
+    r.first_fn = HashMap.new(arena, cap * 2 + 16)
+    r.first_struct = HashMap.new(arena, cap * 2 + 16)
+    r.last_struct = HashMap.new(arena, cap * 2 + 16)
+    r.next_fn = Vec_new<i64>(arena, cap)
+    r.heads = Vec_new<i64>(arena, cap)
+    r.firsts = 0
+    r.key = StringBuilder.new(arena, 64)
+    r.reach = null
+    return r
+end
+
+// The bit, of 64, of the byte @field(name) begins with; every bit for an empty
+// name, which every name begins with.
+fn GenericTemplateRegistry_bit(name: string) -> u64
+    const one: u64 = 1
+    if name.length == 0 return wrapping(one - 2) end
+    return one << (name[0] & 63)
+end
+
+fn GenericTemplateRegistry_add(arena: *Arena, r: *GenericTemplateRegistry, name: string, param_count: i64, is_fn: bool, type_params: string, params: Vec<*Ty>, ret: *Ty, arity: i64)
+    if r.first.has(name) == false r.first.insert(name, r.names.length) end
+    if is_fn
+        mut before: i64 = r.first_fn.get(name) ?? -1
+        if before < 0
+            r.first_fn.insert(name, r.names.length)
+        else
+            // A second declaration of a name is an error the author mends
+            // (E_DUP_FN), so a chain is an entry or two long.
+            loop
+                if r.next_fn[before] < 0 break end
+                before = r.next_fn[before]
+            end
+            r.next_fn[before] = r.names.length
+        end
+    end
+    if is_fn == false
+        if r.first_struct.has(name) == false r.first_struct.insert(name, r.names.length) end
+        r.last_struct.insert(name, r.names.length)
+    end
+    r.names.push(name)
+    r.firsts = r.firsts | GenericTemplateRegistry_bit(name)
+    r.next_fn.push(0 - 1)
+    r.param_counts.push(param_count)
+    mut flag: i64 = 0
+    if is_fn flag = 1 end
+    r.is_fn.push(flag)
+    r.type_params.push(type_params)
+    r.params.push(params)
+    r.rets.push(ret)
+    r.arities.push(arity)
+    r.recv_sigs.push(Registry_recv_sig_of(arena, &params))
+end
+
+// The first template of a function, of a struct, or of either, that is named @field(name); -1 for none.
+fn GenericTemplateRegistry_fn(r: *GenericTemplateRegistry, name: string) -> i64
+    const at: i64 = r.first_fn.get(name) ?? -1
+    if at < 0 and r.reach != null StdReach_ask_template(r.reach, name) end
+    return at
+end
+fn GenericTemplateRegistry_struct(r: *GenericTemplateRegistry, name: string) -> i64
+    const at: i64 = r.first_struct.get(name) ?? -1
+    if at < 0 and r.reach != null StdReach_ask_template(r.reach, name) end
+    return at
+end
+fn GenericTemplateRegistry_any(r: *GenericTemplateRegistry, name: string) -> i64
+    const at: i64 = r.first.get(name) ?? -1
+    if at < 0 and r.reach != null StdReach_ask_template(r.reach, name) end
+    return at
+end
+
+@doc(
+    purpose: "The first `generic fn` declared under the name that the C name @field(s) spells in its first @field(head) bytes and, when @field(tail) is not -1, in what follows @field(tail): `Box_put_at` for `Box_i64_put_0at` with 3 and 8. -1 when either part is not one segment, or nothing is declared under the name."
+    why: "An instance's C name is read back to the one name that writes it (Ty_write_segment escapes each `_` of a part), so the template is looked up by that name and not searched for among all of them: a program with N generic functions cost N comparisons a call (#1789)."
+)
+fn GenericTemplateRegistry_spelled(r: *GenericTemplateRegistry, s: string, head: i64, tail: i64) -> i64
+    r.key.clear()
+    if head <= 0 or Ty_read_segment(&r.key, s, 0, head) == false return 0 - 1 end
+    if tail >= 0
+        r.key.append("_")
+        if Ty_read_segment(&r.key, s, tail, s.length) == false return 0 - 1 end
+    end
+    return GenericTemplateRegistry_fn(r, r.key.build())
+end
+
+// The declared type of parameter @field(p) of template @field(gi), before
+// substitution; null past its parameter list or for an unannotated one.
+fn GenericTemplateRegistry_param(r: *GenericTemplateRegistry, gi: i64, p: i64) -> *Ty
+    if p < 0 or p >= r.params[gi].length return null end
+    return r.params[gi][p]
+end
+
+// The RecvSig of a declaration whose parameter types are @field(params), read
+// once when the declaration is registered.
+fn Registry_recv_sig_of(arena: *Arena, params: *Vec<*Ty>) -> *RecvSig
+    mut p0: *Ty = null
+    mut p1: *Ty = null
+    if params.length > 0 p0 = params[0] end
+    if params.length > 1 p1 = params[1] end
+    return RecvSig_of(arena, p0, p1)
+end
+
+fn GenericTemplateRegistry_param_count(r: *GenericTemplateRegistry, name: string) -> i64
+    const at: i64 = GenericTemplateRegistry_any(r, name)
+    if at < 0 return 0 - 1 end
+    return r.param_counts[at]
+end
+
+// Ty_head_of, and Ty_member_of, into the registry's own buffer.
+fn GenericTemplateRegistry_head(r: *GenericTemplateRegistry, name: string) -> string
+    return Ty_head_of(&r.key, name)
+end
+fn GenericTemplateRegistry_member(r: *GenericTemplateRegistry, name: string) -> string
+    return Ty_member_of(&r.key, name)
+end
+
+// The generic struct (or union) whose instance's C name begins with
+// @field(name)'s head (Ty_head_of), the first declared under it; -1 for none.
+fn GenericTemplateRegistry_struct_of(r: *GenericTemplateRegistry, name: string) -> i64
+    const head: string = GenericTemplateRegistry_head(r, name)
+    if head.length == 0 return 0 - 1 end
+    return GenericTemplateRegistry_struct(r, head)
+end
+
+// ── FnSigRegistry ──────────────────────────────────────────────────────────
+// Declared arity, parameter types, and return type of every top-level `fn`
+// (user code, stdlib, and the empty-body FFI declarations alike). Symbols alone
+// cannot carry this: a `Symbol` holds one type, so a call site had
+// no way to know how many arguments its callee takes, what they must be, or
+// what it hands back — so a wrong-arity call, a wrong-typed argument and a
+// dropped `Result<T>` all fell through to GCC (or, for the dropped Result,
+// through to nothing at all). Generic definitions are deliberately absent —
+// their signature is per-instantiation, so a positional lookup on one would be
+// meaningless here. They are checked from GenericTemplateRegistry instead
+// (tc_generic_call.blz), which reads its signature columns only AFTER the call
+// site's type arguments have made the signature concrete.
+//
+// `params` holds each function's declared parameter types, positionally, as
+// FULL types (`Vec<string>`, `Arena*`), null for a parameter written without
+// one; the hand-registered builtins use the pseudo-type `__type__` for a slot
+// that takes a TYPE, not a value (Ty_is_type_slot).
+//
+// `arity` is -1 for an entry whose parameter list is not trustworthy (the
+// codegen intrinsics registered by hand); the arity check already treats a
+// negative want as "unchecked", so no extra sentinel is needed.
+// `rets` holds the DECLARED return type, whole (TypeChecker_declared_ret:
+// `Result<i64>`, `Vec<string>*`, `Result<void>` — which E_UNUSED_RESULT tells
+// apart from a Result that carries a value by its argument), and null when the
+// function declares none.
+// `slots` is the NameIndex over `names`, shared by all three read accessors —
+// together they are the front end's hottest lookup (~38k calls over ~830
+// entries on the compiler's own source, ~14M string compares when scanned).
+struct FnSigRegistry
+    names: Vec<string>
+    arities: Vec<i64>
+    params: Vec<Vec<*Ty>>
+    rets: Vec<*Ty>
+    // Parameters 0 and 1 as a receiver call reads them (RecvSig).
+    recv_sigs: Vec<*RecvSig>
+    slots: Vec<i64>
+    slot_cap: i64
+    // Whom a name that it doesn't have is said to (StdReach_ask), or null.
+    reach: *StdReach
+end
+
+fn FnSigRegistry_new(arena: *Arena, cap: i64) -> *FnSigRegistry
+    mut r: *FnSigRegistry = Arena.allocFnSigRegistry(arena)
+    r.names = Vec_new<string>(arena, cap)
+    r.arities = Vec_new<i64>(arena, cap)
+    r.params = Vec.new(arena, cap)
+    r.rets = Vec.new(arena, cap)
+    r.recv_sigs = Vec.new(arena, cap)
+    r.slot_cap = NameIndex_cap_for(cap)
+    r.slots = NameIndex_build(arena, &r.names, r.slot_cap)
+    r.reach = null
+    return r
+end
+
+// The entry of @field(name), or -1.
+fn FnSigRegistry_at(r: *FnSigRegistry, name: string) -> i64
+    const at: i64 = NameIndex_find(&r.names, &r.slots, r.slot_cap, name)
+    if at < 0 and r.reach != null StdReach_ask(r.reach, name) end
+    return at
+end
+
+fn FnSigRegistry_add(arena: *Arena, r: *FnSigRegistry, name: string, arity: i64, params: Vec<*Ty>, ret: *Ty)
+    r.names.push(name)
+    r.arities.push(arity)
+    r.params.push(params)
+    r.rets.push(ret)
+    r.recv_sigs.push(Registry_recv_sig_of(arena, &params))
+    if r.names.length * 2 >= r.slot_cap
+        r.slot_cap = r.slot_cap * 2
+        r.slots = NameIndex_build(arena, &r.names, r.slot_cap)
+    else
+        const s: i64 = NameIndex_probe(&r.names, &r.slots, r.slot_cap, name)
+        if r.slots[s] < 0
+            r.slots[s] = r.names.length - 1
+        end
+    end
+end
+
+// Take out the signature of each function that @field(gone) names: it is not in the
+// program (tc_named.blz). One that had a signature and no declaration would be read as
+// a function of the runtime's, whose body is C.
+fn FnSigRegistry_forget(arena: *Arena, r: *FnSigRegistry, gone: *HashMap<string, bool>)
+    for i in 0 .. r.names.length
+        // (No name of a function begins so.)
+        if gone.has(r.names[i]) r.names[i] = "-".concat(arena, r.names[i]) end
+    end
+    r.slots = NameIndex_build(arena, &r.names, r.slot_cap)
+end
+
+// Declared arity of `name`, or -1 when it is not a registered plain function.
+fn FnSigRegistry_arity(r: *FnSigRegistry, name: string) -> i64
+    const i: i64 = FnSigRegistry_at(r, name)
+    if i < 0 return 0 - 1 end
+    return r.arities[i]
+end
+
+// Declared type of `name`'s parameter at `idx`, or null when the function is
+// not registered, the index is past its parameter list, or that parameter
+// carried no annotation.
+fn FnSigRegistry_param_type(r: *FnSigRegistry, name: string, idx: i64) -> *Ty
+    const i: i64 = FnSigRegistry_at(r, name)
+    if i < 0 or idx < 0 or idx >= r.params[i].length return null end
+    return r.params[i][idx]
+end
+
+// What `name`'s declaration says about a receiver's parameter (RecvSig), or
+// null when it is not a registered plain function with a parameter list
+// (FnSigRegistry_arity < 0).
+fn FnSigRegistry_recv(r: *FnSigRegistry, name: string) -> *RecvSig
+    const i: i64 = FnSigRegistry_at(r, name)
+    if i < 0 or r.arities[i] < 0 return null end
+    return r.recv_sigs[i]
+end
+
+// Does the registry hold a signature for `name` — under a known arity or the
+// unknown one (-1) a zero-parameter, bodiless declaration is registered under?
+fn FnSigRegistry_has(r: *FnSigRegistry, name: string) -> bool
+    return FnSigRegistry_at(r, name) >= 0
+end
+
+// Declared return type of `name` in the shape `rets` holds, or null when it is
+// not a registered plain function or declares no return type.
+fn FnSigRegistry_ret(r: *FnSigRegistry, name: string) -> *Ty
+    const i: i64 = FnSigRegistry_at(r, name)
+    if i < 0 return null end
+    return r.rets[i]
+end
+
+// ── GlobalConstRegistry ────────────────────────────────────────────────────
+// Stores top-level `const` declarations with their evaluated (folded) values.
+// fold_kind: "i64" | "f64" | "bool" | "string" — the FOLDING kind, which is
+//       what every downstream consumer (match patterns, field defaults)
+//       dispatches on; a folding enum, not a type.
+// ctype: the DECLARED type the const is emitted as (`u64`, `u8`, `i32`, …),
+//       defaulting to the folding kind when the declaration carried no
+//       annotation. Kept separate because collapsing every integer width into
+//       the folding kind is what made `const X: u64` emit `static const i64 X`.
+// value_str: the C literal string for the folded value (e.g. "42", "3.14", "1", "\"hello\"")
+// For strings the value_str is the C-quoted string literal (including quotes).
+
+struct GlobalConstRegistry
+    names: Vec<string>
+    fold_kind: Vec<string>
+    ctypes: Vec<*Ty>
+    value_strs: Vec<string>
+    // Name -> its FIRST position in the columns.
+    index: HashMap<string, i64>
+end
+
+fn GlobalConstRegistry_new(arena: *Arena, cap: i64) -> *GlobalConstRegistry
+    mut r: *GlobalConstRegistry = Arena.allocGlobalConstRegistry(arena)
+    r.names = Vec_new<string>(arena, cap)
+    r.fold_kind = Vec_new<string>(arena, cap)
+    r.ctypes = Vec.new(arena, cap)
+    r.value_strs = Vec_new<string>(arena, cap)
+    r.index = HashMap.new(arena, cap * 2 + 16)
+    return r
+end
+
+fn GlobalConstRegistry_add(arena: *Arena, r: *GlobalConstRegistry, name: string, kind: string, ctype: *Ty, value_str: string)
+    if r.index.has(name) == false r.index.insert(name, r.names.length) end
+    r.names.push(name)
+    r.fold_kind.push(kind)
+    r.ctypes.push(ctype)
+    r.value_strs.push(value_str)
+end
+
+// Returns the index of a global const by name, or -1 if not found.
+fn GlobalConstRegistry_find(r: *GlobalConstRegistry, name: string) -> i64
+    return r.index.get(name) ?? -1
+end
+
+fn GlobalConstRegistry_kind(r: *GlobalConstRegistry, name: string) -> string
+    const idx: i64 = GlobalConstRegistry_find(r, name)
+    if idx < 0 return "" end
+    return r.fold_kind[idx]
+end
+
+// The type to emit this const as — the declared annotation when there was
+// one, else the folding kind; null for a name no const has.
+fn GlobalConstRegistry_ctype(r: *GlobalConstRegistry, name: string) -> *Ty
+    const idx: i64 = GlobalConstRegistry_find(r, name)
+    if idx < 0 return null end
+    return r.ctypes[idx]
+end
+
+fn GlobalConstRegistry_value(r: *GlobalConstRegistry, name: string) -> string
+    const idx: i64 = GlobalConstRegistry_find(r, name)
+    if idx < 0 return "" end
+    return r.value_strs[idx]
+end
+
+// --- Typed arena allocator stubs (preamble macros) ---
+// Empty bodies + CodeGen_is_ffi_builtin entries: codegen emits neither a body
+// nor a forward decl (both would macro-expand). Declared HERE because this is
+// the file that defines the returned type. Registers a signature so E_ARITY /
+// E_ARG_TYPE / E_UNKNOWN_FN apply to these call sites.
+@keeps(none) @frees(none)
+fn Arena_allocStringSet(arena: *Arena) -> *StringSet
+end
+
+@keeps(none) @frees(none)
+fn Arena_allocGenericTemplateRegistry(arena: *Arena) -> *GenericTemplateRegistry
+end
+
+@keeps(none) @frees(none)
+fn Arena_allocUnionVariantRegistry(arena: *Arena) -> *UnionVariantRegistry
+end
+
+@keeps(none) @frees(none)
+fn Arena_allocEffectRegistry(arena: *Arena) -> *EffectRegistry
+end
+
+@keeps(none) @frees(none)
+fn Arena_allocCapabilityRegistry(arena: *Arena) -> *CapabilityRegistry
+end
+
+@keeps(none) @frees(none)
+fn Arena_allocModuleRegistry(arena: *Arena) -> *ModuleRegistry
+end
+
+@keeps(none) @frees(none)
+fn Arena_allocGlobalConstRegistry(arena: *Arena) -> *GlobalConstRegistry
+end
+
+@keeps(none) @frees(none)
+fn Arena_allocFnSigRegistry(arena: *Arena) -> *FnSigRegistry
+end

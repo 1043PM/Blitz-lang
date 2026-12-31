@@ -1,0 +1,907 @@
+// =========================================================================
+// tc_error_kind.blz — the kind of an Error
+// =========================================================================
+// A failure is a KIND, a member of a declared `enum`, and a TEXT for a reader.
+// This file reads the three places a kind is written — the constructor
+// `Error(kind, text)`, the arm `case Error(E.M | E.N, e)`, the set of a
+// function's return type `Result<T, E1 | E2.M>` — and gives each kind its number.
+//
+// Inside the compiler a kind is an operand like any other. `Error(kind)` gets
+// its text, and `Error(e)`, the failure an arm bound, its kind, as a child that
+// nobody wrote (ASTAnnex.error_kind); a constructor that has a kind is then
+// `Error(kind, text)`, whatever was written. The failure `e` itself stays the
+// string of its text. Where its arm hands it on, the arm's body begins with a
+// `const` that holds its kind (TC_bind_failure), so a closure captures it, and
+// every pass reads it, as it does any local.
+//
+// Defines: TC_settle_error_ctor, TC_error_text, TC_check_error_arm,
+//          TC_bind_failure, TC_failure_text, TC_check_error_set,
+//          TC_check_error_set_visible, TC_error_set_text,
+//          TC_error_kind_first, TC_error_kinds_number
+
+import "src/contract_verifier.blz"
+import "src/diag_ablate.blz"
+import "src/edit_distance.blz"
+import "src/error_kinds.blz"
+import "src/parser.blz"
+import "src/pkg_qualify.blz"
+import "src/scope.blz"
+import "src/std_unread.blz"
+import "src/tc_failure.blz"
+import "src/tc_hints.blz"
+import "src/tc_imports.blz"
+import "src/tc_kind_hint.blz"
+import "src/tc_members.blz"
+import "src/tc_registries.blz"
+import "src/tc_templates.blz"
+import "src/tc_typenames.blz"
+import "src/tc_typeresolve.blz"
+import "src/tc_visibility.blz"
+import "src/ty.blz"
+import "src/typechecker.blz"
+
+// ASTAnnex.error_kind. On a call of `Error`: its first operand is a kind.
+const ERRK_CTOR: i64 = 1
+// On an operand of one: nobody wrote it.
+const ERRK_ADDED: i64 = 2
+// On a string operand: the text is the name of the member the kind operand
+// holds, which only the run knows.
+const ERRK_NAME: i64 = 3
+// On a number operand: the kind of the failure that the arm around it matched.
+const ERRK_MATCHED: i64 = 4
+// On a call `Error(k, text)` in a template, the type of `k` not known there:
+// whether it is an enum is each instance's to say.
+const ERRK_OPEN: i64 = 5
+// On the kind operand of one: a member written by name, which needs no test that
+// its value is a member's.
+const ERRK_MEMBER: i64 = 6
+// On an ERRK_OPEN whose instances have said that it is one. The template's mark
+// stays: each instance is asked again, and what the kind is, none of them says for
+// the others.
+const ERRK_OPEN_CTOR: i64 = 7
+// On a call whose value a statement drops, until the sets are inferred: what is handed
+// to it can say what it fails with (TC_dropped_why).
+const ERRK_DROPPED: i64 = 8
+// On a call of `Error`: it was refused where it is written, so nothing more is said
+// for want of its kind.
+const ERRK_REFUSED: i64 = 9
+// On a closure that gives a Result, and on an ERRK_DROPPED that is handed one, or a
+// closure or a kind, once the sets are inferred: this and its node among them (ErrSets_closure).
+const ERRK_CLOSURE: i64 = 16
+// On a `match` on a Result that waits for the sets (tc_error_judge.blz): below this
+// one by 1 + its place among them, once they are inferred.
+const ERRK_HELD: i64 = -2
+// On one that was judged, and that some value can fall through.
+const ERRK_OPEN_MATCH: i64 = -1
+
+// The first number a program's own kinds get. 0 is an Error with no kind, and
+// the numbers between are for the enums whose kinds C makes (TC_error_fixed_first).
+const ERRK_FIRST: i64 = 1024
+const ERRK_LAST: i64 = 65535
+
+@doc(
+    purpose: "The first number of the enum that `<file> <name>`, @field(decl), declares: each enum of std/ has one. 0 for an enum of a program, or of a package."
+    why: "What a program fails with has a number in its C, and nothing that the program doesn't use may move it. The enums of std/ that had none here were counted among the program's, so a function of std/ that nobody calls moved the program's own."
+    why: "C that builds an Error writes a number too, and lib/preamble.h is compiled for every program, so these are the same in each: 32 numbers for an enum, the first a multiple of 32 under ERRK_FIRST. The file is part of the key because a name alone isn't: a program that doesn't import std/net.blz may declare an enum of the same name as one of its. tools/lint_error_kinds.sh holds this table, std/'s enums and lib/preamble.h's constants to each other."
+)
+fn TC_error_fixed_first(decl: string) -> i64
+    match decl
+        case "std/error.blz StreamEnd" => return 32
+        case "std/error.blz NumberError" => return 64
+        case "std/error.blz MachineError" => return 96
+        case "std/error.blz SystemError" => return 128
+        case "std/io.blz FsError" => return 160
+        case "std/io.blz TimeError" => return 192
+        case "std/concurrency.blz TaskError" => return 224
+        case "std/net.blz NetError" => return 256
+        case "std/process.blz ProcessError" => return 288
+        case "std/crypto.blz CryptoError" => return 320
+        case "std/test.blz AssertError" => return 352
+        case "std/error.blz LookupError" => return 384
+        case "std/error.blz LimitError" => return 416
+        case "std/json.blz JSONError" => return 448
+        case "std/ws.blz WsError" => return 480
+        case "std/io.blz OomPolicy" => return 512
+        case _ => return 0
+    end
+end
+
+fn ASTNode_error_kind(n: *ASTNode) -> i64
+    if n == null or n.annex == null return 0 end
+    return n.annex.error_kind
+end
+
+// Is the call @field(n) an `Error(kind, text)`?
+fn ASTNode_is_error_ctor(n: *ASTNode) -> bool
+    const how: i64 = ASTNode_error_kind(n)
+    return how == ERRK_CTOR or how == ERRK_OPEN_CTOR
+end
+
+// Is @field(n) an operand of an `Error(…)` that nobody wrote?
+fn ASTNode_error_added(n: *ASTNode) -> bool
+    const how: i64 = ASTNode_error_kind(n)
+    return how >= ERRK_ADDED and how <= ERRK_MATCHED
+end
+
+// The text operand of the `Error(…)` call @field(call), after its kind when it
+// has one; null for a call with none.
+fn TC_error_text(call: *ASTNode) -> *ASTNode
+    if call.children.length == 0 return null end
+    if ASTNode_is_error_ctor(call) return call.children[call.children.length - 1] end
+    return call.children[0]
+end
+
+// The name of the local that holds the kind of the failure bound to @field(e).
+fn TC_failure_kind_name(tc: *TypeChecker, e: string) -> string
+    return "__blitz_kind_".concat(tc.arena, e)
+end
+
+fn TC_error_added(tc: *TypeChecker, type: NodeType, lexeme: string, line: i64, how: i64) -> *ASTNode
+    const n: *ASTNode = ASTNode.new(tc.arena, type, lexeme, line)
+    mut ann: *ASTAnnex = ASTNode_annex(tc.arena, n)
+    ann.error_kind = how
+    return n
+end
+
+// E_PRIVATE for the enum of the kind @field(k), named at @field(line), when it is
+// another module's and not `pub`.
+fn TC_check_kind_visible(tc: *TypeChecker, k: *ASTNode, line: i64)
+    TC_check_type_ref_visibility(tc, TC_kind_enum_node(tc, k), line)
+end
+
+// The enum of the kind @field(k), as the type name a visibility check reads.
+fn TC_kind_enum_node(tc: *TypeChecker, k: *ASTNode) -> *ASTNode
+    return ASTNode.new(tc.arena, NodeType.Identifier, TC_kind_owner(tc, k), k.line)
+end
+
+// The enum whose member the value of type @field(t) is, or "" when it is none.
+fn TC_kind_enum(tc: *TypeChecker, t: *Ty) -> string
+    const name: string = Ty_plain_name(t)
+    if TC_enum_lookup(tc, name) == null return "" end
+    return name
+end
+
+fn TC_note_kind_enum(tc: *TypeChecker, name: string)
+    if StringSet_contains(tc.error_kinds, name) == false StringSet_add(tc.arena, tc.error_kinds, name) end
+end
+
+// The failure bound by an `Error` arm that the bare name @field(n) reads, or null.
+fn TC_failure_of(tc: *TypeChecker, n: *ASTNode) -> *Symbol
+    if n == null or n.type != NodeType.Identifier or ASTNode_member(n).length > 0 or tc.error_binds.length == 0 return null end
+    const sym: *Symbol = Scope_lookup(tc.current_scope, n.lexeme)
+    if sym == null return null end
+    for i in 0 .. tc.error_binds.length
+        if tc.error_binds[i] == sym return sym end
+    end
+    return null
+end
+
+// @field(msg) under the code of the place a kind is written in: E_ERROR_SET in a
+// signature's set, E_ERROR_KIND in an arm.
+fn TC_report_kind_name(tc: *TypeChecker, code: string, msg: string, line: i64, fix: string)
+    if code.eq("E_ERROR_SET")
+        TypeChecker_error_with_fix(tc, "E_ERROR_SET: ".concat(tc.arena, msg), line, TCHintAction_hint(), line, "", "", fix)
+    else
+        TC_report_error_kind(tc, msg, line, fix)
+    end
+end
+
+fn TC_report_error_kind(tc: *TypeChecker, msg: string, line: i64, fix: string)
+    TypeChecker_error_with_fix(tc, "E_ERROR_KIND: ".concat(tc.arena, msg), line, TCHintAction_hint(), line, "", "", fix)
+end
+
+@doc(
+    purpose: "The name to write after `Error(` for the failure whose text is read under @field(n), a text operand: the failure that an arm bound, `e`, or the Result that `r.error` reads. Null when no failure's text is in it."
+    why: "A text made from a failure's text is about that failure, so its kind is the one to hand on."
+)
+fn TC_failure_inside(tc: *TypeChecker, n: *ASTNode) -> *ASTNode
+    if n == null return null end
+    if TC_failure_name(tc, n) return n end
+    if n.type == NodeType.BinaryOp and n.lexeme.eq(".") and n.right != null and n.right.lexeme.eq("error") and TC_ty_is_result(tc, Ty_pointee(tc.arena, TC_resolve_expr_type(tc, n.left))) return n end
+    // (A closure's body is code of its own, and a name in it no part of this text.)
+    if n.type == NodeType.FunctionLiteral return null end
+    const l: *ASTNode = TC_failure_inside(tc, n.left)
+    if l != null return l end
+    // (What follows a dot is a field's name.)
+    if n.type == NodeType.BinaryOp and n.lexeme.eq(".") return null end
+    const r: *ASTNode = TC_failure_inside(tc, n.right)
+    if r != null return r end
+    for i in 0 .. n.children.length
+        const c: *ASTNode = TC_failure_inside(tc, n.children[i])
+        if c != null return c end
+    end
+    return null
+end
+
+// The kind in the set that the function @field(f) writes whose name the text @field(t) says, as it is
+// written after `Error(`, or "".
+fn TC_kind_of_set(tc: *TypeChecker, f: *ASTNode, t: *KindText) -> string
+    const arena: *Arena = tc.arena
+    mut k: *ASTNode = ASTNode_error_set(f)
+    loop
+        if k == null return "" end
+        const owner: string = TC_kind_owner(tc, k)
+        const member: string = TC_member_of(tc, owner, t)
+        const one: string = ASTNode_member(k)
+        if TC_enum_has(TC_enum_lookup(tc, owner), member) and (one.length == 0 or one.endsWith(".".concat(tc.arena, member)))
+            const by: string = f"{owner}.{member}"
+            if tc.kind_hints.members.has(by) == false TC_name_member(tc, by, t.said, "") end
+            return f"{PkgQ_source_name(tc.arena, owner)}.{member}"
+        end
+        k = k.right
+    end
+end
+
+// The first enum of the program's own that the set of the function @field(f) names whole, or "".
+fn TC_own_enum_of_set(tc: *TypeChecker, f: *ASTNode) -> string
+    mut k: *ASTNode = ASTNode_error_set(f)
+    loop
+        if k == null return "" end
+        if ASTNode_member(k).length == 0 and PkgQ_original(tc.arena, k.lexeme).length == 0 and TC_enum_lookup(tc, k.lexeme) != null and TC_file_is_std(tc, TC_type_first(tc, k.lexeme).file) == false return k.lexeme end
+        k = k.right
+    end
+end
+
+// Does ContractVerifier_expr_str spell @field(n) as it was written? It has the C name
+// of a call with type arguments, no closure's body, and of a statement only a word.
+fn TC_spelled_as_written(n: *ASTNode) -> bool
+    if n == null return true end
+    const call: bool = n.type == NodeType.FunctionCall
+    if call and n.condition == null and n.left != null and n.left.left != null return false end
+    if call == false and TC_spells_kind(n.type) == false return false end
+    if n.type == NodeType.StringLiteral return true end
+    if call == false and TC_spelled_as_written(n.left) == false return false end
+    if TC_spelled_as_written(n.right) == false return false end
+    for i in 0 .. n.children.length
+        const part: *ASTNode = n.children[i]
+        // (A brace in an f-string's text is written twice, and kept once.)
+        if n.type == NodeType.InterpolatedString and part.type == NodeType.StringLiteral and (part.lexeme.indexOf("{") >= 0 or part.lexeme.indexOf("}") >= 0) return false end
+        if TC_spelled_as_written(part) == false return false end
+    end
+    return true
+end
+
+// Is an expression of the type @field(t), its operands aside, spelled as it was written?
+fn TC_spells_kind(t: NodeType) -> bool
+    match t
+        case NodeType.Identifier | NodeType.NumberLiteral | NodeType.StringLiteral | NodeType.InterpolatedString | NodeType.FormatSpec => return true
+        case NodeType.BinaryOp | NodeType.UnaryOp | NodeType.OverflowForm | NodeType.MethodCall | NodeType.Pipeline | NodeType.FieldInit | NodeType.SpreadField => return true
+        case _ => return false
+    end
+end
+
+// @field(n) as it was written, for a hint to repeat, or @field(blank), what somebody
+// has to fill in, where that is long or is not known.
+fn TC_hint_text(tc: *TypeChecker, n: *ASTNode, blank: string) -> string
+    if TC_spelled_as_written(n) == false return blank end
+    const s: string = ContractVerifier_expr_str(tc.arena, n)
+    if s.length == 0 or s.length > 60 return blank end
+    return s
+end
+
+// How a failure is written, for a hint in this program (ERROR_FORM): with a kind of the enum
+// that the module gives its errors, where it has one.
+fn TC_error_form(tc: *TypeChecker) -> string
+    const arena: *Arena = tc.arena
+    const name: string = TC_module_kind_enum(tc, TC_kind_text(tc, null), null)
+    if name.length == 0 return ERROR_FORM end
+    return f"Error({name}.{TC_enum_lookup(tc, name).children[0].lexeme}, \"why\")"
+end
+
+// Is @field(e) what a `return` under @field(n) gives? (A closure's are its own.)
+fn TC_is_returned(n: *ASTNode, e: *ASTNode) -> bool
+    if n == null or n.type == NodeType.FunctionLiteral return false end
+    if n.type == NodeType.ReturnStmt return n.right == e end
+    if TC_is_returned(n.left, e) or TC_is_returned(n.right, e) or TC_is_returned(n.body, e) or TC_is_returned(n.alt_body, e) return true end
+    for i in 0 .. n.children.length
+        if TC_is_returned(n.children[i], e) return true end
+    end
+    return false
+end
+
+@doc(
+    purpose: "The hint for `Error(…)`, the call @field(node), whose text reads the failure of the Result @field(of), or is that Result: the Result itself where it is of the type wanted, else the failure taken out and handed on."
+    why: "`if const Error(e) = r return Error(e) end` stands for a `return` that something follows. The last statement of a function has to give a value where `r` is good too, so there it is a `match` with the arm for `Ok` to fill in."
+)
+fn TC_hand_on_fix(tc: *TypeChecker, node: *ASTNode, first: *ASTNode, of: *ASTNode) -> string
+    const arena: *Arena = tc.arena
+    const t: *Ty = TC_resolve_expr_type(tc, of)
+    const written: string = TC_hint_text(tc, of, "<the Result>")
+    mut r: string = written
+    if t != null and t.ptrs > 0 r = "*".concat(arena, written) end
+    const held: *Ty = Ty_pointee(arena, t)
+    const whole: bool = first == of or (first.type == NodeType.BinaryOp and first.lexeme.eq(".") and first.left == of)
+    if whole and node.slot_ty != null and Ty_eq(TC_inst_ty(tc, node.slot_ty), held) return f"Write `{r}` in place of this `Error(…)`: the failure itself." end
+    // A name for the failure that nothing here has.
+    mut e: string = "e"
+    mut n: i64 = 2
+    loop
+        if Scope_lookup(tc.current_scope, e) == null break end
+        e = f"e{n}"
+        n = n + 1
+    end
+    mut again: string = f"Error({e})"
+    if whole == false
+        const text: string = TC_hint_text(tc, first, "<the text>")
+        again = f"Error({e}, {text.replace(arena, written.concat(arena, ".error"), e)})"
+    end
+    const f: *ASTNode = tc.current_fn_node
+    if tc.closure_depth == 0 and f != null and f.body != null and f.body.children.length > 0
+        const stmts: *ASTNode = f.body
+        if TC_is_returned(stmts, node) and TC_is_returned(stmts.children[stmts.children.length - 1], node) == false
+            return f"Hand on the failure itself: write `if const Error({e}) = {r} return {again} end` for this `return`."
+        end
+    end
+    mut good: string = "Ok(v)"
+    if held != null and held.args.length > 0 and Ty_is_named(held.args[0], "void") good = "Ok" end
+    return f"Hand on the failure itself: `match {r}` / `case {good} => <what a good one gives>` / `case Error({e}) => return {again}` / `end`."
+end
+
+@doc(
+    purpose: "The hint for the Error @field(node), which has no kind, with the text @field(from), shown as @field(text): a member named by the text's words, of an enum of the set that the function around it writes, else of the one that the module gives its errors, or of one to declare; and for a `pub` function its return type."
+    why: "The hint is there to be pasted, so what it names is declared where it is read, the signature lets it out, and the kind says what the text says (tc_kind_hint.blz)."
+)
+fn TC_new_kind_fix(tc: *TypeChecker, node: *ASTNode, from: *ASTNode, text: string) -> string
+    const told: string = KindTold_find(tc.kind_hints.told, node)
+    if told.length > 0 return told end
+    const arena: *Arena = tc.arena
+    // (Which reads the module.)
+    const said: *KindText = TC_kind_text(tc, from)
+    const any: string = TC_module_kind_enum(tc, said, null)
+    // A closure's failures are its own, and so are a `test`'s.
+    mut f: *ASTNode = tc.current_fn_node
+    if tc.closure_depth > 0 or (f != null and f.type != NodeType.FunctionDef) f = null end
+    mut ret: *Ty = null
+    mut called: string = ""
+    if f != null and f.condition != null
+        ret = TC_denotes(tc, f.condition)
+        called = TC_called_as(tc, f)
+    end
+    mut named: StringBuilder = StringBuilder.new(arena, 32)
+    mut fix: string = ""
+    if ASTNode_error_set(f) != null
+        const fits: string = TC_kind_of_set(tc, f, said)
+        const own: string = TC_own_enum_of_set(tc, f)
+        const set: string = TC_error_set_text(arena, f)
+        if fits.length > 0
+            fix = f"Write `Error({fits}, {text})`."
+        elif own.length > 0 and TC_member_of(tc, own, said).length > 0
+            fix = TC_kind_offer_fix(tc, own, said, text, node.line, &named)
+        else
+            fix = f"`{PkgQ_source_name(arena, f.lexeme)}` fails with `{set.view(2, set.length - 2)}`: write `Error(<the kind>, {text})`, the one of these that is so. Where none is, declare it and add it to the return type."
+        end
+    elif Ty_is_result(ret) and ret.ptrs == 0 and ret.args.length > 0 and called.length > 0
+        fix = TC_pub_kind_fix(tc, f, ret, called, said, text, node.line)
+    else
+        fix = TC_kind_offer_fix(tc, any, said, text, node.line, &named)
+    end
+    tc.kind_hints.told.push(KindTold_new(arena, node, fix))
+    return fix
+end
+
+@doc(
+    purpose: "E_ERROR_KIND for `Error(t)` where @field(first) is a text and no kind, with the form to write: the failure whose text this is, where it is one's; a kind of the set that the function around it writes; else an enum to declare."
+    why: "An `Error` is told from another by its kind, so one without is told from none. The place is judged as it is written, a template once for all its instances, and each place that calls the constructor is a call that the checker walks. The hint is there to be pasted: what somebody has to fill in is written `<so>`."
+)
+fn TC_check_text_alone(tc: *TypeChecker, node: *ASTNode, first: *ASTNode)
+    const arena: *Arena = tc.arena
+    const text: string = TC_hint_text(tc, first, "<the text>")
+    const of: *ASTNode = TC_failure_inside(tc, first)
+    if of != null and of.type == NodeType.Identifier
+        const e: string = of.lexeme
+        mut fix: string = f"Write `Error({e}, {text})`: the failure itself, under this text."
+        if of == first or (first.type == NodeType.BinaryOp and first.lexeme.eq(".") and first.left == of) fix = f"Write `Error({e})`, the failure itself." end
+        TC_report_error_kind(tc, f"this Error is made of the text of the failure `{e}`, and has lost its kind.", node.line, fix)
+        return
+    end
+    if of != null
+        TC_report_error_kind(tc, f"`{ContractVerifier_expr_str(arena, of.left)}.error` is the text of a failure, and the Error made of it here has lost its kind.", node.line, TC_hand_on_fix(tc, node, first, of.left))
+        return
+    end
+    const msg: string = "this Error has a text and no kind, so no caller can tell it from another."
+    mut fix: string = TC_new_kind_fix(tc, node, first, text)
+    // (In a template it may be the kind that is written, and not a text.)
+    const t: *Ty = TC_resolve_expr_type(tc, first)
+    if t != null and t.ptrs == 0 and TC_is_type_param(tc, Ty_plain_name(t)) fix = f"{fix} Where `{text}` is the kind itself, write `Error({text}, <the text>)`." end
+    TC_report_error_kind(tc, msg, node.line, fix)
+end
+
+// Walk the operands of the refused `Error(…)` @field(node), which are taken out of it: what
+// they read is read, and what they import is used.
+fn TC_drop_operands(tc: *TypeChecker, node: *ASTNode)
+    for i in 0 .. node.children.length
+        TypeChecker_check_expr(tc, node.children[i])
+    end
+end
+
+@doc(
+    purpose: "Give the `Error(…)` call @field(node) its two operands, a kind and a text, when what is written first is a kind — a value of an enum's type, or the failure an arm bound. `Error(text)` is left as it is."
+    why: "Done before the operands are walked, so that each is then typed, judged and recorded in its slot as any operand of any call, and every pass after this one meets one shape. A text nobody wrote is the member's name as written, `FileError.NotFound`: a literal where the member is named, and read off the kind where only the run knows it."
+)
+fn TC_settle_error_ctor(tc: *TypeChecker, node: *ASTNode)
+    const arena: *Arena = tc.arena
+    const n: i64 = node.children.length
+    if n == 0 or n > 2 or ASTNode_error_kind(node) == ERRK_CTOR or TC_fail_is_ctor(node, "Error") == false return end
+    const first: *ASTNode = node.children[0]
+    if first.type == NodeType.Identifier and ASTNode_member(first).length == 0 and Scope_lookup(tc.current_scope, first.lexeme) == null
+        const whole: string = TC_enum_with_member(tc, first.lexeme)
+        if whole.length > 0
+            TC_report_error_kind(tc, f"`{first.lexeme}` is a member of the enum `{whole}`, and a member is written with its enum.", node.line, f"Write `Error({whole}.{first.lexeme}, …)`.")
+            mut none: Vec<*ASTNode> = Vec_new<*ASTNode>(tc.arena, 1)
+            none.push(TC_error_added(tc, NodeType.StringLiteral, "\"\"", node.line, ERRK_ADDED))
+            node.children = none
+            return
+        end
+    end
+    const bound: *Symbol = TC_failure_of(tc, first)
+    mut kids: Vec<*ASTNode> = Vec_new<*ASTNode>(tc.arena, 2)
+    if bound != null
+        if bound == tc.error_guarded
+            // A guard runs before the arm's body, where the local is.
+            if tc.closure_depth > tc.error_guard_depth
+                TC_report_error_kind(tc, f"the closure hands on the failure `{first.lexeme}` from inside the arm's guard, where its kind isn't held yet.", node.line, "Test it in the arm's body, with an `if`.")
+            end
+            kids.push(TC_error_added(tc, NodeType.NumberLiteral, "0", node.line, ERRK_MATCHED))
+        else
+            kids.push(TC_error_added(tc, NodeType.Identifier, TC_failure_kind_name(tc, first.lexeme), node.line, ERRK_ADDED))
+        end
+        kids.push(node.children[n - 1])
+    else
+        const t: *Ty = TC_inst_ty(tc, TC_resolve_expr_type(tc, first))
+        const owner: string = TC_kind_enum(tc, t)
+        // Every instance of a template shares the template's nodes, so what one
+        // operand is, a kind or a text, is not an instance's to say.
+        if n == 1 and tc.inst != null return end
+        if owner.length == 0
+            // (Of what has no type, its own mistake is told: TC_close_error_ctor.)
+            if n == 1 and (t == null or TC_is_type_param(tc, Ty_plain_name(t))) return end
+            if n == 1 and Ty_is_named(t, "string")
+                TC_check_text_alone(tc, node, first)
+                return
+            end
+            if n == 2 and (t == null or TC_is_type_param(tc, Ty_plain_name(t)))
+                mut open: *ASTAnnex = ASTNode_annex(tc.arena, node)
+                if open.error_kind == 0 open.error_kind = ERRK_OPEN end
+                return
+            end
+            if n == 2 and Ty_is_named(t, "string") and TC_kind_enum(tc, TC_inst_ty(tc, TC_resolve_expr_type(tc, node.children[1]))).length > 0
+                const kind_text: string = ContractVerifier_expr_str(tc.arena, node.children[1])
+                const text_text: string = ContractVerifier_expr_str(tc.arena, first)
+                TC_report_error_kind(tc, f"the kind comes first and the text second, and here the text `{text_text}` is first.", node.line, f"Write `Error({kind_text}, {text_text})`.")
+                TC_drop_operands(tc, node)
+                kids.push(TC_error_added(tc, NodeType.StringLiteral, "\"\"", node.line, ERRK_ADDED))
+                node.children = kids
+                return
+            end
+            mut fix: string = ""
+            if n == 1 and Ty_is_result(Ty_pointee(arena, t))
+                fix = TC_hand_on_fix(tc, node, first, first)
+            else
+                mut text: string = "\"…\""
+                if n == 2 text = TC_hint_text(tc, node.children[1], "<the text>") end
+                mut from: *ASTNode = null
+                if n == 2 from = node.children[1] end
+                fix = f"{TC_new_kind_fix(tc, node, from, text)} A kind carries no payload, so a union is none: what a reader should know goes in the text."
+            end
+            TC_report_error_kind(tc, f"an Error is of a kind, a member of an enum, and what is written first in this one is a '{TC_ty_display(tc, t)}'.", node.line, fix)
+            TC_drop_operands(tc, node)
+            kids.push(TC_error_added(tc, NodeType.StringLiteral, "\"\"", node.line, ERRK_ADDED))
+            node.children = kids
+            return
+        end
+        TC_note_kind_enum(tc, owner)
+        kids.push(first)
+        const by_name: bool = first.type == NodeType.BinaryOp and first.lexeme.eq(".") and first.right != null and TC_member_owner_kind(tc, first.left).eq("enum")
+        if by_name
+            mut named: *ASTAnnex = ASTNode_annex(tc.arena, first)
+            named.error_kind = ERRK_MEMBER
+        end
+        if n == 2
+            kids.push(node.children[1])
+        elif by_name
+            const name: string = PkgQ_source_name(tc.arena, owner).concat(tc.arena, ".").concat(tc.arena, first.right.lexeme)
+            kids.push(TC_error_added(tc, NodeType.StringLiteral, "\"".concat(tc.arena, name).concat(tc.arena, "\""), node.line, ERRK_ADDED))
+        else
+            kids.push(TC_error_added(tc, NodeType.StringLiteral, "\"".concat(tc.arena, PkgQ_source_name(tc.arena, owner)).concat(tc.arena, "\""), node.line, ERRK_NAME))
+        end
+    end
+    node.children = kids
+    mut ann: *ASTAnnex = ASTNode_annex(tc.arena, node)
+    if ann.error_kind == 0 ann.error_kind = ERRK_CTOR else ann.error_kind = ERRK_OPEN_CTOR end
+end
+
+// Is the kind @field(k) written `E.M`, of an enum that has no member `M`?
+fn TC_names_no_member(tc: *TypeChecker, k: *ASTNode) -> bool
+    if ASTNode_error_kind(k) != ERRK_MEMBER or k.right == null return false end
+    const def: *ASTNode = TC_enum_lookup(tc, TC_kind_enum(tc, TC_resolve_expr_type(tc, k)))
+    if def == null return false end
+    for i in 0 .. def.children.length
+        if def.children[i].lexeme.eq(k.right.lexeme) return false end
+    end
+    return true
+end
+
+@doc(
+    purpose: "After the operands of the call @field(node) were read: an `Error` that still has no kind, and of which nothing was said since @field(before), is refused; one that was refused, by this rule or for its operands, is marked so (ERRK_REFUSED)."
+    why: "What is written may be no text at all: a name that isn't declared, a type, a number. Then that is the mistake, and the check of the operand tells it. One whose type is still not known is told by the check of every value (E_TYPE_UNRESOLVED). A kind that its enum doesn't have is marked too. The mark is on the call, so whoever reads its failures later says nothing for want of the kind, whether the report was printed or is held back with a template's."
+)
+fn TC_close_error_ctor(tc: *TypeChecker, node: *ASTNode, before: i64)
+    const how: i64 = ASTNode_error_kind(node)
+    if tc.inst != null or node.children.length == 0 return end
+    if how == ERRK_CTOR
+        if tc.reported > before and TC_names_no_member(tc, node.children[0])
+            mut of: *ASTAnnex = ASTNode_annex(tc.arena, node)
+            of.error_kind = ERRK_REFUSED
+        end
+        return
+    end
+    if (how != 0 and how != ERRK_OPEN) or TC_fail_is_ctor(node, "Error") == false return end
+    if tc.reported == before
+        if how == ERRK_OPEN return end
+        const first: *ASTNode = node.children[0]
+        if TC_resolve_expr_type(tc, first) != null TC_check_text_alone(tc, node, first) end
+    end
+    // (With the code turned off nothing was said, and the signature's check has to.)
+    if Ablate_off(tc.arena, "E_ERROR_KIND") return end
+    mut ann: *ASTAnnex = ASTNode_annex(tc.arena, node)
+    ann.error_kind = ERRK_REFUSED
+end
+
+@doc(
+    purpose: "Rewrite `e.text`, on the failure @field(node) reads, into the string that `e` is; true when it did."
+    why: "The name keeps its written spelling (ASTNode.member), as every resolved `X.y` does, and with it what tells `Error(e.text)`, a text alone, from `Error(e)`, the same failure."
+)
+fn TC_failure_text(tc: *TypeChecker, node: *ASTNode) -> bool
+    if node == null or node.type != NodeType.BinaryOp or node.lexeme.eq(".") == false or node.right == null return false end
+    if node.right.lexeme.eq("text") == false or TC_failure_of(tc, node.left) == null return false end
+    TC_member_become_name(tc, node, node.left.lexeme, node.left.lexeme.concat(tc.arena, ".text"))
+    return true
+end
+
+// The enum that the kind @field(k) of an arm or a set names, whole or by a member.
+fn TC_kind_owner(tc: *TypeChecker, k: *ASTNode) -> string
+    if ASTNode_member(k).length == 0 return k.lexeme end
+    return TC_member_owner(tc, k)
+end
+
+// The first declared enum, no other package's, that has a member @field(name), or "".
+// One of the program comes before one of std/, whose kinds have everyday names.
+fn TC_enum_with_member(tc: *TypeChecker, name: string) -> string
+    StdReach_list(tc.named.reach, "TC_enum_with_member")
+    mut of_std: string = ""
+    for i in 0 .. tc.enums.items.length
+        const cand: string = tc.enums.items[i]
+        if PkgQ_original(tc.arena, cand).length > 0 continue end
+        const def: *ASTNode = TC_enum_lookup(tc, cand)
+        if def == null continue end
+        for j in 0 .. def.children.length
+            if def.children[j].lexeme.eq(name) == false continue end
+            if TC_error_declared_at(tc, def).length == 0 return cand end
+            if of_std.length == 0 of_std = cand end
+        end
+    end
+    return of_std
+end
+
+// How an arm asks a failure for its kind, for a program that asks the failure
+// @field(e) itself, or a Result's `.error`: compared with @field(k), or ".kind"
+// read of it (@field(k) null). "" when @field(e) is neither.
+fn TC_ask_kind_fix(tc: *TypeChecker, e: *ASTNode, k: *ASTNode) -> string
+    const arena: *Arena = tc.arena
+    mut failure: bool = TC_failure_name(tc, e)
+    if failure == false and e != null and e.type == NodeType.BinaryOp and e.lexeme.eq(".") and e.right != null and e.right.lexeme.eq("error")
+        failure = TC_ty_is_result(tc, Ty_pointee(tc.arena, TC_resolve_expr_type(tc, e.left)))
+    end
+    if failure == false return "" end
+    mut kind: string = "E.Member"
+    if k != null
+        if TC_kind_enum(tc, TC_inst_ty(tc, TC_resolve_expr_type(tc, k))).length == 0 return "" end
+        if k.type == NodeType.BinaryOp and k.lexeme.eq(".") kind = ContractVerifier_expr_str(tc.arena, k) end
+    end
+    return f"a failure is read as its text, and an arm asks for its kind: `case Error({kind}) =>` before `case Error(e) =>`, or `if const Error({kind}) = r`"
+end
+
+// Is @field(e) the bare name, or the `.text`, of a failure that an arm bound?
+fn TC_failure_name(tc: *TypeChecker, e: *ASTNode) -> bool
+    if e == null or e.type != NodeType.Identifier or tc.error_binds.length == 0 return false end
+    const sym: *Symbol = Scope_lookup(tc.current_scope, e.lexeme)
+    if sym == null return false end
+    for i in 0 .. tc.error_binds.length
+        if tc.error_binds[i] == sym return true end
+    end
+    return false
+end
+
+// Has the payload of the Result type @field(r) a field @field(name)?
+fn TC_payload_has(tc: *TypeChecker, r: *Ty, name: string) -> bool
+    if r.args.length == 0 return false end
+    const p: string = Ty_canonical(tc.ty_print, tc.arena, Ty_pointee(tc.arena, r.args[0]))
+    return TC_field_names(tc, p).length > 0 and TC_type_lacks_field(tc, p, name) == false
+end
+
+// The declared enum whose name is nearest to @field(name), or "".
+fn TC_nearest_enum(tc: *TypeChecker, name: string) -> string
+    mut best_dist: i64 = name.length / 3 + 1
+    StdReach_near(tc.named.reach, name, best_dist, "TC_nearest_enum")
+    mut best: string = ""
+    for i in 0 .. tc.enums.items.length
+        const cand: string = tc.enums.items[i]
+        if PkgQ_original(tc.arena, cand).length > 0 continue end
+        const d: i64 = Edit_distance(tc.arena, name, cand, best_dist)
+        if d < best_dist
+            best_dist = d
+            best = cand
+        end
+    end
+    return best
+end
+
+@doc(
+    purpose: "Is @field(owner) an enum with a member, which is what an error is of? Reports it at @field(line) when it isn't, naming where it stands (@field(where))."
+    why: "A kind is one of a finite list that the program declares, so a name that is on none is a mistake wherever it stands, and is told the name nearest to it. The code is the position's: @field(code) is E_ERROR_KIND in an arm and E_ERROR_SET in a signature."
+)
+fn TC_check_error_enum(tc: *TypeChecker, owner: string, code: string, where: string, line: i64) -> bool
+    const arena: *Arena = tc.arena
+    const def: *ASTNode = TC_enum_lookup(tc, owner)
+    if def != null and def.children.length > 0
+        TC_scope_use(tc, owner, line)
+        TC_note_kind_enum(tc, owner)
+        return true
+    end
+    const shown: string = PkgQ_source_name(tc.arena, owner)
+    if def == null and TC_type_name_resolves(tc, owner) == false and (TC_report_pkg_private(tc, owner, line) or TC_report_std_unimported(tc, owner, line)) return false end
+    mut m: string = f"{where} names `{shown}`"
+    mut fix: string = "What an error is of is a declared enum: `enum LoadError` / `Missing` / `Malformed` / `end`."
+    if def != null
+        m = m.concat(tc.arena, ", an enum with no member, so no error can be of it.")
+    elif TC_type_name_resolves(tc, owner)
+        m = m.concat(tc.arena, ", which is a type and no enum.")
+        fix = fix.concat(tc.arena, " A kind carries no payload: what a reader should know goes in the text, `Error(LoadError.Missing, f\"…\")`.")
+    else
+        m = m.concat(tc.arena, ", and no enum has that name.")
+        const near: string = TC_nearest_enum(tc, owner)
+        const whole: string = TC_enum_with_member(tc, owner)
+        if whole.length > 0
+            fix = f"`{shown}` is a member of `{whole}`: write `{whole}.{shown}`."
+        elif near.length > 0
+            fix = f"Did you mean `{near}`?"
+        elif code.eq("E_ERROR_KIND")
+            fix = fix.concat(tc.arena, " A name that binds the failure begins with a small letter: `case Error(e) =>`.")
+        end
+    end
+    TC_report_kind_name(tc, code, m, line, fix)
+    return false
+end
+
+// The kind @field(k) as its author wrote it, `E` or `E.M`.
+fn TC_kind_shown(arena: *Arena, k: *ASTNode) -> string
+    const written: string = ASTNode_member(k)
+    if written.length > 0 return written end
+    return PkgQ_source_name(arena, k.lexeme)
+end
+
+@doc(
+    purpose: "Does @field(k), a kind written in an arm or in a signature's set, name an enum with a member, or a member that its enum has? Records the enum on it (value_ty) when it does, and reports it at @field(line), under @field(code) and with @field(where) it stands, when it doesn't."
+    why: "The one reading of a written kind: an arm and a set hold the same nodes, `E` for all of an enum's kinds and `E.M` for one, so what compares the two needs no other form."
+)
+fn TC_check_kind_name(tc: *TypeChecker, k: *ASTNode, code: string, where: string, line: i64) -> bool
+    const arena: *Arena = tc.arena
+    const owner: string = TC_kind_owner(tc, k)
+    if TC_check_error_enum(tc, owner, code, where, line) == false return false end
+    k.value_ty = TC_ty(tc, owner)
+    const written: string = ASTNode_member(k)
+    if written.length == 0 or TC_member_is_enum_member_of(tc, owner, k.lexeme) return true end
+    if Scope_lookup(tc.current_scope, k.lexeme) == null
+        TC_member_unknown(tc, "enum", owner, written.slice(tc.arena, written.indexOf(".") + 1, written.length), k.lexeme, line)
+    else
+        // (A function `E_name` is reached as `E.name` too.)
+        TC_report_kind_name(tc, code, f"{where} names `{written}`, which is no member of the enum.", line, "Its members are: ".concat(tc.arena, TC_member_list(tc, "enum", owner)).concat(tc.arena, "."))
+    end
+    return false
+end
+
+@doc(
+    purpose: "Check the kinds that the pattern @field(pat) of an arm names, `Error(E.M | E)`, and record on each the enum it is of. @field(seen) holds the kinds that the unguarded arms before it name, with @field(guarded) for this one; a kind there already is E_ARM_UNREACHABLE. False when it names something that is no kind."
+    why: "What the match's own text shows is asked here; whether a kind is in the set of what is matched, once the sets are known (TC_judge_error_match)."
+)
+fn TC_check_error_arm(tc: *TypeChecker, pat: *ASTNode, seen: *Vec<string>, guarded: bool, line: i64) -> bool
+    const arena: *Arena = tc.arena
+    if pat == null or pat.type != NodeType.Identifier or pat.lexeme.eq("Error") == false return true end
+    mut known: bool = true
+    for i in 0 .. pat.children.length
+        const k: *ASTNode = pat.children[i]
+        if TC_check_kind_name(tc, k, "E_ERROR_KIND", "this `Error` arm", line) == false
+            known = false
+            continue
+        end
+        TC_check_kind_visible(tc, k, line)
+        const owner: string = Ty_plain_name(k.value_ty)
+        const shown: string = TC_kind_shown(tc.arena, k)
+        for j in 0 .. seen.length
+            if seen[j].eq(k.lexeme) or seen[j].eq(owner)
+                TypeChecker_error_with_fix(tc, f"E_ARM_UNREACHABLE: an arm before this one takes every error of `{shown}`.", line, TCHintAction_hint(), line, "", "", "Delete the name here, or write this arm first.")
+                break
+            end
+        end
+        if guarded == false seen.push(k.lexeme) end
+    end
+    return known
+end
+
+// What the unguarded pattern @field(pat) covers, as the exhaustiveness check
+// reads it: its name, and for an `Error` that names kinds a name of its own.
+fn TC_arm_covers(pat: *ASTNode) -> string
+    if pat.type == NodeType.Identifier and pat.children.length > 0 return "Error(" end
+    return pat.lexeme
+end
+
+// E_ARM_UNREACHABLE for the arm @field(arm) that names kinds of Error after an
+// arm that takes every Error (@field(covered)).
+fn TC_check_error_covered(tc: *TypeChecker, arm: *ASTNode, covered: *Vec<string>)
+    mut names: bool = arm.condition != null and TC_arm_covers(arm.condition).eq("Error(")
+    for i in 0 .. arm.children.length
+        if TC_arm_covers(arm.children[i]).eq("Error(") names = true end
+    end
+    if names == false return end
+    for i in 0 .. covered.length
+        if covered[i].eq("Error")
+            TypeChecker_error_with_fix(tc, "E_ARM_UNREACHABLE: this arm names kinds of Error after an arm that takes every Error, so it can never run.", arm.line, TCHintAction_hint(), arm.line, "", "", "Write the arms that name a kind before `case Error(e) =>`.")
+            return
+        end
+    end
+end
+
+// Does the code under @field(n) call `Error` with the bare name @field(e) first?
+fn TC_hands_on(n: *ASTNode, e: string) -> bool
+    if n == null return false end
+    if n.type == NodeType.FunctionCall and n.children.length > 0 and n.lexeme.startsWith("Error")
+        const a: *ASTNode = n.children[0]
+        if a != null and a.type == NodeType.Identifier and a.lexeme.eq(e) return true end
+    end
+    if TC_hands_on(n.left, e) or TC_hands_on(n.right, e) or TC_hands_on(n.condition, e) return true end
+    if TC_hands_on(n.body, e) or TC_hands_on(n.alt_body, e) return true end
+    for i in 0 .. n.children.length
+        if TC_hands_on(n.children[i], e) return true end
+    end
+    return false
+end
+
+@doc(
+    purpose: "The failure that the arm @field(arm) binds, just defined, is one from here to the arm's end: note its binding, and hold its kind in a `const` at the head of the body when the body hands it on."
+    why: "`e` is used as a string wherever one goes, so its kind can't travel in it; a local beside it is captured, shadowed and typed by the rules every local has. An arm that never writes `Error(e)` gets none, and its C is what it was."
+)
+fn TC_bind_failure(tc: *TypeChecker, arm: *ASTNode)
+    const e: string = arm.left.lexeme
+    const sym: *Symbol = Scope_local(tc.current_scope, e)
+    if sym == null return end
+    tc.error_binds.push(sym)
+    if arm.body == null return end
+    const name: string = TC_failure_kind_name(tc, e)
+    if arm.body.children.length > 0 and arm.body.children[0].type == NodeType.VariableDecl and arm.body.children[0].lexeme.eq(name) return end
+    if TC_hands_on(arm.body, e) == false return end
+    const held: *ASTNode = ASTNode.new(tc.arena, NodeType.VariableDecl, name, arm.line)
+    held.scope = "const"
+    held.right = TC_error_added(tc, NodeType.NumberLiteral, "0", arm.line, ERRK_MATCHED)
+    mut kids: Vec<*ASTNode> = Vec_new<*ASTNode>(tc.arena, arm.body.children.length + 1)
+    kids.push(held)
+    for i in 0 .. arm.body.children.length
+        kids.push(arm.body.children[i])
+    end
+    arm.body.children = kids
+end
+
+// The kinds that the return type of @field(f) writes after its type, the first
+// of a chain through `right`; null for none.
+fn ASTNode_error_set(f: *ASTNode) -> *ASTNode
+    if f == null or f.annex == null return null end
+    return f.annex.error_set
+end
+
+@doc(
+    purpose: "Check the set of a function's return type, `Result<T, E1 | E2.M>`: each name an enum with a member, or a member its enum has (E_ERROR_SET, E_UNKNOWN_MEMBER); no kind twice, and none beside its own whole enum."
+    why: "A set is a set of kinds, and an enum's name stands for all of its kinds: a kind beside its enum adds nothing, and says to a reader that it might."
+)
+fn TC_check_error_set(tc: *TypeChecker, f: *ASTNode)
+    const arena: *Arena = tc.arena
+    mut seen: Vec<*ASTNode> = Vec_new<*ASTNode>(tc.arena, 2)
+    mut e: *ASTNode = ASTNode_error_set(f)
+    loop
+        if e == null return end
+        if TC_check_kind_name(tc, e, "E_ERROR_SET", "the return type's set of errors", f.line)
+            for i in 0 .. seen.length
+                const owner: string = Ty_plain_name(e.value_ty)
+                if Ty_plain_name(seen[i].value_ty).eq(owner) == false continue end
+                const a: string = TC_kind_shown(tc.arena, seen[i])
+                const b: string = TC_kind_shown(tc.arena, e)
+                if seen[i].lexeme.eq(e.lexeme)
+                    TC_report_kind_name(tc, "E_ERROR_SET", f"the return type's set of errors names `{b}` twice.", f.line, "Name each once: `Result<T, FileError | ParseError.Empty>`.")
+                    break
+                elif seen[i].lexeme.eq(owner) or e.lexeme.eq(owner)
+                    const whole: string = PkgQ_source_name(tc.arena, owner)
+                    mut one: string = b
+                    if e.lexeme.eq(owner) one = a end
+                    TC_report_kind_name(tc, "E_ERROR_SET", f"the return type's set of errors names `{one}` beside `{whole}`, which stands for all of its kinds.", f.line, f"Write `{whole}` alone, or the kinds this function fails with, each by its name.")
+                    break
+                end
+            end
+            seen.push(e)
+        end
+        e = e.right
+    end
+end
+
+// E_PRIVATE for each name of the set of @field(f): asked in the walk of its body,
+// where the module that reads is known.
+fn TC_check_error_set_visible(tc: *TypeChecker, f: *ASTNode)
+    mut e: *ASTNode = ASTNode_error_set(f)
+    loop
+        if e == null return end
+        TC_check_kind_visible(tc, e, f.line)
+        e = e.right
+    end
+end
+
+// `, E1 | E2.M` as the return type of @field(f) writes it; "" for no set.
+fn TC_error_set_text(arena: *Arena, f: *ASTNode) -> string
+    mut out: string = ""
+    mut e: *ASTNode = ASTNode_error_set(f)
+    loop
+        if e == null return out end
+        if out.length == 0 out = ", " else out = out.concat(arena, " | ") end
+        out = out.concat(arena, TC_kind_shown(arena, e))
+        e = e.right
+    end
+end
+
+// `<file> <name>` for the enum @field(def) of std/ (`std/io.blz FsError`), "" for
+// any other: only std/ has kinds that C makes.
+fn TC_error_declared_at(tc: *TypeChecker, def: *ASTNode) -> string
+    if def == null or tc.program == null return "" end
+    mut file: string = ""
+    for i in 0 .. tc.program.children.length
+        const c: *ASTNode = tc.program.children[i]
+        if c == null continue end
+        if c.type == NodeType.FileBoundary file = c.lexeme end
+        if c == def
+            if TC_file_is_std(tc, file) == false return "" end
+            return TC_display_file(tc, file).concat(tc.arena, " ").concat(tc.arena, def.lexeme)
+        end
+    end
+    return ""
+end
+
+@doc(
+    purpose: "Give each enum that the program uses as a kind its first number, the others following in the order its members are declared: the enums of std/ from the number fixed for them (TC_error_fixed_first), the program's own and its packages' in the order of their names, from ERRK_FIRST. False when they run past 16 bits."
+    why: "The number is a function of which enums of its own the program uses, and where one is declared, and of nothing else: what std/ holds moves none, and the order in which files are read, or in which a use is met, moves none, so C made of one program in two runs, or cut into units, agrees on every kind."
+)
+fn TC_error_kinds_number(tc: *TypeChecker) -> bool
+    mut names: Vec<string> = Vec_new<string>(tc.arena, tc.error_kinds.items.length + 1)
+    for i in 0 .. tc.error_kinds.items.length
+        names.push(tc.error_kinds.items[i])
+        mut j: i64 = names.length - 1
+        loop
+            if j == 0 or String.cmp(names[j - 1], names[j]) <= 0 break end
+            const up: string = names[j]
+            names[j] = names[j - 1]
+            names[j - 1] = up
+            j = j - 1
+        end
+    end
+    mut next: i64 = ERRK_FIRST
+    for i in 0 .. names.length
+        const def: *ASTNode = TC_enum_lookup(tc, names[i])
+        const fixed: i64 = TC_error_fixed_first(TC_error_declared_at(tc, def))
+        if fixed > 0
+            tc.error_first.insert(names[i], fixed)
+            continue
+        end
+        tc.error_first.insert(names[i], next)
+        if def != null next = next + def.children.length end
+    end
+    return next - 1 <= ERRK_LAST
+end
+
+// The number of the first member of the enum @field(name) (TC_error_kinds_number).
+fn TC_error_kind_first(tc: *TypeChecker, name: string) -> i64
+    return tc.error_first.get(name) ?? 0
+end

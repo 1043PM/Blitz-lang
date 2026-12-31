@@ -1,0 +1,873 @@
+// =========================================================================
+// parser_func.blz — Callable/generic/protocol DEFINITION parsing
+// =========================================================================
+// Defines: Parser_parseFunctionBody, Parser_parseFunctionDef, Parser_parseTest,
+//          Parser_parseSpawn, Parser_parseGenericDef, Parser_parseProtocolDef,
+//          Parser_parseImplementDef, ImplementDef_protocol
+// =========================================================================
+
+import "src/construct.blz"
+import "src/foreign_prior.blz"
+import "src/lexer.blz"
+import "src/parser.blz"
+import "src/parser_depth.blz"
+import "src/parser_decl.blz"
+import "src/parser_expr.blz"
+import "std/hashset.blz"
+import "src/ty.blz"
+
+// --- Function body helper (used by parseFunctionDef and parseGenericDef) ---
+fn Parser_parseFunctionBody(p: *Parser, name: string, line: i64) -> *ASTNode
+    // A function's body is a block opened by the line its `fn` is on — a
+    // declaration's, or the line a closure literal is written on.
+    const outer_block_col: i64 = p.block_col
+    p.block_col = p.line_col
+    defer Parser_setBlockCol(p, outer_block_col)
+    mut func_node: *ASTNode = ASTNode.new(p.arena, NodeType.FunctionDef, name, line)
+    // `raw(...)` is the unchecked-subscript form, so a call spelled `raw(x)`
+    // never reaches a function of that name.
+    if name.eq("raw")
+        Parser_error(p, "E_RESERVED_WORD: `raw` names the unchecked-subscript form `raw(p[i])`, so a function named `raw` could never be called. Rename it (e.g. `raw_`, or something more specific).")
+    end
+    if name.eq("unkept")
+        Parser_error(p, "E_RESERVED_WORD: a call spelled `unkept(…)` is read as a word of the compiler's own source (E_UNKEPT), so a function named `unkept` could never be called. Rename it (e.g. `unkept_`, or something more specific).")
+    end
+    
+    // std/ declares the generic a `displace(place, v)` calls; no other file can
+    // declare the name.
+    if name.eq("displace") and Parser_is_std_file(p) == false
+        Parser_error(p, "E_RESERVED_WORD: `displace` names the form `displace(place, v)`, which stores `v` in `place` and yields the value it held, so a function named `displace` could never be called. Rename it (e.g. `displace_`, or something more specific).")
+    end
+
+    if Parser_expect(p, "(") == false
+        return null
+    end
+    
+    loop
+        if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq(")")
+            break
+        end
+        if Parser_check(p, TokenType.EOF)
+            break
+        end
+        
+        mut param_node: *ASTNode = ASTNode.new(p.arena, NodeType.Identifier, "param", p.current.line)
+        if Parser_check(p, TokenType.Keyword) and p.current.lexeme.eq("store")
+            param_node.is_store = true
+            Parser_advance(p)
+        end
+        if Parser_atParamName(p)
+            if p.current.lexeme.eq("mut") or p.current.lexeme.eq("const")
+               Parser_advance(p)
+            end
+            param_node.lexeme = p.current.lexeme
+            Parser_advance(p)
+            if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq(":")
+                Parser_advance(p)
+                param_node.condition = Parser_parseTypeExpr(p)
+            end
+        else
+            Parser_expectedName(p, PriorSite.Anywhere, "a parameter name")
+            break
+        end
+        ASTNode_addChild(func_node, param_node)
+
+        // Parameters are separated by `,`; anything else after one ends the
+        // list, and the `)` expected below says what was missing.
+        if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq(",")
+            Parser_advance(p)
+        else
+            break
+        end
+    end
+
+    Parser_closeParams(p)
+
+    Parser_headerStrayWords(p)
+
+    // `fn f(): i64` (TypeScript/Python) and `fn f() => i64`: the return type
+    // follows `->`. Reported, then read as the return type it names, so the
+    // body is not parsed starting from a type name.
+    if Parser_check(p, TokenType.Operator) and (p.current.lexeme.eq(":") or p.current.lexeme.eq("=>")) and p.current.line == p.previous.line
+        Parser_expected(p, PriorSite.FnReturn, "`->` before the return type")
+        Parser_advance(p)
+        func_node.condition = Parser_parseTypeExpr(p)
+    end
+
+    if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq("->")
+        Parser_advance(p)
+        // (A closure's literal has no name, and its return type is part of the
+        // type it is passed as, where no set is written.)
+        p.takes_error_set = name.eq("__closure__") == false and name.eq("__spawn_lit__") == false
+        p.error_set = null
+        func_node.condition = Parser_parseTypeExpr(p)
+        p.takes_error_set = false
+        if p.error_set != null
+            mut sig: *ASTAnnex = ASTNode_annex(p.arena, func_node)
+            sig.error_set = p.error_set
+        end
+    end
+    Parser_headerStrayWords(p)
+
+    // A grant is never part of a signature, wherever on its line it stands:
+    // after the return type, after `allocs`, in or after the `performs` row.
+    // They are read here and reported once the row is known.
+    mut grants: SigGrants = SigGrants_new(p.arena)
+    Parser_signatureGrant(p, &grants)
+
+    // Parse `allocs` modifier — may appear before or after the performs clause;
+    // setting the flag is idempotent.
+    if Parser_check(p, TokenType.Keyword) and p.current.lexeme.eq("allocs")
+        Parser_advance(p)
+        func_node.is_allocs = true
+        Parser_signatureGrant(p, &grants)
+    end
+    Parser_headerStrayWords(p)
+
+    // Parse performs clause (effect declarations, stored in scope as "fs,net,...")
+    // is_store = true means "has performs clause" (participates in effect system)
+    // performs          → pure (scope="", is_store=true)
+    // performs fs, net  → effectful (scope="fs,net", is_store=true)
+    // (no performs)     → legacy, not checked (scope="", is_store=false)
+    if Parser_check(p, TokenType.Keyword) and p.current.lexeme.eq("performs")
+        // The clause ends at the end of its LINE. A bare `performs` means pure,
+        // so nothing else marks where the effect list stops — and the first
+        // token of the body is often an identifier, which this happily ate:
+        // `fn f() -> i64 performs` whose body opened with `helper()` declared
+        // the effect "helper" and then failed to parse the rest, while the same
+        // body opening with `const` was fine. So whether a signature parsed
+        // depended on the first WORD of the body.
+        //
+        // The line is the boundary the author already wrote; a continuation
+        // after a `,` is unaffected, because a comma cannot begin a statement.
+        const clause_line: i64 = p.current.line
+        Parser_advance(p)
+        func_node.is_store = true
+        if Parser_check(p, TokenType.Identifier) and p.current.line == clause_line and Parser_takeGrant(p, &grants) == false
+            Parser_checkEffect(p, p.current.lexeme, p.current.line)
+            func_node.scope = p.current.lexeme
+            Parser_advance(p)
+        end
+        loop
+            Parser_signatureGrant(p, &grants)
+            if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq(",")
+                Parser_advance(p)
+                if Parser_check(p, TokenType.Identifier) and Parser_takeGrant(p, &grants) == false
+                    Parser_checkEffect(p, p.current.lexeme, p.current.line)
+                    mut tmp_eff: string = func_node.scope.concat(p.arena, ",")
+                    func_node.scope = tmp_eff.concat(p.arena, p.current.lexeme)
+                    Parser_advance(p)
+                end
+            else
+                break
+            end
+        end
+    end
+
+    Parser_headerStrayWords(p)
+    // `allocs` may also trail the performs clause (e.g. `-> T performs fs allocs`).
+    if Parser_check(p, TokenType.Keyword) and p.current.lexeme.eq("allocs")
+        Parser_advance(p)
+        func_node.is_allocs = true
+        Parser_signatureGrant(p, &grants)
+    end
+    Parser_headerStrayWords(p)
+    Parser_reportSignatureGrants(p, &grants, func_node.scope)
+
+    Parser_checkFormParams(p, func_node)
+
+    // Parse require clauses (linked list via ->right)
+    mut last_req: *ASTNode = null
+    loop
+        if Parser_check(p, TokenType.Keyword) and p.current.lexeme.eq("require")
+            Parser_advance(p)
+            mut req_node: *ASTNode = ASTNode.new(p.arena, NodeType.RequireClause, "require", p.current.line)
+            req_node.condition = Parser_parseClause(p)
+            if last_req == null
+                func_node.left = req_node
+            else
+                last_req.right = req_node
+            end
+            last_req = req_node
+        else
+            break
+        end
+    end
+
+    // Parse ensure clauses (linked list via ->right)
+    mut last_ens: *ASTNode = null
+    loop
+        if Parser_check(p, TokenType.Keyword) and p.current.lexeme.eq("ensure")
+            Parser_advance(p)
+            mut ens_node: *ASTNode = ASTNode.new(p.arena, NodeType.EnsureClause, "ensure", p.current.line)
+            ens_node.condition = Parser_parseClause(p)
+            if last_ens == null
+                func_node.alt_body = ens_node
+            else
+                last_ens.right = ens_node
+            end
+            last_ens = ens_node
+        else
+            break
+        end
+    end
+
+    mut block_node: *ASTNode = ASTNode.new(p.arena, NodeType.Block, "body", p.current.line)
+    if Parser_leaveBody(p, func_node, block_node) == false Parser_parseBody(p, block_node) end
+    Parser_expect(p, "end")
+    func_node.body = block_node
+    // What owns a closure parameter is found by walks over the body.
+    for i in 0 .. func_node.children.length
+        const param: *ASTNode = func_node.children[i]
+        if param != null and ASTNode_is_fn_type(param.condition)
+            if Parser_check_depth(p, func_node) == false return func_node end
+            break
+        end
+    end
+    AST_own_closure_params(p.arena, func_node)
+    return func_node
+end
+
+@doc(
+    purpose: "Report and step over every stray word on a function header's line: an identifier, standing where the next header clause could begin, that is followed on that line only by more such words and then by a header clause (`->`, `allocs`, `performs`, `require`, `ensure`) or by the end of the line."
+    why: "A body may begin on its header's line (`fn(x: i64) -> i64 return x * 2 end`), so the header does not end at a line break; it ends where no clause begins, and the rest is the body. A word that no clause begins and no statement can begin either was therefore read as the body's first statement and reported as one: `fn main() ambient` came back as E_EXPR_STMT and `fn helper(n: i64) ambient -> i64` as E_ARROW, neither pointing at the header. Such a word can begin no statement: a lone name is E_EXPR_STMT, two names side by side are E_SYNTAX, and a name followed by `->` is E_ARROW. So it is reported as a header word here, which turns no accepted program into a refused one. The header then goes on parsing after it, so `ambient -> i64` is one error and the return type is still read."
+    why: "Every stray word gets the same report (the construct's E_SYNTAX naming the clauses a header admits) unless the table has a row for that word at PriorSite.FnHeader. `ambient`, the documented trip, has a row. A word a statement CAN begin with (`x = 1`, `f()`, `p.x`) is left for the body, whatever it was meant as."
+)
+fn Parser_headerStrayWords(p: *Parser)
+    loop
+        if Parser_check(p, TokenType.Identifier) == false or p.current.line != p.previous.line return end
+        if Parser_headerWordIsStray(p) == false return end
+        Parser_expected(p, PriorSite.FnHeader, "a header clause (`-> T`, `allocs`, `performs <effects>`, `require`, `ensure`) or the end of the header's line")
+        Parser_advance(p)
+    end
+end
+
+// Is the identifier the parser stands at followed, on its own line, only by
+// more identifiers and then by a header clause or the line's end? Read on a
+// COPY of the cursor, so nothing is consumed.
+fn Parser_headerWordIsStray(p: *Parser) -> bool
+    const line: i64 = p.current.line
+    mut lx: Lexer = p.lexer
+    loop
+        const t: Token = Lexer_nextToken(&lx)
+        if t.type == TokenType.EOF or t.line != line return true end
+        if t.type == TokenType.Identifier continue end
+        if t.type == TokenType.Operator return t.lexeme.eq("->") end
+        if t.type == TokenType.Keyword
+            return t.lexeme.eq("allocs") or t.lexeme.eq("performs") or t.lexeme.eq("require") or t.lexeme.eq("ensure")
+        end
+        return false
+    end
+end
+
+// The statements of a body, to its `end`, into @field(block).
+fn Parser_parseBody(p: *Parser, block: *ASTNode)
+    loop
+        if Parser_check(p, TokenType.Keyword) and p.current.lexeme.eq("end")
+            break
+        end
+        if Parser_check(p, TokenType.EOF)
+            break
+        end
+        const stmt: *ASTNode = Parser_parseStatement(p)
+        if stmt != null ASTNode_addChild(block, stmt) end
+    end
+end
+
+@doc(
+    purpose: "Leave the body of the function @field(f), which begins at the current token, unread, and go to its `end`: true when it was left. @field(block) then holds one Unread node, and the parse's list (UnreadBodies) what Parser_readBody needs."
+    why: "Asked in a file of std/ alone, and one this compiler knows the text of (Parser.left): there no message is lost, since the text has none to give beside the others of its build (UnreadBodies_strange), and the `end` of a function that begins at the first column is known to be the next one there (tools/std_known.py)."
+    why: "A function that takes a closure is read at once: its parameter's name is decided over its body (AST_own_closure_params)."
+)
+fn Parser_leaveBody(p: *Parser, f: *ASTNode, block: *ASTNode) -> bool
+    if p.left == null or p.block_col != 1 or p.current.line == p.previous.line or p.line_col == 1 return false end
+    if p.construct != Construct.FnDecl and p.construct != Construct.Generic return false end
+    for i in 0 .. f.children.length
+        if ASTNode_is_fn_type(f.children[i].condition) return false end
+    end
+    // (The body is read from the start of its line.)
+    mut from: i64 = p.lexer.position
+    loop
+        if p.lexer.source[from - 1] == 10 break end
+        from = from - 1
+    end
+    if Lexer_to_line(&p.lexer, "end") == false return false end
+    const all: *Vec<UnreadBody> = &p.prelude.unread.all
+    all.push(UnreadBody { block: block, file: p.left, position: from, line: p.current.line, previous: p.previous, construct: p.construct, module: null })
+    mut leaf: *ASTNode = ASTNode.new(p.arena, NodeType.Unread, "", p.current.line)
+    leaf.binding_id = all.length
+    ASTNode_addChild(block, leaf)
+    Parser_advance(p)
+    return true
+end
+
+// The place in UnreadBodies of the body of the top-level declaration @field(d), or -1 when
+// it is read, or has none.
+fn AST_unread_at(d: *ASTNode) -> i64
+    mut f: *ASTNode = d
+    if d.type == NodeType.GenericDef f = d.body end
+    if f == null or f.type != NodeType.FunctionDef or f.body == null or f.body.children.length != 1 return -1 end
+    const leaf: *ASTNode = f.body.children[0]
+    if leaf.type != NodeType.Unread return -1 end
+    return leaf.binding_id - 1
+end
+
+@doc(
+    purpose: "Read the body that @field(u) says was left, into its block; whether it has a mistake, which is told."
+    why: "The parse goes on from the state it was left in: what it reads of its file and of what that imports was whole before the first body (Parser_prescan_generics), and a body changes none of it."
+)
+fn Parser_readBody(u: UnreadBody) -> bool
+    mut q: Parser = UnreadFile_parser(u.file, u.position, u.line)
+    q.current = u.previous
+    q.construct = u.construct
+    q.block_col = 1
+    Parser_advance(&q)
+    u.block.children = Vec.new(q.arena, 4)
+    Parser_parseBody(&q, u.block)
+    return q.has_error
+end
+
+// Read every body and every `@doc` that was left, as if the parse had: whether one has a mistake.
+fn Parser_readLeft(left: *UnreadBodies) -> bool
+    mut wrong: bool = false
+    for i in 0 .. left.all.length
+        if Parser_readBody(left.all[i]) wrong = true end
+    end
+    left.all.clear()
+    Parser_readDocs(left)
+    return wrong
+end
+
+fn Parser_parseFunctionDef(p: *Parser) -> *ASTNode
+    const outer_construct: Construct = Parser_enter(p, Construct.FnDecl)
+    defer Parser_leave(p, outer_construct)
+    Parser_expect(p, "fn")
+
+    if Parser_check(p, TokenType.Identifier) == false or Parser_lineEnded(p)
+        Parser_expectName(p, "the function's name")
+        return null
+    end
+    const line = p.current.line
+    const name: string = p.current.lexeme
+    Parser_advance(p)
+    return Parser_parseFunctionBody(p, name, line)
+end
+
+@doc(
+    purpose: "E_RESERVED_WORD for each closure parameter of @field(f) named as a form the parser reads itself: `raw(...)`, `unkept(...)`, or a call that takes a type (`sizeof(T)`, Ty_type_intrinsic)."
+    why: "A call through such a parameter is read as the form, so it could never be called — the rule a function of these names has (Parser_parseFunctionBody). A value named `raw` is never called, so it stays legal."
+)
+fn Parser_checkFormParams(p: *Parser, f: *ASTNode)
+    for i in 0 .. f.children.length
+        const prm: *ASTNode = f.children[i]
+        if prm == null or ASTNode_is_fn_type(prm.condition) == false continue end
+        if prm.lexeme.eq("raw") == false and prm.lexeme.eq("unkept") == false and Ty_type_slot_of(p.arena, prm.lexeme) < 0 continue end
+        mut m: string = "E_RESERVED_WORD: `".concat(p.arena, prm.lexeme).concat(p.arena, "(...)` is a form of the language, so a closure parameter named `")
+        m = m.concat(p.arena, prm.lexeme).concat(p.arena, "` could never be called. Rename it (e.g. `").concat(p.arena, prm.lexeme).concat(p.arena, "_`, or something more specific).")
+        Parser_printError(p, m, prm.line)
+    end
+end
+
+@doc(
+    purpose: "Make the top-level `fn main` @field(f) an `allocs` context: its body's `ambient` is an arena the program's start makes before `main` runs and destroys after it returns, as a `test` block's is. A parameter list or a written `allocs` on it is E_MAIN_ENTRY."
+    why: "`main`'s arena lives exactly as long as the program, so the `mut arena = Arena.new(N)` / `defer arena.destroy()` pair it used to need guaranteed nothing the runtime cannot: L004 proves an OWNER is destroyed once, and this arena has no owner in the program. An arena the program resets is still an owner it creates (`ambient` is a scope, never reset)."
+    why: "The flag is set here, once, on the declaration, so every pass that asks whether a body has an ambient arena — the typechecker's L013, the lifetime checker's frame, a closure's inherited arena, codegen's f-string and `allocs`-call threading — reads the same answer it reads for a `test` block, with no `main` case of its own. `main`'s C signature is the process's, `int main(int, char**)`: a parameter could never be bound (it reached GCC as an undeclared name), and `allocs` written on it says what is already true."
+)
+fn Parser_mainContext(p: *Parser, f: *ASTNode)
+    if f.children.length > 0
+        Parser_printError(p, "E_MAIN_ENTRY: `main` takes no parameters — the process's arguments are `OS.argCount()` and `OS.getArg(ambient, i)` (std/os.blz), and `main`'s arena is `ambient`, made before `main` runs and destroyed after it. Write `fn main()` (or `fn main() -> i64` for an exit code).", f.line)
+    end
+    if f.is_allocs
+        Parser_printError(p, "E_MAIN_ENTRY: `main` is already an `allocs` context — `ambient` in it is the arena the program's start makes and destroys — so `allocs` on it says nothing. Drop `allocs`: `fn main()`.", f.line)
+    end
+    f.is_allocs = true
+end
+
+@doc(
+    purpose: "Is the byte @field(c) one that can continue an identifier?"
+    why: "A block's closing `end` is found in the source TEXT by `Parser_rejectsEndAt`, which must tell `end` from `endpoint` or `end_of_line` without a token."
+)
+fn Parser_isIdentByte(c: u8) -> bool
+    return (c >= 48 and c <= 57) or (c >= 65 and c <= 90) or (c >= 97 and c <= 122) or c == 95
+end
+
+@doc(
+    purpose: "Does the line of @field(src) that begins at byte @field(at) begin, at column 1, with the word `end`?"
+    why: "The one convention by which a `test` block is found and closed: its own `end` stands at column 1 (the runner and the lints find a test file by `^test \"`). A `rejects` body is not read as tokens, so it is closed by this rule alone."
+)
+fn Parser_rejectsEndAt(src: string, at: i64) -> bool
+    if at + 3 > src.length return false end
+    if src[at] != 101 or src[at + 1] != 110 or src[at + 2] != 100 return false end
+    return at + 3 == src.length or Parser_isIdentByte(src[at + 3]) == false
+end
+
+@doc(
+    purpose: "Parse the rest of a `test \"name\" rejects \"<text>\"` block, the cursor on the `rejects` word: read its text, then take everything up to the block's own column-1 `end` as an uninterpreted compilation unit. Consumes the closing `end`. @field(combined) is true when `rejects` came after another header clause, which E_REJECTS_HEADER has already named."
+    why: "A rejection test's body is code that is MEANT to be wrong — it may not lex (an unterminated string), may not parse (a misplaced `end`), may declare anything a file may. It is therefore never read as tokens by the file that holds it: the header line is read from the source text, the lexer is moved to the block's closing `end`, and the lines between stay in the file for Rejects_evaluate to compile as a unit of their own, at their own line numbers. The text and the body's extent are the block's whole content, recorded on the node's annex."
+    why: "`rejects` takes nothing after its text and combines with no other header clause: a rejected unit never runs, so `stops`, `cases` and `performs` have nothing to say about it (E_REJECTS_HEADER). A missing or empty text would make the test pass on ANY rejection, which is not the test the author meant to write (E_REJECTS_TEXT). @field(node)"
+)
+fn Parser_parseRejects(p: *Parser, node: *ASTNode, combined: bool)
+    const hl: i64 = p.current.line
+    const src: string = p.lexer.source
+    mut eol: i64 = p.lexer.position
+    loop
+        if eol >= src.length or src[eol] == 10 break end
+        eol = eol + 1
+    end
+    mut at: i64 = p.lexer.position
+    loop
+        if at < eol and (src[at] == 32 or src[at] == 9) at = at + 1 else break end
+    end
+    mut text: string = ""
+    mut tail: i64 = at
+    mut have_literal: bool = false
+    if at < eol and src[at] == 34
+        mut i: i64 = at + 1
+        loop
+            if i >= eol break end
+            if src[i] == 34 break end
+            if src[i] == 92 i = i + 2 else i = i + 1 end
+        end
+        if i < eol
+            have_literal = true
+            text = Lexer_literalValue(p.arena, src.slice(p.arena, at, i + 1))
+            tail = i + 1
+        end
+    end
+    if have_literal == false or text.length == 0
+        Parser_printError(p, "E_REJECTS_TEXT: `rejects` takes the text a diagnostic of the block's unit must contain, as a non-empty quoted string on the header's line: `test \"name\" rejects \"L015\"`. Without it the test would pass on any rejection at all.", hl)
+    end
+    if have_literal and combined == false
+        const rest: string = src.slice(p.arena, tail, eol).trim(p.arena)
+        if rest.length > 0 and rest.startsWith("//") == false
+            Parser_printError(p, "E_REJECTS_HEADER: `rejects \"<text>\"` is the whole header: a rejected unit never runs, so `stops`, `cases` and `performs` have nothing to say about it. Found `".concat(p.arena, rest).concat(p.arena, "` after the text."), hl)
+        end
+    end
+
+    // The block's own `end`: the first line from the one after the header that
+    // begins at column 1 with that word.
+    mut q: i64 = eol
+    mut ln: i64 = hl
+    mut end_pos: i64 = src.length
+    loop
+        if q >= src.length break end
+        q = q + 1
+        ln = ln + 1
+        if Parser_rejectsEndAt(src, q)
+            end_pos = q
+            break
+        end
+        loop
+            if q >= src.length or src[q] == 10 break end
+            q = q + 1
+        end
+    end
+    p.lexer.position = end_pos
+    p.lexer.line = ln
+    p.lexer.column = 1
+    Parser_advance(p)
+
+    mut annex: *ASTAnnex = ASTNode_annex(p.arena, node)
+    annex.is_rejects = true
+    annex.rejects_line = hl
+    annex.rejects_text = text
+    node.body = ASTNode.new(p.arena, NodeType.Block, "body", hl)
+    Parser_expect(p, "end")
+end
+
+// Parse a native `test "name" [cases <array>] ... end` block. Lowers (in
+// codegen) to `Result_void __blitz_test_<n>(Arena* __blitz_arena)` with the
+// body compiled as an `allocs` context (per-test ambient arena), plus a
+// synthetic harness main. The optional `cases <array-literal>` is stored on
+// ->condition; the body Block on ->body.
+fn Parser_parseTest(p: *Parser) -> *ASTNode
+    const outer_construct: Construct = Parser_enter(p, Construct.Test)
+    defer Parser_leave(p, outer_construct)
+    const line: i64 = p.current.line
+    Parser_advance(p) // consume 'test'
+
+    if Parser_check(p, TokenType.String) == false
+        Parser_expectedInLine(p, PriorSite.Anywhere, "the test's name as a quoted string")
+        return null
+    end
+    const test_name: string = p.current.lexeme
+    Parser_advance(p)
+
+    mut node: *ASTNode = ASTNode.new(p.arena, NodeType.TestDef, test_name, line)
+    node.is_allocs = true
+
+    // `rejects "<text>"`: the block's body is a compilation unit the compiler
+    // must reject with that text — read as source, never as statements
+    // (Parser_parseRejects). Like `stops`, a word only on the header's line.
+    if Parser_check(p, TokenType.Identifier) and p.current.lexeme.eq("rejects") and p.current.line == p.previous.line
+        Parser_parseRejects(p, node, false)
+        return node
+    end
+
+    // Optional `stops "<text>"`: the test passes only when its body STOPS with
+    // a report containing the text (R69 D7). `stops` is a word only
+    // here, on the header's line, right after the name — a body that begins
+    // with a binding named `stops` starts on a line of its own. The text is
+    // held on ->alt_body; a `stops` with no string after it keeps a marker
+    // there instead, and the typechecker reports E_STOPS_TEXT.
+    if Parser_check(p, TokenType.Identifier) and p.current.lexeme.eq("stops") and p.current.line == p.previous.line
+        const stops_line: i64 = p.current.line
+        Parser_advance(p)
+        if Parser_check(p, TokenType.String) and p.current.line == stops_line
+            node.alt_body = ASTNode.new(p.arena, NodeType.StringLiteral, p.current.lexeme, stops_line)
+            Parser_advance(p)
+        else
+            node.alt_body = ASTNode.new(p.arena, NodeType.Identifier, "stops", stops_line)
+        end
+    end
+
+    // Optional table-driven `cases <array-literal>`.
+    if Parser_check(p, TokenType.Keyword) and p.current.lexeme.eq("cases")
+        Parser_advance(p)
+        if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq("[")
+            node.condition = Parser_parseArrayLiteral(p)
+        else
+            Parser_expectedInLine(p, PriorSite.Anywhere, "`[` after `cases`")
+        end
+    end
+
+    // A grant on the header's line, after the name or `cases [ … ]`, is the
+    // same mistake as on a function's signature.
+    mut grants: SigGrants = SigGrants_new(p.arena)
+    Parser_signatureGrant(p, &grants)
+
+    // Optional `performs <effects>` clause — lets a test body use spawn /
+    // Channel (which require `sync`). Mirrors Parser_parseFunctionBody: is_store
+    // marks "has performs", scope holds the comma-joined effect set.
+    if Parser_check(p, TokenType.Keyword) and p.current.lexeme.eq("performs")
+        // Same line boundary as the fn clause above, for the same reason: a bare
+        // `performs` on a test whose body opens with an identifier would eat it.
+        const clause_line: i64 = p.current.line
+        Parser_advance(p)
+        node.is_store = true
+        if Parser_check(p, TokenType.Identifier) and p.current.line == clause_line and Parser_takeGrant(p, &grants) == false
+            Parser_checkEffect(p, p.current.lexeme, p.current.line)
+            node.scope = p.current.lexeme
+            Parser_advance(p)
+        end
+        loop
+            Parser_signatureGrant(p, &grants)
+            if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq(",")
+                Parser_advance(p)
+                if Parser_check(p, TokenType.Identifier) and Parser_takeGrant(p, &grants) == false
+                    Parser_checkEffect(p, p.current.lexeme, p.current.line)
+                    mut tmp_eff: string = node.scope.concat(p.arena, ",")
+                    node.scope = tmp_eff.concat(p.arena, p.current.lexeme)
+                    Parser_advance(p)
+                end
+            else
+                break
+            end
+        end
+    end
+
+    Parser_reportSignatureGrants(p, &grants, node.scope)
+
+    // A `stops` clause after `cases` or `performs` is still on the header's
+    // line; the header has one order, so it is named rather than parsed as the
+    // first statement of the body.
+    if Parser_check(p, TokenType.Identifier) and p.current.lexeme.eq("stops") and p.current.line == p.previous.line
+        Parser_error(p, "E_STOPS_ORDER: `stops \"<text>\"` comes right after the test's name — `test \"name\" stops \"<text>\" cases [ ... ] performs <effects>`.")
+        Parser_advance(p)
+        if Parser_check(p, TokenType.String) Parser_advance(p) end
+    end
+
+    // `rejects` after another header clause: the header has one clause when it
+    // has `rejects`. Named, and the body still taken as the unit it is.
+    if Parser_check(p, TokenType.Identifier) and p.current.lexeme.eq("rejects") and p.current.line == p.previous.line
+        Parser_printError(p, "E_REJECTS_HEADER: `rejects \"<text>\"` is the whole header and comes right after the test's name — a rejected unit never runs, so it combines with none of `stops`, `cases` and `performs`.", p.current.line)
+        Parser_parseRejects(p, node, true)
+        return node
+    end
+
+    mut block_node: *ASTNode = ASTNode.new(p.arena, NodeType.Block, "body", p.current.line)
+    loop
+        if Parser_check(p, TokenType.Keyword) and p.current.lexeme.eq("end")
+            break
+        end
+        if Parser_check(p, TokenType.EOF)
+            break
+        end
+        const stmt: *ASTNode = Parser_parseStatement(p)
+        if stmt != null ASTNode_addChild(block_node, stmt) end
+    end
+
+    Parser_expect(p, "end")
+    node.body = block_node
+    return node
+end
+
+// `spawn(arena) <fn-literal|fn-call>`: builds a SpawnExpr whose ->left is the
+// arena expression and ->right is either a FunctionLiteral (anonymous body)
+// or a regular call expression.
+fn Parser_parseSpawn(p: *Parser) -> *ASTNode
+    const outer_construct: Construct = Parser_enter(p, Construct.Spawn)
+    defer Parser_leave(p, outer_construct)
+    const line: i64 = p.current.line
+    Parser_advance(p) // consume 'spawn'
+
+    if Parser_expect(p, "(") == false
+        return null
+    end
+    mut arena_expr: *ASTNode = Parser_parseExpression(p)
+    if Parser_expect(p, ")") == false
+        return null
+    end
+
+    mut spawn_node: *ASTNode = ASTNode.new(p.arena, NodeType.SpawnExpr, "spawn", line)
+    spawn_node.left = arena_expr
+
+    if Parser_check(p, TokenType.Keyword) and p.current.lexeme.eq("fn")
+        // Inline function-literal form: spawn(arena) fn(...) [-> T] ... end
+        Parser_advance(p) // consume 'fn'
+        mut lit: *ASTNode = Parser_parseFunctionBody(p, "__spawn_lit__", line)
+        if lit != null
+            lit.type = NodeType.FunctionLiteral
+        end
+        spawn_node.right = lit
+    else
+        // Named-call form: spawn(arena) worker(args)
+        spawn_node.right = Parser_parseExpression(p)
+    end
+
+    return spawn_node
+end
+
+// --- Generic definition parser ---
+// Syntax: generic struct Name<T> ... end
+//         generic fn Name<T>(...) -> RetType ... end
+fn Parser_parseGenericDef(p: *Parser) -> *ASTNode
+    const outer_construct: Construct = Parser_enter(p, Construct.Generic)
+    defer Parser_leave(p, outer_construct)
+    const line = p.current.line
+    Parser_advance(p) // consume 'generic'
+    
+    if Parser_check(p, TokenType.Keyword) == false
+        Parser_expectedInLine(p, PriorSite.GenericHead, "`fn` or `struct` after `generic`")
+        return null
+    end
+    
+    mut is_struct: bool = false
+    if p.current.lexeme.eq("struct")
+        is_struct = true
+    elif p.current.lexeme.eq("fn") == false
+        Parser_expectedInLine(p, PriorSite.GenericHead, "`fn` or `struct` after `generic`")
+        return null
+    end
+    Parser_advance(p) // consume 'struct' or 'fn'
+    
+    // Get the definition name
+    if Parser_check(p, TokenType.Identifier) == false or Parser_lineEnded(p)
+        Parser_expectedNameInLine(p, PriorSite.Anywhere, "the declaration's name")
+        return null
+    end
+    const name: string = p.current.lexeme
+    Parser_advance(p)
+    
+    // Expect '<'
+    if Parser_check(p, TokenType.Operator) == false or p.current.lexeme.eq("<") == false
+        Parser_expectedInLine(p, PriorSite.Anywhere, "`<`")
+        return null
+    end
+    Parser_advance(p) // consume '<'
+    
+    // Parse type parameter names: T or K, V. A name may stand on the next
+    // line, after `<` or `,`, as in a function's list.
+    if Parser_check(p, TokenType.Identifier) == false
+        Parser_expectedNameInLine(p, PriorSite.Anywhere, "a type parameter's name")
+        return null
+    end
+    mut param_names: string = p.current.lexeme
+    Parser_advance(p)
+    
+    loop
+        if Parser_check(p, TokenType.Operator) == false or p.current.lexeme.eq(",") == false break end
+        Parser_advance(p)
+        if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq(">") break end
+        if Parser_check(p, TokenType.Identifier) == false
+            Parser_expectedNameInLine(p, PriorSite.Anywhere, "a type parameter's name")
+            return null
+        end
+        mut tmp: string = param_names.concat(p.arena, ",")
+        param_names = tmp.concat(p.arena, p.current.lexeme)
+        Parser_advance(p)
+    end
+    
+    // Expect '>'
+    if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq(">")
+        Parser_advance(p)
+    else
+        Parser_expectedInLine(p, PriorSite.Anywhere, "`>`")
+        return null
+    end
+    
+    // Register the generic name for disambiguation in expressions
+    if p.generics != null
+        p.generics.names.insert(name)
+        if is_struct p.generics.structs.insert(name) end
+    end
+    
+    // Parse the actual struct or function body
+    mut inner: *ASTNode = null
+    if is_struct
+        inner = Parser_parseStructBody(p, name, line)
+    else
+        inner = Parser_parseFunctionBody(p, name, line)
+    end
+    
+    // Wrap in GenericDef node
+    // lexeme = type param names (e.g. "T" or "K,V")
+    // body = inner StructDef or FunctionDef
+    mut node: *ASTNode = ASTNode.new(p.arena, NodeType.GenericDef, param_names, line)
+    node.body = inner
+    return node
+end
+
+fn Parser_parseProtocolDef(p: *Parser) -> *ASTNode
+    const outer_construct: Construct = Parser_enter(p, Construct.Protocol)
+    defer Parser_leave(p, outer_construct)
+    Parser_expect(p, "protocol")
+    if Parser_check(p, TokenType.Identifier) == false or Parser_lineEnded(p)
+        Parser_expectName(p, "the protocol's name")
+        return null
+    end
+    const name: string = p.current.lexeme
+    const line: i64 = p.current.line
+    Parser_advance(p)
+    
+    mut proto_node: *ASTNode = ASTNode.new(p.arena, NodeType.ProtocolDef, name, line)
+    
+    loop
+        Parser_resync(p)
+        if Parser_check(p, TokenType.Keyword) and p.current.lexeme.eq("end")
+            Parser_advance(p)
+            break
+        end
+        if Parser_check(p, TokenType.EOF)
+            Parser_expect(p, "end")
+            break
+        end
+        
+        // fn name(...) -> type
+        if Parser_check(p, TokenType.Keyword) and p.current.lexeme.eq("fn")
+            Parser_advance(p)
+            if Parser_check(p, TokenType.Identifier) == false or Parser_lineEnded(p)
+                Parser_expectedNameInLine(p, PriorSite.Anywhere, "the function's name")
+                break
+            end
+            const func_name: string = p.current.lexeme
+            const f_line = p.current.line
+            Parser_advance(p)            
+            mut f_node: *ASTNode = ASTNode.new(p.arena, NodeType.ProtocolFuncDecl, func_name, f_line)
+            
+            // A method's signature is read with the SAME type grammar a `fn`'s
+            // is, so `Vec<i64>`, `Result<T>` and `*Self` reach the conformance
+            // check as the types they spell — the check compares canonical
+            // types, and a hand-rolled reader that kept only a type's last
+            // name would make `Vec<i64>` and `i64` the same.
+            if Parser_expect(p, "(") == false break end
+            loop
+                if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq(")") break end
+                if Parser_check(p, TokenType.EOF) break end
+                if Parser_check(p, TokenType.Identifier) == false
+                    Parser_expectedName(p, PriorSite.Anywhere, "a parameter name")
+                    break
+                end
+                if p.current.lexeme.eq("mut") or p.current.lexeme.eq("const")
+                    Parser_advance(p)
+                end
+                mut p_node: *ASTNode = ASTNode.new(p.arena, NodeType.VariableDecl, p.current.lexeme, p.current.line)
+                Parser_advance(p)
+                if Parser_expect(p, ":") == false break end
+                p_node.condition = Parser_parseTypeExpr(p)
+                ASTNode_addChild(f_node, p_node)
+                if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq(",")
+                    Parser_advance(p)
+                else
+                    break
+                end
+            end
+            if Parser_expect(p, ")") == false break end
+            if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq("->")
+                Parser_advance(p)
+                f_node.condition = Parser_parseTypeExpr(p)
+            end
+            
+            ASTNode_addChild(proto_node, f_node)
+        else
+            Parser_expected(p, PriorSite.Anywhere, "`fn` or `end`")
+            Parser_advance(p)
+        end
+    end
+    
+    return proto_node
+end
+
+// The protocol an `implement` block names. The parser stores it on the
+// block's `condition` (src/parser.blz's ASTNode table); a pass asks here
+// rather than reading the field, which elsewhere holds a type.
+fn ImplementDef_protocol(impl: *ASTNode) -> string
+    if impl == null or impl.condition == null return "" end
+    return impl.condition.lexeme
+end
+
+fn Parser_parseImplementDef(p: *Parser) -> *ASTNode
+    const outer_construct: Construct = Parser_enter(p, Construct.Implement)
+    defer Parser_leave(p, outer_construct)
+    Parser_expect(p, "implement")
+    if Parser_check(p, TokenType.Identifier) == false or Parser_lineEnded(p)
+        Parser_expectedNameInLine(p, PriorSite.Anywhere, "the protocol's name")
+        return null
+    end
+    const proto_name: string = p.current.lexeme
+    const line: i64 = p.current.line
+    Parser_advance(p)
+    
+    if Parser_check(p, TokenType.Keyword) and p.current.lexeme.eq("for")
+        Parser_advance(p)
+    else
+        Parser_expectedInLine(p, PriorSite.Anywhere, "`for`")
+    end
+    
+    if Parser_check(p, TokenType.Identifier) == false or Parser_lineEnded(p)
+        Parser_expectedNameInLine(p, PriorSite.Anywhere, "the struct's name")
+        return null
+    end
+    const struct_name: string = p.current.lexeme
+    Parser_advance(p)
+    
+    mut impl_node: *ASTNode = ASTNode.new(p.arena, NodeType.ImplementDef, struct_name, line)
+    impl_node.condition = ASTNode.new(p.arena, NodeType.Identifier, proto_name, line)
+    
+    loop
+        Parser_resync(p)
+        if Parser_check(p, TokenType.Keyword) and p.current.lexeme.eq("end")
+            Parser_advance(p)
+            break
+        end
+        if Parser_check(p, TokenType.EOF)
+            Parser_expect(p, "end")
+            break
+        end
+        
+        if Parser_check(p, TokenType.Keyword) and p.current.lexeme.eq("fn")
+            mut f_node: *ASTNode = Parser_parseFunctionDef(p)
+            if f_node != null
+                // Transmute fn name to structurally prefixed name for UFCS
+                const prefix1 = struct_name.concat(p.arena, "_")
+                f_node.lexeme = prefix1.concat(p.arena, f_node.lexeme)
+                ASTNode_addChild(impl_node, f_node)
+            end
+        else
+            Parser_expected(p, PriorSite.Anywhere, "`fn` or `end`")
+            Parser_advance(p)
+        end
+    end
+    
+    return impl_node
+end

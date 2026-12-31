@@ -1,0 +1,411 @@
+// Blitz Native Standard Library
+// Byte Buffer with positional read/write
+// Arena-backed, growable, separate read/write cursors.
+// Designed for protocol parsing (TCP, HTTP, WebSocket).
+
+import "std/error.blz"
+import "std/string.blz"    // Mem_rawCopy, the byte copy every write and grow uses
+
+@owner
+pub struct Buffer
+    data: *u8
+    capacity: i64
+    writePos: i64
+    readPos: i64
+    arena: *Arena
+end
+
+// --- Construction ---
+
+@doc(
+    purpose: "An arena-backed byte buffer with a read and a write cursor."
+    why: "Two cursors, not one: a frame is written then read back, and sharing a position would make a round-trip test agree with itself while both halves are wrong."
+)
+pub fn Buffer_new(arena: *Arena, initial_capacity: i64) -> Buffer
+    mut capacity: i64 = initial_capacity
+    if capacity < 64
+        capacity = 64
+    end
+    return Buffer {
+        data: arena.allocBytes(capacity),
+        capacity: capacity,
+        writePos: 0,
+        readPos: 0,
+        arena: arena
+    }
+end
+
+@doc(
+    purpose: "A copy of @field(buf) in @field(arena) that shares no memory with it: the bytes written, and both cursors."
+)
+pub fn Buffer_clone(buf: *Buffer, arena: *Arena) -> Buffer
+    mut out: Buffer = Buffer_new(arena, buf.writePos)
+    if buf.writePos > 0 Mem_rawCopy(out.data, buf.data, buf.writePos) end
+    out.writePos = buf.writePos
+    out.readPos = buf.readPos
+    return out
+end
+
+// --- Internal: grow if needed ---
+
+@doc(
+    purpose: "Ensure room for n more bytes."
+    why: "Doubles, so writing is amortized O(1). The block is extended where it stands when it is the arena's most recent allocation; otherwise the old one is abandoned, because an arena has no free."
+)
+pub fn Buffer_grow(buf: *Buffer, needed: i64)
+    if buf.writePos + needed <= buf.capacity
+        return
+    end
+    mut new_cap: i64 = buf.capacity * 2
+    if new_cap < buf.writePos + needed
+        new_cap = buf.writePos + needed
+    end
+    // Extend in place when the buffer is the arena's most recent allocation
+    // (the rule Vec_push and StringBuilder_grow follow); else allocate and copy.
+    if __arena_try_extend_uncleared(buf.arena, buf.data, buf.capacity, new_cap, u8)
+        buf.capacity = new_cap
+        return
+    end
+    mut new_data: *u8 = buf.arena.allocBytes(new_cap)
+    if buf.writePos > 0 Mem_rawCopy(new_data, buf.data, buf.writePos) end
+    buf.data = new_data
+    buf.capacity = new_cap
+end
+
+// --- Write operations (append at writePos) ---
+
+@doc(
+    purpose: "Write one byte."
+    why: "Takes an i64 and stores the low 8 bits — Blitz has no byte literal, and the mask is here rather than at every call site."
+)
+pub fn Buffer_writeU8(buf: *Buffer, val: u8)
+    Buffer_grow(buf, 1)
+    mut p: *u8 = buf.data + buf.writePos
+    raw(p[0]) = val
+    buf.writePos = buf.writePos + 1
+end
+
+// --- Multi-byte integers: six INVERSE PAIRS -------------------------------
+//
+// `write_<T>_be` and `read_<T>_be` are inverses: for every value the width can
+// represent, `read_<T>_be(write_<T>_be(v))` is `v` again. There are six pairs,
+// two per width at 16, 32 and 64 bits, and the signedness lives in the READ — the bytes a writer
+// emits are the same two's-complement pattern either way, so `writeI16BE`
+// DELEGATES to `writeU16BE` rather than restating it. One body, so the two
+// cannot drift; the second name exists to keep each pair symmetric.
+//
+// The pairs used to be one mislabelled half-pair per width: `readI16BE` was
+// named signed and widened UNSIGNED, and `writeI16BE` divided instead of
+// masking, so `-1` was stored as 0x00FF and read back as 255. Nothing signed
+// survived a round trip, and the names were the lie — `Buffer_readU8` next
+// door was already spelled for the unsigned thing it does. Keep the halves of
+// a pair changed together: the fixpoint is a property of the PAIR. (Same
+// discipline as JSON_appendEscaped / JSONParser_decodeString in std/json.blz
+// and Time_toISO / Time_fromISO in std/io.blz.)
+
+@doc(
+    purpose: "Write the low 16 bits, big-endian."
+    why: "BIG-endian because that is network byte order: every protocol this buffer exists for (WebSocket frames, length prefixes) specifies it."
+    why: "Masks rather than divides. `(val / 256) % 256` truncates toward zero, so it wrote the high byte of any -256 < val < 0 as 0 — @field(val) -1 became 0x00FF."
+)
+pub fn Buffer_writeU16BE(buf: *Buffer, val: i64)
+    Buffer_grow(buf, 2)
+    mut p0: *u8 = buf.data + buf.writePos
+    mut p1: *u8 = buf.data + (buf.writePos + 1)
+    raw(p0[0]) = wrapping(val >> 8)       // the low 8 bits: a byte of the pattern
+    raw(p1[0]) = wrapping(val)
+    buf.writePos = buf.writePos + 2
+end
+
+@doc(
+    purpose: "Write a signed 16-bit value, big-endian."
+    why: "Delegates: two's complement means a signed and an unsigned write of the same 16 bits emit the same bytes, so a second body would be a copy that can drift. The signedness is the READER's, in Buffer_readI16BE."
+)
+pub fn Buffer_writeI16BE(buf: *Buffer, val: i64)
+    Buffer_writeU16BE(buf, val)
+end
+
+@doc(
+    purpose: "Write the low 32 bits, big-endian."
+    why: "Network byte order, like the 16-bit form — and masking for the same reason."
+)
+pub fn Buffer_writeU32BE(buf: *Buffer, val: i64)
+    Buffer_grow(buf, 4)
+    mut p0: *u8 = buf.data + buf.writePos
+    mut p1: *u8 = buf.data + (buf.writePos + 1)
+    mut p2: *u8 = buf.data + (buf.writePos + 2)
+    mut p3: *u8 = buf.data + (buf.writePos + 3)
+    raw(p0[0]) = wrapping(val >> 24)      // the low 8 bits of each shift: one byte each
+    raw(p1[0]) = wrapping(val >> 16)
+    raw(p2[0]) = wrapping(val >> 8)
+    raw(p3[0]) = wrapping(val)
+    buf.writePos = buf.writePos + 4
+end
+
+@doc(
+    purpose: "Write a signed 32-bit value, big-endian."
+    why: "Delegates to the unsigned form, for the same reason Buffer_writeI16BE does."
+)
+pub fn Buffer_writeI32BE(buf: *Buffer, val: i64)
+    Buffer_writeU32BE(buf, val)
+end
+
+@doc(
+    purpose: "Write 64 bits, big-endian."
+    why: "The width a protocol actually needs at the top end: RFC 6455's 127-form length is 64-bit, and without this std/ws had to write it as two 32-bit halves and reject any frame whose high word was set."
+    why: "Takes @field(val) as u64 so the WHOLE pattern is expressible — an i64 parameter could not carry 2^63..2^64-1, which is exactly the range the unsigned form exists for. A signed caller reaches it through Buffer_writeI64BE."
+)
+pub fn Buffer_writeU64BE(buf: *Buffer, val: u64)
+    Buffer_grow(buf, 8)
+    for i in 0 .. 8
+        mut p: *u8 = buf.data + (buf.writePos + i)
+        raw(p[0]) = wrapping(val >> (56 - (i * 8)))
+    end
+    buf.writePos = buf.writePos + 8
+end
+
+@doc(
+    purpose: "Write a signed 64-bit value, big-endian."
+    why: "Delegates, like the 16- and 32-bit signed writers: two's complement makes the bytes identical and the signedness is the READER's."
+)
+pub fn Buffer_writeI64BE(buf: *Buffer, val: i64)
+    Buffer_writeU64BE(buf, wrapping(val))   // the same 64 bits, read as unsigned
+end
+
+@doc(
+    purpose: "Append a byte span."
+    why: "Copies, so the source may be reset or reused immediately after."
+)
+pub fn Buffer_writeBytes(buf: *Buffer, src: string)
+    if src.length == 0 return end
+    Buffer_grow(buf, src.length)
+    Mem_rawCopy(buf.data + buf.writePos, src.data, src.length)
+    buf.writePos = buf.writePos + src.length
+end
+
+// --- Read operations (consume from readPos) ---
+
+@doc(
+    purpose: "Bytes left between the read cursor and the end."
+    why: "The guard a decoder checks BEFORE reading a multi-byte field, which is what turns a truncated frame into an error instead of a read past the end."
+)
+pub fn Buffer_remaining(buf: *Buffer) -> i64
+    return buf.writePos - buf.readPos
+end
+
+@doc(
+    purpose: "Read one byte and advance."
+    why: "Contracted: the ensure clauses bound the result to 0..255 and pin the cursor advance, so a decoder bug surfaces here rather than three fields later."
+)
+pub fn Buffer_readU8(buf: *Buffer) -> Result<i64, LookupError.NoSuchIndex>
+ensure buf.readPos >= old(buf.readPos)
+ensure buf.readPos <= buf.writePos
+ensure buf.writePos == old(buf.writePos)
+    if buf.readPos >= buf.writePos
+        return Error(LookupError.NoSuchIndex, "Buffer underflow")
+    end
+    const p: *u8 = buf.data + buf.readPos
+    buf.readPos = buf.readPos + 1
+    return Ok(raw(p[0]))
+end
+
+// The read halves of the six inverse pairs declared in the write section
+// above. Each `read_i<N>_be` is its `read_u<N>_be` plus a sign extension, so
+// the two agree bit-for-bit on the low half of the range and diverge only
+// where the sign bit is set.
+
+@doc(
+    purpose: "Read 16 bits big-endian as UNSIGNED (0..65535) and advance."
+    why: "Unsigned is what a length prefix wants: RFC 6455's 126-form WebSocket length runs to 65535, and sign-extending would turn every frame carrying 32768..65535 bytes into a negative length. Buffer_readI16BE is the signed partner."
+)
+pub fn Buffer_readU16BE(buf: *Buffer) -> Result<i64, LookupError.NoSuchIndex>
+ensure buf.readPos >= old(buf.readPos)
+ensure buf.readPos <= buf.writePos
+ensure buf.writePos == old(buf.writePos)
+    if buf.readPos + 2 > buf.writePos
+        return Error(LookupError.NoSuchIndex, "Buffer underflow")
+    end
+    const p0: *u8 = buf.data + buf.readPos
+    const p1: *u8 = buf.data + (buf.readPos + 1)
+    // Widen each byte to i64 BEFORE combining. A `u8` promotes to C `int`, so
+    // the arithmetic happens at 32 bits and only the RESULT is widened — see
+    // Buffer_readU32BE, where that overflowed. It cannot at this width
+    // (255 * 256 fits), but the two readers are written the same way so the
+    // next one added inherits the safe shape rather than the lucky one.
+    const b0: i64 = raw(p0[0])
+    const b1: i64 = raw(p1[0])
+    mut val: i64 = (b0 * 256) + b1
+    buf.readPos = buf.readPos + 2
+    return Ok(val)
+end
+
+@doc(
+    purpose: "Read 16 bits big-endian as SIGNED (-32768..32767) and advance."
+    why: "Sign-extends what Buffer_readU16BE widens: a set bit 15 means the pattern encodes a negative, so 0xFFFF is -1 and not 65535. Without this the i16 pair had no reader at all and negatives round-tripped to garbage."
+)
+pub fn Buffer_readI16BE(buf: *Buffer) -> Result<i64, LookupError.NoSuchIndex>
+ensure buf.readPos >= old(buf.readPos)
+ensure buf.readPos <= buf.writePos
+ensure buf.writePos == old(buf.writePos)
+    mut raw: i64 = Buffer_readU16BE(buf)?
+    if raw >= 32768
+        return Ok(raw - 65536)
+    end
+    return Ok(raw)
+end
+
+@doc(
+    purpose: "Read 32 bits big-endian as UNSIGNED (0..4294967295) and advance."
+    why: "Unsigned-then-widen, for the same reason as the 16-bit form."
+)
+pub fn Buffer_readU32BE(buf: *Buffer) -> Result<i64, LookupError.NoSuchIndex>
+ensure buf.readPos >= old(buf.readPos)
+ensure buf.readPos <= buf.writePos
+ensure buf.writePos == old(buf.writePos)
+    if buf.readPos + 4 > buf.writePos
+        return Error(LookupError.NoSuchIndex, "Buffer underflow")
+    end
+    const p0: *u8 = buf.data + buf.readPos
+    const p1: *u8 = buf.data + (buf.readPos + 1)
+    const p2: *u8 = buf.data + (buf.readPos + 2)
+    const p3: *u8 = buf.data + (buf.readPos + 3)
+    // Widen BEFORE combining, or the high byte overflows. `p0[0]` is a u8 and
+    // promotes to C `int`, so `p0[0] * 16777216` was evaluated at 32 bits:
+    // any byte >= 128 overflowed signed int and wrapped negative, making this
+    // "unsigned" reader return -2147483648 for 0x80000000 and -1 for
+    // 0xFFFFFFFF. Widening first keeps the whole product in i64.
+    const b0: i64 = raw(p0[0])
+    const b1: i64 = raw(p1[0])
+    const b2: i64 = raw(p2[0])
+    const b3: i64 = raw(p3[0])
+    mut val: i64 = (b0 * 16777216) + (b1 * 65536) + (b2 * 256) + b3
+    buf.readPos = buf.readPos + 4
+    return Ok(val)
+end
+
+@doc(
+    purpose: "Read 32 bits big-endian as SIGNED (-2147483648..2147483647) and advance."
+    why: "Sign-extends Buffer_readU32BE, the same way Buffer_readI16BE does for 16 bits."
+)
+pub fn Buffer_readI32BE(buf: *Buffer) -> Result<i64, LookupError.NoSuchIndex>
+ensure buf.readPos >= old(buf.readPos)
+ensure buf.readPos <= buf.writePos
+ensure buf.writePos == old(buf.writePos)
+    mut raw: i64 = Buffer_readU32BE(buf)?
+    if raw >= 2147483648
+        return Ok(raw - 4294967296)
+    end
+    return Ok(raw)
+end
+
+@doc(
+    purpose: "Read 64 bits big-endian as UNSIGNED and advance."
+    why: "Returns u64, not i64: at this width the unsigned range does not fit the signed type, so an i64 return would be unable to express the top half of what it just read. That is why the 16- and 32-bit readers can both answer in i64 and these cannot — it is the width, not a change of convention."
+    why: "Accumulates IN u64. The narrower readers widen each byte first to keep the arithmetic off C's `int`; here the accumulator itself must be unsigned, or the top byte overflows the signed type instead."
+)
+pub fn Buffer_readU64BE(buf: *Buffer) -> Result<u64, LookupError.NoSuchIndex>
+ensure buf.readPos >= old(buf.readPos)
+ensure buf.readPos <= buf.writePos
+ensure buf.writePos == old(buf.writePos)
+    if buf.readPos + 8 > buf.writePos
+        return Error(LookupError.NoSuchIndex, "Buffer underflow")
+    end
+    mut val: u64 = 0
+    for i in 0 .. 8
+        const p: *u8 = buf.data + (buf.readPos + i)
+        const b: u64 = raw(p[0])
+        val = (val << 8) | b
+    end
+    buf.readPos = buf.readPos + 8
+    return Ok(val)
+end
+
+@doc(
+    purpose: "Read 64 bits big-endian as SIGNED and advance."
+    why: "The same bits, read as two's complement. No arithmetic sign-extension step is needed the way the narrower readers need one: at 64 bits the pattern already IS the i64, so this reinterprets rather than adjusts."
+)
+pub fn Buffer_readI64BE(buf: *Buffer) -> Result<i64, LookupError.NoSuchIndex>
+ensure buf.readPos >= old(buf.readPos)
+ensure buf.readPos <= buf.writePos
+ensure buf.writePos == old(buf.writePos)
+    const raw: u64 = Buffer_readU64BE(buf)?
+    const as_signed: i64 = wrapping(raw)       // the same 64 bits, read as two's complement
+    return Ok(as_signed)
+end
+
+// --- Positional read (peek without advancing readPos) ---
+
+@doc(
+    purpose: "Read one byte WITHOUT advancing."
+    why: "Lets a decoder branch on a tag it has not consumed — the opcode dispatch that would otherwise need a seek back."
+)
+pub fn Buffer_peekU8(buf: *Buffer, pos: i64) -> Result<i64, LookupError.NoSuchIndex>
+ensure buf.readPos == old(buf.readPos)
+ensure buf.writePos == old(buf.writePos)
+    if pos < 0 or pos >= buf.writePos
+        return Error(LookupError.NoSuchIndex, "Buffer out of bounds")
+    end
+    const p: *u8 = buf.data + pos
+    return Ok(raw(p[0]))
+end
+
+// --- Slice: extract a portion as a new string ---
+
+@doc(
+    purpose: "A copy of a byte range as a string."
+    why: "A copy, so the slice outlives any reset of the buffer it came from."
+)
+pub fn Buffer_slice(buf: *Buffer, start: i64, length: i64) -> Result<string, LookupError.NoSuchIndex>
+ensure buf.readPos == old(buf.readPos)
+ensure buf.writePos == old(buf.writePos)
+    if start < 0 or length < 0 or start > buf.writePos - length
+        return Error(LookupError.NoSuchIndex, "Buffer slice out of bounds")
+    end
+    mut dest: *u8 = buf.arena.allocBytes(length + 1)
+    if length > 0 Mem_rawCopy(dest, buf.data + start, length) end
+    mut end_p: *u8 = dest + length
+    raw(end_p[0]) = 0
+    mut result: string = String.placed(dest, length)
+    return Ok(result)
+end
+
+// --- Utility ---
+
+@doc(
+    purpose: "Bytes written so far."
+    why: "Reads the WRITE cursor, which is a different quantity from capacity — this is why it survives as a function where Vec exposes a field."
+)
+pub fn Buffer_length(buf: *Buffer) -> i64
+    return buf.writePos
+end
+
+@doc(
+    purpose: "Rewind both cursors, keeping the allocation."
+    why: "Reuse is the only way to avoid paying twice for arena memory that cannot be returned."
+)
+pub fn Buffer_reset(buf: *Buffer)
+    buf.writePos = 0
+    buf.readPos = 0
+end
+
+@doc(
+    purpose: "Move the read cursor."
+    why: "For a decoder that must re-read a field after learning its shape; writing is append-only and has no seek."
+)
+pub fn Buffer_seek(buf: *Buffer, pos: i64)
+    if pos < 0
+        buf.readPos = 0
+    elif pos > buf.writePos
+        buf.readPos = buf.writePos
+    else
+        buf.readPos = pos
+    end
+end
+
+@doc(
+    purpose: "The written bytes as a string."
+    why: "A view over the buffer, so it must not outlive the arena the buffer lives in."
+)
+pub fn Buffer_asString(buf: *Buffer) -> Result<string, LookupError.NoSuchIndex>
+    return Buffer_slice(buf, 0, buf.writePos)
+end

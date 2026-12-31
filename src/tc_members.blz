@@ -1,0 +1,945 @@
+// =========================================================================
+// tc_members.blz — a type's members, written `Type.Member`
+// =========================================================================
+// A name that belongs to a type — an enum member, a union variant, a machine
+// state, a static function, a constructor — is written `Type.Name` in every
+// position (R65). The underscore joins the two only in the emitted C.
+//
+// The parser cannot tell `Shape.Circle(5)` (a variant constructor) from
+// `String.concat(a, b)` (a namespace call) or `Door.Open` (a state) from
+// `p.x` (a field): which one it is depends on what the left-hand name
+// DECLARES. So the typechecker resolves it, at the first visit, into the flat
+// shape the rest of the compiler has always handled — `Shape_Circle(5)`, the
+// tag constant `Shape_Circle`, the no-payload constructor `Verdict_Pass_()`,
+// the state constant `Door_Open` — and records the written spelling on the node
+// (ASTNode.member). Every later pass, codegen included, reads the same AST it
+// read before, which is why the change emits no new C.
+//
+// The recorded spelling is also what separates the canonical form from the C
+// symbol written by hand: `Shape_Circle(5)` written by an author flattens to
+// the same lexeme, but carries no `member`, and is E_MEMBER_SPELLING.
+//
+// Defines: TC_ident_is_namespace, TC_member_owner_kind, TC_member_written,
+//          TC_member_display, TC_resolve_member, TC_member_value_type,
+//          TC_member_names, TC_report_unknown_member, TC_check_member_names,
+//          TC_check_member_collisions, TC_is_member_symbol,
+//          TC_member_owner, TC_check_pattern_member, TC_check_empty_payload,
+//          TC_report_flat_member,
+//          TC_check_flat_member, TC_check_flat_pattern,
+//          TC_check_union_literal, TC_check_machine_literal,
+//          TC_check_union_field_write,
+//          TC_member_is_unknown, TC_result_member_bare,
+//          TC_report_result_member, TC_resolve_result_member,
+//          TC_result_member_pattern
+
+import "src/tc_imports.blz"
+import "src/pkg_qualify.blz"
+import "src/intrinsics.blz"
+import "src/contract_verifier.blz"
+import "src/decl_index.blz"
+import "src/edit_distance.blz"
+import "src/parser.blz"
+import "src/scope.blz"
+import "src/tc_generated.blz"
+import "src/tc_hints.blz"
+import "src/tc_registries.blz"
+import "src/tc_typeresolve.blz"
+import "src/ty.blz"
+import "src/typechecker.blz"
+import "src/tc_error_kind.blz"
+
+@doc(
+    purpose: "Is @field(node) a bare name used as a NAMESPACE — `Shape` in `Shape.Circle`, `String` in `String.concat` — rather than a value?"
+    why: "`X.y` is a member of a type exactly when `X` names no value: an uppercase-initial name that no local, parameter or top-level const binds. A value of any case is a receiver. Codegen draws the same line in CodeGen_ident_is_namespace, from its own registries, so the two passes cannot disagree about what `X` is — they did, when codegen decided it from the case alone, and every uppercase value reached GCC as a flattened name nobody declared."
+)
+fn TC_ident_is_namespace(tc: *TypeChecker, node: *ASTNode) -> bool
+    if node == null or node.type != NodeType.Identifier return false end
+    if node.lexeme.length == 0 return false end
+    const c0: i64 = node.lexeme[0]
+    if c0 < 65 or c0 > 90 return false end
+    mut sym: *Symbol = Scope_lookup(tc.current_scope, node.lexeme)
+    if sym != null
+        if sym.kind == SymbolKind.Variable return false end
+        if sym.kind == SymbolKind.Constant return false end
+    end
+    return true
+end
+
+@doc(
+    purpose: "\"union\", \"machine\" or \"enum\" when @field(owner) names a declared type of that kind used as a namespace, else \"\"."
+    why: "The kind decides what `Owner.Name` resolves to — a variant, a state, an enum member — and it is read off the declaration registries, never off the spelling."
+)
+fn TC_member_owner_kind(tc: *TypeChecker, owner: *ASTNode) -> string
+    if TC_ident_is_namespace(tc, owner) == false return "" end
+    const n: string = owner.lexeme
+    if StringSet_contains(tc.unions, n) return "union" end
+    if StringSet_contains(tc.machines, n) return "machine" end
+    if StringSet_contains(tc.enums, n) return "enum" end
+    return ""
+end
+
+// Is `flat` (`Shape_Circle`) a variant of exactly the union `owner`?
+fn TC_member_is_variant_of(tc: *TypeChecker, owner: string, flat: string) -> bool
+    return UnionVariantRegistry_parent(tc.union_variants_reg, flat).eq(owner)
+end
+
+// Is `flat` (`Door_Open`) a declared state of the machine `owner`?
+fn TC_member_is_state_of(tc: *TypeChecker, owner: string, flat: string) -> bool
+    mut mdef: *ASTNode = TC_machine_lookup(tc, owner)
+    if mdef == null return false end
+    return TC_machine_has_state(tc, mdef, owner, flat)
+end
+
+// Is `flat` (`Color_Red`) a declared member of the enum `owner`?
+fn TC_member_is_enum_member_of(tc: *TypeChecker, owner: string, flat: string) -> bool
+    mut edef: *ASTNode = TC_enum_lookup(tc, owner)
+    if edef == null return false end
+    return TC_enum_has_member(tc, edef, owner, flat)
+end
+
+@doc(
+    purpose: "The canonical `Type.Member` spelling of a flat member symbol — `Shape.Circle` for `Shape_Circle`, `Verdict.Pass` for the no-payload constructor `Verdict_Pass_`, `Door.Open` for `Door_Open`, `Color.Red` for `Color_Red` — or \"\" when @field(flat) names no type's member."
+    why: "The split point is read off the declarations, never guessed from the first underscore: a type's own name may contain one (`My_Union`), so `My_Union_A` is only splittable by asking which declared type it starts with and whether the rest is one of that type's members."
+)
+fn TC_member_written(tc: *TypeChecker, flat: string) -> string
+    if flat.length == 0 return "" end
+    const parent: string = UnionVariantRegistry_parent(tc.union_variants_reg, flat)
+    if parent.length > 0
+        return parent.concat(tc.arena, ".").concat(tc.arena, flat.slice(tc.arena, parent.length + 1, flat.length))
+    end
+    if flat.endsWith("_")
+        const bare: string = flat.slice(tc.arena, 0, flat.length - 1)
+        const bparent: string = UnionVariantRegistry_parent(tc.union_variants_reg, bare)
+        if bparent.length > 0 and UnionVariantRegistry_payload(tc.union_variants_reg, bare) == null
+            return bparent.concat(tc.arena, ".").concat(tc.arena, bare.slice(tc.arena, bparent.length + 1, bare.length))
+        end
+    end
+    for mi in 0 .. tc.machines.items.length
+        const m: string = tc.machines.items[mi]
+        if flat.length > m.length + 1 and flat.startsWith(m.concat(tc.arena, "_"))
+            if TC_member_is_state_of(tc, m, flat)
+                return m.concat(tc.arena, ".").concat(tc.arena, flat.slice(tc.arena, m.length + 1, flat.length))
+            end
+        end
+    end
+    for ei in 0 .. tc.enums.items.length
+        const e: string = tc.enums.items[ei]
+        if flat.length > e.length + 1 and flat.startsWith(e.concat(tc.arena, "_"))
+            if TC_member_is_enum_member_of(tc, e, flat)
+                return e.concat(tc.arena, ".").concat(tc.arena, flat.slice(tc.arena, e.length + 1, flat.length))
+            end
+        end
+    end
+    return ""
+end
+
+@doc(
+    purpose: "How a diagnostic names a flat member symbol: its `Type.Member` spelling when it is one, the name itself otherwise."
+    why: "A diagnostic names what the author writes. The registries key a member by its C symbol, so every message built from them would otherwise teach the C name, which is not Blitz."
+)
+fn TC_member_display(tc: *TypeChecker, flat: string) -> string
+    const w: string = TC_member_written(tc, flat)
+    if w.length > 0 return w end
+    return flat
+end
+
+// Turn @field(node) into the bare NAME `flat` (a tag or state constant),
+// remembering how it was written.
+fn TC_member_become_name(tc: *TypeChecker, node: *ASTNode, flat: string, written: string)
+    node.type = NodeType.Identifier
+    node.lexeme = flat
+    node.left = null
+    node.right = null
+    mut ann: *ASTAnnex = ASTNode_annex(tc.arena, node)
+    ann.member = written
+end
+
+// Turn @field(node) into a CALL of `callee` over its existing children — the
+// shape the parser gives a plain call (lexeme and a callee Identifier on
+// `left`), remembering how it was written.
+fn TC_member_become_call(tc: *TypeChecker, node: *ASTNode, callee: string, written: string)
+    mut callee_node: *ASTNode = ASTNode.new(tc.arena, NodeType.Identifier, callee, node.line)
+    mut callee_ann: *ASTAnnex = ASTNode_annex(tc.arena, callee_node)
+    callee_ann.member = written
+    node.type = NodeType.FunctionCall
+    node.lexeme = callee
+    node.left = callee_node
+    node.right = null
+    mut ann: *ASTAnnex = ASTNode_annex(tc.arena, node)
+    ann.member = written
+    // A variant without a payload is built by `<Union>_<Variant>_`.
+    mut of: string = callee
+    if of.endsWith("_") of = of.view(0, of.length - 1) end
+    ann.variant = UnionVariantRegistry_parent(tc.union_variants_reg, callee).length > 0 or UnionVariantRegistry_parent(tc.union_variants_reg, of).length > 0
+end
+
+// The declared members of `owner` (a union, machine or enum), comma-joined,
+// for a diagnostic that has to say what exists.
+fn TC_member_list(tc: *TypeChecker, kind: string, owner: string) -> string
+    return String.join(tc.arena, TC_member_names(tc, kind, owner), ", ")
+end
+
+// The same, one by one.
+fn TC_member_names(tc: *TypeChecker, kind: string, owner: string) -> Vec<string>
+    mut out: Vec<string> = Vec.new(tc.arena, 8)
+    if tc.program == null return out end
+    const idx: *DeclIndex = DeclIndex_for(tc)
+    mut found: Result<*ASTNode> = Error<*ASTNode>(LookupError.NoSuchKey, "not a member owner")
+    if kind.eq("union") found = idx.unions.get(owner) end
+    if kind.eq("machine") found = idx.machines.get(owner) end
+    if kind.eq("enum") found = idx.enums.get(owner) end
+    if found.ok
+        const d: *ASTNode = found.value
+        for ci in 0 .. d.children.length
+            mut c: *ASTNode = d.children[ci]
+            if c == null continue end
+            mut is_member: bool = false
+            if kind.eq("union") and c.type == NodeType.UnionVariant is_member = true end
+            if kind.eq("machine") and c.type == NodeType.Identifier is_member = true end
+            if kind.eq("enum") is_member = true end
+            if is_member out.push(c.lexeme) end
+        end
+    end
+    return out
+end
+
+fn TC_member_kind_word(kind: string) -> string
+    if kind.eq("union") return "variant" end
+    if kind.eq("machine") return "state" end
+    return "member"
+end
+
+@doc(
+    purpose: "E_UNKNOWN_MEMBER: `Owner.Name` where Owner is a declared union, machine or enum and Name is none of its members."
+    why: "`Color.Nope` typed as a `Color` and `Door.Nope` as nothing at all, so both passed the front end and reached GCC as an undeclared `Color_Nope` / `Door_Nope` — a symbol the author never wrote. A name the scope DOES bind under that flat spelling (a function `Shape_area`, a machine event `Door_close`) is not a member and is left to the checks that own it."
+)
+fn TC_member_unknown(tc: *TypeChecker, kind: string, owner: string, name: string, flat: string, line: i64)
+    if Scope_lookup(tc.current_scope, flat) != null return end
+    const names: Vec<string> = TC_member_names(tc, kind, owner)
+    TC_report_unknown_member(tc, kind, owner, TC_member_kind_word(kind), name, names, owner.concat(tc.arena, "."), line)
+end
+
+@doc(
+    purpose: "The E_UNKNOWN_MEMBER text: @field(owner), a @field(kind), has no @field(word) named @field(name); which of @field(names), those that it has, is the nearest, written after @field(before) as this position writes it; and all of them."
+    why: "One text for a member named with its type (`Door.Opne`), a state or an event in a machine's own body, and what a composition names, so that the same mistake is told the same way wherever it is made."
+)
+fn TC_report_unknown_member(tc: *TypeChecker, kind: string, owner: string, word: string, name: string, names: Vec<string>, before: string, line: i64)
+    mut m: string = "E_UNKNOWN_MEMBER: ".concat(tc.arena, kind)
+    m = m.concat(tc.arena, " '").concat(tc.arena, owner)
+    m = m.concat(tc.arena, "' has no ").concat(tc.arena, word)
+    m = m.concat(tc.arena, " '").concat(tc.arena, name).concat(tc.arena, "'.")
+    mut expl: string = ""
+    const near: string = Name_nearest(tc.arena, name, names)
+    if near.length > 0 expl = "Did you mean `".concat(tc.arena, before).concat(tc.arena, near).concat(tc.arena, "`? ") end
+    if names.length == 0
+        expl = "It declares none."
+    else
+        expl = expl.concat(tc.arena, "Its ").concat(tc.arena, word).concat(tc.arena, "s are: ").concat(tc.arena, String.join(tc.arena, names, ", ")).concat(tc.arena, ".")
+    end
+    TypeChecker_error_with_fix(tc, m, line, TCHintAction_hint(), line, "", "", expl)
+end
+
+@doc(
+    purpose: "Rewrite `Union.Variant` into the union's TAG constant when @field(op) is compared with a value that is not that union — `s.tag == Shape.Circle`."
+    why: "A bare `Verdict.Pass` names two things in C — the constructor `Verdict_Pass_()` and the tag constant `Verdict_Pass` — and which one is meant is read from the type it is EXPECTED to have. The tag has no Blitz type of its own: `s.tag` is an integer. So the only expected type that names the tag is an integer operand on the other side of a comparison (`==`, `!=`, and the `assertEq`/`assertNe` intrinsics, which are that comparison). Everywhere else the expected type is the union (or nothing), and the name is a VALUE — which is what makes the old defect, a tag constant silently bound as an `i64` by `const s = Shape_Empty`, impossible to write."
+)
+fn TC_member_tag_operand(tc: *TypeChecker, op: *ASTNode, other: *ASTNode)
+    if op == null or other == null return end
+    if op.type != NodeType.BinaryOp or op.lexeme.eq(".") == false return end
+    if op.right == null or TC_member_owner_kind(tc, op.left).eq("union") == false return end
+    const owner: string = op.left.lexeme
+    const flat: string = owner.concat(tc.arena, "_").concat(tc.arena, op.right.lexeme)
+    if TC_member_is_variant_of(tc, owner, flat) == false return end
+    const ot: *Ty = TC_resolve_expr_type(tc, other)
+    if TC_ty_is_numeric(ot) == false or Ty_is_float(ot.base) return end
+    TC_member_become_name(tc, op, flat, owner.concat(tc.arena, ".").concat(tc.arena, op.right.lexeme))
+end
+
+@doc(
+    purpose: "The bare constructor — `Ok` or `Error` — that the `Result.<name>` written as @field(written) spells with the type's name in front of it, or \"\" when @field(written) is no such spelling."
+    why: "Result's members are the one place the bare spelling is canonical (IDIOMS \"Result construction\"): a value of `Result<T>` takes its type from the slot it fills, so the member needs no type in front. An author following the `Type.Member` rule of every other member writes `Result.Ok`, which names the same constructor: the one fix is the spelling (GR#6), never a second accepted form."
+)
+fn TC_result_member_bare(tc: *TypeChecker, written: string) -> string
+    const head: string = TY_RESULT.concat(tc.arena, ".")
+    if written.startsWith(head) == false return "" end
+    const name: string = written.slice(tc.arena, head.length, written.length)
+    if name.eq("Ok") or name.eq("Error") return name end
+    return ""
+end
+
+@doc(
+    purpose: "E_MEMBER_SPELLING: Result's member written with its type — `Result.Ok(v)`, `Result.Error(e)`, `case Result.Ok(v)`, a bare `Result.Ok` — naming what was written (@field(old_s)) and the bare form (@field(new_s)) at @field(line)."
+)
+fn TC_report_result_member(tc: *TypeChecker, old_s: string, new_s: string, line: i64)
+    mut m: string = "E_MEMBER_SPELLING: `".concat(tc.arena, old_s)
+    m = m.concat(tc.arena, "` is not Blitz: Result's members are written bare — write `").concat(tc.arena, new_s).concat(tc.arena, "`.")
+    const expl: string = "Every other member is written `Type.Member`. A Result's two are not: `Ok(…)` and `Error(…)` take their `Result<T>` from the slot they fill, and a match arm is `case Ok(<binding>) =>` / `case Error(<binding>) =>`."
+    TypeChecker_error_with_fix(tc, m, line, TCHintAction_replace(), line, old_s, new_s, expl)
+end
+
+@doc(
+    purpose: "Rewrite a Result member written with its type in an EXPRESSION at @field(node) — a call `Result.Ok(v)`, a value `Result.Ok` — into the bare constructor, after reporting it (E_MEMBER_SPELLING). True when it did."
+    why: "Resolved before the node is typed, as every `Type.Member` is (TC_resolve_member), so the call is then typed and lowered as the `Ok(v)` the author meant, and nothing after it reports a name the author never wrote (`Result_Ok`)."
+)
+fn TC_resolve_result_member(tc: *TypeChecker, node: *ASTNode) -> bool
+    if node.type == NodeType.MethodCall
+        if TC_ident_is_namespace(tc, node.left) == false or node.left.lexeme.eq(TY_RESULT) == false return false end
+        const bare: string = TC_result_member_bare(tc, TY_RESULT.concat(tc.arena, ".").concat(tc.arena, node.lexeme))
+        if bare.length == 0 return false end
+        TC_report_result_member(tc, TY_RESULT.concat(tc.arena, ".").concat(tc.arena, bare).concat(tc.arena, "(…)"), bare.concat(tc.arena, "(…)"), node.line)
+        node.type = NodeType.FunctionCall
+        node.lexeme = bare
+        node.left = ASTNode.new(tc.arena, NodeType.Identifier, bare, node.line)
+        node.right = null
+        return true
+    end
+    if node.type != NodeType.BinaryOp or node.lexeme.eq(".") == false or node.right == null return false end
+    if TC_ident_is_namespace(tc, node.left) == false or node.left.lexeme.eq(TY_RESULT) == false return false end
+    const bare: string = TC_result_member_bare(tc, TY_RESULT.concat(tc.arena, ".").concat(tc.arena, node.right.lexeme))
+    if bare.length == 0 return false end
+    TC_report_result_member(tc, TY_RESULT.concat(tc.arena, ".").concat(tc.arena, bare), bare, node.line)
+    node.type = NodeType.Identifier
+    node.lexeme = bare
+    node.left = null
+    node.right = null
+    return true
+end
+
+@doc(
+    purpose: "Rewrite a match, `if const` or `while const` pattern @field(pat) that names a Result member with its type — `case Result.Ok(v)`, which the parser flattens to `Result_Ok` and records as written (ASTNode.member) — into the bare arm, after reporting it (E_MEMBER_SPELLING). Idempotent: a rewritten pattern carries no record, so a second call reports nothing."
+)
+fn TC_result_member_pattern(tc: *TypeChecker, pat: *ASTNode, line: i64)
+    if pat == null or pat.type != NodeType.Identifier return end
+    const written: string = ASTNode_member(pat)
+    const bare: string = TC_result_member_bare(tc, written)
+    if bare.length == 0 return end
+    TC_report_result_member(tc, "case ".concat(tc.arena, written), "case ".concat(tc.arena, bare), line)
+    pat.lexeme = bare
+    ASTNode_annex(tc.arena, pat).member = ""
+end
+
+@doc(
+    purpose: "Resolve a `Type.Member` written at @field(node) into the flat shape the compiler lowers, recording how it was written (ASTNode.member). Called once per node, before it is typed."
+    why: "One rule for every position: `Shape.Circle(5)` becomes the constructor call `Shape_Circle(5)`; a bare `Verdict.Pass` becomes the no-payload constructor `Verdict_Pass_()`, or the tag constant `Verdict_Pass` where a comparison expects the tag (TC_member_tag_operand); `Door.Open` becomes the state constant `Door_Open`. An enum member stays `Color.Red`, a shape codegen already flattens. The emitted C is the C the underscore spelling produced, so nothing downstream learns a second form."
+    why: "A variant's payload is part of its declaration, so the call's argument count is checked here: a payload variant takes exactly one (E_ARITY), and a no-payload variant is written without parentheses and without being called (E_VARIANT_PAYLOAD) — `Verdict.Pass()` would be a second spelling of `Verdict.Pass`."
+)
+fn TC_resolve_member(tc: *TypeChecker, node: *ASTNode)
+    if node == null return end
+    if TC_resolve_result_member(tc, node) return end
+    if node.type == NodeType.BinaryOp and (node.lexeme.eq("==") or node.lexeme.eq("!="))
+        TC_member_tag_operand(tc, node.left, node.right)
+        TC_member_tag_operand(tc, node.right, node.left)
+        return
+    end
+    if node.type == NodeType.FunctionCall and Intrinsic_asserts_two(node.lexeme) and node.children.length == 2
+        TC_member_tag_operand(tc, node.children[0], node.children[1])
+        TC_member_tag_operand(tc, node.children[1], node.children[0])
+        return
+    end
+    if node.type == NodeType.MethodCall
+        if TC_member_owner_kind(tc, node.left).eq("union") == false return end
+        const owner: string = node.left.lexeme
+        const flat: string = owner.concat(tc.arena, "_").concat(tc.arena, node.lexeme)
+        if TC_member_is_variant_of(tc, owner, flat) == false return end
+        const written: string = owner.concat(tc.arena, ".").concat(tc.arena, node.lexeme)
+        const payload_ty: *Ty = UnionVariantRegistry_payload(tc.union_variants_reg, flat)
+        const payload: string = Ty_source(tc.arena, payload_ty)
+        if payload_ty == null
+            mut m: string = "E_VARIANT_PAYLOAD: `".concat(tc.arena, written)
+            m = m.concat(tc.arena, "` carries no payload, so it is not called — write `").concat(tc.arena, written)
+            m = m.concat(tc.arena, "`, without parentheses.")
+            TypeChecker_error_with_fix(tc, m, node.line, TCHintAction_replace(), node.line, written.concat(tc.arena, "()"), written, "A no-payload variant is a value, like an enum member: `const v = Verdict.Pass`.")
+            node.children = Vec_new<*ASTNode>(tc.arena, 1)
+            TC_member_become_call(tc, node, flat.concat(tc.arena, "_"), written)
+            return
+        end
+        if node.children.length != 1
+            mut m: string = "E_ARITY: `".concat(tc.arena, written)
+            m = m.concat(tc.arena, "` takes exactly 1 payload argument (").concat(tc.arena, payload)
+            m = m.concat(tc.arena, "), but ").concat(tc.arena, String.fromInt(tc.arena, node.children.length))
+            m = m.concat(tc.arena, " were given.")
+            TypeChecker_error(tc, m, node.line)
+        end
+        TC_member_become_call(tc, node, flat, written)
+        return
+    end
+    if node.type != NodeType.BinaryOp or node.lexeme.eq(".") == false return end
+    if node.right == null return end
+    const kind: string = TC_member_owner_kind(tc, node.left)
+    if kind.length == 0 return end
+    const owner: string = node.left.lexeme
+    const name: string = node.right.lexeme
+    const flat: string = owner.concat(tc.arena, "_").concat(tc.arena, name)
+    const written: string = owner.concat(tc.arena, ".").concat(tc.arena, name)
+    if kind.eq("union")
+        if TC_member_is_variant_of(tc, owner, flat) == false
+            TC_member_unknown(tc, kind, owner, name, flat, node.line)
+            return
+        end
+        const payload_ty: *Ty = UnionVariantRegistry_payload(tc.union_variants_reg, flat)
+        const payload: string = Ty_source(tc.arena, payload_ty)
+        if payload_ty != null
+            mut m: string = "E_VARIANT_PAYLOAD: `".concat(tc.arena, written)
+            m = m.concat(tc.arena, "` carries a payload (").concat(tc.arena, payload)
+            m = m.concat(tc.arena, "), so a value of it is built with that payload: `").concat(tc.arena, written)
+            m = m.concat(tc.arena, "(<").concat(tc.arena, payload).concat(tc.arena, ">)`.")
+            mut expl: string = "Compared with a union's tag, the bare name is the tag: `s.tag == ".concat(tc.arena, written)
+            expl = expl.concat(tc.arena, "`.")
+            TypeChecker_error_with_fix(tc, m, node.line, TCHintAction_hint(), node.line, "", "", expl)
+            TC_member_become_call(tc, node, flat, written)
+            return
+        end
+        TC_member_become_call(tc, node, flat.concat(tc.arena, "_"), written)
+        return
+    end
+    if kind.eq("machine")
+        if TC_member_is_state_of(tc, owner, flat) == false
+            TC_member_unknown(tc, kind, owner, name, flat, node.line)
+            return
+        end
+        TC_member_become_name(tc, node, flat, written)
+        return
+    end
+    if TC_member_is_enum_member_of(tc, owner, flat) == false
+        TC_member_unknown(tc, kind, owner, name, flat, node.line)
+    end
+end
+
+@doc(
+    purpose: "The type of a `Type.Member` that has not been resolved yet: the union for a variant, the machine's state type for a machine state (the type `.state` has, TC_machine_state_type), or \"\" when @field(node) is not one."
+    why: "A binding, an argument or a caller may ask the type of an expression before the walk reaches it and resolves it. The answer has to be the one the resolution will produce — the VALUE reading, since only a comparison selects the tag and a comparison types itself `bool` — or the same node would carry two types depending on who asked first."
+)
+fn TC_member_value_type(tc: *TypeChecker, node: *ASTNode) -> string
+    if node == null return "" end
+    if node.type == NodeType.MethodCall
+        if TC_member_owner_kind(tc, node.left).eq("union") == false return "" end
+        const flat: string = node.left.lexeme.concat(tc.arena, "_").concat(tc.arena, node.lexeme)
+        if TC_member_is_variant_of(tc, node.left.lexeme, flat) return node.left.lexeme end
+        return ""
+    end
+    if node.type != NodeType.BinaryOp or node.lexeme.eq(".") == false or node.right == null return "" end
+    if node.right.lexeme.eq("text") and TC_failure_of(tc, node.left) != null return "string" end
+    const kind: string = TC_member_owner_kind(tc, node.left)
+    if kind.length == 0 or kind.eq("enum") return "" end
+    const flat: string = node.left.lexeme.concat(tc.arena, "_").concat(tc.arena, node.right.lexeme)
+    if kind.eq("union") and TC_member_is_variant_of(tc, node.left.lexeme, flat) return node.left.lexeme end
+    if kind.eq("machine") and TC_member_is_state_of(tc, node.left.lexeme, flat) return TC_machine_state_type(tc, node.left.lexeme) end
+    return ""
+end
+
+
+@doc(
+    purpose: "E_DUP_MEMBER for each member that the type @field(d) — a struct, a resource, a generic's body, a union, an enum, a machine's states, a composition's machines — declares under a name an earlier member of its list has; @field(d) is any declaration, and one with no such list is passed over."
+    why: "A member is reached by its name alone, so a list that says one twice names one of them twice and the other never. Only a parameter list was asked (E_DUP_PARAM): a field or a variant written twice reached the C compiler as a duplicate of a member its author never saw (#1900). The list is the declaration's children, whatever kind it is, so a kind of type added later is asked by the line that says what its members are called."
+)
+fn TC_check_member_names(tc: *TypeChecker, d: *ASTNode)
+    mut kind: string = ""
+    mut what: string = "field"
+    match d.type
+        case NodeType.StructDef => kind = "struct"
+        case NodeType.ResourceDef => kind = "resource"
+        case NodeType.UnionDef =>
+            kind = "union"
+            what = "variant"
+        case NodeType.EnumDef =>
+            kind = "enum"
+            what = "member"
+        case NodeType.MachineDef =>
+            kind = "machine"
+            what = "state"
+        case NodeType.ComposeDef =>
+            kind = "compose"
+            what = "machine"
+        case _ => return
+    end
+    // A composition's struct holds its machines, told once, of the composition.
+    if d.type == NodeType.StructDef and DeclIndex_for(tc).composes.has(d.lexeme) return end
+    mut first: HashMap<string, i64> = HashMap.new(tc.arena, d.children.length + 1)
+    for i in 0 .. d.children.length
+        const c: *ASTNode = d.children[i]
+        // (A machine's arms stand among its states; E_DUP_EVENT is theirs.)
+        if c == null or (d.type == NodeType.MachineDef and c.type != NodeType.Identifier) continue end
+        const at: i64 = first.get(c.lexeme) ?? 0
+        if at == 0
+            first.insert(c.lexeme, c.line)
+            continue
+        end
+        mut m: string = "E_DUP_MEMBER: ".concat(tc.arena, kind).concat(tc.arena, " '").concat(tc.arena, AST_written_name(tc.arena, d.lexeme))
+        m = m.concat(tc.arena, "' declares the ").concat(tc.arena, what).concat(tc.arena, " `").concat(tc.arena, c.lexeme)
+        m = m.concat(tc.arena, "` twice (first at line ").concat(tc.arena, String.fromInt(tc.arena, at)).concat(tc.arena, ").")
+        TypeChecker_error_with_fix(tc, m, c.line, TCHintAction_hint(), c.line, "", "", "Rename one of the two, or delete it: a ".concat(tc.arena, what).concat(tc.arena, " is reached by its name alone."))
+    end
+end
+
+// One declared member's C symbols, collected by TC_check_member_collisions.
+struct MemberSyms
+    flat: Vec<string>
+    written: Vec<string>
+    kind: Vec<string>
+    line: Vec<i64>
+end
+
+fn MemberSyms_add(ms: *MemberSyms, flat: string, written: string, kind: string, line: i64)
+    ms.flat.push(flat)
+    ms.written.push(written)
+    ms.kind.push(kind)
+    ms.line.push(line)
+end
+
+// Note that a second declaration of @field(name) is refused: the name is another declaration's, or a member's.
+fn TC_refuse_name(tc: *TypeChecker, name: string)
+    if StringSet_contains(tc.refused_names, name) return end
+    StringSet_add(tc.arena, tc.refused_names, name)
+    if tc.std_taken return end
+    const said: string = PkgQ_source_name(tc.arena, name)
+    // (A name that isn't declared at the top is a parameter's or a local's, of the file being checked.)
+    mut own: bool = TC_file_is_std(tc, tc.current_file) == false
+    mut std: bool = false
+    mut in_std: bool = false
+    for i in 0 .. tc.program.children.length
+        const d: *ASTNode = tc.program.children[i]
+        if d == null continue end
+        if d.type == NodeType.FileBoundary in_std = TC_file_is_std(tc, d.lexeme) end
+        const n: string = PkgQ_source_name(tc.arena, PkgQ_decl_name(d))
+        if n.length == 0 or said.startsWith(n) == false continue end
+        // (`T_m` is of the type `T`.)
+        if in_std and (said.length == n.length or said[n.length] == 95) std = true end
+        if in_std == false and said.length == n.length own = true end
+    end
+    tc.std_taken = own and std
+end
+
+// Was a declaration of @field(name) refused (TC_refuse_name), as its C name or as `Type.Member`?
+fn TC_name_refused(tc: *TypeChecker, name: string) -> bool
+    return StringSet_contains(tc.refused_names, name.replace(tc.arena, ".", "_"))
+end
+
+@doc(
+    purpose: "Is the message @field(msg), at the line being reported, one of std/ that only says what comes of a name which was refused?"
+    why: "A text of std/ is right as it stands. Where the program declares a name that std/ declares, that text is read with the program's declaration in the place of its own, and can be told anything: a member's name is a struct that isn't imported, an enum's kind is a field of an `i64`. The program was told which name to change, and that is all there is to mend. A std/ that is being edited can have a mistake of its own, which is told once the name is changed."
+)
+fn TC_is_std_echo(tc: *TypeChecker, msg: string) -> bool
+    if tc.std_taken == false or tc.has_error == false or TC_file_is_std(tc, tc.current_file) == false return false end
+    return msg.startsWith("E_DUP_") == false and msg.startsWith("E_TYPE_VALUE_NAME") == false
+end
+
+// Report @field(name) — a declaration of the kind @field(what) — when it is the
+// C symbol of some type's member.
+fn TC_member_collision(tc: *TypeChecker, ms: *MemberSyms, name: string, what: string, line: i64)
+    for i in 0 .. ms.flat.length
+        if ms.flat[i].eq(name) == false continue end
+        TC_refuse_name(tc, name)
+        mut m: string = "E_DUP_MEMBER: ".concat(tc.arena, what)
+        m = m.concat(tc.arena, " '").concat(tc.arena, name)
+        m = m.concat(tc.arena, "' is the C name of the ").concat(tc.arena, ms.kind[i])
+        m = m.concat(tc.arena, " `").concat(tc.arena, ms.written[i])
+        m = m.concat(tc.arena, "` (line ").concat(tc.arena, String.fromInt(tc.arena, ms.line[i]))
+        m = m.concat(tc.arena, ") — a type's members and the names spelled `<Type>_<name>` share one namespace.")
+        TypeChecker_error_with_fix(tc, m, line, TCHintAction_hint(), line, "", "", "Rename one of the two. `Type.Name` has to mean one thing, and in C both are the same symbol.")
+        return
+    end
+end
+
+// E_DUP_MEMBER at the member @field(b), whose C symbol is the member @field(a)'s.
+fn TC_report_member_pair(tc: *TypeChecker, ms: *MemberSyms, a: i64, b: i64)
+    mut m: string = "E_DUP_MEMBER: the ".concat(tc.arena, ms.kind[b]).concat(tc.arena, " `").concat(tc.arena, ms.written[b])
+    m = m.concat(tc.arena, "` and the ").concat(tc.arena, ms.kind[a]).concat(tc.arena, " `").concat(tc.arena, ms.written[a])
+    m = m.concat(tc.arena, "` (line ").concat(tc.arena, String.fromInt(tc.arena, ms.line[a])).concat(tc.arena, ") have one C name, '").concat(tc.arena, ms.flat[b])
+    m = m.concat(tc.arena, "' — a type's members and the names spelled `<Type>_<name>` share one namespace.")
+    TypeChecker_error_with_fix(tc, m, ms.line[b], TCHintAction_hint(), ms.line[b], "", "", "Rename one of the two types, or one of the two members.")
+end
+
+@doc(
+    purpose: "E_DUP_MEMBER: a top-level declaration whose name is the C symbol of some type's member — `fn Shape_Circle` beside the variant `Shape.Circle`, a state `Door.close` beside the event `close`, a function `Shape_new` beside a variant `new`."
+    why: "A type's members and its `Type_name` functions share one namespace: `Shape.Circle` and `Shape.new(...)` are both `Type.Name`, and both lower to the flat C symbol `Shape_<Name>`. The collision used to depend on declaration order — a function declared after the union was a generic E_DUP_FN naming no member, one declared before it made the variant's registration fail in silence and reached GCC as a redefinition. It is reported at the declaration, naming the member it collides with, whichever comes first."
+    why: "Two members collide as a declaration and a member do: `A.B_C` and `A_B.C` were taken for each other, and a correct match on the second was refused as one on the first (#1815)."
+    why: "A no-payload variant owns two symbols — its tag constant `Verdict_Pass` and its constructor `Verdict_Pass_` — and both are checked, since either one colliding breaks the C."
+)
+fn TC_check_member_collisions(tc: *TypeChecker, tree: *ASTNode)
+    if tree == null return end
+    mut ms: MemberSyms = MemberSyms {
+        flat: Vec.new(tc.arena, 16),
+        written: Vec.new(tc.arena, 16),
+        kind: Vec.new(tc.arena, 16),
+        line: Vec.new(tc.arena, 16),
+    }
+    for i in 0 .. tree.children.length
+        mut d: *ASTNode = tree.children[i]
+        if d == null continue end
+        if d.type == NodeType.GenericDef and d.body != null TC_check_member_names(tc, d.body) else TC_check_member_names(tc, d) end
+        const prefix: string = d.lexeme.concat(tc.arena, "_")
+        const dot: string = d.lexeme.concat(tc.arena, ".")
+        for ci in 0 .. d.children.length
+            mut c: *ASTNode = d.children[ci]
+            if c == null continue end
+            if d.type == NodeType.UnionDef and c.type == NodeType.UnionVariant
+                MemberSyms_add(&ms, prefix.concat(tc.arena, c.lexeme), dot.concat(tc.arena, c.lexeme), "union variant", c.line)
+                if c.condition == null
+                    MemberSyms_add(&ms, prefix.concat(tc.arena, c.lexeme).concat(tc.arena, "_"), dot.concat(tc.arena, c.lexeme), "union variant", c.line)
+                end
+            elif d.type == NodeType.EnumDef
+                MemberSyms_add(&ms, prefix.concat(tc.arena, c.lexeme), dot.concat(tc.arena, c.lexeme), "enum member", c.line)
+            elif d.type == NodeType.MachineDef and c.type == NodeType.Identifier
+                MemberSyms_add(&ms, prefix.concat(tc.arena, c.lexeme), dot.concat(tc.arena, c.lexeme), "machine state", c.line)
+            end
+        end
+    end
+    if ms.flat.length == 0 return end
+    // Two types' members meet the same way: `A.B_C` and `A_B.C` are both `A_B_C`.
+    mut first: HashMap<string, i64> = HashMap.new(tc.arena, ms.flat.length * 2)
+    for i in 0 .. ms.flat.length
+        const other: Result<i64> = first.get(ms.flat[i])
+        if other.ok == false
+            first.insert(ms.flat[i], i)
+        elif ms.written[other.value].eq(ms.written[i]) == false
+            TC_report_member_pair(tc, &ms, other.value, i)
+        end
+    end
+    // A member's C name is generated as an instance's is, so the two must not
+    // meet: `union Rd_0ptr` with a variant `I64` is `Rd_0ptr_I64`, the C name
+    // of `Rd_ptr<I64>` (Ty_instance_name). Each is read back by the decoder
+    // that answers E_DUP_GENERATED for a declaration.
+    for i in 0 .. ms.flat.length
+        const inst: string = TC_generic_instance_of(tc, ms.flat[i])
+        if inst.length == 0 continue end
+        mut m: string = "E_DUP_GENERATED: the ".concat(tc.arena, ms.kind[i]).concat(tc.arena, " `").concat(tc.arena, ms.written[i])
+        m = m.concat(tc.arena, "` is emitted as the C symbol '").concat(tc.arena, ms.flat[i])
+        m = m.concat(tc.arena, "', which is the C name of ").concat(tc.arena, inst)
+        m = m.concat(tc.arena, " — two definitions of one symbol in the C.")
+        TypeChecker_error_with_fix(tc, m, ms.line[i], TCHintAction_hint(), ms.line[i], "", "", "Rename the type or the generic.")
+    end
+    for i in 0 .. tree.children.length
+        mut d: *ASTNode = tree.children[i]
+        if d == null continue end
+        if d.type == NodeType.FunctionDef
+            TC_member_collision(tc, &ms, d.lexeme, "function", d.line)
+        elif d.type == NodeType.GenericDef and d.body != null
+            TC_member_collision(tc, &ms, d.body.lexeme, "generic declaration", d.body.line)
+        elif d.type == NodeType.VariableDecl
+            TC_member_collision(tc, &ms, d.lexeme, "const", d.line)
+        elif d.type == NodeType.ImplementDef
+            for m in 0 .. d.children.length
+                mut meth: *ASTNode = d.children[m]
+                if meth != null and meth.type == NodeType.FunctionDef
+                    TC_member_collision(tc, &ms, meth.lexeme, "method", meth.line)
+                end
+            end
+        elif d.type == NodeType.StructDef or d.type == NodeType.ResourceDef or d.type == NodeType.UnionDef or d.type == NodeType.EnumDef or d.type == NodeType.MachineDef
+            TC_member_collision(tc, &ms, d.lexeme, "type", d.line)
+        end
+        if d.type == NodeType.MachineDef
+            for ci in 0 .. d.children.length
+                mut t: *ASTNode = d.children[ci]
+                if t != null and (t.type == NodeType.TransitionDef or t.type == NodeType.BinaryOp)
+                    const ev: string = d.lexeme.concat(tc.arena, "_").concat(tc.arena, t.lexeme)
+                    TC_member_collision(tc, &ms, ev, "machine event", t.line)
+                    const evi: string = TC_generic_instance_of(tc, ev)
+                    if evi.length > 0
+                        mut em: string = "E_DUP_GENERATED: the machine event `".concat(tc.arena, d.lexeme).concat(tc.arena, ".").concat(tc.arena, t.lexeme)
+                        em = em.concat(tc.arena, "` is emitted as the C function '").concat(tc.arena, ev)
+                        em = em.concat(tc.arena, "', which is the C name of ").concat(tc.arena, evi).concat(tc.arena, " — two definitions of one symbol in the C.")
+                        TypeChecker_error_with_fix(tc, em, t.line, TCHintAction_hint(), t.line, "", "", "Rename the machine or the generic.")
+                    end
+                end
+            end
+        end
+    end
+end
+
+@doc(
+    purpose: "Is the symbol @field(sym), bound under @field(name), a type's member — a union variant's tag or a machine state?"
+    why: "E_DUP_FN's order-dependent branch asks this so a function colliding with a member is reported once, by E_DUP_MEMBER, naming the member."
+)
+fn TC_is_member_symbol(tc: *TypeChecker, name: string, sym: *Symbol) -> bool
+    if sym == null return false end
+    if sym.kind == SymbolKind.Function and UnionVariantRegistry_parent(tc.union_variants_reg, name).length > 0 return true end
+    if sym.kind == SymbolKind.Constant and sym.imm_reason.eq("state") return true end
+    return false
+end
+
+@doc(
+    purpose: "What stands left of the dot in @field(n), a name that was written `A.b`, as the file's names are read: the module's own `A` where it declares one."
+    why: "The written text says `Lvl` in each file that has a `Lvl`, and the flat name says whose it is (PkgQ_rename_node). Asked by its text, a module's private enum was the root's enum or const of that name (#2291)."
+)
+fn TC_member_owner(tc: *TypeChecker, n: *ASTNode) -> string
+    const written: string = ASTNode_member(n)
+    return n.lexeme.slice(tc.arena, 0, n.lexeme.length - written.length + written.indexOf("."))
+end
+
+@doc(
+    purpose: "E_UNKNOWN_MEMBER for a PATTERN written `Type.Name` (`case Shape.Nope(r)`, `case Grade.Nope`) whose type declares no such member; true when it reported."
+    why: "The parser flattens the pattern to `Shape_Nope`, which no registry knows, and every branch of the pattern check was silent on an underscored name it could not place — so a mistyped variant reached codegen as a binding with no type (E_DECL_TYPE, about the wrong thing) or GCC as an undeclared tag. The pattern keeps its written spelling (ASTNode.member), so the type it names is known exactly and the same diagnostic a value gets applies."
+)
+fn TC_check_pattern_member(tc: *TypeChecker, pat: *ASTNode, line: i64) -> bool
+    if pat == null or ASTNode_member(pat).length == 0 return false end
+    const dot: i64 = ASTNode_member(pat).indexOf(".")
+    if dot <= 0 return false end
+    const owner: string = TC_member_owner(tc, pat)
+    const name: string = ASTNode_member(pat).slice(tc.arena, dot + 1, ASTNode_member(pat).length)
+    mut kind: string = ""
+    if StringSet_contains(tc.unions, owner)
+        kind = "union"
+        if TC_member_is_variant_of(tc, owner, pat.lexeme) return false end
+    elif StringSet_contains(tc.machines, owner)
+        kind = "machine"
+        if TC_member_is_state_of(tc, owner, pat.lexeme) return false end
+    elif StringSet_contains(tc.enums, owner)
+        kind = "enum"
+        if TC_member_is_enum_member_of(tc, owner, pat.lexeme) return false end
+    else
+        return false
+    end
+    if Scope_lookup(tc.current_scope, pat.lexeme) != null return false end
+    TC_member_unknown(tc, kind, owner, name, pat.lexeme, line)
+    return true
+end
+
+@doc(
+    purpose: "E_PAYLOAD_BINDING for the pattern @field(pat) of a match on @field(scrutinee) that binds @field(bound), at @field(line), where what it matches holds no value: `Ok` of a `Result<void>`, a union's variant with no payload. True when it reported."
+    why: "The binding has no type, which the checker left for codegen to find: it said that it can't declare a match binding, of a name the author may not even have used (`_`), and in one instance of a generic (`T` as `void`) the C compiler said it (#1997). `Ok` alone is the pattern of a `Result<void>`, as a variant's name alone is of one with no payload."
+)
+fn TC_check_empty_payload(tc: *TypeChecker, pat: string, scrutinee: *ASTNode, bound: string, line: i64) -> bool
+    mut what: string = ""
+    if pat.eq("Ok")
+        if Ty_names_result_void(TC_canonical_value_type(tc, scrutinee)) == false return false end
+        what = "a `Result<void>` that is `Ok` holds no value"
+    else
+        if UnionVariantRegistry_parent(tc.union_variants_reg, pat).length == 0 return false end
+        if UnionVariantRegistry_payload(tc.union_variants_reg, pat) != null return false end
+        what = "the variant `".concat(tc.arena, TC_member_display(tc, pat)).concat(tc.arena, "` holds no value")
+    end
+    const name: string = TC_member_display(tc, pat)
+    mut m: string = "E_PAYLOAD_BINDING: ".concat(tc.arena, what).concat(tc.arena, ", so `")
+    m = m.concat(tc.arena, name).concat(tc.arena, "(").concat(tc.arena, bound).concat(tc.arena, ")` has nothing to bind.")
+    TypeChecker_error_with_fix(tc, m, line, TCHintAction_hint(), line, "", "", "Write the name alone: `case ".concat(tc.arena, name).concat(tc.arena, " =>`, or `if const ").concat(tc.arena, name).concat(tc.arena, " = …`."))
+    return true
+end
+
+@doc(
+    purpose: "E_MEMBER_SPELLING: a type's member written as its C name — `Shape_Circle(5)`, `Verdict_Pass_()`, a tag `Shape_Circle`, a state `Door_Open`, an enum member `Color_Red` — in any position."
+    why: "`Type.Member` is the one spelling (R65, GR#6). The underscore form is the member's C name — the one generated C and a C header spell — and accepting it beside the dot is exactly the partial acceptance that would teach authors the rule one position at a time. It is a diagnostic naming the dot form, not a second accepted spelling."
+)
+fn TC_report_flat_member(tc: *TypeChecker, old_s: string, new_s: string, what: string, line: i64)
+    mut m: string = "E_MEMBER_SPELLING: `".concat(tc.arena, old_s)
+    m = m.concat(tc.arena, "` is not Blitz: it is the C name of the ").concat(tc.arena, what)
+    m = m.concat(tc.arena, " — write `").concat(tc.arena, new_s).concat(tc.arena, "`.")
+    const expl: string = "A name that belongs to a type is written `Type.Member` in every position: a variant, a machine state and an enum member alike. The underscore form is its C name, not Blitz."
+    TypeChecker_error_with_fix(tc, m, line, TCHintAction_replace(), line, old_s, new_s, expl)
+end
+
+// What kind of member `flat` is, for a diagnostic: "union variant",
+// "machine state", "enum member", or "" when it is none.
+fn TC_member_kind_of(tc: *TypeChecker, flat: string) -> string
+    if UnionVariantRegistry_parent(tc.union_variants_reg, flat).length > 0 return "union variant" end
+    if flat.endsWith("_") and UnionVariantRegistry_parent(tc.union_variants_reg, flat.slice(tc.arena, 0, flat.length - 1)).length > 0 return "union variant" end
+    const w: string = TC_member_written(tc, flat)
+    if w.length == 0 return "" end
+    const owner: string = w.slice(tc.arena, 0, w.indexOf("."))
+    if StringSet_contains(tc.machines, owner) return "machine state" end
+    return "enum member"
+end
+
+@doc(
+    purpose: "Report @field(node) — a bare name or a call in VALUE position — when it spells a type's member as its C name (E_MEMBER_SPELLING)."
+    why: "A member the author wrote `Type.Member` was flattened by TC_resolve_member and carries its written spelling in ASTNode.member; the same flat name with no `member` was written flat — unless it was written with type arguments, whose lexeme is the instance's C name (Ty_instance_name), built by the parser and never spelled by the author. So the check reads the node, not a list of spellings, and it cannot fire on the canonical form."
+)
+fn TC_check_flat_member(tc: *TypeChecker, node: *ASTNode)
+    if node == null or ASTNode_member(node).length > 0 return end
+    if ASTNode_targ_at(node) > 0 return end
+    if node.type == NodeType.FunctionCall and node.left != null and node.left.type == NodeType.Identifier and ASTNode_targ_at(node.left) > 0 return end
+    const flat: string = node.lexeme
+    const written: string = TC_member_written(tc, flat)
+    if written.length == 0 return end
+    mut old_s: string = flat
+    mut new_s: string = written
+    if node.type == NodeType.FunctionCall
+        if flat.endsWith("_") and UnionVariantRegistry_parent(tc.union_variants_reg, flat).length == 0
+            old_s = flat.concat(tc.arena, "()")
+        else
+            old_s = flat.concat(tc.arena, "(…)")
+            new_s = written.concat(tc.arena, "(…)")
+        end
+    end
+    TC_report_flat_member(tc, old_s, new_s, TC_member_kind_of(tc, flat), node.line)
+end
+
+@doc(
+    purpose: "Report a match / `if const` / `while const` pattern that names a type's member by its C name — `case Shape_Circle(r)`, `case Door_Open` (E_MEMBER_SPELLING)."
+    why: "The parser flattens `case Shape.Circle(r)` to the same `Shape_Circle` lexeme and records `Shape.Circle` on the node (Parser_patternName), so a flat member pattern without that record was written flat."
+)
+fn TC_check_flat_pattern(tc: *TypeChecker, pat: *ASTNode, line: i64)
+    if pat == null or pat.type != NodeType.Identifier or ASTNode_member(pat).length > 0 return end
+    const written: string = TC_member_written(tc, pat.lexeme)
+    if written.length == 0 return end
+    TC_report_flat_member(tc, "case ".concat(tc.arena, pat.lexeme), "case ".concat(tc.arena, written), TC_member_kind_of(tc, pat.lexeme), line)
+end
+
+@doc(
+    purpose: "E_UNION_LITERAL: a union value built by hand — a struct literal of a union type (`Shape { tag: … }`), or a write to its `.tag` or `.payload.<Variant>`."
+    why: "A union has one way to be built: its variant's constructor, `Shape.Circle(7)` / `Verdict.Pass`, which sets the tag and the payload in one expression that cannot disagree with itself. The literal-plus-payload-write form was a second way (GR#6), and a write to `.tag` or `.payload` alone can leave a tag naming one variant over another variant's payload. Reading `.tag` stays legal: it is a query. Reading `.payload` is E_UNION_PAYLOAD."
+)
+fn TC_report_union_literal(tc: *TypeChecker, union_name: string, what: string, line: i64)
+    mut m: string = "E_UNION_LITERAL: ".concat(tc.arena, what)
+    m = m.concat(tc.arena, " builds a '").concat(tc.arena, union_name)
+    m = m.concat(tc.arena, "' by hand — a union value is built by its variant's constructor.")
+    mut expl: string = "Write the whole value in one expression, `".concat(tc.arena, union_name)
+    expl = expl.concat(tc.arena, ".<Variant>(<payload>)` (or `").concat(tc.arena, union_name)
+    expl = expl.concat(tc.arena, ".<Variant>` for a variant without one), and assign it whole to change a union's variant.")
+    TypeChecker_error_with_fix(tc, m, line, TCHintAction_hint(), line, "", "", expl)
+end
+
+// A struct literal whose type is a union (`Shape { tag: … }`); true when it
+// reported, so the caller does not go on to judge the fields of a construct
+// that is already rejected (its `tag:` would add a type mismatch per field).
+fn TC_check_union_literal(tc: *TypeChecker, node: *ASTNode) -> bool
+    if node == null or StringSet_contains(tc.unions, node.lexeme) == false return false end
+    TC_report_union_literal(tc, node.lexeme, "`".concat(tc.arena, node.lexeme).concat(tc.arena, " { … }`"), node.line)
+    return true
+end
+
+@doc(
+    purpose: "E_MACHINE_STATE: a machine literal — `Door { … }` or `alloc Door { … }` — that does not set `state`, the machine's one field. True when it reported."
+    why: "A machine has no default state, so its value names the one it starts in: the literal IS the constructor (there is no `Door.new`). `Door {}` passed every Blitz stage and reached GCC as `expected expression before 'Door'`, against a line the author wrote in Blitz; `alloc Door {}` compiled and silently started in whichever state was declared first. The fix names the first declared state, read off the declaration, and lists the rest."
+    why: "A `...spread` source copies the state across, so a literal carrying one sets it. A field other than `state` written beside it is T051 (TC_builtin_field_set: a machine's field set is `state`); written INSTEAD of it, the missing state is the diagnosis, since it names the one form that works. @field(prefix) is `alloc ` for the heap literal, so the fix is spelled the way it was written."
+)
+fn TC_check_machine_literal(tc: *TypeChecker, node: *ASTNode, prefix: string) -> bool
+    if node == null or StringSet_contains(tc.machines, node.lexeme) == false return false end
+    for i in 0 .. node.children.length
+        mut f: *ASTNode = node.children[i]
+        if f == null continue end
+        if f.type == NodeType.SpreadField return false end
+        if f.type == NodeType.FieldInit and f.lexeme.eq("state") return false end
+    end
+    const mname: string = node.lexeme
+    mut first: string = "<State>"
+    mut states: string = ""
+    mut mdef: *ASTNode = TC_machine_lookup(tc, mname)
+    if mdef != null
+        for i in 0 .. mdef.children.length
+            mut sch: *ASTNode = mdef.children[i]
+            if sch == null or sch.type != NodeType.Identifier continue end
+            if states.length == 0
+                first = sch.lexeme
+            else
+                states = states.concat(tc.arena, ", ")
+            end
+            states = states.concat(tc.arena, mname).concat(tc.arena, ".").concat(tc.arena, sch.lexeme)
+        end
+    end
+    mut m: string = "E_MACHINE_STATE: `".concat(tc.arena, prefix).concat(tc.arena, mname)
+    m = m.concat(tc.arena, " { … }` does not set the machine's state — a machine has no default state, so its value names the one it starts in: `")
+    m = m.concat(tc.arena, prefix).concat(tc.arena, mname).concat(tc.arena, " { state: ").concat(tc.arena, mname).concat(tc.arena, ".").concat(tc.arena, first).concat(tc.arena, " }`")
+    mut expl: string = "`state` is a machine's one field"
+    if states.length > 0
+        expl = expl.concat(tc.arena, "; '").concat(tc.arena, mname).concat(tc.arena, "' declares ").concat(tc.arena, states)
+    end
+    expl = expl.concat(tc.arena, ".")
+    TypeChecker_error_with_fix(tc, m, node.line, TCHintAction_hint(), node.line, "", "", expl)
+    return true
+end
+
+// An assignment TARGET that writes a union's `.tag`, `.payload` or `.payload.<Variant>`;
+// true when it reported, so the rest of the assignment is not judged again.
+fn TC_check_union_field_write(tc: *TypeChecker, target: *ASTNode) -> bool
+    if target == null or target.type != NodeType.BinaryOp or target.lexeme.eq(".") == false return false end
+    if target.right == null return false end
+    mut owner: *ASTNode = target.left
+    mut what: string = ""
+    if target.right.lexeme.eq("tag")
+        what = "a write to `.tag`"
+    elif owner != null and owner.type == NodeType.BinaryOp and owner.lexeme.eq(".") and owner.right != null and owner.right.lexeme.eq("payload")
+        what = "a write to `.payload.".concat(tc.arena, target.right.lexeme).concat(tc.arena, "`")
+        owner = owner.left
+    elif target.right.lexeme.eq("payload")
+        what = "a write to `.payload`"
+    else
+        return false
+    end
+    const ot: *Ty = TC_resolve_expr_type(tc, owner)
+    if ot == null or ot.ptrs > 1 return false end
+    const ut: string = Ty_base_name(ot)
+    if StringSet_contains(tc.unions, ut) == false return false end
+    TC_report_union_literal(tc, ut, what, target.line)
+    return true
+end
+
+// Is @field(e) an expression a prefix `*` or a trailing `.member` takes whole
+// with no parentheses: a name, a field, an element, a call or a literal?
+fn TC_reads_as_one(e: *ASTNode) -> bool
+    if e.type == NodeType.Identifier or e.type == NodeType.FunctionCall or e.type == NodeType.MethodCall return true end
+    if e.type == NodeType.NumberLiteral or e.type == NodeType.StringLiteral or e.type == NodeType.InterpolatedString return true end
+    return e.type == NodeType.BinaryOp and (e.lexeme.eq(".") or e.lexeme.eq("?.") or e.lexeme.eq("[]"))
+end
+
+// The source text of @field(e) as an operand of a prefix `*` or `&`, or of a
+// trailing `.member`: in parentheses unless either takes it whole.
+fn TC_whole_text(tc: *TypeChecker, e: *ASTNode) -> string
+    const text: string = ContractVerifier_expr_str(tc.arena, e)
+    if TC_reads_as_one(e) return text end
+    return "(".concat(tc.arena, text).concat(tc.arena, ")")
+end
+
+@doc(
+    purpose: "E_UNION_PAYLOAD: the field access @field(node) reads a union's payload member — `u.payload.Circle`, or `u.payload` itself — through a value or a pointer. True when it reported."
+    why: "`.payload.<Variant>` reads the union's bytes as that variant's type whatever its tag says: an integer read as a string is a wild pointer. `match` and `if const` bind the same payload, and only where the tag names it, so the read has that one spelling. `.tag` stays readable: it is a query, and reads a value as nothing it is not."
+    why: "Asked at every field access the checker walks, before its receiver is, so an element, a generic instance's value, a receiver call and an address are one case. codegen binds a pattern's payload itself, so a `.payload` in the tree is always the author's."
+)
+fn TC_check_union_payload_read(tc: *TypeChecker, node: *ASTNode) -> bool
+    if node.right == null or node.left == null return false end
+    mut member: *ASTNode = node
+    mut variant: string = ""
+    if node.right.lexeme.eq("payload") == false
+        member = node.left
+        if member.type != NodeType.BinaryOp or member.right == null or member.left == null return false end
+        if member.lexeme.eq(".") == false and member.lexeme.eq("?.") == false return false end
+        if member.right.lexeme.eq("payload") == false return false end
+        variant = node.right.lexeme
+    end
+    const ot: *Ty = TC_resolve_expr_type(tc, member.left)
+    if ot == null or ot.ptrs > 1 or StringSet_contains(tc.unions, ot.base) == false return false end
+    if TC_union_has_payload(tc, ot.base) == false return false end
+    const before: i64 = tc.reported
+    TypeChecker_check_expr(tc, member.left)
+    if tc.reported != before return true end
+    const u: string = TC_ty_display(tc, Ty_pointee(tc.arena, ot))
+    const recv: string = ContractVerifier_expr_str(tc.arena, member.left)
+    // A pattern tests a value, so a pointer is read through in the scrutinee;
+    // `.tag` reads through one by itself.
+    // What goes before or behind the receiver binds tighter than an operator in it.
+    const whole: string = TC_whole_text(tc, member.left)
+    mut src: string = recv
+    if ot.ptrs == 1 src = "*".concat(tc.arena, whole) end
+    mut pat: string = u.concat(tc.arena, ".<Variant>(x)")
+    mut m: string = "E_UNION_PAYLOAD: `".concat(tc.arena, ContractVerifier_expr_str(tc.arena, node)).concat(tc.arena, "` reads the payload of a '").concat(tc.arena, u)
+    if variant.length > 0 and TC_member_is_variant_of(tc, ot.base, ot.base.concat(tc.arena, "_").concat(tc.arena, variant))
+        m = m.concat(tc.arena, "' as its variant ").concat(tc.arena, variant)
+        if TC_variant_has_payload(tc, ot.base, variant) == false
+            m = m.concat(tc.arena, ", which carries none — ask the tag for it: `").concat(tc.arena, whole).concat(tc.arena, ".tag == ")
+            TypeChecker_error(tc, m.concat(tc.arena, u).concat(tc.arena, ".").concat(tc.arena, variant).concat(tc.arena, "`."), node.line)
+            return true
+        end
+        pat = u.concat(tc.arena, ".").concat(tc.arena, variant).concat(tc.arena, "(x)")
+        m = m.concat(tc.arena, " whatever its tag says")
+    else
+        m = m.concat(tc.arena, "' whatever its tag says")
+    end
+    m = m.concat(tc.arena, " — bind it where the tag names it: `if const ").concat(tc.arena, pat).concat(tc.arena, " = ").concat(tc.arena, src)
+    m = m.concat(tc.arena, "`, or `match ").concat(tc.arena, src).concat(tc.arena, "` with `case ").concat(tc.arena, pat).concat(tc.arena, " =>`.")
+    TypeChecker_error(tc, m, node.line)
+    return true
+end
+
+@doc(
+    purpose: "Is @field(e) a `Type.Name` whose type declares no such member — the expression E_UNKNOWN_MEMBER reports?"
+    why: "The checks that stay silent on a name reported where it is written (TC_mentions_unknown_name) ask this, so `d.state == Door.Amber` reports the unknown state once instead of adding an E_TYPE_UNRESOLVED about the comparison it sits in."
+)
+fn TC_member_is_unknown(tc: *TypeChecker, e: *ASTNode) -> bool
+    if e == null or e.type != NodeType.BinaryOp or e.lexeme.eq(".") == false or e.right == null return false end
+    const kind: string = TC_member_owner_kind(tc, e.left)
+    if kind.length == 0 return false end
+    const flat: string = e.left.lexeme.concat(tc.arena, "_").concat(tc.arena, e.right.lexeme)
+    if kind.eq("union") and TC_member_is_variant_of(tc, e.left.lexeme, flat) return false end
+    if kind.eq("machine") and TC_member_is_state_of(tc, e.left.lexeme, flat) return false end
+    if kind.eq("enum") and TC_member_is_enum_member_of(tc, e.left.lexeme, flat) return false end
+    return Scope_lookup(tc.current_scope, flat) == null
+end

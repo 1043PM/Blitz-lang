@@ -1,0 +1,801 @@
+// pkg_cli.blz — the binary side of the `blitz install` driver loop.
+//
+// blitz.sh moves bytes (curl fetch, tar extract); this module makes every
+// decision: resolution, hash verification, layout validation, lock writing.
+// Bash never decides what to trust.
+//
+// Protocol: tab-separated lines on stdout (internal seam between blitz.sh
+// and the binary — not a public API). Kinds: mirror / need / resolved /
+// sha / change / count / same / error. Non-zero exit on any error line.
+
+import "std/os.blz"
+import "std/crypto.blz"
+import "src/pkg.blz"
+import "src/cli_flags.blz"
+
+fn PkgCli_fail(msg: string) -> i64
+    println(msg)
+    return 1
+end
+
+@doc(
+    purpose: "The text of the manifest at @field(path): @field(absent) is what is said when there is none, and any other failure says its own reason."
+    why: "A manifest that is there and cannot be read is not a missing one, and whoever is told that it is missing writes another over it."
+)
+@path(path)
+fn PkgCli_manifest_text(arena: *Arena, path: string, absent: string) -> Result<string>
+    const src = File.read(arena, path)
+    if const Error(FsError.NotFound) = src return Error(FsError.NotFound, f"error\t{absent}") end
+    if const Error(e) = src return Error(e, f"error\t{e}") end
+    return Ok(src.value)
+end
+
+@doc(
+    purpose: "The text of the transparency log at @field(path), \"\" when there is none yet."
+    why: "The next record is chained onto what this answers, and the file is rewritten with it. So a log that cannot be read is an Error, and so is one that is there and holds nothing: no log is written without a record, and a chain begun again on an emptied one would forget every version published."
+)
+@path(path)
+fn PkgCli_log_text(arena: *Arena, path: string) -> Result<string>
+    const src = File.read(arena, path)
+    if const Error(FsError.NotFound) = src return Ok("") end
+    if const Error(e) = src return Error(e, f"error\tcannot read {path}: {e}") end
+    if String.trim(arena, src.value).length == 0
+        return Error(PkgError.Malformed, f"error\t{path} is there and holds no record — the file was cut; restore it, for a log begun again forgets what was published")
+    end
+    return Ok(src.value)
+end
+
+fn PkgCli_cut_at_end() -> string
+    return "error\tblitz.lock: [end] pins nothing, and the project needs a package called end: the file was cut — restore it from version control"
+end
+
+// File @name of the project (@dir is "."), or of the copies an install took of it.
+fn PkgCli_in(arena: *Arena, dir: string, name: string) -> string
+    if dir.eq(".") return name end
+    return Pkg_path_join(arena, dir, name)
+end
+
+@doc(
+    purpose: "`pkg take-copies <dir>`: the project's blitz.toml and blitz.lock, as they are now, into @field(dir), where every other step of an install reads them."
+    why: "A step that reads the file itself may read another than the step before judged. A lock that is away for a moment, as git replaces a file, pinned nothing for the package whose sum was asked for just then."
+    why: "A project without dependencies asks its lock nothing, so one that can't be read is no reason to refuse it."
+)
+@path(dir)
+fn PkgCli_take_copies(arena: *Arena, dir: string) -> i64
+    const text = PkgCli_manifest_text(arena, "blitz.toml", "no blitz.toml in the current directory — `blitz install` runs from the project root")
+    if not text.ok return PkgCli_fail(text.error) end
+    const m = Pkg_parse_manifest(arena, "blitz.toml", text.value)
+    if const Error(e) = m return PkgCli_fail(f"error\t{e}") end
+    const w = File.write(PkgCli_in(arena, dir, "blitz.toml"), text.value)
+    if const Error(e) = w return PkgCli_fail(f"error\tcannot copy blitz.toml: {e}") end
+    if m.value.deps.length == 0 return 0 end
+    const lock = File.read(arena, "blitz.lock")
+    if const Error(FsError.NotFound) = lock return 0 end
+    if const Error(e) = lock return PkgCli_fail(f"error\t{e} — REFUSING to install what it may pin") end
+    const wl = File.write(PkgCli_in(arena, dir, "blitz.lock"), lock.value)
+    if const Error(e) = wl return PkgCli_fail(f"error\tcannot copy blitz.lock: {e}") end
+    return 0
+end
+
+@doc(
+    purpose: "`pkg same-copies <dir>`: refuses when blitz.toml or blitz.lock is another file now than its copy in @field(dir), or is there and wasn't, or the other way round."
+    why: "What the install would put in place was judged by the copies. A lock that came meanwhile would be written over, with the pins it has."
+)
+@path(dir)
+fn PkgCli_same_copies(arena: *Arena, dir: string) -> i64
+    const text = File.read(arena, PkgCli_in(arena, dir, "blitz.toml"))
+    if const Error(e) = text return PkgCli_fail(f"error\t{e}") end
+    const toml = PkgCli_same_copy(arena, dir, "blitz.toml")
+    if not toml.ok return PkgCli_fail(toml.error) end
+    const m = Pkg_parse_manifest(arena, "blitz.toml", text.value)
+    if const Error(e) = m return PkgCli_fail(f"error\t{e}") end
+    if m.value.deps.length == 0 return 0 end
+    const lock = PkgCli_same_copy(arena, dir, "blitz.lock")
+    if not lock.ok return PkgCli_fail(lock.error) end
+    return 0
+end
+
+@path(dir)
+fn PkgCli_same_copy(arena: *Arena, dir: string, name: string) -> Result<void>
+    const now: Vec<string> = PkgCli_if_there(arena, name)?
+    const then: Vec<string> = PkgCli_if_there(arena, PkgCli_in(arena, dir, name))?
+    if now.length == then.length
+        if now.length == 0 return Ok() end
+        if now[0].eq(then[0]) return Ok() end
+    end
+    return Error(PkgError.Refused, f"error\t{name} changed while the packages were fetched, and nothing was installed — run 'blz install' again")
+end
+
+// The text of the file at @path, or no item where there is none.
+@path(path)
+fn PkgCli_if_there(arena: *Arena, path: string) -> Result<Vec<string>>
+    mut text: Vec<string> = Vec.new(arena, 1)
+    const src = File.read(arena, path)
+    if const Error(FsError.NotFound) = src return Ok(text) end
+    if const Error(e) = src return Error(e, f"error\t{e}") end
+    text.push(src.value)
+    return Ok(text)
+end
+
+@doc(
+    purpose: "The blitz.lock in @field(dir), with no entry when there is none."
+    why: "Only a lock that is not there is a first install. `plan` asks for it before the shell fetches anything, and each package's check asks again, so no order of the two commands gets round it. A project without dependencies has nothing that it could pin, and isn't asked for one."
+)
+@path(dir)
+fn PkgCli_read_lock(arena: *Arena, dir: string) -> Result<PkgLock>
+    const src = File.read(arena, PkgCli_in(arena, dir, "blitz.lock"))
+    if const Error(FsError.NotFound) = src return Ok(PkgLock { entries: Vec.new(arena, 1), ended: false, asked: Vec.new(arena, 1), asked_pins: Vec.new(arena, 1) }) end
+    if const Error(e) = src return Error(e, f"error\t{e} — REFUSING to install what it may pin") end
+    const lk = Pkg_parse_lock(arena, "blitz.lock", src.value)
+    if const Error(e) = lk return Error(e, f"error\t{e}") end
+    return Ok(lk.value)
+end
+
+@doc(
+    purpose: "The sha256 that blitz.lock pins for @field(name) at @field(version), \"\" when it pins none: no lock yet (a first install), or a lock without that version (a dependency just added)."
+    why: "The pin is the check of the package's bytes, so only a lock that is not there is the absence of one. A lock that cannot be read, or parsed, refuses the install: accepted, an unreadable one let any bytes in without a word."
+)
+@path(dir)
+fn PkgCli_pinned_sha(arena: *Arena, dir: string, name: string, version: string) -> Result<string>
+    const lk: PkgLock = PkgCli_read_lock(arena, dir)?
+    if lk.ended and name.eq("end") return Error(PkgError.Malformed, PkgCli_cut_at_end()) end
+    const e = PkgLock_find(&lk, name)
+    if not e.ok return Ok("") end
+    if not String.eq(e.value.version.toString(arena), version) return Ok("") end
+    return Ok(e.value.sha256)
+end
+
+@path(dir)
+fn PkgCli_read_root_manifest(arena: *Arena, dir: string) -> Result<PkgManifest>
+    const text: string = PkgCli_manifest_text(arena, PkgCli_in(arena, dir, "blitz.toml"), "no blitz.toml in the current directory — `blitz install` runs from the project root")?
+    const m = Pkg_parse_manifest(arena, "blitz.toml", text)
+    if const Error(e) = m
+        return Error(e, f"error\t{e}")
+    end
+    return Ok(m.value)
+end
+
+// The compiler's language line (0.MINOR pre-1.0) vs a manifest's declared
+// `blitz` line — exact match required, both directions (a too-new compiler
+// breaks an old package just as hard as a too-old one).
+fn PkgCli_check_language_line(arena: *Arena, m: *PkgManifest) -> Result<bool>
+    const own = PkgVersion_parse(arena, Blitz_version())?
+    if m.blitz_major != own.major or m.blitz_minor != own.minor
+        return Error(PkgError.Refused, f"error\tpackage '{m.name}' targets language line {m.blitz_major}.{m.blitz_minor}, compiler is {own.major}.{own.minor} — update the manifest's `blitz` field and test, or switch compilers")
+    end
+    return Ok(true)
+end
+
+fn PkgCli_load_universe(arena: *Arena, u: *PkgUniverse) -> Result<bool>
+    const dirpath: string = ".blitz/tmp/manifests"
+    const has_manifests: bool = File.isDir(arena, dirpath)?
+    if not has_manifests return Ok(true) end
+    // The directory exists (above); one that cannot be listed would plan
+    // against a universe silently missing every manifest in it.
+    const opened: Result<Dir> = Dir.open(arena, dirpath)
+    if const Error(e) = opened return Error(e, f"error\t{e}") end
+    const d: Dir = opened.value
+    defer d.close()?
+    loop
+        const entry = d.read(arena)
+        if const Error(StreamEnd.Reached) = entry break end
+        if const Error(e) = entry return Error(e, f"error\tcannot list {dirpath}: {e}") end
+        const path: string = Pkg_path_join(arena, dirpath, entry.value)
+        const src = File.read(arena, path)
+        if const Error(e) = src
+            return Error(e, f"error\tcannot read {path}: {e}")
+        end
+        // What `blz install` writes for a package that it could not take: the name,
+        // the version and why, which may have lines.
+        if entry.value.endsWith(".unread")
+            const parts: Vec<string> = src.value.split(arena, "\t")
+            if parts.length < 3 return Error(PkgError.Malformed, f"error\t{path}: it doesn't say which package it is") end
+            const v = PkgVersion_parse(arena, parts[1])
+            if const Error(e) = v return Error(e, f"error\t{path}: {e}") end
+            const at: i64 = parts[0].length + parts[1].length + 2
+            u.unread.push(PkgUnread { name: parts[0], version: v.value, why: src.value.slice(arena, at, src.value.length) })
+            continue
+        end
+        if not entry.value.endsWith(".toml") continue end
+        const m = Pkg_parse_manifest(arena, path, src.value)
+        if const Error(e) = m
+            return Error(e, f"error\t{e}")
+        end
+        PkgUniverse_add(u, m.value)
+    end
+    return Ok(true)
+end
+
+// @text for bash's `printf %b`: a control character, which would break a line of
+// the plan, and a backslash are written \0NNN.
+fn PkgCli_printf_b(arena: *Arena, text: string) -> string
+    mut sb = StringBuilder.new(arena, text.length + 1)
+    for i in 0 .. text.length
+        const c: i64 = text[i]
+        if c < 32 or c == 127 or c == 92
+            sb.append(f"\\0{c / 64}{c / 8 % 8}{c % 8}")
+        else
+            sb.appendChar(text[i])
+        end
+    end
+    return sb.build()
+end
+
+// `pkg plan` — resolve against the fetched-manifest universe; print the
+// compiler's language line, one `mirror` line each (its address, and its folder
+// when it is one of this machine, or ! and why nothing can be fetched from it),
+// whatever manifests are still missing, and the (possibly partial) resolution.
+// Bash fetches and checks each needed package and asks again until `need` is
+// empty; the manifests read here are the ones inside those packages, so what
+// decides the versions is covered by the sum of the bytes.
+@path(dir)
+fn PkgCli_plan(arena: *Arena, dir: string) -> i64
+    const rm = PkgCli_read_root_manifest(arena, dir)
+    if not rm.ok return PkgCli_fail(rm.error) end
+    mut root = rm.value
+    const lc = PkgCli_check_language_line(arena, &root)
+    if not lc.ok return PkgCli_fail(lc.error) end
+    mut lock: PkgLock = PkgLock { entries: Vec.new(arena, 1), ended: false, asked: Vec.new(arena, 1), asked_pins: Vec.new(arena, 1) }
+    if root.deps.length > 0
+        const locked = PkgCli_read_lock(arena, dir)
+        if not locked.ok return PkgCli_fail(locked.error) end
+        lock = locked.value
+    end
+
+    mut u: PkgUniverse = PkgUniverse.new(arena)
+    const lu = PkgCli_load_universe(arena, &u)
+    if not lu.ok return PkgCli_fail(lu.error) end
+
+    // Language line + reserved names over every manifest in the closure —
+    // a transitive dep fetched from a registry can be hostile, so checking
+    // only the root manifest is not enough.
+    for i in 0 .. u.manifests.length
+        mut dm = u.manifests[i]
+        const dl = PkgCli_check_language_line(arena, &dm)
+        if not dl.ok return PkgCli_fail(dl.error) end
+        const nv = Pkg_validate_name(dm.name)
+        if not nv.ok
+            return PkgCli_fail(f"error\tmanifest for '{dm.name}': {nv.error}")
+        end
+    end
+
+    const r = Pkg_plan(arena, &root, &lock, &u)
+    // (Each line of a text is an error line of its own: the shell prints them all.)
+    if not r.ok return PkgCli_fail(f"error\t{r.error.trimRight(arena).replace(arena, "\n", "\nerror\t")}") end
+    mut res = r.value
+    // Line 0.13 has a package called end, and a lock cut after that table's header
+    // reads as one that [end] closes: what followed it is lost.
+    for i in 0 .. res.resolved.length
+        if lock.ended and res.resolved[i].name.eq("end")
+            return PkgCli_fail(PkgCli_cut_at_end())
+        end
+    end
+
+    mut asked: Vec<string> = Vec.new(arena, 4)
+    for i in 0 .. root.mirrors.length
+        const folder = Pkg_mirror_folder(arena, root.mirrors[i])
+        if folder.ok
+            asked.push(f"mirror\t{root.mirrors[i]}\t{PkgCli_printf_b(arena, folder.value)}")
+        else
+            asked.push(f"mirror\t-\t!{folder.error}")
+        end
+    end
+    const own = PkgVersion_parse(arena, Blitz_version())
+    println(f"line\t{own.value.major}.{own.value.minor}")
+    for i in 0 .. asked.length
+        println(asked[i])
+    end
+    for i in 0 .. res.missing.length
+        const mi = res.missing[i]
+        println(f"need\t{mi.name}\t{PkgVersion_toString(&mi.version, arena)}")
+    end
+    for i in 0 .. res.resolved.length
+        const ri = res.resolved[i]
+        println(f"resolved\t{ri.name}\t{PkgVersion_toString(&ri.version, arena)}")
+    end
+    return 0
+end
+
+// `pkg check-tarball <name> <version> <path>` — hash the tarball bytes;
+// when blitz.lock already pins this (name, version), the sha MUST match
+// byte-exact (tamper refusal). New (name, version) pairs are TOFU: the
+// computed sha is printed and later written to the lock.
+@path(path, dir)
+fn PkgCli_check_tarball(arena: *Arena, name: string, version: string, path: string, dir: string) -> i64
+    const data = File.read(arena, path)
+    if not data.ok
+        return PkgCli_fail(f"error\tcannot read tarball {path}: {data.error}")
+    end
+    const sha: string = Crypto.sha256Hex(arena, data.value)
+
+    const pin = PkgCli_pinned_sha(arena, dir, name, version)
+    if not pin.ok return PkgCli_fail(pin.error) end
+    if pin.value.length > 0 and not String.eq(pin.value, sha)
+        return PkgCli_fail(f"error\tsha256 mismatch for {name}-{version}: blitz.lock pins {pin.value}, fetched tarball is {sha} — REFUSING to install (tampered mirror or corrupted download)")
+    end
+    println(f"sha\t{sha}")
+    return 0
+end
+
+// `pkg check-layout <name> <version> <dir>` — the extracted tree must
+// carry a manifest that AGREES with what we asked for (the tarball
+// filename is an expectation, the internal blitz.toml is the authority,
+// and they must match), and must not smuggle a reserved top-level
+// directory (a `std/` inside a package would shadow the stdlib via
+// source-relative imports).
+@path(dir)
+fn PkgCli_check_layout(arena: *Arena, name: string, version: string, dir: string) -> i64
+    const mp: string = Pkg_path_join(arena, dir, "blitz.toml")
+    const src = PkgCli_manifest_text(arena, mp, f"package {name}-{version} has no blitz.toml at its root")
+    if not src.ok return PkgCli_fail(src.error) end
+    const m = Pkg_parse_manifest(arena, mp, src.value)
+    if not m.ok return PkgCli_fail(f"error\t{m.error}") end
+    if not m.value.name.eq(name)
+        return PkgCli_fail(f"error\ttarball {name}-{version} contains package '{m.value.name}' — expected '{name}'; refusing")
+    end
+    const vstr: string = m.value.version.toString(arena)
+    if not vstr.eq(version)
+        return PkgCli_fail(f"error\ttarball {name}-{version} declares version {vstr} — expected {version}; refusing")
+    end
+    const rt = Pkg_reserved_toplevel(arena, dir)
+    if not rt.ok return PkgCli_fail(rt.error) end
+    println("layout\tok")
+    return 0
+end
+
+@doc(
+    purpose: "One line for each package that @field(now) pins and @field(earlier) does not, the other way round, or in another version; none when the two pin the same."
+    why: "The lock says what a project trusts, so a change of it is told where it happens and not only in version control."
+    why: "In a circle a version may be selected for one that isn't installed (@Pkg_highest). Nothing in @field(root) or the lock shows why, so the line does."
+)
+fn PkgCli_lock_changes(arena: *Arena, earlier: *PkgLock, now: *PkgLock, root: *PkgManifest, u: *PkgUniverse) -> Vec<string>
+    mut out: Vec<string> = Vec.new(arena, 8)
+    for i in 0 .. now.entries.length
+        const e: PkgLockEntry = now.entries[i]
+        const v: string = PkgVersion_toString(&e.version, arena)
+        const was = PkgLock_find(earlier, e.name)
+        if not was.ok
+            out.push(f"+ {e.name} {v}{PkgCli_for_a_loser(arena, &e, now, root, u)}")
+            continue
+        end
+        const before: string = PkgVersion_toString(&was.value.version, arena)
+        if not before.eq(v)
+            out.push(f"{e.name} {before} → {v}{PkgCli_for_a_loser(arena, &e, now, root, u)}")
+        elif not was.value.sha256.eq(e.sha256)
+            out.push(f"{e.name} {v}: other bytes")
+        end
+    end
+    for i in 0 .. earlier.entries.length
+        const e: PkgLockEntry = earlier.entries[i]
+        if not PkgLock_find(now, e.name).ok out.push(f"- {e.name} {PkgVersion_toString(&e.version, arena)}") end
+    end
+    return out
+end
+
+// ` (for <package>, which isn't installed)` where that one asks for the version @e has,
+// and neither blitz.toml nor an installed package does; else nothing.
+fn PkgCli_for_a_loser(arena: *Arena, e: *PkgLockEntry, now: *PkgLock, root: *PkgManifest, u: *PkgUniverse) -> string
+    if Pkg_find_pin(root, e.name).ok or PkgCli_asks_for(root, e) return "" end
+    mut loser: string = ""
+    for i in 0 .. u.manifests.length
+        const m: PkgManifest = u.manifests[i]
+        if m.name.eq(e.name) or not PkgCli_asks_for(&m, e) continue end
+        const has = PkgLock_find(now, m.name)
+        if has.ok
+            if PkgVersion_cmp(has.value.version, m.version) == 0 return "" end
+        end
+        loser = f" (for {m.name} {PkgVersion_toString(&m.version, arena)}, which isn't installed)"
+    end
+    return loser
+end
+
+fn PkgCli_asks_for(m: *PkgManifest, e: *PkgLockEntry) -> bool
+    const need = PkgManifest_find_dep(m, e.name)
+    if not need.ok return false end
+    return PkgVersion_cmp(need.value.version, e.version) == 0
+end
+
+// `pkg write-lock <plan.tsv> <dir>` — @dir has the copies the install was judged by;
+// plan lines are name\tversion\tsha\turl,
+// accumulated by bash from `plan` + `check-tarball` output. The binary
+// validates every field and emits the lockfile.
+@path(plan_path, dir)
+fn PkgCli_write_lock(arena: *Arena, plan_path: string, dir: string) -> i64
+    const src = File.read(arena, plan_path)
+    if not src.ok
+        return PkgCli_fail(f"error\tcannot read {plan_path}: {src.error}")
+    end
+    mut entries: Vec<PkgLockEntry> = Vec.new(arena, 8)
+    const lines: Vec<string> = String.split(arena, src.value, "\n")
+    for i in 0 .. lines.length
+        const line: string = String.trim(arena, lines[i])
+        if line.length == 0 continue end
+        const cols: Vec<string> = line.split(arena, "\t")
+        if cols.length != 4
+            return PkgCli_fail(f"error\tmalformed lock-plan line: {line}")
+        end
+        const nv = Pkg_validate_name(cols[0])
+        if not nv.ok return PkgCli_fail(f"error\tlock-plan: {nv.error}") end
+        const ver = PkgVersion_parse(arena, cols[1])
+        if not ver.ok return PkgCli_fail(f"error\tlock-plan: {ver.error}") end
+        if cols[2].length != 64
+            return PkgCli_fail(f"error\tlock-plan: bad sha256 for {cols[0]}")
+        end
+        entries.push(PkgLockEntry { name: cols[0], version: ver.value, sha256: cols[2], source: cols[3] })
+    end
+    const before = PkgCli_read_lock(arena, dir)
+    if not before.ok return PkgCli_fail(before.error) end
+    mut earlier: PkgLock = before.value
+    mut now: PkgLock = PkgLock { entries: entries, ended: false, asked: Vec.new(arena, 1), asked_pins: Vec.new(arena, 1) }
+    const rm = PkgCli_read_root_manifest(arena, dir)
+    if not rm.ok return PkgCli_fail(rm.error) end
+    mut root = rm.value
+    mut u: PkgUniverse = PkgUniverse.new(arena)
+    const lu = PkgCli_load_universe(arena, &u)
+    if not lu.ok return PkgCli_fail(lu.error) end
+    now.say_asked(arena, &root, &u)
+    mut said: Vec<string> = PkgCli_lock_changes(arena, &earlier, &now, &root, &u)
+    if said.length == 0 and not (Pkg_same_versions(&earlier.asked, &now.asked) and Pkg_same_versions(&earlier.asked_pins, &now.asked_pins))
+        if now.asked.length > 0 said.push("blitz.lock says what blitz.toml asks for") else said.push("blitz.lock needn't say what blitz.toml asked for any more") end
+    end
+    // (Line 0.13 closes no lock: one that ends with [end] is written without it.)
+    if said.length == 0 and (not earlier.ended or Pkg_lock_has_end())
+        println(f"same\t{entries.length}")
+        return 0
+    end
+    const toml: string = Pkg_emit_lock(arena, &now)
+    const w = File.write("blitz.lock", toml)
+    if not w.ok
+        return PkgCli_fail(f"error\tcannot write blitz.lock: {w.error}")
+    end
+    for i in 0 .. said.length
+        println(f"change\t{said[i]}")
+    end
+    println(f"count\t{entries.length}")
+    return 0
+end
+
+@doc(
+    purpose: "Whether blitz.lock can still answer for what it pins: asked by `add` and `remove` before they change the text of blitz.toml from @field(before) to @field(after)."
+    why: "A project that is left without dependencies has nothing that the lock could pin, and an install of it asks the lock nothing."
+    why: "An edit that takes away the one dependency which shows that the lock was cut would let `install` take the lost pins anew."
+    why: "On line 0.13 a lock that ends with [end] is one that was cut after the header of a package called end, or one that somebody closed: that package may come through another one, and only `install` follows them. Its lock ends without [end]. (0.13.0 refuses every such lock.)"
+)
+fn PkgCli_lock_answers(arena: *Arena, before: string, after: string) -> Result<bool>
+    const left = Pkg_parse_manifest(arena, "blitz.toml", after)
+    if const Error(e) = left return Error(e, f"error\t{e}") end
+    if left.value.deps.length == 0 return Ok(true) end
+    const lock = PkgCli_read_lock(arena, ".")?
+    if not lock.ended or Pkg_lock_has_end() return Ok(true) end
+    // Asked of the manifest as it was: `add end` is no sign that the lock ever had it.
+    // (One that can't be read is what `remove` may be mending.)
+    const m = Pkg_parse_manifest(arena, "blitz.toml", before)
+    if m.ok
+        for i in 0 .. m.value.deps.length
+            if m.value.deps[i].name.eq("end") return Error(PkgError.Malformed, PkgCli_cut_at_end()) end
+        end
+    end
+    return Error(PkgError.Refused, "error\tblitz.lock ends with [end], which the header of a cut package called end looks like — run 'blz install' first, which can tell, and then this again")
+end
+
+// `pkg add-dep <name> <version>` / `pkg remove-dep <name>` — mutate
+// blitz.toml in place, preserving formatting. The shell `blz add`/`remove`
+// wrappers call these, then re-run install to refresh the lock.
+fn PkgCli_add_dep(arena: *Arena, name: string, version: string) -> i64
+    const src = PkgCli_manifest_text(arena, "blitz.toml", "no blitz.toml in the current directory")
+    if not src.ok return PkgCli_fail(src.error) end
+    const r = Pkg_manifest_add_dep(arena, src.value, name, version)
+    if not r.ok return PkgCli_fail(f"error\t{r.error}") end
+    const answers = PkgCli_lock_answers(arena, src.value, r.value)
+    if not answers.ok return PkgCli_fail(answers.error) end
+    const w = File.write("blitz.toml", r.value)
+    if not w.ok return PkgCli_fail(f"error\tcannot write blitz.toml: {w.error}") end
+    println(f"added\t{name}\t{version}")
+    return 0
+end
+
+fn PkgCli_remove_dep(arena: *Arena, name: string) -> i64
+    const src = PkgCli_manifest_text(arena, "blitz.toml", "no blitz.toml in the current directory")
+    if not src.ok return PkgCli_fail(src.error) end
+    const r = Pkg_manifest_remove_dep(arena, src.value, name)
+    if not r.ok return PkgCli_fail(f"error\t{r.error}") end
+    const answers = PkgCli_lock_answers(arena, src.value, r.value)
+    if not answers.ok return PkgCli_fail(answers.error) end
+    const w = File.write("blitz.toml", r.value)
+    if not w.ok return PkgCli_fail(f"error\tcannot write blitz.toml: {w.error}") end
+    println(f"removed\t{name}")
+    return 0
+end
+
+// `pkg sha256 <file>` — hash a file's bytes. Used by `blz registry-add`.
+@path(path)
+fn PkgCli_sha256(arena: *Arena, path: string) -> i64
+    const data = File.read(arena, path)
+    if not data.ok
+        return PkgCli_fail(f"error\tcannot read {path}: {data.error}")
+    end
+    println(f"sha\t{Crypto_sha256Hex(arena, data.value)}")
+    return 0
+end
+
+// `pkg manifest-info <dir>` — read <dir>/blitz.toml, print its name+version.
+fn PkgCli_manifest_info(arena: *Arena, dir: string) -> i64
+    const mp: string = Pkg_path_join(arena, dir, "blitz.toml")
+    const src = PkgCli_manifest_text(arena, mp, f"no blitz.toml under {dir}")
+    if not src.ok return PkgCli_fail(src.error) end
+    const m = Pkg_parse_manifest(arena, mp, src.value)
+    if not m.ok return PkgCli_fail(f"error\t{m.error}") end
+    println(f"info\t{m.value.name}\t{PkgVersion_toString(&m.value.version, arena)}")
+    return 0
+end
+
+// `pkg log-verify <logfile>` — recompute the whole hash chain.
+@path(path)
+fn PkgCli_log_verify(arena: *Arena, path: string) -> i64
+    const src = File.read(arena, path)
+    if not src.ok return PkgCli_fail(f"error\tcannot read {path}: {src.error}") end
+    const r = Pkg_log_verify(arena, src.value)
+    if not r.ok return PkgCli_fail(f"error\t{r.error}") end
+    println(f"ok\t{r.value}")
+    return 0
+end
+
+// `pkg log-append <logfile> <name> <version> <sha256> <pubkey_fp>` — chain a
+// new record and rewrite the log file.
+@path(path)
+fn PkgCli_log_append(arena: *Arena, path: string, name: string, version: string, sha: string, fp: string) -> i64
+    const existing = PkgCli_log_text(arena, path)
+    if not existing.ok return PkgCli_fail(existing.error) end
+    const r = Pkg_log_append(arena, existing.value, name, version, sha, fp)
+    if not r.ok return PkgCli_fail(f"error\t{r.error}") end
+    const w = File.write(path, r.value)
+    if not w.ok return PkgCli_fail(f"error\tcannot write {path}: {w.error}") end
+    println("appended")
+    return 0
+end
+
+// `pkg log-check <logfile> <name> <version> <sha>` — the install-side
+// consistency check: the log chain must verify AND the fetched tarball's
+// sha must match the log's record for this (name, version).
+@path(path)
+fn PkgCli_log_check(arena: *Arena, path: string, name: string, version: string, sha: string) -> i64
+    const src = File.read(arena, path)
+    if not src.ok return PkgCli_fail(f"error\tcannot read {path}: {src.error}") end
+    const v = Pkg_log_verify(arena, src.value)
+    if not v.ok return PkgCli_fail(f"error\t{v.error}") end
+    const entries = Pkg_log_parse(arena, src.value)
+    if not entries.ok return PkgCli_fail(f"error\t{entries.error}") end
+    mut ev = entries.value
+    const logged = Pkg_log_find_sha(&ev, name, version)
+    if not logged.ok
+        return PkgCli_fail(f"error\t{name}-{version} is not recorded in the registry transparency log")
+    end
+    if not String.eq(logged.value, sha)
+        return PkgCli_fail(f"error\t{name}-{version} sha256 disagrees with the registry log ({logged.value} vs fetched {sha}) — refusing")
+    end
+    println("ok")
+    return 0
+end
+
+// The message an author signs to publish a version: name|version|sha256.
+fn PkgCli_publish_msg(arena: *Arena, name: string, version: string, sha: string) -> string
+    return name.concat(arena, "|".concat(arena, version.concat(arena, "|".concat(arena, sha))))
+end
+
+// A short, human-comparable fingerprint of a public key: first 16 hex of its sha256.
+fn PkgCli_key_fingerprint(arena: *Arena, pubkey_hex: string) -> string
+    return String.slice(arena, Crypto.sha256Hex(arena, pubkey_hex), 0, 16)
+end
+
+// `pkg pubkey <seedfile>` — derive and print the public key for a stored seed.
+@path(seedfile)
+fn PkgCli_pubkey(arena: *Arena, seedfile: string) -> i64
+    const s = File.read(arena, seedfile)
+    if not s.ok return PkgCli_fail(f"error\tcannot read key {seedfile}: {s.error}") end
+    const seed: string = String.trim(arena, s.value)
+    const pk: string = Crypto.ed25519PublicKey(arena, seed)
+    if pk.length == 0 return PkgCli_fail("error\tmalformed key seed (need 64 hex chars)") end
+    println(f"pub\t{pk}")
+    return 0
+end
+
+// `pkg keygen <seedfile>` — create an Ed25519 author key: a 32-byte seed from
+// the operating system's CSPRNG, written to a file that must not exist yet,
+// and the public key derived from it, printed.
+@doc(
+    purpose: "Write a fresh Ed25519 seed to @field(seedfile) and print its public key."
+    why: "The seed is a secret, so it comes from Crypto_randomHex (the OS CSPRNG) — never the clock-seeded rng stream, and no longer from a shell pipeline over /dev/urandom, which a host without that device cannot run."
+    why: "File_createExclusive refuses a path that exists, so an existing key is never overwritten, even by a second keygen racing this one. The caller's umask sets the mode: blitz.sh runs this under umask 077."
+)
+@path(seedfile)
+fn PkgCli_keygen(arena: *Arena, seedfile: string) -> i64
+    const made = File.createExclusive(seedfile)
+    if not made.ok return PkgCli_fail(f"error	cannot create key {seedfile}: {made.error}") end
+    const drawn = Crypto.randomHex(arena, 32)
+    if not drawn.ok
+        _ = File.remove(seedfile)
+        return PkgCli_fail(f"error	cannot draw a key seed: {drawn.error}")
+    end
+    const w = File.write(seedfile, drawn.value)
+    if not w.ok
+        _ = File.remove(seedfile)
+        return PkgCli_fail(f"error	cannot write key {seedfile}: {w.error}")
+    end
+    println(f"pub\t{Crypto.ed25519PublicKey(arena, drawn.value)}")
+    return 0
+end
+
+// `pkg sign-file <seedfile> <message>` — sign a message with a stored seed.
+@path(seedfile)
+fn PkgCli_sign_file(arena: *Arena, seedfile: string, msg: string) -> i64
+    const s = File.read(arena, seedfile)
+    if not s.ok return PkgCli_fail(f"error\tcannot read key {seedfile}: {s.error}") end
+    const seed: string = String.trim(arena, s.value)
+    const sig: string = Crypto.ed25519Sign(arena, msg, seed)
+    if sig.length == 0 return PkgCli_fail("error\tmalformed key seed (need 64 hex chars)") end
+    println(f"sig\t{sig}")
+    return 0
+end
+
+// `pkg publish-check` — read ./blitz.toml, reject a [deps.paths] (can't publish
+// a package that depends on the author's local disk), print name+version.
+fn PkgCli_publish_check(arena: *Arena) -> i64
+    const src = PkgCli_manifest_text(arena, "blitz.toml", "no blitz.toml in the current directory")
+    if not src.ok return PkgCli_fail(src.error) end
+    const m = Pkg_parse_manifest(arena, "blitz.toml", src.value)
+    if not m.ok return PkgCli_fail(f"error\t{m.error}") end
+    if m.value.path_deps.length > 0
+        return PkgCli_fail("error\tcannot publish: blitz.toml has [deps.paths] (local-disk dependencies). Replace them with registry deps first.")
+    end
+    println(f"info\t{m.value.name}\t{PkgVersion_toString(&m.value.version, arena)}")
+    return 0
+end
+
+@doc(
+    purpose: "TOFU-verify an author's key for a name, verify the publish signature, and append the transparency log with the key fingerprint."
+    why: "First publish of a name TOFU-stores the presenting pubkey as the name's owner (regdir/keys/<name>.pub); every later publish must present that SAME key AND a signature that verifies under it — this is what stops the account/name-takeover republish the anti-corpus names (event-stream). The signature covers name|version|sha256, binding the author to the exact bytes. @field(regdir)"
+)
+fn PkgCli_publish_verify(arena: *Arena, regdir: string, name: string, version: string, sha: string, sig: string, pubkey: string) -> i64
+    const keypath: string = Pkg_path_join(arena, Pkg_path_join(arena, regdir, "keys"), name.concat(arena, ".pub"))
+    const logpath: string = Pkg_path_join(arena, regdir, "log.txt")
+    const existing = PkgCli_log_text(arena, logpath)
+    if not existing.ok return PkgCli_fail(existing.error) end
+    const fp: string = PkgCli_key_fingerprint(arena, pubkey)
+    // Only a key file that is not there may be a first publish: one that cannot
+    // be read is refused, or the presenting key would become the name's owner
+    // (the takeover this guards).
+    const stored = File.read(arena, keypath)
+    mut first: bool = false
+    if const Error(FsError.NotFound) = stored
+        first = true
+        const logged = Pkg_log_parse(arena, existing.value)
+        if not logged.ok return PkgCli_fail(f"error\t{logged.error}") end
+        for i in 0 .. logged.value.length
+            const e = logged.value[i]
+            if e.name.eq(name) and not e.pubkey_fp.eq("-") and not e.pubkey_fp.eq(fp)
+                return PkgCli_fail(f"error\t{keypath} is not there, and the transparency log says that key {e.pubkey_fp} published '{name}' {e.version} — restore the owner's key; refusing (name-takeover guard)")
+            end
+        end
+    end
+    if not first
+        if not stored.ok return PkgCli_fail(f"error\tcannot read {keypath}: {stored.error}") end
+        if not String.eq(String.trim(arena, stored.value), pubkey)
+            return PkgCli_fail(f"error\tpackage '{name}' is owned by a different key — refusing (name-takeover guard)")
+        end
+    end
+    const msg: string = PkgCli_publish_msg(arena, name, version, sha)
+    if not Crypto.ed25519Verify(msg, sig, pubkey)
+        return PkgCli_fail(f"error\tsignature does not verify for {name}@{version} — wrong key or corrupted publish")
+    end
+    const newlog = Pkg_log_append(arena, existing.value, name, version, sha, fp)
+    if not newlog.ok return PkgCli_fail(f"error\t{newlog.error}") end
+    if first
+        const w = File.write(keypath, pubkey)
+        if not w.ok return PkgCli_fail(f"error\tcannot record author key at {keypath}: {w.error}") end
+    end
+    const lw = File.write(logpath, newlog.value)
+    if not lw.ok return PkgCli_fail(f"error\tcannot write {logpath}: {lw.error}") end
+    println(f"ok\t{fp}")
+    return 0
+end
+
+@doc(
+    purpose: "\"\" when `blitzc pkg <verb>` was given exactly @field(n) arguments after its verb; else the `error\\t…` line PkgCli_fail prints — the usage @field(usage) for too few, E_EXTRA_ARG for one more than it reads."
+    why: "Each verb reads a fixed list of positionals; an argument past it used to be dropped without a word, so a caller that put one in the wrong place was answered as if it had not."
+)
+fn PkgCli_arity(arena: *Arena, n: i64, usage: string) -> string
+    const given: i64 = OS.argCount() - 3
+    if given < n return f"error\tusage: blitzc pkg {usage}" end
+    if given > n
+        const extra: string = f"E_EXTRA_ARG: unexpected argument '{OS.getArg(arena, 3 + n)}': the command is `blitzc pkg {usage}`"
+        if Cli_refuses(arena, extra) return f"error\t{extra}" end
+    end
+    return ""
+end
+
+@doc(
+    purpose: "Dispatch `blitzc pkg <plan|check-tarball|check-layout|write-lock|add-dep|remove-dep|sha256|manifest-info|log-verify|log-append|log-check|keygen|pubkey|sign-file|publish-check|publish-verify>` — the decision-making half of blitz install and the registry/publish tooling."
+    why: "One entry point mirroring Graph_main's shape so main.blz dispatches it the same way. Everything trust-relevant lives here in the verified binary; blitz.sh only fetches and unpacks."
+)
+fn PkgCli_main(arena: *Arena) -> i64
+    if OS.argCount() < 3
+        return PkgCli_fail("error\tusage: blitzc pkg <plan|check-tarball|check-layout|write-lock|add-dep|remove-dep> [args]")
+    end
+    const sub: string = OS.getArg(arena, 2)
+    match sub
+        case "plan" =>
+            const bad: string = PkgCli_arity(arena, 1, "plan <dir of blitz.toml and blitz.lock>")
+            if bad.length > 0 return PkgCli_fail(bad) end
+            return PkgCli_plan(arena, OS.getArg(arena, 3))
+        case "take-copies" =>
+            const bad: string = PkgCli_arity(arena, 1, "take-copies <dir>")
+            if bad.length > 0 return PkgCli_fail(bad) end
+            return PkgCli_take_copies(arena, OS.getArg(arena, 3))
+        case "same-copies" =>
+            const bad: string = PkgCli_arity(arena, 1, "same-copies <dir>")
+            if bad.length > 0 return PkgCli_fail(bad) end
+            return PkgCli_same_copies(arena, OS.getArg(arena, 3))
+        case "add-dep" =>
+            const bad: string = PkgCli_arity(arena, 2, "add-dep <name> <version>")
+            if bad.length > 0 return PkgCli_fail(bad) end
+            return PkgCli_add_dep(arena, OS.getArg(arena, 3), OS.getArg(arena, 4))
+        case "remove-dep" =>
+            const bad: string = PkgCli_arity(arena, 1, "remove-dep <name>")
+            if bad.length > 0 return PkgCli_fail(bad) end
+            return PkgCli_remove_dep(arena, OS.getArg(arena, 3))
+        case "sha256" =>
+            const bad: string = PkgCli_arity(arena, 1, "sha256 <file>")
+            if bad.length > 0 return PkgCli_fail(bad) end
+            return PkgCli_sha256(arena, OS.getArg(arena, 3))
+        case "manifest-info" =>
+            const bad: string = PkgCli_arity(arena, 1, "manifest-info <dir>")
+            if bad.length > 0 return PkgCli_fail(bad) end
+            return PkgCli_manifest_info(arena, OS.getArg(arena, 3))
+        case "log-verify" =>
+            const bad: string = PkgCli_arity(arena, 1, "log-verify <logfile>")
+            if bad.length > 0 return PkgCli_fail(bad) end
+            return PkgCli_log_verify(arena, OS.getArg(arena, 3))
+        case "log-append" =>
+            const bad: string = PkgCli_arity(arena, 5, "log-append <logfile> <name> <version> <sha256> <pubkey_fp>")
+            if bad.length > 0 return PkgCli_fail(bad) end
+            return PkgCli_log_append(arena, OS.getArg(arena, 3), OS.getArg(arena, 4), OS.getArg(arena, 5), OS.getArg(arena, 6), OS.getArg(arena, 7))
+        case "log-check" =>
+            const bad: string = PkgCli_arity(arena, 4, "log-check <logfile> <name> <version> <sha>")
+            if bad.length > 0 return PkgCli_fail(bad) end
+            return PkgCli_log_check(arena, OS.getArg(arena, 3), OS.getArg(arena, 4), OS.getArg(arena, 5), OS.getArg(arena, 6))
+        case "pubkey" =>
+            const bad: string = PkgCli_arity(arena, 1, "pubkey <seedfile>")
+            if bad.length > 0 return PkgCli_fail(bad) end
+            return PkgCli_pubkey(arena, OS.getArg(arena, 3))
+        case "keygen" =>
+            const bad: string = PkgCli_arity(arena, 1, "keygen <seedfile>")
+            if bad.length > 0 return PkgCli_fail(bad) end
+            return PkgCli_keygen(arena, OS.getArg(arena, 3))
+        case "sign-file" =>
+            const bad: string = PkgCli_arity(arena, 2, "sign-file <seedfile> <message>")
+            if bad.length > 0 return PkgCli_fail(bad) end
+            return PkgCli_sign_file(arena, OS.getArg(arena, 3), OS.getArg(arena, 4))
+        case "publish-check" =>
+            const bad: string = PkgCli_arity(arena, 0, "publish-check")
+            if bad.length > 0 return PkgCli_fail(bad) end
+            return PkgCli_publish_check(arena)
+        case "publish-verify" =>
+            const bad: string = PkgCli_arity(arena, 6, "publish-verify <regdir> <name> <version> <sha> <sig> <pubkey>")
+            if bad.length > 0 return PkgCli_fail(bad) end
+            return PkgCli_publish_verify(arena, OS.getArg(arena, 3), OS.getArg(arena, 4), OS.getArg(arena, 5), OS.getArg(arena, 6), OS.getArg(arena, 7), OS.getArg(arena, 8))
+        case "check-tarball" =>
+            const bad: string = PkgCli_arity(arena, 4, "check-tarball <name> <version> <tarball> <dir of blitz.lock>")
+            if bad.length > 0 return PkgCli_fail(bad) end
+            return PkgCli_check_tarball(arena, OS.getArg(arena, 3), OS.getArg(arena, 4), OS.getArg(arena, 5), OS.getArg(arena, 6))
+        case "check-layout" =>
+            const bad: string = PkgCli_arity(arena, 3, "check-layout <name> <version> <dir>")
+            if bad.length > 0 return PkgCli_fail(bad) end
+            return PkgCli_check_layout(arena, OS.getArg(arena, 3), OS.getArg(arena, 4), OS.getArg(arena, 5))
+        case "write-lock" =>
+            const bad: string = PkgCli_arity(arena, 2, "write-lock <plan.tsv> <dir of blitz.toml and blitz.lock>")
+            if bad.length > 0 return PkgCli_fail(bad) end
+            return PkgCli_write_lock(arena, OS.getArg(arena, 3), OS.getArg(arena, 4))
+        case _ =>
+            return PkgCli_fail(f"error\tunknown pkg subcommand '{sub}'")
+    end
+end

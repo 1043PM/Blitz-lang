@@ -1,0 +1,411 @@
+// Native unit-test (`test "..."` block) code generation.
+//
+// The test-emission cluster is cohesive (one feature), and each function has
+// exactly ONE external caller, in codegen.blz.
+//
+// Defines:
+//   CodeGen_emit_assert_intrinsic — lower assert/assertEq/assertNe to a
+//                                   Result_void EXPRESSION so `?` composes
+//                                   (caller: CodeGen_visit_expr)
+//   CodeGen_emit_test_functions   — one Result_void fn per `test` block via a
+//                                   synthesized FunctionDef + CodeGen_emit_function
+//   CodeGen_emit_test_harness     — the synthetic main() that runs each test in
+//                                   its own arena and reports pass/fail
+//                                   (callers: CodeGen_visit)
+//
+
+import "src/intrinsics.blz"
+import "src/arena_hint.blz"
+import "src/cg_registries.blz"
+import "src/codegen.blz"
+import "src/codegen_contain.blz"
+import "src/codegen_contract.blz"
+import "src/codegen_fstring.blz"
+import "src/codegen_function.blz"
+import "src/codegen_literal.blz"
+import "src/codegen_typeresolve.blz"
+import "src/contract_verifier.blz"
+import "src/parser.blz"
+import "src/ty.blz"
+
+// Lower the unit-test assert intrinsics to a Result_void EXPRESSION so `?`
+// composes (`assertEq(a, b)?`). Type-dispatched on the first operand:
+// `string` → String_eq + value-quoting diff; otherwise scalar `==` + i64 diff.
+// Returns true if `node` was an intrinsic call and was emitted here.
+fn CodeGen_emit_assert_intrinsic(cg: *CodeGen, node: *ASTNode) -> bool
+    if node.left == null or node.left.type != NodeType.Identifier return false end
+    const name: string = node.left.lexeme
+    const form: AssertForm = Intrinsic_assert_form(name)
+    if form == AssertForm.None return false end
+    const is_ne: bool = form == AssertForm.Differ
+    const is_bool: bool = form == AssertForm.Truth
+
+    if is_bool
+        if node.children.length != 1 return false end
+        CodeGen_emit(cg, "((")
+        CodeGen_visit_expr(cg, node.children[0])
+        CodeGen_emit(cg, ") ? Ok_void() : __blitz_fail_as(Result_void, AssertError_Failed, \"assertion failed: expected true, got false\"))")
+        return true
+    end
+
+    if node.children.length != 2 return false end
+    const arena_expr: string = CodeGen_resolve_ambient(cg)
+    if arena_expr.length == 0
+        // The failure's text, the two values in it, is built in an arena, as an
+        // f-string's is, and the advice is the same (codegen_fstring.blz).
+        const how: string = ArenaHint_take_one(cg.arena, cg.current_fn_decl_name, cg.current_fn_ret)
+        CodeGen_error(cg, node.line, "E_ASSERT_ARENA: `".concat(cg.arena, name).concat(cg.arena, "` used but no Arena is in scope."), "  hint: the text of its failure shows both values, so it needs an arena: ".concat(cg.arena, how).concat(cg.arena, ". `assert(a == b)` needs none, and shows neither value."))
+        CodeGen_emit(cg, "__blitz_assert_requires_arena_in_scope")
+        return true
+    end
+    mut lhs: *ASTNode = node.children[0]
+    mut rhs: *ASTNode = node.children[1]
+    // Dispatch to the string path if EITHER operand resolves to `string` — a
+    // string literal or a typed binding on either side is enough. (A binding
+    // whose type the codegen can't resolve, e.g. a destructured field, still
+    // works as long as the other operand is a literal or typed string.)
+    const is_str: bool = Ty_is_named(CodeGen_expr_ty(cg, lhs), "string") or Ty_is_named(CodeGen_expr_ty(cg, rhs), "string")
+    // The type the comparison is made at — either operand's, since the
+    // typechecker (TC_check_assert_intrinsic) has made them agree — as the
+    // TYPECHECKER recorded it, the way every other lowering reads it. What
+    // follows asks it by name: a scalar's, or a struct's whose `_equal` and
+    // `_toString` the comparison calls; a pointer or an instance has none.
+    mut ot: *Ty = CodeGen_recorded_ty(cg, lhs)
+    if ot == null ot = CodeGen_recorded_ty(cg, rhs) end
+    const opt: string = Ty_plain_name(ot)
+
+    // A struct VALUE compares through its `_equal` and renders through its
+    // `_toString` (the typechecker requires both), which take pointers: an
+    // operand with a place is handed by its address, and one with none is held
+    // in a temporary, so each is evaluated once (CodeGen_hold_handed). C has no
+    // `==` on a struct.
+    if is_str == false and opt.length > 0 and StructRegistry_lookup(cg.structs, opt) != null
+        // A hand-written `_equal` / `_toString` may declare a `require`; the
+        // assert is the construct that calls them.
+        const what: string = ContractVerifier_expr_str(cg.arena, node)
+        const eq_site: string = CodeGen_hook_site_arg(cg, opt.concat(cg.arena, "_equal"), what, node.line)
+        const show_site: string = CodeGen_hook_site_arg(cg, opt.concat(cg.arena, "_toString"), what, node.line)
+        CodeGen_emit(cg, "({ ")
+        const pl: string = CodeGen_hold_handed(cg, opt, "__blitz_al", lhs, rhs)
+        const pr: string = CodeGen_hold_handed(cg, opt, "__blitz_ar", rhs, null)
+        CodeGen_emit(cg, "(")
+        if is_ne CodeGen_emit(cg, "!") end
+        CodeGen_emit4(cg, opt, "_equal(", pl, ", ")
+        CodeGen_emit3(cg, pr, eq_site, ")) ? Ok_void() : __blitz_fail_text(Result_void, AssertError_Failed, __blitz_diff_str(")
+        CodeGen_emit4(cg, arena_expr, ", ", opt, "_toString(")
+        CodeGen_emit4(cg, pl, ", ", arena_expr, show_site)
+        CodeGen_emit4(cg, "), ", opt, "_toString(", pr)
+        CodeGen_emit3(cg, ", ", arena_expr, show_site)
+        if is_ne CodeGen_emit(cg, "), true)); })") else CodeGen_emit(cg, "), false)); })") end
+        return true
+    end
+
+    // Every other operand kind binds each operand ONCE, into a temporary of the
+    // type the checker recorded, and both the comparison and the failure report
+    // read the temporaries. Re-emitting the operand expression for the report
+    // ran its side effects a second time (and blocked forever on a `recv`).
+    mut lct: string = CodeGen_recorded_c_type(cg, lhs)
+    mut rct: string = CodeGen_recorded_c_type(cg, rhs)
+    if is_str
+        lct = "string"
+        rct = "string"
+    end
+    if lct.length == 0 lct = rct end
+    if rct.length == 0 rct = lct end
+    if lct.length == 0
+        mut ot: *Ty = CodeGen_recorded_ty(cg, lhs)
+        if ot == null ot = CodeGen_recorded_ty(cg, rhs) end
+        lct = CodeGen_binding_c_type(cg, ot, "assert operand", node.line, "assertEq/assertNe temporary")
+        rct = lct
+    end
+    CodeGen_emit3(cg, "({ ", lct, " __blitz_al = (")
+    CodeGen_visit_expr(cg, lhs)
+    CodeGen_emit3(cg, "); ", rct, " __blitz_ar = (")
+    CodeGen_visit_expr(cg, rhs)
+    CodeGen_emit(cg, "); (")
+    if is_str
+        if is_ne CodeGen_emit(cg, "!") end
+        CodeGen_emit(cg, "__blitz_streq(__blitz_al, __blitz_ar)")
+    else
+        if is_ne CodeGen_emit(cg, "(__blitz_al) != (__blitz_ar)") else CodeGen_emit(cg, "(__blitz_al) == (__blitz_ar)") end
+    end
+    CodeGen_emit(cg, " ? Ok_void() : __blitz_fail_text(Result_void, AssertError_Failed, ")
+    // The failure message renders each value the way its TYPE reads: a float
+    // with %g, a bool as true/false, an unsigned integer as unsigned. Casting
+    // every non-string to i64 reported a failed `assertEq(1.5, 1.75)` as
+    // "expected 1, got 1" — a diff that shows no difference.
+    mut diff: string = "i64"
+    mut cast: string = "(i64)"
+    if opt.eq("f64") or opt.eq("f32")
+        diff = "f64"
+        cast = "(double)"
+    elif opt.eq("bool") or CodeGen_expr_is_bool(cg, lhs) or CodeGen_expr_is_bool(cg, rhs)
+        diff = "bool"
+        cast = "(bool)"
+    elif Ty_is_unsigned(opt)
+        diff = "u64"
+        cast = "(uint64_t)"
+    end
+    // An enumeration — an enum, a machine's state — reads as its member's
+    // NAME, as an f-string and `println` render it (CodeGen_enumeration_c_name).
+    const ename: string = CodeGen_enumeration_c_name(cg, ot)
+    // A pointer reads as a derived Show renders it — `null` or its type
+    // (CodeGen_ptr_marker) — and the report says whether the two are the same
+    // pointer: a program never observes an address, so none is printed.
+    mut pty: *Ty = CodeGen_recorded_ty(cg, lhs)
+    if Ty_is_pointer(pty) == false pty = CodeGen_recorded_ty(cg, rhs) end
+    if Ty_is_pointer(pty)
+        CodeGen_emit3(cg, "__blitz_diff_ptr(", arena_expr, ", (const void*)")
+        CodeGen_emit3(cg, CodeGen_ptr_addr_text(cg, "__blitz_al"), ", (const void*)", CodeGen_ptr_addr_text(cg, "__blitz_ar"))
+        CodeGen_emit3(cg, ", \"", CodeGen_ptr_marker(cg, pty), "\"")
+    elif is_str
+        CodeGen_emit3(cg, "__blitz_diff_str(", arena_expr, ", __blitz_al, __blitz_ar")
+    elif ename.length > 0
+        CodeGen_emit4(cg, "__blitz_diff_name(", arena_expr, ", __blitz_enum_str_", ename)
+        CodeGen_emit4(cg, "(__blitz_al, ", arena_expr, "), __blitz_enum_str_", ename)
+        CodeGen_emit3(cg, "(__blitz_ar, ", arena_expr, ")")
+    else
+        CodeGen_emit4(cg, "__blitz_diff_", diff, "(", arena_expr)
+        CodeGen_emit4(cg, ", ", cast, "(__blitz_al), ", cast)
+        CodeGen_emit(cg, "(__blitz_ar)")
+    end
+    if is_ne CodeGen_emit(cg, ", true))); })") else CodeGen_emit(cg, ", false))); })") end
+    return true
+end
+
+@doc(
+    purpose: "Emit the test function of a `rejects` block @field(tdef) as @field(cname): it returns Ok when Rejects_evaluate found its unit rejected with the block's text, else an Error carrying the sentence that says what it found instead."
+    why: "The block has no statements to lower — its body is a compilation unit judged before codegen (src/rejects.blz) — so its function is the verdict and nothing else, and the harness reports it like any test. A block the compiler path did not judge (a probe that builds C only to check it, never to run it) returns an Error that says so, so a verdict that was never reached can never read as a pass."
+)
+fn CodeGen_emit_rejects_test(cg: *CodeGen, tdef: *ASTNode, cname: string)
+    CodeGen_map_line(cg, tdef)
+    CodeGen_emit_line(cg, "Result_void ".concat(cg.arena, cname).concat(cg.arena, "(Arena* __blitz_arena) {"))
+    CodeGen_emit_line(cg, "    (void)__blitz_arena;")
+    mut verdict: string = "this compiler path did not judge the rejects block, so its unit was never compiled"
+    if tdef.annex.rejects_judged verdict = tdef.annex.rejects_verdict end
+    if verdict.length == 0
+        CodeGen_emit_line(cg, "    return Ok_void();")
+    else
+        CodeGen_emit_line(cg, "    return __blitz_fail_as(Result_void, AssertError_Failed, \"".concat(cg.arena, CodeGen_c_bytes(cg, verdict)).concat(cg.arena, "\");"))
+    end
+    CodeGen_emit_line(cg, "}")
+    CodeGen_emit_line(cg, "")
+end
+
+// Emit one Result_void function per `test` block by synthesizing a FunctionDef
+// node (is_allocs=true → `Arena* __blitz_arena` param + Result_void return +
+// trailing `return Ok_void()`) and reusing CodeGen_emit_function.
+fn CodeGen_emit_test_functions(cg: *CodeGen, node: *ASTNode)
+    mut idx: i64 = 0
+    CodeGen_set_src_file(cg, "")
+    for i in 0 .. node.children.length
+        if node.children[i].type == NodeType.FileBoundary
+            CodeGen_set_src_file(cg, node.children[i].lexeme)
+        end
+        if node.children[i].type == NodeType.TestDef
+            mut tdef: *ASTNode = node.children[i]
+            mut cname: string = "__blitz_test_".concat(cg.arena, String.fromInt(cg.arena, idx))
+            // Named as the harness names the test in its report: by the
+            // literal's value.
+            CodeGen_name_frame(cg, cname, "test ".concat(cg.arena, TestDef_name(cg.arena, tdef.lexeme)))
+            if TestDef_is_rejects(tdef)
+                CodeGen_emit_rejects_test(cg, tdef, cname)
+                idx = idx + 1
+                continue
+            end
+            mut fnode: *ASTNode = ASTNode.new(cg.arena, NodeType.FunctionDef, cname, tdef.line)
+            fnode.is_allocs = true
+            fnode.body = tdef.body
+            // Carry the optional `performs` clause through so the body may use
+            // spawn / Channel (effect-checked the same as a normal function).
+            fnode.is_store = tdef.is_store
+            fnode.scope = tdef.scope
+            // Table-driven: synthesize a `case: <CaseStruct>` value parameter so
+            // the body's `case.field` accesses resolve to it.
+            if tdef.condition != null and tdef.condition.children.length > 0
+                mut case_type: string = tdef.condition.children[0].lexeme
+                mut param: *ASTNode = ASTNode.new(cg.arena, NodeType.Identifier, CASE_BINDING, tdef.line)
+                param.condition = ASTNode.new(cg.arena, NodeType.Identifier, case_type, tdef.line)
+                ASTNode_addChild(fnode, param)
+            end
+            CodeGen_emit_function_item(cg, fnode)
+            idx = idx + 1
+        end
+    end
+end
+
+@doc(
+    purpose: "The C expression that makes the arena the harness runs test @field(tdef) in: `Arena_new(65536)`, and under `trace arenas` the same wrapped so the arena's events name the `test` block's line and say the harness, not a statement of the program, owns it."
+    why: "The harness is emitted outside every file's pass, so the block's file is read off its declaration (CodeGen_file_of_decl) rather than off where emission stands."
+)
+fn CodeGen_test_arena_c(cg: *CodeGen, tdef: *ASTNode) -> string
+    const site: string = CodeGen_file_label(cg, CodeGen_file_of_decl(cg, tdef)).concat(cg.arena, ":").concat(cg.arena, String.fromInt(cg.arena, tdef.line))
+    return CodeGen_arena_made_open(cg).concat(cg.arena, "Arena_new(65536)").concat(cg.arena, CodeGen_arena_made_close(cg, site, true))
+end
+
+@doc(
+    purpose: "Emit what a test's child process does once its body has returned: report the outcome and record it. @field(stops) is the `stops` text as a C string literal, \"\" for an ordinary test; @field(pad) is the indentation."
+    why: "An ordinary test passes when its body returns Ok. A `stops` test (R69 D7) cannot pass by returning at all — reaching this code means the body completed or returned an Error instead of stopping, and either is the failure it names. Its pass is decided in the parent, which reads the stop's report (__blitz_test_outcome_stops)."
+)
+fn CodeGen_emit_test_report(cg: *CodeGen, stops: string, pad: string)
+    // A growth-cap crossing the body never observed stops the test here,
+    // before its outcome is printed — the test's own arena is destroyed only
+    // after, since an Error's text may live in it (R70 R3).
+    CodeGen_emit2(cg, pad, "__blitz_budget_settle();")
+    CodeGen_emit_line(cg, "")
+    if stops.length == 0
+        CodeGen_emit2(cg, pad, "if (__r.ok) { printf(\"ok\\n\"); }")
+        CodeGen_emit_line(cg, "")
+        CodeGen_emit2(cg, pad, "else { printf(\"FAILED: %.*s\\n\", (int)__BLZ_SLEN(__r.error), __r.error.data); }")
+        CodeGen_emit_line(cg, "")
+        CodeGen_emit2(cg, pad, "Arena_destroy(&__a);")
+        CodeGen_emit_line(cg, "")
+        CodeGen_emit2(cg, pad, "__blitz_test_end(__r.ok); }")
+        CodeGen_emit_line(cg, "")
+        return
+    end
+    CodeGen_emit3(cg, pad, "if (__r.ok) { printf(\"FAILED: the body completed without stopping; expected a stop whose report contains \\\"%s\\\"\\n\", ", stops)
+    CodeGen_emit_line(cg, "); }")
+    CodeGen_emit2(cg, pad, "else { printf(\"FAILED: the body returned an Error instead of stopping: %.*s\\n\", (int)__BLZ_SLEN(__r.error), __r.error.data); }")
+    CodeGen_emit_line(cg, "")
+    CodeGen_emit2(cg, pad, "Arena_destroy(&__a);")
+    CodeGen_emit_line(cg, "")
+    CodeGen_emit2(cg, pad, "__blitz_test_end(false); }")
+    CodeGen_emit_line(cg, "")
+end
+
+// The `stops` text of test @field(tdef) as a C string literal, or "" when the
+// test has none (an ordinary test).
+fn CodeGen_test_stops_text(cg: *CodeGen, tdef: *ASTNode) -> string
+    if tdef.alt_body == null or tdef.alt_body.type != NodeType.StringLiteral return "" end
+    return CodeGen_string_literal(cg, tdef.alt_body.lexeme)
+end
+
+// The name the harness prints for test @tdef (TestDef_name), as a C string
+// literal of its bytes.
+fn CodeGen_test_name_c(cg: *CodeGen, tdef: *ASTNode) -> string
+    return "\"".concat(cg.arena, CodeGen_c_bytes(cg, TestDef_name(cg.arena, tdef.lexeme))).concat(cg.arena, "\"")
+end
+
+@doc(
+    purpose: "The C statement that writes the name of test @field(tdef) to stdout by its length: `fwrite(<name>, 1, sizeof(<name>) - 1, stdout);`, <name> the C literal of TestDef_name. @field(cg)"
+    why: "The name is author text, so it is never part of a format: a `%` in it is text, not a conversion (tools/lint_format_literal.sh). Written by length rather than as a `%s` argument, a `\\0` in it is a byte like any other instead of the end of the name — `mutate` finds each test's verdict by exactly TestDef_name, so the header written must be all of it."
+)
+fn CodeGen_test_name_write(cg: *CodeGen, tdef: *ASTNode) -> string
+    const lit: string = CodeGen_test_name_c(cg, tdef)
+    const arena: *Arena = cg.arena
+    return f"fwrite({lit}, 1, sizeof({lit}) - 1, stdout);"
+end
+
+@doc(
+    purpose: "Emit the synthetic harness `main()` that runs every test (and every table row) in its own arena AND its own process, prints the reporter lines, and exits nonzero on any failure."
+    why: "A failure the PROGRAM causes — an integer operation without its exact result (R63 D2), an arena hard cap, a signal — stops the process rather than returning an Error, so a test run in-process took the whole suite down with it and reported nothing for the tests after it. Each test runs in a forked child (`__blitz_test_begin`, lib/preamble.h); a child that stops before reporting FAILS that test with the site it stopped at, and the suite continues. The row's case literals are built inside the child too, so a row whose own data overflows fails as that row."
+    why: "Each test's error string is allocated in the per-test arena, so the message is printed BEFORE destroying that arena, and both happen in the child exactly as they did in-process — the reporter's output for a test that returns is byte-for-byte what it was."
+)
+fn CodeGen_emit_test_harness(cg: *CodeGen, node: *ASTNode)
+    mut count: i64 = 0
+    for i in 0 .. node.children.length
+        if node.children[i].type == NodeType.TestDef count = count + 1 end
+    end
+    if count == 0 return end
+
+    // The harness is no line of any .blz file: with mapping off, its lines
+    // are the C file's own (CodeGen_map_here), never lines past the end of
+    // the last file emitted, which the chain under a stop would name.
+    CodeGen_set_src_file(cg, "")
+    // Each test's grant, installed in the child the harness forks for it
+    // (R73 §3.6; __blitz_test_begin_in).
+    CodeGen_emit_contain_tests(cg, node)
+    CodeGen_emit_line(cg, "int main(int __blitz_argc, char** __blitz_argv) {")
+    CodeGen_emit_line(cg, "    __blitz_start(__blitz_argc, __blitz_argv);")
+    // Each test's child, forked from this frame, inherits it as the frame a
+    // stop a fault handler found is run from (lib/preamble.h, "The stop point").
+    CodeGen_emit_line(cg, "    __BLZ_STOP_POINT();")
+    CodeGen_emit_line(cg, "    int __blitz_passed = 0; int __blitz_failed = 0;")
+    CodeGen_emit2(cg, "    printf(\"running %d tests\\n\", ", String.fromInt(cg.arena, count))
+    CodeGen_emit_line(cg, ");")
+
+    mut idx: i64 = 0
+    for i in 0 .. node.children.length
+        if node.children[i].type == NodeType.TestDef
+            mut tdef: *ASTNode = node.children[i]
+            mut cname: string = "__blitz_test_".concat(cg.arena, String.fromInt(cg.arena, idx))
+            // Named as the harness names the test in its report: by the
+            // literal's value.
+            CodeGen_name_frame(cg, cname, "test ".concat(cg.arena, TestDef_name(cg.arena, tdef.lexeme)))
+            mut has_cases: bool = tdef.condition != null and tdef.condition.children.length > 0
+            // A `stops` test runs its body only in a child of its own — a stop
+            // ends the process — and passes on the child's report, read here.
+            const stops: string = CodeGen_test_stops_text(cg, tdef)
+            const grant: string = CodeGen_contain_test_grant(cg, idx)
+            mut begin: string = "__blitz_test_begin_in(&".concat(cg.arena, grant).concat(cg.arena, ")")
+            mut outcome: string = "__blitz_test_outcome()"
+            if stops.length > 0
+                begin = "__blitz_test_begin_stops_in(&".concat(cg.arena, grant).concat(cg.arena, ")")
+                outcome = "__blitz_test_outcome_stops(".concat(cg.arena, stops).concat(cg.arena, ")")
+            end
+
+            if has_cases
+                // Table-driven: build the case array, run one arena-isolated
+                // invocation per row, report each `case[i]`. The test counts as
+                // failed iff ANY row fails (matches the §7 reporter).
+                mut case_type: string = tdef.condition.children[0].lexeme
+                mut ncases: i64 = tdef.condition.children.length
+                CodeGen_emit3(cg, "    { fputs(\"test \", stdout); ", CodeGen_test_name_write(cg, tdef), " fputs(\"\\n\", stdout);")
+                CodeGen_emit_line(cg, "")
+                CodeGen_emit_line(cg, "      int __test_failed = 0;")
+                CodeGen_emit2(cg, "      for (int __i = 0; __i < ", String.fromInt(cg.arena, ncases))
+                CodeGen_emit_line(cg, "; __i++) {")
+                CodeGen_emit_line(cg, "        printf(\"    case[%d] ... \", __i);")
+                // Which test and row a stop inside it belongs to (R70 R1).
+                CodeGen_emit3(cg, "        __blitz_test_at(", CodeGen_test_name_c(cg, tdef), ", __i);")
+                CodeGen_emit_line(cg, "")
+                CodeGen_emit3(cg, "        if (", begin, ") {")
+                CodeGen_emit_line(cg, "")
+                // The row's arena exists BEFORE the rows are built, and is the
+                // rows' ambient arena: the typechecker checks a row as part of
+                // the test (an `allocs` context), so `ambient` in a row is legal
+                // Blitz — and it used to reach GCC as "'__blitz_arena'
+                // undeclared", because the rows were built before any arena was.
+                // A row's allocations then live exactly as long as the test
+                // invocation that reads them.
+                CodeGen_emit3(cg, "          Arena __a = ", CodeGen_test_arena_c(cg, tdef), ";")
+                CodeGen_emit_line(cg, "")
+                CodeGen_emit_line(cg, "          Arena* __blitz_arena = &__a; (void)__blitz_arena;")
+                const lits: CgLitMark = CodeGen_lits_open(cg)
+                CodeGen_emit3(cg, "          ", case_type, " __cases[] = { ")
+                for c in 0 .. ncases
+                    CodeGen_visit_expr(cg, tdef.condition.children[c])
+                    if c < (ncases - 1) CodeGen_emit(cg, ", ") end
+                end
+                CodeGen_emit_line(cg, " };")
+                CodeGen_lits_close(cg, lits, false)
+                CodeGen_emit2(cg, "          Result_void __r = ", cname)
+                CodeGen_emit_line(cg, "(&__a, __cases[__i]);")
+                CodeGen_emit_test_report(cg, stops, "          ")
+                CodeGen_emit3(cg, "        if (!", outcome, ") __test_failed = 1; }")
+                CodeGen_emit_line(cg, "")
+                CodeGen_emit_line(cg, "      if (__test_failed) __blitz_failed++; else __blitz_passed++; }")
+            else
+                CodeGen_emit3(cg, "    { fputs(\"test \", stdout); ", CodeGen_test_name_write(cg, tdef), " fputs(\" ... \", stdout);")
+                CodeGen_emit_line(cg, "")
+                CodeGen_emit3(cg, "      __blitz_test_at(", CodeGen_test_name_c(cg, tdef), ", -1);")
+                CodeGen_emit_line(cg, "")
+                CodeGen_emit3(cg, "      if (", begin, ") {")
+                CodeGen_emit_line(cg, "")
+                CodeGen_emit3(cg, "        Arena __a = ", CodeGen_test_arena_c(cg, tdef), ";")
+                CodeGen_emit_line(cg, "")
+                CodeGen_emit2(cg, "        Result_void __r = ", cname)
+                CodeGen_emit_line(cg, "(&__a);")
+                CodeGen_emit_test_report(cg, stops, "        ")
+                CodeGen_emit3(cg, "      if (", outcome, ") __blitz_passed++; else __blitz_failed++; }")
+                CodeGen_emit_line(cg, "")
+            end
+            idx = idx + 1
+        end
+    end
+
+    CodeGen_emit_line(cg, "    printf(\"\\ntest result: %s. %d passed; %d failed\\n\", __blitz_failed == 0 ? \"ok\" : \"FAILED\", __blitz_passed, __blitz_failed);")
+    CodeGen_emit_line(cg, "    return __blitz_failed == 0 ? 0 : 1;")
+    CodeGen_emit_line(cg, "}")
+end

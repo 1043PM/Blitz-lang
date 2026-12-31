@@ -1,0 +1,146 @@
+// opendir/readdir/closedir + stat FFI smoke test.
+// Creates a scratch dir, drops 3 files, walks them, checks stat.
+import "std/os.blz"
+
+// R73 D1: a test that writes says where. This one writes under TMPDIR,
+// the scratch directory the harness names at run time — a grant cannot name
+// it, so the width it needs is the whole filesystem, said here.
+allow env, time, fs path("**")
+
+// A scratch path private to this test run: the test harness points TMPDIR at a
+// directory it made for this binary, so the directory starts empty and no other
+// run of the suite can reach it.
+fn scratch(arena: *Arena, name: string) -> string performs env
+    const dir: string = OS.getenv(arena, "TMPDIR")
+    return f"{dir}/{name}"
+end
+
+test "Dir + File stat FFI: isDir/isFile, stat, opendir/readdir/closedir" performs fs, env, time
+    const root: string = scratch(ambient, "dir_stat_ffi")
+    Dir.create(root)?
+
+    // Drop 3 files using File_write (already in stdlib). `?` propagates the
+    // first failure — the right behaviour for a smoke test whose whole
+    // premise is that these three files exist.
+    File.write(f"{root}/a.txt", "alpha")?
+    File.write(f"{root}/b.txt", "beta-content")?
+    File.write(f"{root}/c.txt", "gamma!")?
+
+    // --- File_isDir / File_isFile ---
+    assertTrue(File.isDir(ambient, root)?)?
+    assertTrue(File.isFile(ambient, f"{root}/a.txt")?)?
+    assertFalse(File.isDir(ambient, f"{root}/a.txt")?)?
+    assertFalse(File.isFile(ambient, root)?)?
+
+    // --- File_stat: times, and which file a path names ---
+    const a: FileStat = File.stat(ambient, f"{root}/a.txt")?
+    const age: i64 = Time.epochMillis() - a.mtimeNs / 1000000
+    assertTrue(age > -60000 and age < 600000)?     // nanoseconds of the same clock
+    assertEq(a.owner, (File.stat(ambient, root)?).owner)?
+    const gone: Result<FileStat> = File.stat(ambient, f"{root}/missing")
+    assertEq(gone.error, f"cannot stat '{root}/missing': No such file or directory")?
+
+    // --- Dir_open / Dir_read / Dir_close ---
+    const d: Dir = Dir.open(ambient, root)?
+    defer d.close()?
+
+    mut count: i64 = 0
+    loop
+        const r: Result<string> = d.read(ambient)
+        if r.ok == false break end
+        count = count + 1
+    end
+    assertEq(count, 3)?
+
+    // --- Dir_open on a bogus path is an Error that says why and names it ---
+    const bad: Result<Dir> = Dir.open(ambient, f"{root}/missing")
+    assertEq(bad.error, f"cannot open directory '{root}/missing': No such file or directory")?
+    // ... and on a file, which is not a directory.
+    const not_dir: Result<Dir> = Dir.open(ambient, f"{root}/a.txt")
+    assertEq(not_dir.error, f"cannot open directory '{root}/a.txt': Not a directory")?
+end
+
+test "Dir_create: recursive, idempotent, and diagnosing" performs fs, env
+    const root: string = scratch(ambient, "dir_create")
+
+    // --- Missing PARENTS are created, not just the leaf ---
+    // The whole chain is absent, so this is the case a bare mkdir(2) fails.
+    Dir.create(f"{root}/a/b/c")?
+    assertTrue(File.isDir(ambient, root)?)?
+    assertTrue(File.isDir(ambient, f"{root}/a")?)?
+    assertTrue(File.isDir(ambient, f"{root}/a/b")?)?
+    assertTrue(File.isDir(ambient, f"{root}/a/b/c")?)?
+
+    // --- Already exists: success, not an error ---
+    // Called twice on the same path, both times Ok — the property that lets a
+    // caller invoke this unconditionally instead of guarding on File_isDir.
+    Dir.create(f"{root}/a/b/c")?
+    Dir.create(root)?
+
+    // --- Separator edge cases the prefix walk has to survive ---
+    // A trailing slash and a doubled slash each produce an EMPTY component;
+    // creating "" always fails, so both must be skipped rather than reported.
+    Dir.create(f"{root}/trail/")?
+    assertTrue(File.isDir(ambient, f"{root}/trail")?)?
+    Dir.create(f"{root}//dbl")?
+    assertTrue(File.isDir(ambient, f"{root}/dbl")?)?
+
+    // --- Path exists as a FILE: distinct error, and NOT a silent success ---
+    File.write(f"{root}/afile", "x")?
+    mut as_file: Result<void> = Dir.create(f"{root}/afile")
+    assertFalse(as_file.ok)?
+    // The leaf is not the only position that collides — a FILE partway down
+    // the chain must be caught too, rather than the walk reporting the parent's
+    // success and stopping.
+    mut under_file: Result<void> = Dir.create(f"{root}/afile/nested")
+    assertFalse(under_file.ok)?
+    assertFalse(File.isDir(ambient, f"{root}/afile/nested")?)?
+
+    // --- Permission denied: distinct error ---
+    // /proc is a mounted pseudo-filesystem; mkdir there is EACCES/EPERM for
+    // root and non-root alike, so this case is not skipped when tests run as
+    // root (which is where a chmod-000 fixture would silently pass).
+    mut denied: Result<void> = Dir.create("/proc/blitz_test_dir_create_denied")
+    assertFalse(denied.ok)?
+
+    // --- Empty path: rejected rather than treated as "." ---
+    mut empty: Result<void> = Dir.create("")
+    assertFalse(empty.ok)?
+end
+
+test "File.link gives a file another name, and never takes one that exists" performs fs, env
+    const root: string = scratch(ambient, "file_link")
+    Dir.create(root)?
+    File.write(f"{root}/one", "text")?
+    File.link(f"{root}/one", f"{root}/two")?
+    const one: FileStat = File.stat(ambient, f"{root}/one")?
+    const two: FileStat = File.stat(ambient, f"{root}/two")?
+    assertEq(one.ino, two.ino)?
+    assertEq(one.dev, two.dev)?
+    File.remove(f"{root}/one")?
+    assertEq(File.read(ambient, f"{root}/two")?, "text")?
+
+    File.write(f"{root}/other", "other")?
+    assertNe((File.stat(ambient, f"{root}/other")?).ino, two.ino)?
+    const taken: Result<void> = File.link(f"{root}/other", f"{root}/two")
+    assertEq(taken.error, f"cannot link as '{root}/two': File exists")?
+    assertEq(File.read(ambient, f"{root}/two")?, "text")?
+    // The Error names the path that the reason is about.
+    assertEq(File.link(f"{root}/none", f"{root}/new").error, f"cannot link '{root}/none': No such file or directory")?
+    assertEq(File.link(f"{root}/two", f"{root}/no/new").error, f"cannot link as '{root}/no/new': No such file or directory")?
+end
+
+test "Dir.createOwnerOnly makes a new directory for its owner alone" performs fs, env
+    const dir: string = scratch(ambient, "dir_owner_only")
+    Dir.createOwnerOnly(ambient, dir)?
+    const st: FileStat = File.stat(ambient, dir)?
+    assertTrue(st.isDir)?
+    assertEq(st.mode, 448)?                        // 0o700
+    assertEq(Dir.createOwnerOnly(ambient, dir).error, f"cannot create directory '{dir}': File exists")?
+    // No parent is made: it would not be this call's to promise.
+    assertEq(Dir.createOwnerOnly(ambient, f"{dir}/a/b").error, f"cannot create directory '{dir}/a/b': No such file or directory")?
+end
+
+test "OS.cpuCount is at least one" performs env
+    assertTrue(OS.cpuCount() >= 1)?
+end

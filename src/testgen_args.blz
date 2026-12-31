@@ -1,0 +1,552 @@
+// =========================================================================
+// testgen_args.blz — the arguments a generated test fires an event with
+// =========================================================================
+// An event with parameters, or with a contract, is fired by a test only with
+// arguments that its contract holds of: a violated `require` stops the program.
+// They are looked for, not proven: the values worth trying are the ones the
+// contract's own literals suggest (each, one more, one less, and what two of
+// them make), and each combination is judged by reading the clauses over it.
+//
+// A clause this file cannot read (a call, an index) is never taken for true:
+// the event is left out with the clause named, and so is one that no
+// combination tried satisfies.
+//
+// Defines: TGFiring, TGFiring_of, TGFiring_blind, TGFiring_written
+// Inbound: testgen_machine.blz
+// =========================================================================
+
+import "src/contract_verifier.blz"
+import "src/decl_index.blz"
+import "src/error_kinds.blz"
+import "src/parser.blz"
+import "src/testgen.blz"
+import "src/ty.blz"
+
+// How many combinations of arguments are tried for one event. The reason that
+// is written says how many were.
+const TESTGEN_ARG_TRIES: i64 = 100000
+
+@doc(
+    purpose: "How a test fires an event: @field(written), its arguments as they are written (\"\" for none), or @field(reason), why no test does."
+)
+struct TGFiring
+    written: string
+    reason: string
+end
+
+enum TGValueKind
+    Unknown
+    Int
+    Float
+    Bool
+    Text
+    Member
+    Machine
+    Null
+end
+
+@doc(
+    purpose: "A value a clause is read over: its @field(kind), what it is, and @field(source), how a test writes it."
+    why: "@field(ty) is an integer's type, \"\" for a literal, which takes the other operand's: arithmetic is exact at that width or stops the program, so a result outside it is no value here. @field(text) is a string's contents, a member as `Type.Member`, or a machine's type, with its state in @field(state)."
+)
+struct TGValue
+    kind: TGValueKind
+    n: i64
+    f: f64
+    b: bool
+    text: string
+    state: string
+    ty: string
+    source: string
+end
+
+fn TGValue_unknown() -> TGValue
+    return TGValue { kind: TGValueKind.Unknown }
+end
+
+fn TGValue_int(arena: *Arena, n: i64, ty: string) -> TGValue
+    return TGValue { kind: TGValueKind.Int, n: n, ty: ty, source: String.fromInt(arena, n) }
+end
+
+fn TGValue_bool(b: bool) -> TGValue
+    if b return TGValue { kind: TGValueKind.Bool, b: true, source: "true" } end
+    return TGValue { kind: TGValueKind.Bool, b: false, source: "false" }
+end
+
+// Does the integer @field(n) fit the type @field(ty) (any i64 for a literal's "")?
+fn TGValue_fits(n: i64, ty: string) -> bool
+    const width: i64 = Ty_int_width(ty)
+    if width == 0 return true end
+    if Ty_is_unsigned(ty)
+        if n < 0 return false end
+        return width >= 63 or n < (1 << width)
+    end
+    if width >= 64 return true end
+    const top: i64 = 1 << (width - 1)
+    return n < top and n >= 0 - top
+end
+
+@doc(
+    purpose: "What the clauses of one event are read with: the names in scope and their values, the state the machine is in, and the program's constants."
+)
+struct TGScope
+    arena: *Arena
+    decls: *DeclIndex
+    of: string
+    params: Vec<string>
+    values: Vec<TGValue>
+    before: string
+    now: string
+end
+
+@doc(
+    purpose: "The value of the expression @field(e), .Unknown where this reader cannot tell it."
+    why: "Only what is exact: a literal, a parameter, a constant, `self.state`, a member, a string's length, `a.eq(b)` on two strings, `old(…)`, and the operators over them. Any other call is .Unknown, whatever it does, and so is an operation that would stop the program; both sides of an `and` are read, so a part that is unknown is not hidden by nothing."
+)
+fn TGScope_eval(s: *TGScope, e: *ASTNode) -> TGValue
+    if e == null return TGValue_unknown() end
+    if ASTNode_member(e).length > 0 and e.type == NodeType.Identifier
+        return TGValue { kind: TGValueKind.Member, text: ASTNode_member(e) }
+    end
+    if e.type == NodeType.NumberLiteral
+        const n: Result<i64> = e.lexeme.toInt()
+        if n.ok return TGValue_int(s.arena, n.value, "") end
+        const f: Result<f64> = e.lexeme.toFloat()
+        if f.ok return TGValue { kind: TGValueKind.Float, f: f.value } end
+        return TGValue_unknown()
+    end
+    if e.type == NodeType.StringLiteral
+        const inside: string = TGScope_text(s.arena, e.lexeme)
+        if inside.contains("\\") return TGValue_unknown() end
+        return TGValue { kind: TGValueKind.Text, text: inside }
+    end
+    if e.type == NodeType.Identifier
+        if e.lexeme.eq("true") or e.lexeme.eq("false") return TGValue_bool(e.lexeme.eq("true")) end
+        if e.lexeme.eq("null") return TGValue { kind: TGValueKind.Null } end
+        if e.lexeme.eq("self") return TGValue { kind: TGValueKind.Machine, text: s.of, state: s.now } end
+        for i in 0 .. s.params.length
+            if s.params[i].eq(e.lexeme) return s.values[i] end
+        end
+        const of: *ASTNode = s.decls.consts.get(e.lexeme) ?? null
+        if of == null return TGValue_unknown() end
+        return TGScope_const(s, of)
+    end
+    if e.type == NodeType.OldExpr
+        const now: string = s.now
+        s.now = s.before
+        const was: TGValue = TGScope_eval(s, e.condition)
+        s.now = now
+        return was
+    end
+    if e.type == NodeType.UnaryOp
+        const v: TGValue = TGScope_eval(s, e.right)
+        if e.lexeme.eq("not") and v.kind == TGValueKind.Bool return TGValue_bool(v.b == false) end
+        if e.lexeme.eq("-") and v.kind == TGValueKind.Float return TGValue { kind: TGValueKind.Float, f: -v.f } end
+        if e.lexeme.eq("-") and v.kind == TGValueKind.Int
+            const neg: Result<i64> = checked(-v.n)
+            if neg.ok and TGValue_fits(neg.value, v.ty) return TGValue_int(s.arena, neg.value, v.ty) end
+        end
+        return TGValue_unknown()
+    end
+    if e.type == NodeType.MethodCall and e.lexeme.eq("eq") and e.children.length == 1
+        const a: TGValue = TGScope_eval(s, e.left)
+        const b: TGValue = TGScope_eval(s, e.children[0])
+        if a.kind != TGValueKind.Text or b.kind != TGValueKind.Text return TGValue_unknown() end
+        return TGValue_bool(a.text.eq(b.text))
+    end
+    if e.type != NodeType.BinaryOp return TGValue_unknown() end
+    if e.lexeme.eq(".") return TGScope_member(s, e) end
+    return TGValue_binary(s.arena, e.lexeme, TGScope_eval(s, e.left), TGScope_eval(s, e.right))
+end
+
+@doc(
+    purpose: "The value of the program's constant @field(of), of the type that it is declared with."
+    why: "Its initializer is read where it stands, at the top of the file, so it sees constants and no parameter: `const LIM: i64 = k + 1` reads the constant `k`, also where the event has a parameter `k`. An `f32` holds the nearest value of 24 bits and not the one that is written, which this reader does not compute, so it is unknown."
+)
+fn TGScope_const(s: *TGScope, of: *ASTNode) -> TGValue
+    const params: Vec<string> = s.params
+    const values: Vec<TGValue> = s.values
+    s.params = Vec.new(s.arena, 1)
+    s.values = Vec.new(s.arena, 1)
+    const v: TGValue = TGScope_eval(s, of.right)
+    s.params = params
+    s.values = values
+    if of.condition == null return v end
+    const ty: string = ContractVerifier_type_str(s.arena, of.condition)
+    if ty.eq("f32") return TGValue_unknown() end
+    if v.kind != TGValueKind.Int return v end
+    if Ty_int_width(ty) == 0 or TGValue_fits(v.n, ty) == false return TGValue_unknown() end
+    return TGValue_int(s.arena, v.n, ty)
+end
+
+// The contents of the string literal written @field(lexeme), without its quotes if it has them.
+fn TGScope_text(arena: *Arena, lexeme: string) -> string
+    if lexeme.length >= 2 and lexeme.startsWith("\"") and lexeme.endsWith("\"") return lexeme.slice(arena, 1, lexeme.length - 1) end
+    return lexeme
+end
+
+// `d.state`, `s.length`, or a member of a type written `Door.Open`.
+fn TGScope_member(s: *TGScope, e: *ASTNode) -> TGValue
+    if e.left == null or e.right == null or e.right.type != NodeType.Identifier return TGValue_unknown() end
+    const of: TGValue = TGScope_eval(s, e.left)
+    if of.kind == TGValueKind.Machine and e.right.lexeme.eq("state")
+        return TGValue { kind: TGValueKind.Member, text: of.text.concat(s.arena, ".").concat(s.arena, of.state) }
+    end
+    if of.kind == TGValueKind.Text and e.right.lexeme.eq("length") return TGValue_int(s.arena, of.text.length, "i64") end
+    if of.kind != TGValueKind.Unknown or e.left.type != NodeType.Identifier return TGValue_unknown() end
+    for i in 0 .. s.params.length
+        if s.params[i].eq(e.left.lexeme) return TGValue_unknown() end
+    end
+    return TGValue { kind: TGValueKind.Member, text: e.left.lexeme.concat(s.arena, ".").concat(s.arena, e.right.lexeme) }
+end
+
+// `a op b`, .Unknown where the operator is none of these or the program would stop at it.
+fn TGValue_binary(arena: *Arena, op: string, a: TGValue, b: TGValue) -> TGValue
+    if op.eq("and") or op.eq("or")
+        const decides: bool = op.eq("or")
+        if a.kind == TGValueKind.Bool and a.b == decides return a end
+        if a.kind == TGValueKind.Bool and b.kind == TGValueKind.Bool return b end
+        return TGValue_unknown()
+    end
+    if a.kind != b.kind or a.kind == TGValueKind.Unknown return TGValue_unknown() end
+    if op.eq("==") or op.eq("!=")
+        const same: Result<bool> = TGValue_same(a, b)
+        if same.ok == false return TGValue_unknown() end
+        return TGValue_bool(same.value == op.eq("=="))
+    end
+    if a.kind == TGValueKind.Float
+        match op
+            case "<" => return TGValue_bool(a.f < b.f)
+            case "<=" => return TGValue_bool(a.f <= b.f)
+            case ">" => return TGValue_bool(a.f > b.f)
+            case ">=" => return TGValue_bool(a.f >= b.f)
+            case _ => return TGValue_unknown()
+        end
+    end
+    if a.kind != TGValueKind.Int return TGValue_unknown() end
+    match op
+        case "<" => return TGValue_bool(a.n < b.n)
+        case "<=" => return TGValue_bool(a.n <= b.n)
+        case ">" => return TGValue_bool(a.n > b.n)
+        case ">=" => return TGValue_bool(a.n >= b.n)
+        case _ =>
+            mut ty: string = a.ty
+            if ty.length == 0 ty = b.ty end
+            const r: Result<i64> = TGValue_arith(op, a.n, b.n)
+            if r.ok == false or TGValue_fits(r.value, ty) == false return TGValue_unknown() end
+            return TGValue_int(arena, r.value, ty)
+    end
+end
+
+// Are two values of one kind equal? Error where this reader cannot tell.
+fn TGValue_same(a: TGValue, b: TGValue) -> Result<bool>
+    if a.kind == TGValueKind.Int return Ok(a.n == b.n) end
+    if a.kind == TGValueKind.Float return Ok(a.f == b.f) end
+    if a.kind == TGValueKind.Bool return Ok(a.b == b.b) end
+    if a.kind == TGValueKind.Member return Ok(a.text.eq(b.text)) end
+    if a.kind == TGValueKind.Null return Ok(true) end
+    return Error(SourceError.Malformed, "two machines are not compared")
+end
+
+fn TGValue_arith(op: string, a: i64, b: i64) -> Result<i64>
+    match op
+        case "+" => return checked(a + b)
+        case "-" => return checked(a - b)
+        case "*" => return checked(a * b)
+        case "/" => return checked(a / b)
+        case "%" => return checked(a % b)
+        case _ => return Error(SourceError.Malformed, "not an operator this reads")
+    end
+end
+
+@doc(
+    purpose: "The values that the contract of one event is written with, whatever its parameters are: its literals, its constants, and what they make (`LIMIT * 2 - 1`)."
+)
+struct TGLiterals
+    ints: Vec<i64>
+    floats: Vec<string>
+    texts: Vec<string>
+end
+
+// Adds the value of each part of @field(e) that has one with no parameter known, as @field(s) knows none.
+fn TGLiterals_scan(l: *TGLiterals, s: *TGScope, e: *ASTNode)
+    if e == null return end
+    const v: TGValue = TGScope_eval(s, e)
+    match v.kind
+        case TGValueKind.Int => l.ints.push(v.n)
+        case TGValueKind.Float => l.floats.push(String.fromFloat(s.arena, v.f))
+        case TGValueKind.Text => l.texts.push(v.text)
+        case _ =>
+    end
+    TGLiterals_scan(l, s, e.left)
+    TGLiterals_scan(l, s, e.right)
+    TGLiterals_scan(l, s, e.condition)
+    for i in 0 .. e.children.length TGLiterals_scan(l, s, e.children[i]) end
+end
+
+// Adds @field(v) to the values worth trying, unless one written alike is there.
+fn TGValue_offer(out: *Vec<TGValue>, v: TGValue)
+    for i in 0 .. out.length
+        if out[i].source.eq(v.source) return end
+    end
+    out.push(v)
+end
+
+// Adds @field(n), one more and one less, each where the type @field(ty) holds it.
+fn TGValue_offer_near(arena: *Arena, out: *Vec<TGValue>, n: i64, ty: string)
+    if TGValue_fits(n, ty) TGValue_offer(out, TGValue_int(arena, n, ty)) end
+    const more: Result<i64> = checked(n + 1)
+    if more.ok and TGValue_fits(more.value, ty) TGValue_offer(out, TGValue_int(arena, more.value, ty)) end
+    const less: Result<i64> = checked(n - 1)
+    if less.ok and TGValue_fits(less.value, ty) TGValue_offer(out, TGValue_int(arena, less.value, ty)) end
+end
+
+// The same for `a op b`, where it has a value.
+fn TGValue_offer_made(arena: *Arena, out: *Vec<TGValue>, op: string, a: i64, b: i64, ty: string)
+    const made: Result<i64> = TGValue_arith(op, a, b)
+    if made.ok TGValue_offer_near(arena, out, made.value, ty) end
+end
+
+@doc(
+    purpose: "The values of the type @field(t) worth trying for a parameter, the plainest first; none where this generator can write none."
+    why: "What decides a comparison is at its literal or next to it, and what decides one over two literals (`k * 2 == 10`) is what the two make. A string is tried by its contents and by its length. A type without values here (a container, a union) gives none, and the event is left out with it named."
+)
+fn TestGen_values_of(tg: *TestGen, decls: *DeclIndex, t: *ASTNode, l: *TGLiterals) -> Vec<TGValue>
+    const a: *Arena = tg.arena
+    const ty: string = ContractVerifier_type_str(a, t)
+    mut out: Vec<TGValue> = Vec.new(a, 8)
+    if ty.eq("bool")
+        out.push(TGValue_bool(true))
+        out.push(TGValue_bool(false))
+    elif Ty_int_width(ty) > 0
+        TGValue_offer_near(a, &out, 1, ty)
+        for i in 0 .. l.ints.length TGValue_offer_near(a, &out, l.ints[i], ty) end
+        for i in 0 .. l.ints.length
+            TGValue_offer_made(a, &out, "-", 0, l.ints[i], ty)
+            for j in 0 .. l.ints.length
+                TGValue_offer_made(a, &out, "+", l.ints[i], l.ints[j], ty)
+                TGValue_offer_made(a, &out, "-", l.ints[i], l.ints[j], ty)
+                TGValue_offer_made(a, &out, "*", l.ints[i], l.ints[j], ty)
+                TGValue_offer_made(a, &out, "/", l.ints[i], l.ints[j], ty)
+            end
+        end
+    elif ty.eq("f32")
+        // Written, and not compared: it holds the nearest value of 24 bits, which this reader does not compute.
+        out.push(TGValue { kind: TGValueKind.Unknown, source: "1.0" })
+    elif Ty_is_float(ty)
+        TestGen_offer_float(a, &out, "1.0")
+        TestGen_offer_float(a, &out, "0.0")
+        TestGen_offer_float(a, &out, "-1.0")
+        for i in 0 .. l.floats.length
+            TestGen_offer_float(a, &out, l.floats[i])
+            const f: Result<f64> = l.floats[i].toFloat()
+            if f.ok
+                TestGen_offer_float(a, &out, String.fromFloat(a, f.value + 1.0))
+                TestGen_offer_float(a, &out, String.fromFloat(a, f.value - 1.0))
+                TestGen_offer_float(a, &out, String.fromFloat(a, 0.0 - f.value))
+            end
+        end
+    elif ty.eq("string")
+        TestGen_offer_text(a, &out, "x")
+        TestGen_offer_text(a, &out, "")
+        for i in 0 .. l.texts.length
+            TestGen_offer_text(a, &out, l.texts[i])
+            TestGen_offer_text(a, &out, l.texts[i].concat(a, "x"))
+        end
+        for i in 0 .. l.ints.length
+            for d in -1 .. 2
+                const n: i64 = l.ints[i]
+                if n >= 1 and n < 4096 TestGen_offer_text(a, &out, "x".repeat(a, n + d)) end
+            end
+        end
+    elif ty.startsWith("*")
+        out.push(TGValue { kind: TGValueKind.Null, source: "null" })
+    else
+        const e: *ASTNode = decls.enums.get(ty) ?? null
+        if e != null
+            for m in 0 .. e.children.length
+                const named: string = ty.concat(a, ".").concat(a, e.children[m].lexeme)
+                out.push(TGValue { kind: TGValueKind.Member, text: named, source: named })
+            end
+        end
+        const machine_def: *ASTNode = decls.machines.get(ty) ?? null
+        if machine_def != null
+            for m in 0 .. machine_def.children.length
+                const c: *ASTNode = machine_def.children[m]
+                if c.type != NodeType.Identifier continue end
+                const src: string = ty.concat(a, " { state: ").concat(a, ty).concat(a, ".").concat(a, c.lexeme).concat(a, " }")
+                out.push(TGValue { kind: TGValueKind.Machine, text: ty, state: c.lexeme, source: src })
+            end
+        end
+        if out.length == 0
+            const plain: string = TestGen_payload_default(tg, t)
+            if plain.length > 0 out.push(TGValue { kind: TGValueKind.Unknown, source: plain }) end
+        end
+    end
+    return out
+end
+
+fn TestGen_offer_float(a: *Arena, out: *Vec<TGValue>, text: string)
+    const f: Result<f64> = text.toFloat()
+    if f.ok == false return end
+    mut source: string = text
+    if source.contains(".") == false and source.contains("e") == false source = source.concat(a, ".0") end
+    TGValue_offer(out, TGValue { kind: TGValueKind.Float, f: f.value, source: source })
+end
+
+fn TestGen_offer_text(a: *Arena, out: *Vec<TGValue>, text: string)
+    TGValue_offer(out, TGValue { kind: TGValueKind.Text, text: text, source: "\"".concat(a, text).concat(a, "\"") })
+end
+
+// The clauses of the event @field(arm), `require` first, then `ensure`.
+fn TGFiring_clauses(arena: *Arena, arm: *ASTNode) -> Vec<*ASTNode>
+    mut out: Vec<*ASTNode> = Vec.new(arena, 4)
+    mut c: *ASTNode = arm.left
+    loop
+        if c == null break end
+        if c.type == NodeType.RequireClause out.push(c) end
+        c = c.right
+    end
+    c = arm.alt_body
+    loop
+        if c == null break end
+        if c.type == NodeType.EnsureClause out.push(c) end
+        c = c.right
+    end
+    return out
+end
+
+// `require k > 0`, as the author wrote it.
+fn TGFiring_clause_text(arena: *Arena, c: *ASTNode) -> string
+    mut word: string = "require "
+    if c.type == NodeType.EnsureClause word = "ensure " end
+    return word.concat(arena, ContractVerifier_expr_str(arena, c.condition))
+end
+
+// `go(k: i64)`, or `go`: the event @field(arm) as its declaration spells it.
+fn TGFiring_written(arena: *Arena, arm: *ASTNode) -> string
+    if arm.type != NodeType.TransitionDef or arm.children.length == 0 return arm.lexeme end
+    mut s: string = arm.lexeme.concat(arena, "(")
+    for i in 0 .. arm.children.length
+        if i > 0 s = s.concat(arena, ", ") end
+        s = s.concat(arena, arm.children[i].lexeme).concat(arena, ": ").concat(arena, ContractVerifier_type_str(arena, arm.children[i].condition))
+    end
+    return s.concat(arena, ")")
+end
+
+// The values worth trying for each parameter of @field(arm), and "" or the
+// reason why one has none.
+struct TGChoices
+    of: Vec<Vec<TGValue>>
+    reason: string
+end
+
+fn TestGen_choices(tg: *TestGen, decls: *DeclIndex, arm: *ASTNode, clauses: *Vec<*ASTNode>) -> TGChoices
+    mut l: TGLiterals = TGLiterals { ints: Vec.new(tg.arena, 4), floats: Vec.new(tg.arena, 4), texts: Vec.new(tg.arena, 4) }
+    mut s: TGScope = TGScope { arena: tg.arena, decls: decls, of: "", params: Vec.new(tg.arena, 4), values: Vec.new(tg.arena, 4), before: "", now: "" }
+    for i in 0 .. arm.children.length
+        s.params.push(arm.children[i].lexeme)
+        s.values.push(TGValue_unknown())
+    end
+    for i in 0 .. clauses.length TGLiterals_scan(&l, &s, clauses[i].condition) end
+    mut out: TGChoices = TGChoices { of: Vec.new(tg.arena, 4), reason: "" }
+    for i in 0 .. arm.children.length
+        const values: Vec<TGValue> = TestGen_values_of(tg, decls, arm.children[i].condition, &l)
+        if values.length == 0 and out.reason.length == 0
+            out.reason = "no value of the type `".concat(tg.arena, ContractVerifier_type_str(tg.arena, arm.children[i].condition)).concat(tg.arena, "` of its parameter `").concat(tg.arena, arm.children[i].lexeme).concat(tg.arena, "` can be written here")
+        end
+        out.of.push(values)
+    end
+    return out
+end
+
+@doc(
+    purpose: "How a test fires the event @field(arm) of the machine @field(mdef) from a state that it leaves: arguments that every clause holds of, or the reason why none was found."
+    why: "Every combination of the values worth trying is judged, up to TESTGEN_ARG_TRIES, and the reason says how many were. The state is known: an arm with a contract leaves one state and reaches one, and its clauses are read there."
+)
+fn TGFiring_of(tg: *TestGen, decls: *DeclIndex, mdef: *ASTNode, arm: *ASTNode) -> TGFiring
+    if arm.type != NodeType.TransitionDef return TGFiring { written: "", reason: "" } end
+    const a: *Arena = tg.arena
+    const clauses: Vec<*ASTNode> = TGFiring_clauses(a, arm)
+    const choices: TGChoices = TestGen_choices(tg, decls, arm, &clauses)
+    if choices.reason.length > 0 return TGFiring { written: "", reason: choices.reason } end
+    const count: i64 = arm.children.length
+    mut s: TGScope = TGScope { arena: a, decls: decls, of: mdef.lexeme, params: Vec.new(a, count + 1), values: Vec.new(a, count + 1), before: arm.right.lexeme, now: arm.right.lexeme }
+    mut at: Vec<i64> = Vec.filled(a, count, 0)
+    for i in 0 .. count
+        s.params.push(arm.children[i].lexeme)
+        s.values.push(choices.of[i][0])
+    end
+    mut tried: i64 = 0
+    mut unread: *ASTNode = null
+    mut whole: bool = false
+    loop
+        if tried == TESTGEN_ARG_TRIES break end
+        tried = tried + 1
+        for i in 0 .. count s.values[i] = choices.of[i][at[i]] end
+        mut holds: bool = true
+        mut unknown: *ASTNode = null
+        for i in 0 .. clauses.length
+            s.now = arm.right.lexeme
+            if clauses[i].type == NodeType.EnsureClause s.now = ASTNode_condition_name(arm) end
+            const v: TGValue = TGScope_eval(&s, clauses[i].condition)
+            if v.kind == TGValueKind.Bool and v.b continue end
+            if v.kind == TGValueKind.Bool
+                holds = false
+            elif unknown == null
+                unknown = clauses[i]
+            end
+        end
+        if holds and unknown == null
+            mut args: string = ""
+            for i in 0 .. count
+                if i > 0 args = args.concat(a, ", ") end
+                args = args.concat(a, s.values[i].source)
+            end
+            return TGFiring { written: args, reason: "" }
+        end
+        if holds and unread == null unread = unknown end
+        // The next combination: the last parameter moves first.
+        mut i: i64 = count - 1
+        loop
+            if i < 0 break end
+            at[i] = at[i] + 1
+            if at[i] < choices.of[i].length break end
+            at[i] = 0
+            i = i - 1
+        end
+        if i < 0
+            whole = true
+            break
+        end
+    end
+    if unread != null
+        return TGFiring { written: "", reason: "whether `".concat(a, TGFiring_clause_text(a, unread)).concat(a, "` holds cannot be read from its text") }
+    end
+    mut all: string = ""
+    for i in 0 .. clauses.length
+        if i > 0 all = all.concat(a, ", ") end
+        all = all.concat(a, "`").concat(a, TGFiring_clause_text(a, clauses[i])).concat(a, "`")
+    end
+    if count == 0 return TGFiring { written: "", reason: "its contract does not hold there: ".concat(a, all) } end
+    mut what: string = "none of the ".concat(a, String.fromInt(a, tried))
+    if whole == false what = "none of the first ".concat(a, String.fromInt(a, tried)) end
+    return TGFiring { written: "", reason: what.concat(a, " combinations of arguments tried satisfies ").concat(a, all) }
+end
+
+@doc(
+    purpose: "Arguments to fire the event @field(arm) with from a state it does not leave: one of each parameter's type, whatever the contract says of them, or the reason why there is none."
+    why: "An event asks for its state before it asks for its contract (CodeGen_emit_machine_transitions), so there it returns its Error and no `require` is reached."
+)
+fn TGFiring_blind(tg: *TestGen, decls: *DeclIndex, arm: *ASTNode) -> TGFiring
+    if arm.type != NodeType.TransitionDef return TGFiring { written: "", reason: "" } end
+    const none: Vec<*ASTNode> = Vec.new(tg.arena, 1)
+    const choices: TGChoices = TestGen_choices(tg, decls, arm, &none)
+    if choices.reason.length > 0 return TGFiring { written: "", reason: choices.reason } end
+    mut args: string = ""
+    for i in 0 .. choices.of.length
+        if i > 0 args = args.concat(tg.arena, ", ") end
+        args = args.concat(tg.arena, choices.of[i][0].source)
+    end
+    return TGFiring { written: args, reason: "" }
+end

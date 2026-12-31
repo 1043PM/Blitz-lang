@@ -1,0 +1,973 @@
+// =========================================================================
+// tc_const.blz — top-level `const` evaluator
+//   compile-time folding of global const initializers
+// =========================================================================
+// Defines: TypeChecker_const_eval_node, TypeChecker_eval_global_consts
+// Inbound: TypeChecker_check calls TypeChecker_eval_global_consts (pass 2,
+//          right after extract_globals so later passes can query folded
+//          values); codegen + pattern checks read the populated registry.
+
+// ── Global const evaluator ─────────────────────────────────────────────────
+// Folds each top-level `const` to a C literal at compile time.
+// Supported const-expr subset: i64/f64/bool/string literals, unary minus/not,
+// binary arithmetic/bitwise/comparison over matching types, and references to
+// other global consts (resolved recursively with cycle detection).
+// Returns the folded kind and value (via out-params) — "" on error.
+
+// visit_state: 0=unvisited, 1=in-progress, 2=done
+// Returns kind string ("i64"|"f64"|"bool"|"string") and sets value_out.
+// On error emits a diagnostic, returns "".
+
+import "src/decl_index.blz"
+import "src/lexer.blz"
+import "src/parser.blz"
+import "src/scope.blz"
+import "src/tc_operators.blz"
+import "src/tc_registries.blz"
+import "src/tc_typeresolve.blz"
+import "src/typechecker.blz"
+import "src/ty.blz"
+
+@doc(
+    purpose: "Compare two non-negative decimal strings — true when a <= b."
+    why: "Range checks span the full unsigned 64-bit range, which no i64 accumulator can hold, so the comparison works on the digit TEXT and never parses. Leading zeros are skipped, since a decimal lexeme reaches here verbatim."
+)
+fn TypeChecker_dec_le(a: string, b: string) -> bool
+    mut ai: i64 = 0
+    loop
+        if ai + 1 >= a.length break end
+        if a[ai] != 48 break end
+        ai = ai + 1
+    end
+    mut bi: i64 = 0
+    loop
+        if bi + 1 >= b.length break end
+        if b[bi] != 48 break end
+        bi = bi + 1
+    end
+    const alen: i64 = a.length - ai
+    const blen: i64 = b.length - bi
+    if alen != blen
+        return alen < blen
+    end
+    for k in 0 .. alen
+        const ca: i64 = a[ai + k]
+        const cb: i64 = b[bi + k]
+        if ca != cb
+            return ca < cb
+        end
+    end
+    return true
+end
+
+@doc(
+    purpose: "Largest magnitude @field(ctype) can hold, as decimal text."
+    why: "Negative operands get the extra one two's complement allows (i8 reaches -128 but only +127), so the bound depends on @field(neg), not just the type."
+)
+fn TypeChecker_int_limit(ctype: string, neg: bool) -> string
+    if ctype.eq("u8") return "255" end
+    if ctype.eq("u16") return "65535" end
+    if ctype.eq("u32") return "4294967295" end
+    if ctype.eq("u64") return "18446744073709551615" end
+    if ctype.eq("i8")
+        if neg return "128" end
+        return "127"
+    end
+    if ctype.eq("i16")
+        if neg return "32768" end
+        return "32767"
+    end
+    if ctype.eq("i32")
+        if neg return "2147483648" end
+        return "2147483647"
+    end
+    // i64, and anything declared without an annotation
+    if neg return "9223372036854775808" end
+    return "9223372036854775807"
+end
+
+@doc(
+    purpose: "True when the folded integer text @field(value) fits the declared @field(ctype)."
+    why: "This is what lets `const M: u64 = 0xFFFFFFFFFFFFFFFF` through while still rejecting the same literal as i64 — the const's own annotation sets the bound, instead of every integer const being checked against i64."
+)
+fn TypeChecker_const_fits(tc: *TypeChecker, value: string, ctype: string) -> bool
+    if value.length == 0 return true end
+    mut neg: bool = false
+    mut mag: string = value
+    if value[0] == 45 // '-'
+        neg = true
+        mag = String.slice(tc.arena, value, 1, value.length)
+    end
+    // 117 == 'u' — an unsigned type holds no negative value at all.
+    if neg and ctype[0] == 117
+        return false
+    end
+    return TypeChecker_dec_le(mag, TypeChecker_int_limit(ctype, neg))
+end
+
+@doc(
+    purpose: "Build the out-of-range diagnostic for a global const, naming the declared type and its bound."
+    why: "Carries the actual limit rather than a generic 'out of range', because the fix is usually a WIDER annotation (`: u64`) and the number is what tells the author which one."
+)
+fn TypeChecker_const_range_error(tc: *TypeChecker, cname: string, value: string, ctype: string, line: i64)
+    mut neg: bool = false
+    if value.length > 0 and value[0] == 45 neg = true end
+    mut m: string = "E_CONST_RANGE: const '".concat(tc.arena, cname)
+    m = m.concat(tc.arena, "' = ")
+    m = m.concat(tc.arena, value)
+    m = m.concat(tc.arena, " does not fit its declared type ")
+    m = m.concat(tc.arena, ctype)
+    if neg and ctype[0] == 117
+        m = m.concat(tc.arena, ", which holds no negative values.")
+    else
+        m = m.concat(tc.arena, " (max magnitude ")
+        m = m.concat(tc.arena, TypeChecker_int_limit(ctype, neg))
+        m = m.concat(tc.arena, "). Fix: widen the annotation, e.g. `: u64` for a full-width mask.")
+    end
+    TypeChecker_error(tc, m, line)
+end
+
+@doc(
+    purpose: "True when a const declared with the annotation at @field(dt_node) folds under SIGNED rules."
+    why: "Only the annotation can say whether `/`, `%`, `>>` and the ordering comparisons are signed, so the whole initializer folds under the type it is being declared as. Unannotated defaults to signed (i64), matching the folder's historical behaviour."
+)
+fn TypeChecker_decl_is_signed(dt_node: *ASTNode) -> bool
+    if dt_node == null return true end
+    const dt: string = dt_node.lexeme
+    if dt.length == 0 return true end
+    // 117 == 'u' — u8/u16/u32/u64 are the only unsigned spellings.
+    if dt[0] == 117 return false end
+    return true
+end
+
+@doc(
+    purpose: "Read folded decimal text (possibly negative) as a 64-bit pattern."
+    why: "Const integers fold as BIT PATTERNS because +, -, *, &, |, ^ and << produce identical bits whether the operands are read as signed or unsigned — only /, %, >> and the ordering comparisons need to know, so signedness is a per-operator concern rather than two arithmetics."
+)
+fn TypeChecker_u64_parse(text: string) -> u64
+    mut neg: bool = false
+    mut i: i64 = 0
+    if text.length > 0 and text[0] == 45
+        neg = true
+        i = 1
+    end
+    mut v: u64 = 0
+    loop
+        if i >= text.length break end
+        const c: u8 = text[i]
+        if c >= 48 and c <= 57
+            const d: u8 = c - 48           // a digit, 0..9, subtracted as the byte it is
+            v = (v * 10) + d
+        end
+        i = i + 1
+    end
+    if neg
+        mut zero: u64 = 0
+        return wrapping(zero - v)          // two's-complement negation of the pattern
+    end
+    return v
+end
+
+@doc(
+    purpose: "Render a 64-bit pattern as decimal, reading it as signed when @field(is_signed)."
+    why: "The stored value text must round-trip through TypeChecker_u64_parse and land in the C file as the declared type's literal, so the sign is applied HERE rather than being carried alongside the bits."
+)
+fn TypeChecker_u64_format(tc: *TypeChecker, bits: u64, is_signed: bool) -> string
+    mut high_bit: u64 = 9223372036854775808
+    if is_signed and bits >= high_bit
+        mut zero: u64 = 0
+        const mag: u64 = wrapping(zero - bits)   // the magnitude of a negative pattern
+        return "-".concat(tc.arena, Lexer_u64ToDecimal(tc.arena, mag))
+    end
+    return Lexer_u64ToDecimal(tc.arena, bits)
+end
+
+@doc(
+    purpose: "Unsigned overflow tests for + - * on 64-bit patterns."
+    why: "An unsigned context has no negative values, so a borrowing subtraction (5 - 10) is an overflow there even though the same bits are a perfectly good signed -5. @field(op)"
+)
+fn TypeChecker_u64_arith_overflows(op: string, a: u64, b: u64) -> bool
+    mut umax: u64 = 18446744073709551615
+    if op.eq("+") return a > umax - b end
+    if op.eq("-") return a < b end
+    // '*'
+    mut zero: u64 = 0
+    if a == zero or b == zero return false end
+    return a > umax / b
+end
+
+@doc(
+    purpose: "True when folding `a <op> b` would overflow i64, for op in + - *."
+    why: "Every test is performed BEFORE the operation runs — signed overflow is UB in the emitted C, so a check that computes the result first (`p / b == a`) would already have invoked it."
+    why: "Division by -1 is itself an overflow (IMIN / -1), so the -1 multiplicands are special-cased ahead of the division-based tests. @field(op)"
+)
+fn TypeChecker_const_arith_overflows(op: string, a: i64, b: i64) -> bool
+    const IMAX: i64 = 9223372036854775807
+    const IMIN: i64 = -9223372036854775807 - 1
+
+    if op.eq("+")
+        if b > 0 and a > IMAX - b return true end
+        if b < 0 and a < IMIN - b return true end
+        return false
+    end
+    if op.eq("-")
+        if b < 0 and a > IMAX + b return true end
+        if b > 0 and a < IMIN + b return true end
+        return false
+    end
+
+    // '*'
+    if a == 0 or b == 0 return false end
+    if a == -1 return b == IMIN end
+    if b == -1 return a == IMIN end
+    if a > 0
+        if b > 0 return a > IMAX / b end
+        return b < IMIN / a
+    end
+    if b > 0 return a < IMIN / b end
+    return a < IMAX / b
+end
+
+@doc(
+    purpose: "Fold the const initializer @field(node) to a kind and a value, folding first each const it names that is not folded yet; an error is reported and the kind is \"\"."
+    why: "What is still to fold is kept in the arena, the next one last, so how many consts name one another in a row is no depth of the compiler's own stack (#1832). Operands are folded left to right and a const where it is first named, so what is reported and the order consts are registered in follow the text."
+)
+fn TypeChecker_const_eval_node(tc: *TypeChecker, node: *ASTNode, tree: *ASTNode,
+                                visit_names: *Vec<string>, visit_states: *Vec<i64>, visit_count: i64,
+                                kind_out: *string, value_out: *string, line: i64, signed_ctx: bool)
+    // Most of what is asked about is one literal or a const folded before:
+    // answered with nothing made.
+    if TypeChecker_const_leaf(tc, node, kind_out, value_out) return end
+    // The consts being folded: one named again among them is a cycle.
+    mut open: HashMap<string, bool> = HashMap.new(tc.arena, 4)
+    for vi in 0 .. visit_count
+        if visit_states[vi] == 1 open.insert(visit_names[vi], true) end
+    end
+    mut todo: Vec<ConstStep> = Vec.new(tc.arena, 4)
+    // The kinds and values of what is folded, waiting for what takes them.
+    mut kinds: Vec<string> = Vec.new(tc.arena, 4)
+    mut values: Vec<string> = Vec.new(tc.arena, 4)
+    todo.push(ConstStep { node: node, def: null, line: line, signed_ctx: signed_ctx, then: false })
+    loop
+        if todo.length == 0 break end
+        const step: ConstStep = todo[todo.length - 1]
+        todo.truncate(todo.length - 1)
+        const n: *ASTNode = step.node
+        mut kind: string = ""
+        mut value: string = ""
+
+        if step.then and step.def != null
+            // The const @field(n) names is folded: register it.
+            const rk: string = kinds[kinds.length - 1]
+            const rv: string = values[values.length - 1]
+            kinds.truncate(kinds.length - 1)
+            values.truncate(values.length - 1)
+            open.insert(n.lexeme, false)
+            if rk.length == 0
+                // Reported where it failed; recorded so it is reported once.
+                TypeChecker_const_failed(tc, n.lexeme)
+            elif TypeChecker_const_register(tc, step.def, tree, rk, rv)
+                kind = GlobalConstRegistry_kind(tc.global_consts, n.lexeme)
+                value = GlobalConstRegistry_value(tc.global_consts, n.lexeme)
+            end
+        elif step.then
+            const rk: string = kinds[kinds.length - 1]
+            const rv: string = values[values.length - 1]
+            kinds.truncate(kinds.length - 1)
+            values.truncate(values.length - 1)
+            if n.type == NodeType.UnaryOp
+                TypeChecker_const_unary(tc, n, rk, rv, &kind, &value, step.line)
+            else
+                const lk: string = kinds[kinds.length - 1]
+                const lv: string = values[values.length - 1]
+                kinds.truncate(kinds.length - 1)
+                values.truncate(values.length - 1)
+                TypeChecker_const_binary(tc, n, lk, lv, rk, rv, &kind, &value, step.line, step.signed_ctx)
+            end
+        elif TypeChecker_const_leaf(tc, n, &kind, &value)
+            // Answered.
+        elif n.type == NodeType.Identifier
+            // Reference to another global const
+            const ref_name: string = n.lexeme
+            // Find the const's definition in the Program tree to fold it now
+            tc.decls = DeclIndex_of(tc.arena, tc.decls, tree)
+            const ref_node: *ASTNode = tc.decls.consts.get(ref_name) ?? null
+            if ref_node == null
+                // Not a known global const — could be a union variant or machine state
+                // (these are fine to use as match patterns via normal lookup); the
+                // error is only if a const initializer tries to reference an unknown name.
+                mut unk_msg: string = "E_CONST_NOT_COMPTIME: '".concat(tc.arena, ref_name)
+                unk_msg = unk_msg.concat(tc.arena, "' is not a top-level const or literal — const-expressions may only reference global const names, literals, and operators.")
+                TypeChecker_error(tc, unk_msg, step.line)
+            elif open.get(ref_name) ?? false
+                mut cyc_msg: string = "E_CONST_CYCLE: circular reference detected evaluating const '"
+                cyc_msg = cyc_msg.concat(tc.arena, ref_name)
+                cyc_msg = cyc_msg.concat(tc.arena, "'. Const initializers may not form a cycle.")
+                // At the declaration of the const the message names: the
+                // cycle is found once (a const that fails is not folded
+                // again), from whichever member is reached first.
+                TypeChecker_error(tc, cyc_msg, ref_node.line)
+            else
+                open.insert(ref_name, true)
+                todo.push(ConstStep { node: n, def: ref_node, line: step.line, signed_ctx: step.signed_ctx, then: true })
+                todo.push(ConstStep { node: ref_node.right, def: null, line: ref_node.line, signed_ctx: TypeChecker_decl_is_signed(ref_node.condition), then: false })
+                continue
+            end
+        elif n.type == NodeType.UnaryOp and (n.lexeme.eq("-") or n.lexeme.eq("not"))
+            todo.push(ConstStep { node: n, def: null, line: step.line, signed_ctx: step.signed_ctx, then: true })
+            todo.push(ConstStep { node: n.right, def: null, line: step.line, signed_ctx: step.signed_ctx, then: false })
+            continue
+        elif n.type == NodeType.BinaryOp
+            todo.push(ConstStep { node: n, def: null, line: step.line, signed_ctx: step.signed_ctx, then: true })
+            todo.push(ConstStep { node: n.right, def: null, line: step.line, signed_ctx: step.signed_ctx, then: false })
+            todo.push(ConstStep { node: n.left, def: null, line: step.line, signed_ctx: step.signed_ctx, then: false })
+            continue
+        else
+            // Anything else (function call, etc.) is not a const-expr
+            mut ncm_msg: string = "E_CONST_NOT_COMPTIME: only literals, global const names, and arithmetic/bitwise/comparison operators are allowed in top-level const initializers. Move the computation into a fn, or inline the literal."
+            TypeChecker_error(tc, ncm_msg, step.line)
+        end
+
+        kinds.push(kind)
+        values.push(value)
+    end
+    raw(kind_out[0]) = kinds[0]
+    raw(value_out[0]) = values[0]
+end
+
+// The kind and value of @field(node) where nothing has to be folded for them —
+// no node, a literal, a const folded before. False where something has.
+fn TypeChecker_const_leaf(tc: *TypeChecker, node: *ASTNode, kind_out: *string, value_out: *string) -> bool
+    if node == null
+        raw(kind_out[0]) = ""
+        raw(value_out[0]) = ""
+    elif node.type == NodeType.NumberLiteral
+        // A bare literal is passed through as text — it is range-checked at the
+        // DECLARATION, where the annotated type is known, so `const M: u64 =
+        // 0xFFFFFFFFFFFFFFFF` is accepted while the same literal as `i64` is not.
+        // Only const ARITHMETIC needs the value as an i64 (see the binop fold).
+        mut kind: string = "i64"
+        if Lexer_lexemeIsFloat(node.lexeme) kind = "f64" end
+        raw(kind_out[0]) = kind
+        raw(value_out[0]) = node.lexeme
+    elif node.type == NodeType.StringLiteral
+        raw(kind_out[0]) = "string"
+        raw(value_out[0]) = node.lexeme   // already C-quoted
+    elif node.type == NodeType.Identifier and (node.lexeme.eq("true") or node.lexeme.eq("false"))
+        raw(kind_out[0]) = "bool"
+        mut value: string = "0"
+        if node.lexeme.eq("true") value = "1" end
+        raw(value_out[0]) = value
+    elif node.type == NodeType.Identifier
+        const idx: i64 = GlobalConstRegistry_find(tc.global_consts, node.lexeme)
+        if idx < 0 return false end
+        raw(kind_out[0]) = tc.global_consts.fold_kind[idx]
+        raw(value_out[0]) = tc.global_consts.value_strs[idx]
+    else
+        return false
+    end
+    return true
+end
+
+// One thing TypeChecker_const_eval_node has still to do: fold @field(node), or,
+// its operands folded (@field(then)), take them — @field(def) the declaration of
+// the const @field(node) names, when that is what was folded.
+struct ConstStep
+    node: *ASTNode
+    def: *ASTNode
+    line: i64
+    signed_ctx: bool
+    then: bool
+end
+
+// `-x` and `not x` of a folded operand @field(ok) / @field(ov).
+fn TypeChecker_const_unary(tc: *TypeChecker, node: *ASTNode, ok: string, ov: string, kind_out: *string, value_out: *string, line: i64)
+    if node.lexeme.eq("-")
+        if ok.length == 0
+            raw(kind_out[0]) = ""
+            raw(value_out[0]) = ""
+            return
+        end
+        if ok.eq("i64") or ok.eq("f64")
+            raw(kind_out[0]) = ok
+            // Negating a negative drops its sign: `-(-5)` is `5`, not the
+            // text `--5` that no reader parses as a number.
+            if ov.startsWith("-")
+                raw(value_out[0]) = ov.slice(tc.arena, 1, ov.length)
+            else
+                raw(value_out[0]) = "-".concat(tc.arena, ov)
+            end
+            return
+        end
+        mut neg_msg: string = "E_CONST_NOT_COMPTIME: unary minus only applies to numeric const-expressions."
+        TypeChecker_error(tc, neg_msg, line)
+        raw(kind_out[0]) = ""
+        raw(value_out[0]) = ""
+        return
+    end
+    const nk: string = ok
+    const nv: string = ov
+    if nk.length == 0
+        raw(kind_out[0]) = ""
+        raw(value_out[0]) = ""
+        return
+    end
+    // `not` answers with a value only for an operand the folder folded to
+    // one ("1"/"0"). An operand it kept as C text — a float comparison,
+    // or a const whose value is one — stays text for C to fold: reading
+    // that text as "not 1" made `not (0.25 < 0.5)` fold to true.
+    if nk.eq("bool")
+        raw(kind_out[0]) = "bool"
+        if nv.eq("1")
+            raw(value_out[0]) = "0"
+        elif nv.eq("0")
+            raw(value_out[0]) = "1"
+        else
+            mut not_text: string = "(!".concat(tc.arena, nv)
+            raw(value_out[0]) = not_text.concat(tc.arena, ")")
+        end
+        return
+    end
+    mut not_msg: string = "E_CONST_NOT_COMPTIME: `not` only applies to bool const-expressions."
+    TypeChecker_error(tc, not_msg, line)
+    raw(kind_out[0]) = ""
+    raw(value_out[0]) = ""
+    return
+end
+
+// A binary operation of two folded operands.
+fn TypeChecker_const_binary(tc: *TypeChecker, node: *ASTNode, lk: string, lv: string, rk: string, rv: string, kind_out: *string, value_out: *string, line: i64, signed_ctx: bool)
+    if lk.length == 0 or rk.length == 0
+        raw(kind_out[0]) = ""
+        raw(value_out[0]) = ""
+        return
+    end
+    const op: string = node.lexeme
+    // Numeric operations: both sides must be numeric
+    if (lk.eq("i64") or lk.eq("f64")) and (rk.eq("i64") or rk.eq("f64"))
+        // Use f64 if either is float
+        mut res_kind: string = "i64"
+        if lk.eq("f64") or rk.eq("f64") res_kind = "f64" end
+        mut result_kind: string = res_kind
+        // Comparison ops produce bool
+        if op.eq("==") or op.eq("!=") or op.eq("<") or op.eq(">") or op.eq("<=") or op.eq(">=")
+            result_kind = "bool"
+        end
+        // Fold: convert to i64 arithmetic (f64 requires runtime, not compile-time in our evaluator)
+        // For now: if both are i64 we fold, if either is f64 we keep expression form
+        if res_kind.eq("i64")
+            // Fold as 64-bit PATTERNS. +, -, *, &, |, ^ and << give the
+            // same bits under either signedness, so only /, %, >> and the
+            // ordering comparisons consult signed_ctx. This is what lets
+            // `const HIGH: u64 = 1 << 63` fold — its result leaves i64's
+            // range but is exact in 64 bits.
+            const lb: u64 = TypeChecker_u64_parse(lv)
+            const rb: u64 = TypeChecker_u64_parse(rv)
+            // The same patterns read as signed, for the operators that care.
+            mut ls: i64 = wrapping(lb)
+            mut rs: i64 = wrapping(rb)
+            mut result_bits: u64 = 0
+            mut is_bool_result: bool = false
+            mut bool_val: bool = false
+
+            // +, - and * are checked BEFORE they run: the bounds differ per
+            // signedness (an unsigned context has no negatives, so a
+            // borrowing `5 - 10` overflows there while the same bits are a
+            // valid signed -5).
+            if op.eq("+") or op.eq("-") or op.eq("*")
+                mut overflowed: bool = false
+                if signed_ctx
+                    overflowed = TypeChecker_const_arith_overflows(op, ls, rs)
+                else
+                    overflowed = TypeChecker_u64_arith_overflows(op, lb, rb)
+                end
+                if overflowed
+                    mut ovf: string = "E_CONST_RANGE: integer overflow folding this const expression — the result does not fit ".concat(tc.arena, "")
+                    if signed_ctx
+                        ovf = ovf.concat(tc.arena, "i64 (max 9223372036854775807, min -9223372036854775808).")
+                    else
+                        ovf = ovf.concat(tc.arena, "u64 (max 18446744073709551615, and an unsigned const holds no negative values).")
+                    end
+                    TypeChecker_error(tc, ovf, line)
+                    raw(kind_out[0]) = ""
+                    raw(value_out[0]) = ""
+                    return
+                end
+            end
+
+            // A shift wider than the type is UB in the emitted C.
+            if op.eq("<<") or op.eq(">>")
+                mut width: u64 = 64
+                if rb >= width
+                    TypeChecker_error(tc, "E_CONST_RANGE: shift amount must be less than 64 in a const expression.", line)
+                    raw(kind_out[0]) = ""
+                    raw(value_out[0]) = ""
+                    return
+                end
+            end
+            // `<<` overflows when a set bit is shifted out — in a signed
+            // context the sign bit included: `1 << 63` is 2^63, which an
+            // i64 cannot hold. Shifting back must recover the operand.
+            if op.eq("<<")
+                mut lost: bool = false
+                if signed_ctx
+                    const back_s: i64 = wrapping(ls << rs) >> rs
+                    lost = back_s != ls
+                else
+                    const back_u: u64 = wrapping(lb << rb) >> rb
+                    lost = back_u != lb
+                end
+                if lost
+                    if signed_ctx
+                        TypeChecker_error(tc, "E_CONST_RANGE: integer overflow folding this const expression — the shift moves a set bit out of i64 (the sign bit included). Declare the const `: u64` if the bit pattern is what you mean.", line)
+                    else
+                        TypeChecker_error(tc, "E_CONST_RANGE: integer overflow folding this const expression — the shift moves a set bit out of u64.", line)
+                    end
+                    raw(kind_out[0]) = ""
+                    raw(value_out[0]) = ""
+                    return
+                end
+            end
+            // `MIN / -1` is 2^63, which no i64 holds (and C's division traps
+            // on it — this used to crash the compiler at the fold).
+            if op.eq("/") and signed_ctx
+                const i64_min: i64 = -9223372036854775807 - 1
+                if rs == -1 and ls == i64_min
+                    TypeChecker_error(tc, "E_CONST_RANGE: integer overflow folding this const expression — the i64 minimum divided by -1 is 2^63, which does not fit i64.", line)
+                    raw(kind_out[0]) = ""
+                    raw(value_out[0]) = ""
+                    return
+                end
+            end
+
+            // Pattern arithmetic: the bits of the result are the same under
+            // either signedness, so it is computed modulo 2^64 — overflow in
+            // the DECLARED signedness was already rejected above.
+            if op.eq("+")
+                result_bits = wrapping(lb + rb)
+            elif op.eq("-")
+                result_bits = wrapping(lb - rb)
+            elif op.eq("*")
+                result_bits = wrapping(lb * rb)
+            elif op.eq("/")
+                mut zdiv: u64 = 0
+                if rb == zdiv
+                    TypeChecker_error(tc, "E_CONST_NOT_COMPTIME: division by zero in const expression.", line)
+                    raw(kind_out[0]) = ""
+                    raw(value_out[0]) = ""
+                    return
+                end
+                if signed_ctx
+                    result_bits = wrapping(ls / rs)
+                else
+                    result_bits = lb / rb
+                end
+            elif op.eq("%")
+                mut zmod: u64 = 0
+                if rb == zmod
+                    TypeChecker_error(tc, "E_CONST_NOT_COMPTIME: modulo by zero in const expression.", line)
+                    raw(kind_out[0]) = ""
+                    raw(value_out[0]) = ""
+                    return
+                end
+                if signed_ctx
+                    result_bits = wrapping(ls % rs)
+                else
+                    result_bits = lb % rb
+                end
+            elif op.eq("&")
+                result_bits = lb & rb
+            elif op.eq("|")
+                result_bits = lb | rb
+            elif op.eq("^")
+                result_bits = lb ^ rb
+            elif op.eq("<<")
+                result_bits = wrapping(lb << rb)
+            elif op.eq(">>")
+                // Arithmetic shift preserves the sign bit; logical does not.
+                if signed_ctx
+                    result_bits = wrapping(ls >> rs)
+                else
+                    result_bits = lb >> rb
+                end
+            elif op.eq("==")
+                is_bool_result = true
+                bool_val = lb == rb
+            elif op.eq("!=")
+                is_bool_result = true
+                bool_val = lb != rb
+            elif op.eq("<")
+                is_bool_result = true
+                if signed_ctx bool_val = ls < rs else bool_val = lb < rb end
+            elif op.eq(">")
+                is_bool_result = true
+                if signed_ctx bool_val = ls > rs else bool_val = lb > rb end
+            elif op.eq("<=")
+                is_bool_result = true
+                if signed_ctx bool_val = ls <= rs else bool_val = lb <= rb end
+            elif op.eq(">=")
+                is_bool_result = true
+                if signed_ctx bool_val = ls >= rs else bool_val = lb >= rb end
+            else
+                mut op_msg: string = "E_CONST_NOT_COMPTIME: operator '".concat(tc.arena, op)
+                op_msg = op_msg.concat(tc.arena, "' is not supported in const-expressions.")
+                TypeChecker_error(tc, op_msg, line)
+                raw(kind_out[0]) = ""
+                raw(value_out[0]) = ""
+                return
+            end
+            if is_bool_result
+                raw(kind_out[0]) = "bool"
+                if bool_val raw(value_out[0]) = "1" else raw(value_out[0]) = "0" end
+            else
+                raw(kind_out[0]) = "i64"
+                raw(value_out[0]) = TypeChecker_u64_format(tc, result_bits, signed_ctx)
+            end
+            return
+        else
+            // f64: keep the expression for C to fold (C constant expressions handle f64)
+            // Enforce the same operator kind table before emitting C.
+            if TC_is_table_op(op) == false
+                mut fop_msg: string = "E_CONST_NOT_COMPTIME: operator '".concat(tc.arena, op)
+                fop_msg = fop_msg.concat(tc.arena, "' is not supported in const-expressions.")
+                TypeChecker_error(tc, fop_msg, line)
+                raw(kind_out[0]) = ""
+                raw(value_out[0]) = ""
+                return
+            end
+            mut op_lk: string = "float"
+            if lk.eq("i64") op_lk = "int" end
+            mut op_rk: string = "float"
+            if rk.eq("i64") op_rk = "int" end
+            if TC_op_admits(op, op_lk, op_rk) == false
+                mut lt_name: string = TypeChecker_const_typed(tc, node.left)
+                if lt_name.length == 0 lt_name = lk end
+                mut rt_name: string = TypeChecker_const_typed(tc, node.right)
+                if rt_name.length == 0 rt_name = rk end
+                mut fix: string = TC_op_fix_for(tc, op, op_lk, TC_ty(tc, lt_name))
+                if fix.length == 0 fix = TC_op_fix_for(tc, op, op_rk, TC_ty(tc, rt_name)) end
+                mut err_line: i64 = node.line
+                if err_line == 0 err_line = line end
+                TC_report_operator(tc, op, lt_name, rt_name, fix, err_line)
+                raw(kind_out[0]) = ""
+                raw(value_out[0]) = ""
+                return
+            end
+            // Emit as parenthesized C expr
+            mut expr: string = "(".concat(tc.arena, lv)
+            expr = expr.concat(tc.arena, op)
+            expr = expr.concat(tc.arena, rv)
+            expr = expr.concat(tc.arena, ")")
+            raw(kind_out[0]) = result_kind
+            raw(value_out[0]) = expr
+            return
+        end
+    end
+    // String concatenation is not supported in const-exprs
+    mut bin_msg: string = "E_CONST_NOT_COMPTIME: binary operator '".concat(tc.arena, op)
+    bin_msg = bin_msg.concat(tc.arena, "' cannot be applied to non-numeric operands in a const-expression. Move the computation into a fn, or inline the literal.")
+    TypeChecker_error(tc, bin_msg, line)
+    raw(kind_out[0]) = ""
+    raw(value_out[0]) = ""
+    return
+end
+
+@doc(
+    purpose: "The type a node of a const initializer is TYPED as — a referenced const's declared type, the operation's when an operand is typed — or \"\" when it is an untyped constant that adapts to its context."
+    why: "The expression pass never walks a global const's initializer, and the consts it names are not in scope when it is folded, so the folder answers the arithmetic typing rule (TC_arith_operand_type) from its own registry: a typed operand decides, an untyped constant adapts to it, a float constant meeting an integer is f64, and two typed operands meet at TC_usual_arith_type. Read only for an initializer that holds a float (TypeChecker_const_float_text)."
+)
+fn TypeChecker_const_typed(tc: *TypeChecker, n: *ASTNode) -> string
+    if n == null return "" end
+    if n.type == NodeType.Identifier
+        const ct: *Ty = GlobalConstRegistry_ctype(tc.global_consts, n.lexeme)
+        if ct == null return "" end
+        return ct.base
+    end
+    if n.type == NodeType.UnaryOp and n.lexeme.eq("-") return TypeChecker_const_typed(tc, n.right) end
+    if n.type != NodeType.BinaryOp return "" end
+    if TC_is_comparison_op(n.lexeme) return "bool" end
+    if TC_is_arith_op(n.lexeme) == false return "" end
+    const lt: string = TypeChecker_const_typed(tc, n.left)
+    const rt: string = TypeChecker_const_typed(tc, n.right)
+    if lt.length == 0 and rt.length == 0 return "" end
+    if lt.length == 0
+        if TypeChecker_const_holds_float(tc, n.left) and Ty_is_float(rt) == false return "f64" end
+        return rt
+    end
+    if rt.length == 0
+        if TypeChecker_const_holds_float(tc, n.right) and Ty_is_float(lt) == false return "f64" end
+        return lt
+    end
+    return TC_usual_arith_type(lt, rt)
+end
+
+// Does the const-initializer node @field(n) compute a float — a float literal,
+// or a const typed as a float, anywhere in it?
+fn TypeChecker_const_holds_float(tc: *TypeChecker, n: *ASTNode) -> bool
+    if n == null return false end
+    if n.type == NodeType.NumberLiteral return Lexer_lexemeIsFloat(n.lexeme) end
+    if n.type == NodeType.Identifier return Ty_is_float(TypeChecker_const_typed(tc, n)) end
+    return TypeChecker_const_holds_float(tc, n.left) or TypeChecker_const_holds_float(tc, n.right)
+end
+
+@doc(
+    purpose: "The C text of the float const initializer @field(n) when its untyped constants are evaluated in @field(target) (the declared float type, else f64), written so C evaluates every operation in the type Blitz types it in."
+    why: "The folder keeps float arithmetic as C text for C to fold, and wrote a float literal as its bare digits — a C `double` — so `const A: f32 = 0.1 * 3.0` was a double product narrowed once, and an f32 const read inside another one was its double-evaluated text. This is the in-body rule (TC_adapt_float_const, CodeGen_number_literal) for the one position the expression pass does not type: a float literal evaluated in f32 carries C's `f`, and a referenced f32 const is cast to f32, so its value is the f32 it is. An integer-only operand keeps the folder's own folded text."
+)
+fn TypeChecker_const_float_text(tc: *TypeChecker, n: *ASTNode, tree: *ASTNode, target: string, line: i64) -> string
+    if TypeChecker_const_holds_float(tc, n) == false return TypeChecker_const_folded_text(tc, n, tree, line) end
+    if n.type == NodeType.NumberLiteral
+        if target.eq("f32") return n.lexeme.concat(tc.arena, "f") end
+        return n.lexeme
+    end
+    // A const's registered text is already a C expression of its declared
+    // type (TypeChecker_const_register), so it reads as the value it holds.
+    if n.type == NodeType.Identifier return GlobalConstRegistry_value(tc.global_consts, n.lexeme) end
+    if n.type == NodeType.UnaryOp and n.lexeme.eq("-")
+        mut neg: string = "(-".concat(tc.arena, TypeChecker_const_float_text(tc, n.right, tree, target, line))
+        return neg.concat(tc.arena, ")")
+    end
+    if n.type == NodeType.BinaryOp and (TC_is_arith_op(n.lexeme) or TC_is_comparison_op(n.lexeme))
+        // The type the operation is performed in: a comparison's is its
+        // operands', which TypeChecker_const_typed answers for the same
+        // operands under an arithmetic operator.
+        mut op_t: string = TypeChecker_const_operand_type(tc, n)
+        if op_t.length == 0 op_t = target end
+        mut out: string = "(".concat(tc.arena, TypeChecker_const_float_text(tc, n.left, tree, op_t, line))
+        out = out.concat(tc.arena, n.lexeme)
+        out = out.concat(tc.arena, TypeChecker_const_float_text(tc, n.right, tree, op_t, line))
+        return out.concat(tc.arena, ")")
+    end
+    return TypeChecker_const_folded_text(tc, n, tree, line)
+end
+
+// The type the binary operation @field(n) of a const initializer is performed
+// in — "" when both operands are untyped constants (they adapt to the context).
+fn TypeChecker_const_operand_type(tc: *TypeChecker, n: *ASTNode) -> string
+    if TC_is_comparison_op(n.lexeme) == false return TypeChecker_const_typed(tc, n) end
+    const lt: string = TypeChecker_const_typed(tc, n.left)
+    const rt: string = TypeChecker_const_typed(tc, n.right)
+    if lt.length == 0 and rt.length == 0 return "" end
+    if lt.length == 0
+        if TypeChecker_const_holds_float(tc, n.left) and Ty_is_float(rt) == false return "f64" end
+        return rt
+    end
+    if rt.length == 0
+        if TypeChecker_const_holds_float(tc, n.right) and Ty_is_float(lt) == false return "f64" end
+        return lt
+    end
+    return TC_usual_arith_type(lt, rt)
+end
+
+// The folder's own text for the const-initializer node @field(n) — what
+// TypeChecker_const_eval_node answers, every const it names already folded.
+fn TypeChecker_const_folded_text(tc: *TypeChecker, n: *ASTNode, tree: *ASTNode, line: i64) -> string
+    mut names: Vec<string> = Vec.filled(tc.arena, 1, "")
+    mut states: Vec<i64> = Vec.filled(tc.arena, 1, 0)
+    mut k_slot: string = ""
+    mut v_slot: string = ""
+    TypeChecker_const_eval_node(tc, n, tree, &names, &states, 0, &k_slot, &v_slot, line, true)
+    return v_slot
+end
+
+// The registered text of a const whose initializer @field(init) folded to
+// @field(value) of kind @field(kind), declared @field(ctype): a float
+// initializer rewritten by TypeChecker_const_float_text, every other unchanged.
+fn TypeChecker_const_value_text(tc: *TypeChecker, init: *ASTNode, tree: *ASTNode, kind: string, ctype: string, value: string, line: i64) -> string
+    if kind.eq("f64") == false and kind.eq("bool") == false return value end
+    if TypeChecker_const_holds_float(tc, init) == false return value end
+    // With no f32 anywhere in it, every float is the double the folder's own
+    // text already writes.
+    if ctype.eq("f32") == false and TypeChecker_const_names_f32(tc, init) == false return value end
+    mut target: string = "f64"
+    if ctype.eq("f32") target = "f32" end
+    return TypeChecker_const_float_text(tc, init, tree, target, line)
+end
+
+// Does the const initializer @field(n) read a const declared f32?
+fn TypeChecker_const_names_f32(tc: *TypeChecker, n: *ASTNode) -> bool
+    if n == null return false end
+    if n.type == NodeType.Identifier return TypeChecker_const_typed(tc, n).eq("f32") end
+    return TypeChecker_const_names_f32(tc, n.left) or TypeChecker_const_names_f32(tc, n.right)
+end
+
+@doc(
+    purpose: "Register the const @field(decl), whose initializer folded to @field(value) of kind @field(kind): its type (the annotation, else the type its initializer is typed as), the type checks and range check that type asks for, and its value as a C expression of that type. False when a check failed (the error is reported)."
+    why: "A reference to a const in another const's initializer substitutes the registered text, so the text must denote the value the const HOLDS at its type. A float const kept its initializer's text, so `const H: f64 = 7` substituted the C int `7`: `H / 2` divided integers (3, not 3.5), `BIG * 2` wrapped, an int read into an f32 rounded once where f64-then-f32 rounds twice, and a field default spliced the int into a wider field. An unannotated const took the folding kind (f64, i64) instead of its initializer's type, so `const U = F` on an f32 F was an f64 while the same `const u = f` in a body is an f32. Both fold paths — the declaration's own and a reference folding it first — register through here, so a const means one thing whichever is reached first."
+)
+fn TypeChecker_const_register(tc: *TypeChecker, decl: *ASTNode, tree: *ASTNode, kind: string, value: string) -> bool
+    const cname: string = decl.lexeme
+    // resolved_kind drives FOLDING and every downstream consumer; ctype is
+    // what actually gets emitted, so an integer WIDTH is not collapsed away.
+    mut resolved_kind: string = kind
+    mut ctype: string = kind
+    if decl.condition != null
+        const dt: string = Ty_plain_name(TC_denotes(tc, decl.condition))
+        mut accepts: bool = true
+        // `char` is an integer the folder has never typed a const as: it
+        // keeps the folding kind, as every annotation outside these does.
+        if Ty_int_width(dt) > 0 and dt.eq("char") == false
+            accepts = kind.eq("i64") or kind.eq("bool")
+            resolved_kind = "i64"
+            ctype = dt
+        elif Ty_is_float(dt)
+            accepts = kind.eq("i64") or kind.eq("f64")
+            resolved_kind = "f64"
+            ctype = dt
+        elif dt.eq("bool") or dt.eq("string")
+            accepts = kind.eq(dt)
+            resolved_kind = dt
+            ctype = dt
+        end
+        if accepts == false
+            mut mismatch: string = "E_CONST_TYPE: type mismatch on const '".concat(tc.arena, cname)
+            mismatch = mismatch.concat(tc.arena, "': declared ")
+            mismatch = mismatch.concat(tc.arena, dt)
+            mismatch = mismatch.concat(tc.arena, " but initializer is ")
+            mismatch = mismatch.concat(tc.arena, kind)
+            TypeChecker_error(tc, mismatch, decl.line)
+            TypeChecker_const_failed(tc, cname)
+            return false
+        end
+    else
+        // No annotation: the const has the type its initializer is typed as
+        // (a typed const it reads decides, as in a body); an untyped constant
+        // keeps the folding kind.
+        const it: string = TypeChecker_const_typed(tc, decl.right)
+        if (Ty_int_width(it) > 0 and it.eq("char") == false and kind.eq("i64")) or (Ty_is_float(it) and kind.eq("f64")) ctype = it end
+    end
+    if resolved_kind.eq("i64") and TypeChecker_const_fits(tc, value, ctype) == false
+        TypeChecker_const_range_error(tc, cname, value, ctype, decl.line)
+        TypeChecker_const_failed(tc, cname)
+        return false
+    end
+    mut vtext: string = TypeChecker_const_value_text(tc, decl.right, tree, resolved_kind, ctype, value, decl.line)
+    vtext = TypeChecker_const_text_at(tc, vtext, ctype)
+    GlobalConstRegistry_add(tc.arena, tc.global_consts, cname, resolved_kind, TC_ty(tc, ctype), vtext)
+    // extract_globals bound the name before its initializer could be
+    // folded, so the Symbol carried no type and every expression reading
+    // the const resolved to "" — `ARENA_MB_BASE * mb` had no type at all.
+    // The fold just decided the one the emitted `static const` carries.
+    mut gsym: *Symbol = Scope_lookup(tc.current_scope, cname)
+    if gsym != null and gsym.ty == null
+        gsym.ty = TC_ty(tc, ctype)
+        TC_canon(tc, "symbol.const-fold", ctype, gsym.line)
+    end
+    return true
+end
+
+// Record that the const @field(cname) failed to fold (its error is reported):
+// registered with no kind, which every reader of the registry takes as "no
+// value", so a reference to it fails quietly and the declaration's own pass,
+// which skips a registered name, does not report it a second time.
+fn TypeChecker_const_failed(tc: *TypeChecker, cname: string)
+    if GlobalConstRegistry_find(tc.global_consts, cname) >= 0 return end
+    GlobalConstRegistry_add(tc.arena, tc.global_consts, cname, "", null, "")
+end
+
+// The folded text @field(text) of a const of type @field(ctype) as a C
+// expression of that type: a float const's text is cast to it unless it is
+// already a literal of it; every other is unchanged (an integer's is range
+// checked at its width, a bool's and a string's are of their type).
+fn TypeChecker_const_text_at(tc: *TypeChecker, text: string, ctype: string) -> string
+    if Ty_is_float(ctype) == false return text end
+    if TypeChecker_is_float_literal_of(text, ctype) return text end
+    mut out: string = "((".concat(tc.arena, ctype)
+    out = out.concat(tc.arena, ")(")
+    if TypeChecker_is_one_group(text, out) return text end
+    out = out.concat(tc.arena, text)
+    return out.concat(tc.arena, "))")
+end
+
+// Is @field(text) one parenthesized group opening with @field(prefix) — the
+// cast TypeChecker_const_text_at writes, so a const that reads one is not cast
+// twice? The `(` it opens with must close at its last byte.
+fn TypeChecker_is_one_group(text: string, prefix: string) -> bool
+    if text.startsWith(prefix) == false return false end
+    mut depth: i64 = 0
+    for i in 0 .. text.length
+        if text[i] == 40 depth = depth + 1 end        // '('
+        if text[i] == 41                              // ')'
+            depth = depth - 1
+            if depth == 0 return i == text.length - 1 end
+        end
+    end
+    return false
+end
+
+// Is @field(text) a C floating literal of the float type @field(ctype), with
+// an optional leading minus: digits with a `.` or an exponent, suffixed `f`
+// exactly when the type is f32?
+fn TypeChecker_is_float_literal_of(text: string, ctype: string) -> bool
+    mut start: i64 = 0
+    mut stop: i64 = text.length
+    if stop > 0 and text[0] == 45 start = 1 end               // '-'
+    const suffixed: bool = stop > start and text[stop - 1] == 102   // 'f'
+    if suffixed != ctype.eq("f32") return false end
+    if suffixed stop = stop - 1 end
+    if stop <= start return false end
+    if text[start] < 48 or text[start] > 57 return false end  // a digit first
+    mut has_point_or_exp: bool = false
+    for i in start .. stop
+        const c: u8 = text[i]
+        if c == 46 or c == 101 or c == 69
+            has_point_or_exp = true
+        elif (c < 48 or c > 57) and c != 43 and c != 45
+            return false
+        end
+    end
+    return has_point_or_exp
+end
+
+// Evaluate all top-level const declarations and register their folded values.
+// Called between extract_globals and visit so references resolve order-independently.
+fn TypeChecker_eval_global_consts(tc: *TypeChecker, tree: *ASTNode)
+    if tree == null return end
+    if tree.type != NodeType.Program return end
+
+    // First pass: collect all const names for cycle detection. Grows: the count
+    // is one per top-level `const`, which a real project exceeds easily, and the
+    // append below has no other bound — a fixed cap wrote past the end.
+    mut all_names: Vec<string> = Vec.new(tc.arena, 64)
+    for i in 0 .. tree.children.length
+        mut child: *ASTNode = tree.children[i]
+        if child.type == NodeType.VariableDecl and child.scope.eq("const")
+            all_names.push(child.lexeme)
+        end
+    end
+
+    // Second pass: fold each const
+    for i in 0 .. tree.children.length
+        mut child: *ASTNode = tree.children[i]
+        if TC_enter_file(tc, child) continue end
+        if child.type != NodeType.VariableDecl continue end
+        if child.scope.eq("mut") continue end  // already diagnosed
+
+        const cname: string = child.lexeme
+
+        // Skip if already folded (happens when this const was referenced by an earlier one)
+        if GlobalConstRegistry_find(tc.global_consts, cname) >= 0 continue end
+
+        if child.right == null
+            TypeChecker_error(tc, "E_CONST_NOT_COMPTIME: top-level const '".concat(tc.arena, cname.concat(tc.arena, "' has no initializer.")), child.line)
+            continue
+        end
+
+        mut vis_names: Vec<string> = Vec.filled(tc.arena, 1, cname)
+        mut vis_states: Vec<i64> = Vec.filled(tc.arena, 1, 1)   // mark current as in-progress
+        mut kind_arr_slot: string = ""
+        mut kind_arr: *string = &kind_arr_slot
+        mut value_arr_slot: string = ""
+        mut value_arr: *string = &value_arr_slot
+        raw(kind_arr[0]) = ""
+        raw(value_arr[0]) = ""
+        const decl_signed: bool = TypeChecker_decl_is_signed(child.condition)
+        TypeChecker_const_eval_node(tc, child.right, tree, &vis_names, &vis_states, 1, kind_arr, value_arr, child.line, decl_signed)
+        const kind: string = raw(kind_arr[0])
+        const value: string = raw(value_arr[0])
+
+        if kind.length == 0 continue end  // error already emitted
+
+        if TypeChecker_const_register(tc, child, tree, kind, value) == false continue end
+    end
+end

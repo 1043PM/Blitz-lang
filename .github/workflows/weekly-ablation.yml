@@ -1,0 +1,183 @@
+name: Weekly verifier ablation
+
+# The full verifier-ablation harness (tools/verifier_ablation.py, R77):
+# every diagnostic code is disabled in turn and EVERY gate that reported it —
+# the suite, the Rosetta corpus, the doc snippets and the coverage grid — is
+# rerun, so the table it keeps says which gates notice each check, not only
+# that one test does. `blz check` runs the per-test gate (`--gate`); this is
+# the whole table, too slow for every check (~23 min on 12 cores, 144-253 min
+# on this 2-core runner). A code whose removal fails nothing, or that no gate
+# makes the compiler report, opens (or updates) one issue labelled
+# `area:verifier`. So does a run that fails or is cancelled before its table is
+# written: a run that measured nothing is reported with the step that stopped
+# it, never left as a red run nobody reads (2026-10-22..11-06 went unreported
+# that way).
+#
+# Weekly, not nightly. A check that NO test notices already fails `blz check`
+# through `--gate`, so the merge train cannot land one; what waits for this
+# run is the per-gate table — which gates notice each check — and a catcher
+# lost from it is reported up to a week late. Nightly, the table cost ~3,900
+# runner-minutes a month (seven complete runs of 144-253 min, master moving on
+# 20 days of 30): more than every merge-train gate together. A table wanted
+# sooner is one dispatch away: `gh workflow run weekly-ablation.yml`.
+#
+# The machine is the gate's: the same runner label and the same setup action
+# with the same inputs as ci.yml and merge-train.yml, because the suite this
+# runs includes the API tests that need the wasm32-wasip1 sysroot.
+#
+# Cost control: a scheduled run of a week, or on a commit, already measured ends
+# after the checkout.
+
+on:
+  schedule:
+    # From Sunday to Wednesday, and one of them measures: a run gives way to the merge train, at the most three
+    # times, and one of a week already measured ends after its checkout (.github/scripts/gives_way.sh).
+    - cron: "41 10 * * 0-3" # 04:41 at UTC-6, after the benchmarks
+  workflow_dispatch:
+
+concurrency:
+  group: weekly-ablation
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read
+  issues: write
+  pull-requests: read # gives_way.sh: is a pull request ready to merge?
+
+jobs:
+  ablation:
+    runs-on: ${{ fromJSON(vars.BLITZ_RUNS_ON || '["ubuntu-latest"]') }}
+    # The most a hosted job may run. The slowest complete run took 253 min, and
+    # the same work varies ~1.5x between hosted runners: a run cut at 300 min
+    # spends the whole budget and leaves a week with no table.
+    timeout-minutes: 360
+    steps:
+      - id: checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      # Asked for by hand, it measures whatever waits.
+      - name: Is this week's measurement due?
+        id: way
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/gives_way.sh weekly-ablation.yml "Measured" week same >> "$GITHUB_OUTPUT"
+
+      - name: Gate setup (git identity + wasm32-wasip1 toolchain)
+        id: setup
+        if: steps.way.outputs.answer == 'yes'
+        uses: ./.github/actions/blitz-gate-setup
+
+      # HEAD's own compiler (.github/scripts/head_compiler.sh: seeded from the
+      # verified C of HEAD's tree, not from a checkpoint master may have moved
+      # past since this run's commit).
+      - name: Build master's compiler
+        id: build
+        if: steps.way.outputs.answer == 'yes'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/head_compiler.sh
+
+      # The suite once first: the harness's observe run needs a green tree to ablate against.
+      - name: Ablate every code
+        id: ablate
+        if: steps.way.outputs.answer == 'yes'
+        env:
+          WAY_TOKEN: ${{ github.token }}      # gives_way.sh asks with it what waits; the work has none
+        run: |
+          set +e -uo pipefail     # the exit is read below, and a step begins under `bash -e`
+          .github/scripts/gives_way.sh weekly-ablation.yml "Measured" while \
+            bash -c './blitz.sh rebuild || exit 1; python3 tools/verifier_ablation.py --strict'
+          code=$?
+          [ $code -ne 75 ] || exit 0      # it gave way to the merge train, and measured nothing
+          echo "failed=$([ $code -eq 3 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          [ $code -eq 0 ] || [ $code -eq 3 ] || exit 1
+          [ -s build/ablation/ablation.tsv ] || { echo "::error::the harness exited $code and wrote no build/ablation/ablation.tsv"; exit 1; }
+
+      # The observe runs' output too: a run whose baseline is not green stops
+      # before it writes a table, and its observe output is the only record
+      # of which unit failed (2026-11-22, attempt 1, kept none).
+      - name: Keep the table
+        id: keep
+        if: always() && (steps.ablate.outcome == 'success' || steps.ablate.outcome == 'failure') && env.GAVE_WAY != 'yes'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ablation
+          path: |
+            build/ablation/ablation.tsv
+            build/ablation/summary.md
+            build/ablation/observe.*.out
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Report a check nothing tests
+        id: verdict
+        if: steps.ablate.outputs.failed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh label create area:verifier --color 1D76DB 2>/dev/null || true
+          body="$(cat build/ablation/summary.md)
+
+          Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          # "verifier ablation", not the workflow's name: an issue opened while
+          # it ran nightly is still the one to update.
+          num=$(gh issue list --label area:verifier --state open --search "in:title verifier ablation" \
+                  --json number --jq '.[0].number // empty')
+          if [ -n "$num" ]; then
+            gh issue comment "$num" --body "$body"
+          else
+            gh issue create --title "Weekly verifier ablation: a check fails nothing" --label area:verifier --label bug --body "$body"
+          fi
+
+      # The step whose success says that this run measured: gives_way.sh reads the week by it.
+      - name: Measured
+        id: measured
+        if: steps.ablate.outcome == 'success' && env.GAVE_WAY != 'yes'
+        run: echo "measured on ${GITHUB_SHA::8}"
+
+      - name: Gave way to the merge train
+        id: busy
+        if: steps.way.outputs.answer == 'busy' || env.GAVE_WAY == 'yes'
+        run: echo "This run gave the machine to the merge train and measured nothing; tomorrow's asks again." | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # Any step that failed — the build, the suite under it, the harness, the
+      # upload, the verdict report above — or a cancellation (the job's
+      # timeout) reaches the same issue, naming the step. The names come from
+      # the `steps` context, which holds a step's outcome the moment it ends
+      # (the jobs API does not: it still showed no failed step when this ran),
+      # and which lists only steps with an `id` — so EVERY step above has one,
+      # and a failure the context does not name is reported as exactly that.
+      - name: Report a run that measured nothing
+        if: failure() || cancelled()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STEPS: ${{ toJSON(steps) }}
+        run: |
+          set -euo pipefail
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          steps=$(jq -r 'to_entries[] | select(.value.outcome == "failure" or .value.outcome == "cancelled")
+                         | "- `\(.key)` (\(.value.outcome))"' <<< "$STEPS")
+          [ -n "$steps" ] || steps="- no step with an \`id\` failed — a step without one did; read the run log"
+          table=no
+          [ -s build/ablation/ablation.tsv ] && table=yes
+          body="**The weekly verifier ablation did not finish** on \`${GITHUB_SHA::8}\` (${{ github.event_name }}, attempt $GITHUB_RUN_ATTEMPT).
+
+          Stopped at:
+          $steps
+
+          Table written: $table — a run without one measured nothing.
+
+          Run: $run_url"
+          gh label create area:verifier --color 1D76DB 2>/dev/null || true
+          num=$(gh issue list --label area:verifier --state open --search "in:title verifier ablation" \
+                  --json number --jq '.[0].number // empty')
+          if [ -n "$num" ]; then
+            gh issue comment "$num" --body "$body"
+          else
+            gh issue create --title "Weekly verifier ablation: a run measured nothing" --label area:verifier --label bug --body "$body"
+          fi

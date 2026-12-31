@@ -1,0 +1,3113 @@
+// =========================================================================
+// vir_lower.blz — lower each typed function body to the lowered form (vir.blz)
+// =========================================================================
+// The lifetime model reads the form: in each compile that judges lifetimes,
+// lc_told.blz has Vir_run lower the bodies, and each group of bodies is checked
+// by the structural checker (vir_check.blz) before the model takes it. A body
+// that the check refuses, or that holds an UNSUPPORTED statement, is marked
+// incomplete. With BLITZ_VIR set, main.blz runs Vir_run again, for what it
+// prints:
+//
+//   BLITZ_VIR=<any>   every body lowered and checked, one group of bodies
+//                     held at a time, and the counts printed
+//   BLITZ_VIR_BODIES=1  one VIRBODY line per body (file, name, line, verdict)
+//   BLITZ_VIR_DUMP=<s>[,<s>…]  dump every body whose `<file>:<name>`
+//                     contains one of the patterns
+//   BLITZ_VIR=addr    the addresses the bodies state, as the lifetime model
+//                     would be handed them, one line each (vir_addr.blz)
+//
+// What the lowering makes ONE form of:
+//   - every call spelling — a call, a receiver call (UFCS, the namespace form,
+//     an arena-first method whose arena is hoisted), a pipeline — is one CALL
+//     whose operands are in the callee's parameter order (ASTNode_call_operand),
+//     the ambient arena first for an `allocs` callee;
+//   - the calls no node spells (ASTAnnex.emit_calls: Show, Equal, Hash, an
+//     invariant at a write or a construction, the cleanups an arena's free
+//     runs) are CALLs at the place they run, flagged emitted;
+//   - `defer` and `with arena` bodies are lowered again on every exit edge
+//     they run on — `return`, `?`, `break`, `continue`, the block's end — in
+//     the order they run, each placement marked (VIR_S_DRUN) so the checker can
+//     prove none is missing;
+//   - `?`, `??`, `and`, `or`, `if`, `match` are branches; operands are
+//     evaluated in the order Blitz states (codegen_order.blz) into temporaries;
+//   - a match arm's payload bindings are locals assigned from the payload;
+//   - a closure literal is a body of its own whose captures are explicit.
+// Anything else is UNSUPPORTED(<node kind>): the body is incomplete and the
+// kind is counted.
+//
+// Defines: VirLower, Vir_run, Vir_lower_body and the per-node lowering.
+// =========================================================================
+
+import "src/tc_error_kind.blz"
+import "src/vir.blz"
+import "src/vir_check.blz"
+import "src/vir_addr.blz"
+import "src/vir_file.blz"
+import "src/lc_model.blz"
+import "src/lcm_ask.blz"
+import "src/operand_place.blz"
+import "src/parser.blz"
+import "src/compose.blz"
+import "src/decl_index.blz"
+import "src/emitted_body.blz"
+import "src/arena_hint.blz"
+import "src/ffi_registry.blz"
+import "src/intrinsics.blz"
+import "src/typechecker.blz"
+import "src/tc_arena_cleanups.blz"
+import "src/tc_emitted.blz"
+import "src/tc_generated.blz"
+import "src/tc_registries.blz"
+import "src/tc_call.blz"
+import "src/tc_typeresolve.blz"
+import "src/tc_unknown_fn.blz"
+import "src/tc_overflow.blz"
+import "src/tc_templates.blz"
+import "src/tc_immutability.blz"
+import "src/tc_imports.blz"
+import "src/ty.blz"
+import "std/os.blz"
+import "src/lc_unkept.blz"
+
+// An exit-scope entry (VirFrame.sc_kind).
+const VIR_SC_DEFER: i64 = 1
+const VIR_SC_WITH: i64 = 2
+
+// Overflow modes of the operations being lowered.
+const VIR_OVF_EXACT: i64 = 0
+const VIR_OVF_CHECKED: i64 = 1
+const VIR_OVF_WRAPPING: i64 = 2
+
+@doc(
+    purpose: "The lowering state of one body: the body, its current block, its bindings by id, its exit scopes (`defer` and `with arena` entries, with the marks that open each block and loop), its ambient arenas, and the contract it states."
+    why: "A closure literal is lowered as a body of its own while its parent is half lowered, so the state is a frame with a parent (@field(parent)), and a binding the closure names that it does not declare is found in the parent chain and made a capture."
+)
+struct VirFrame
+    b: *VirBody
+    idx: i64
+    parent: *VirFrame
+    cur: i64
+    bid_loc: Vec<i64>
+    name_loc_names: Vec<string>
+    name_loc_locals: Vec<i64>
+    ret: i64
+    sc_kind: Vec<i64>
+    sc_node: Vec<*ASTNode>
+    sc_id: Vec<i64>
+    marks: Vec<i64>
+    loop_break: Vec<i64>
+    loop_cont: Vec<i64>
+    loop_mark: Vec<i64>
+    // Per enclosing loop: the body's local count when the loop began — a
+    // `break` / `continue` ends the scope of every binding declared since.
+    loop_lmark: Vec<i64>
+    // The parameters and locals whose scope is open, in the order declared: a
+    // scope's end drops its own (Vir_scope_end).
+    open: Vec<i64>
+    // The temporaries a statement being lowered took the address of
+    // (Vir_addr_of): each one's storage ends with that statement.
+    taken: Vec<i64>
+    // A table-driven test's row (`case`), the local every use of it names; -1.
+    row: i64
+    amb: Vec<i64>
+    ens: *ASTNode
+    old_nodes: Vec<*ASTNode>
+    old_temps: Vec<i64>
+    in_ensure: bool
+    defer_limit: i64
+    ovf_mode: i64
+    // Where a `checked(e)` being lowered goes at a step that fails; -1 until one can (Vir_ovf_fails).
+    ovf_fail: i64
+    memo_nodes: Vec<*ASTNode>
+    memo_ops: Vec<i64>
+    last_emitted: *ASTNode
+    by_name: bool
+    // The body of a `spawn` literal.
+    task: bool
+end
+
+// A unit the compiler emits, as the lowering reads it: the event that an arm
+// (@field(event)) of the machine @field(owner) declares, or an invariant checker whose
+// statements are predicates (@field(predicates)).
+struct VirUnit
+    event: *ASTNode
+    owner: string
+    predicates: bool
+end
+
+// What every group's lowering reads: the run's arena (where the counts
+// live), the typechecker's records, the declarations, the options.
+struct VirEnv
+    pa: *Arena
+    tc: *TypeChecker
+    decls: *DeclIndex
+    prog: *VirProg
+    dump: string
+    bodies_line: bool
+    // Mode "model" (BLITZ_LC_MODEL=1): the lifetime model over every body (lc_model.blz).
+    model: *LcmProg
+    // Mode "model": a generic function is lowered once per instance the
+    // typechecker walked, its type parameters bound, as codegen emits it
+    // (Vir_instances). While one is lowered @field(inst) is its bindings and
+    // @field(inst_key) its key; @field(inst_names) is each instance's body
+    // name by its position in TemplateInstances, "" for one with no body.
+    per_inst: bool
+    inst: *TyBindings
+    inst_key: string
+    // The number of that instance's walk, 0 outside one.
+    inst_walk: i64
+    inst_names: Vec<string>
+    // Parallel to it: the name of the invariant checker of each instance of a
+    // generic struct that declares an `invariant`
+    // (`<struct><<type arguments>>__check_invariants`), "" for any other.
+    inv_names: Vec<string>
+    // The body being lowered is a generic's template, read as written
+    // (Vir_template): no instance of it exists to read it as.
+    as_tmpl: bool
+    // The type parameters of that template, as GenericDef names them (`K,V`).
+    tmpl_params: string
+    // The templates not lowered so far, each with its file, and those a
+    // template read as written calls by their template (Vir_templates).
+    tmpl_held: Vec<*ASTNode>
+    tmpl_file: Vec<string>
+    tmpl_need: Vec<*ASTNode>
+    // The generic structs whose invariant checker a template read as written
+    // runs, by the checker's name: each is lowered as written too
+    // (Vir_template_checkers).
+    checker_need: Vec<string>
+end
+
+struct VirLower
+    a: *Arena
+    pa: *Arena
+    tc: *TypeChecker
+    decls: *DeclIndex
+    prog: *VirProg
+    f: *VirFrame
+    group: Vec<*VirBody>
+    file: string
+    dump: string
+    bodies_line: bool
+    emitted_flag: bool
+    clo_count: i64
+    // The literal the `spawn` being lowered starts, or null.
+    task: *ASTNode
+    ops: Vec<i64>
+    env: *VirEnv
+end
+
+// The recorded type @field(t) in the terms of the instance being lowered.
+fn Vir_vt(lw: *VirLower, t: *Ty) -> *Ty
+    if t == null or lw.env == null or lw.env.inst == null return t end
+    return Ty_subst(lw.pa, t, lw.env.inst)
+end
+
+// The receiver slot of the call @field(call), in the instance being lowered.
+fn Vir_recv_slot(lw: *VirLower, call: *ASTNode) -> i64
+    if lw.env != null and lw.env.inst != null return ASTNode_callee_recv_in(call, lw.env.inst_key) end
+    return ASTNode_callees_recv_at(call, 0)
+end
+
+// --- Frames, locals, statements -----------------------------------------
+
+fn Vir_frame_new(a: *Arena, b: *VirBody, idx: i64, parent: *VirFrame) -> *VirFrame
+    mut f: *VirFrame = VirFrame.alloc(a)
+    f.b = b
+    f.idx = idx
+    f.parent = parent
+    f.bid_loc = Vec.new(a, 4)
+    f.name_loc_names = Vec.new(a, 4)
+    f.name_loc_locals = Vec.new(a, 4)
+    f.ret = 0 - 1
+    f.sc_kind = Vec.new(a, 4)
+    f.sc_node = Vec.new(a, 4)
+    f.sc_id = Vec.new(a, 4)
+    f.marks = Vec.new(a, 4)
+    f.loop_break = Vec.new(a, 4)
+    f.loop_cont = Vec.new(a, 4)
+    f.loop_mark = Vec.new(a, 4)
+    f.loop_lmark = Vec.new(a, 4)
+    f.open = Vec.new(a, 4)
+    f.taken = Vec.new(a, 2)
+    f.row = 0 - 1
+    f.amb = Vec.new(a, 4)
+    f.old_nodes = Vec.new(a, 4)
+    f.old_temps = Vec.new(a, 4)
+    f.defer_limit = 0 - 1
+    f.ovf_fail = 0 - 1
+    f.memo_nodes = Vec.new(a, 4)
+    f.memo_ops = Vec.new(a, 4)
+    f.cur = Vir_block(b)
+    return f
+end
+
+// The local binding id @field(bid) is in frame @field(f), or -1.
+fn Vir_bid_lookup(f: *VirFrame, bid: i64) -> i64
+    if bid <= 0 or bid >= f.bid_loc.length return 0 - 1 end
+    return f.bid_loc[bid] - 1
+end
+
+fn Vir_bid_set(f: *VirFrame, bid: i64, l: i64)
+    loop
+        if f.bid_loc.length > bid break end
+        f.bid_loc.push(0)
+    end
+    f.bid_loc[bid] = l + 1
+end
+
+// Declare the binding @field(node) makes in the current frame.
+fn Vir_declare(lw: *VirLower, node: *ASTNode, kind: i64) -> i64
+    mut f: *VirFrame = lw.f
+    const bid: i64 = node.binding_id
+    mut t: *Ty = Vir_vt(lw, node.value_ty)
+    if t == null and node.condition != null
+        t = Vir_vt(lw, node.condition.denotes)
+        if t == null t = Vir_vt(lw, Ty_of_written(lw.a, node.condition)) end
+    end
+    if bid > 0
+        const had: i64 = Vir_bid_lookup(f, bid)
+        if had >= 0 and f.b.l_kind[had] == VIR_L_IMPLICIT
+            // A use reached this binding before its declaration did.
+            Vir_unsupported(lw, node, "binding-used-before-declared")
+        end
+        const l: i64 = Vir_local(f.b, kind, bid, node.lexeme, t)
+        Vir_bid_set(f, bid, l)
+        f.open.push(l)
+        // What the lowering itself reads of a unit it finds by name.
+        if f.by_name
+            f.name_loc_names.push(node.lexeme)
+            f.name_loc_locals.push(l)
+        end
+        return l
+    end
+    const l: i64 = Vir_local(f.b, kind, 0, node.lexeme, t)
+    f.open.push(l)
+    if f.by_name
+        f.name_loc_names.push(node.lexeme)
+        f.name_loc_locals.push(l)
+        return l
+    end
+    if kind == VIR_L_PARAM or kind == VIR_L_LOCAL Vir_unsupported(lw, node, "binding-without-id") end
+    return l
+end
+
+fn Vir_name_lookup(f: *VirFrame, name: string) -> i64
+    mut i: i64 = f.name_loc_names.length - 1
+    loop
+        if i < 0 break end
+        if f.name_loc_names[i].eq(name) return f.name_loc_locals[i] end
+        i = i - 1
+    end
+    return 0 - 1
+end
+
+@doc(
+    purpose: "The local of frame @field(f) the binding id @field(bid) (spelled @field(name)) names: its own, else the parent's made a capture of this frame, else — no frame declares it — an IMPLICIT local of the outermost frame (`self`, `result`, a test's `case`)."
+    why: "Binding ids are unique within a top-level declaration, closures included (ASTNode.binding_id), so the parent chain is searched by id, never by name: a closure naming an outer `x` captures that `x`, not a sibling's."
+)
+fn Vir_bid_local(f: *VirFrame, bid: i64, name: string, t: *Ty) -> i64
+    const have: i64 = Vir_bid_lookup(f, bid)
+    if have >= 0 return have end
+    if f.parent == null and f.row >= 0 and name.eq(CASE_BINDING)
+        Vir_bid_set(f, bid, f.row)
+        return f.row
+    end
+    if f.parent == null
+        const l: i64 = Vir_local(f.b, VIR_L_IMPLICIT, bid, name, t)
+        Vir_bid_set(f, bid, l)
+        return l
+    end
+    const outer: i64 = Vir_bid_local(f.parent, bid, name, t)
+    mut kind: i64 = VIR_L_CAPTURE
+    // A captured `with arena` binding is still read by address.
+    if f.parent.b.l_kind[outer] == VIR_L_ARENA kind = VIR_L_ARENA end
+    const l: i64 = Vir_local(f.b, kind, bid, name, t)
+    f.b.cap_outer.push(outer)
+    f.b.cap_inner.push(l)
+    Vir_bid_set(f, bid, l)
+    return l
+end
+
+// The ambient arena: the local holding it, and whether the arena is that
+// local's address (a local `Arena` value).
+struct VirAmb
+    l: i64
+    addr: bool
+end
+
+// The ambient a frame has by scope alone: its innermost `with arena` binding
+// or `allocs`/`main`/`test` arena, or, in a closure, the one it inherits. -1
+// when it has none — a parameter or local arena is not a scope's ambient.
+@doc(
+    purpose: "The local holding the ambient arena of frame @field(f), and whether the arena is that local's ADDRESS (a local `Arena` value): the innermost `with arena` binding or the `allocs` / `main` / `test` arena; in a closure, the parent's, captured; else the first `*Arena` parameter or local the frame declares, then the first `Arena` value. -1 when there is none."
+    why: "The order codegen resolves it in (CodeGen_resolve_ambient, CodeGen_find_ambient_arena) — the arena an f-string, an `alloc` and an `allocs` call are given — made an explicit operand, so a reader of the lowered form sees which arena each allocates in. Only a local whose scope is open is one (VirFrame.open): a block that has ended has no arena to lend."
+)
+fn Vir_ambient_scoped(f: *VirFrame) -> VirAmb
+    if f.amb.length > 0
+        const top: i64 = f.amb[f.amb.length - 1]
+        return VirAmb { l: top, addr: f.b.l_kind[top] == VIR_L_ARENA }
+    end
+    if f.parent != null
+        const outer: VirAmb = Vir_ambient_scoped(f.parent)
+        if outer.l >= 0
+            const l: i64 = Vir_local(f.b, VIR_L_CAPTURE, f.parent.b.l_bid[outer.l], f.parent.b.l_name[outer.l], f.parent.b.l_ty[outer.l])
+            f.b.cap_outer.push(outer.l)
+            f.b.cap_inner.push(l)
+            if outer.addr == false f.amb.push(l) end
+            return VirAmb { l: l, addr: outer.addr }
+        end
+    end
+    return VirAmb { l: 0 - 1, addr: false }
+end
+
+fn Vir_ambient(f: *VirFrame) -> VirAmb
+    if f.amb.length > 0
+        // A `with arena` binding holds the arena itself; the others hold a
+        // pointer to one.
+        const top: i64 = f.amb[f.amb.length - 1]
+        return VirAmb { l: top, addr: f.b.l_kind[top] == VIR_L_ARENA }
+    end
+    if f.parent != null
+        // A closure inherits the ambient of the scope it is written in only
+        // where that scope has one (ArenaHint_ambient_at: a `with arena`
+        // block, an `allocs`/`main`/`test` arena, or one its own parent
+        // closure inherited) — never the parent's `*Arena` parameter, which
+        // codegen does not hand it; else its own frame's arena, as below.
+        const outer: VirAmb = Vir_ambient_scoped(f.parent)
+        if outer.l >= 0
+            const l: i64 = Vir_local(f.b, VIR_L_CAPTURE, f.parent.b.l_bid[outer.l], f.parent.b.l_name[outer.l], f.parent.b.l_ty[outer.l])
+            f.b.cap_outer.push(outer.l)
+            f.b.cap_inner.push(l)
+            if outer.addr == false f.amb.push(l) end
+            return VirAmb { l: l, addr: outer.addr }
+        end
+    end
+    // A pointer to an arena before an `Arena`, and of each kind in the order of the
+    // table codegen scans: a closure's parameters, its captures, its body's locals.
+    const caps: Vec<i64> = Vir_arena_captures(f)
+    for want in 0 .. 2
+        for i in 0 .. f.open.length
+            const l: i64 = f.open[i]
+            if f.b.l_kind[l] == VIR_L_PARAM and Vir_arena_kind(f.b.l_ty[l]) == want + 1 return VirAmb { l: l, addr: want == 1 } end
+        end
+        for i in 0 .. caps.length
+            // (A closure parameter it calls stands for captures no body here names.)
+            if caps[i] < 0 return VirAmb { l: 0 - 1, addr: false } end
+            if Vir_arena_kind(f.b.l_ty[caps[i]]) == want + 1 return VirAmb { l: caps[i], addr: want == 1 } end
+        end
+        for i in 0 .. f.open.length
+            const l: i64 = f.open[i]
+            if f.b.l_kind[l] == VIR_L_LOCAL and Vir_arena_kind(f.b.l_ty[l]) == want + 1 return VirAmb { l: l, addr: want == 1 } end
+        end
+    end
+    return VirAmb { l: 0 - 1, addr: false }
+end
+
+// 1 a pointer to an arena, 2 an `Arena`, 0 anything else.
+fn Vir_arena_kind(t: *Ty) -> i64
+    if Ty_is_arena_ptr(t) return 1 end
+    if Ty_is_named(t, "Arena") return 2 end
+    return 0
+end
+
+@doc(
+    purpose: "The captures of closure frame @field(f) that may hold an arena, as locals of the frame, in the order codegen gives them to the closure's C function: that of the first reference of each name in the closure's declaration, or, for a `spawn` literal, of the parameters its task is handed (AST_task_params); -1 for a closure parameter of an enclosing function it reads. Empty in any other frame."
+    why: "A capture is made a local where the body first names it (Vir_bid_local), so an f-string written before that, or in a closure that names no other, found no arena and was lowered unsupported, where the emitted program builds its text in the captured one (CodeGen_find_ambient_arena scans the captures CodeGen_capture_entries lists). The names are walked as codegen walks them (CodeGen_literal_idents), and which binding a name reads is its binding id, which the frames answer for."
+)
+fn Vir_arena_captures(f: *VirFrame) -> Vec<i64>
+    mut out: Vec<i64> = Vec.new(f.open.arena, 2)
+    if f.parent == null or f.b.decl == null or f.b.decl.type != NodeType.FunctionLiteral return out end
+    mut names: Vec<string> = Vec.new(f.open.arena, 8)
+    mut refs: Vec<*ASTNode> = Vec.new(f.open.arena, 8)
+    for k in 0 .. FN_LITERAL_PARTS
+        Vir_captured_names(f, FnLiteral_part(f.b.decl, k), &names, &refs)
+    end
+    if f.task
+        mut top: *VirFrame = f.parent
+        loop
+            if top.parent == null break end
+            top = top.parent
+        end
+        mut by_param: Vec<*ASTNode> = Vec.new(f.open.arena, 4)
+        const ps: Vec<*ASTNode> = AST_task_params(f.open.arena, top.b.decl, f.b.decl)
+        for p in 0 .. ps.length
+            for i in 0 .. refs.length
+                if refs[i] != null and refs[i].binding_id == ps[p].binding_id by_param.push(refs[i]) end
+            end
+        end
+        refs = by_param
+    end
+    for i in 0 .. refs.length
+        const r: *ASTNode = refs[i]
+        if r == null continue end
+        const t: *Ty = Vir_outer_ty(f, r.binding_id)
+        if Vir_arena_kind(t) > 0 out.push(Vir_bid_local(f, r.binding_id, r.lexeme, t)) else out.push(0 - 1) end
+    end
+    return out
+end
+
+// The type of binding @field(bid) where a frame around @field(f) declares it, or null.
+fn Vir_outer_ty(f: *VirFrame, bid: i64) -> *Ty
+    mut g: *VirFrame = f.parent
+    loop
+        if g == null return null end
+        const l: i64 = Vir_bid_lookup(g, bid)
+        if l >= 0 return g.b.l_ty[l] end
+        g = g.parent
+    end
+end
+
+// Is binding @field(bid) a closure parameter of a function around @field(f)?
+fn Vir_outer_closure(f: *VirFrame, bid: i64) -> bool
+    mut g: *VirFrame = f.parent
+    loop
+        if g == null return false end
+        if g.b.decl != null
+            for i in 0 .. g.b.decl.children.length
+                const c: *ASTNode = g.b.decl.children[i]
+                if c != null and c.binding_id == bid and ASTNode_is_fn_type(c.condition) return true end
+            end
+        end
+        g = g.parent
+    end
+end
+
+// The names @field(node) reads, each once at its first reference, and per name the
+// reference that reads a binding of an enclosing frame, where that may hold an
+// arena or is a closure parameter (null otherwise).
+fn Vir_captured_names(f: *VirFrame, node: *ASTNode, names: *Vec<string>, refs: *Vec<*ASTNode>)
+    if node == null return end
+    if node.type == NodeType.BinaryOp and (node.lexeme.eq(".") or node.lexeme.eq("?."))
+        Vir_captured_names(f, node.left, names, refs)
+        return
+    end
+    if node.type == NodeType.Identifier
+        mut at: i64 = 0 - 1
+        for i in 0 .. names.length
+            if names[i].eq(node.lexeme) at = i end
+        end
+        if at < 0
+            at = names.length
+            names.push(node.lexeme)
+            Vec_push<*ASTNode>(refs, null)
+        end
+        if refs[at] == null and (Vir_arena_kind(Vir_outer_ty(f, node.binding_id)) > 0 or Vir_outer_closure(f, node.binding_id)) refs[at] = node end
+    end
+    Vir_captured_names(f, node.left, names, refs)
+    Vir_captured_names(f, node.right, names, refs)
+    Vir_captured_names(f, node.condition, names, refs)
+    Vir_captured_names(f, node.body, names, refs)
+    Vir_captured_names(f, node.alt_body, names, refs)
+    for i in 0 .. node.children.length
+        Vir_captured_names(f, node.children[i], names, refs)
+    end
+end
+
+// The ambient arena of the current frame as an operand (Vir_ambient), -1.
+fn Vir_ambient_op(lw: *VirLower) -> i64
+    const am: VirAmb = Vir_ambient(lw.f)
+    if am.l < 0 return 0 - 1 end
+    const root: i64 = lw.f.b.l_root[am.l]
+    if am.addr return Vir_operand(lw.f.b, VIR_O_ADDR, root, "") end
+    return Vir_copy(lw.f.b, root)
+end
+
+// The current block, a fresh one when it already has its terminator (the
+// code after a `return`, `break` or `continue`, which no edge reaches).
+fn Vir_open(f: *VirFrame) -> i64
+    if f.b.b_term[f.cur] != VIR_T_NONE f.cur = Vir_block(f.b) end
+    return f.cur
+end
+
+// Copy @field(ops) into the pool; the slice's start.
+fn Vir_pool(b: *VirBody, ops: *Vec<i64>) -> i64
+    const a0: i64 = b.pool.length
+    for i in 0 .. ops.length
+        b.pool.push(ops[i])
+    end
+    return a0
+end
+
+fn Vir_emit(lw: *VirLower, kind: i64, sub: i64, dst: i64, ops: *Vec<i64>, text: string, node: *ASTNode) -> i64
+    mut f: *VirFrame = lw.f
+    const blk: i64 = Vir_open(f)
+    const a0: i64 = Vir_pool(f.b, ops)
+    return Vir_stmt(f.b, blk, kind, sub, dst, a0, ops.length, text, node)
+end
+
+// The one- and two-operand forms build their list in the lowering's scratch
+// column (Vir_emit copies it into the pool), so a statement allocates only
+// what it keeps.
+fn Vir_emit0(lw: *VirLower, kind: i64, sub: i64, dst: i64, text: string, node: *ASTNode) -> i64
+    lw.ops.clear()
+    return Vir_emit(lw, kind, sub, dst, &lw.ops, text, node)
+end
+
+fn Vir_emit1(lw: *VirLower, kind: i64, sub: i64, dst: i64, op: i64, text: string, node: *ASTNode) -> i64
+    lw.ops.clear()
+    lw.ops.push(op)
+    return Vir_emit(lw, kind, sub, dst, &lw.ops, text, node)
+end
+
+fn Vir_emit2(lw: *VirLower, kind: i64, sub: i64, dst: i64, x: i64, y: i64, text: string, node: *ASTNode) -> i64
+    lw.ops.clear()
+    lw.ops.push(x)
+    lw.ops.push(y)
+    return Vir_emit(lw, kind, sub, dst, &lw.ops, text, node)
+end
+
+fn Vir_temp(lw: *VirLower, t: *Ty) -> i64
+    const l: i64 = Vir_local(lw.f.b, VIR_L_TEMP, 0, "", t)
+    return lw.f.b.l_root[l]
+end
+
+// The address of place @field(p). A temporary whose own storage it is in (no
+// pointer between) is noted: that storage ends with the statement.
+fn Vir_addr_of(lw: *VirLower, p: i64) -> i64
+    mut f: *VirFrame = lw.f
+    const b: *VirBody = f.b
+    mut q: i64 = p
+    mut through: bool = false
+    loop
+        if b.p_parent[q] < 0 break end
+        if b.p_kind[q] == VIR_P_DEREF or b.p_kind[q] == VIR_P_INDEX through = true end
+        q = b.p_parent[q]
+    end
+    const l: i64 = b.p_local[q]
+    if through == false and b.l_kind[l] == VIR_L_TEMP and (f.taken.length == 0 or f.taken[f.taken.length - 1] != l) f.taken.push(l) end
+    return Vir_operand(f.b, VIR_O_ADDR, p, "")
+end
+
+// `dst = USE(op)` into a fresh temporary; its place.
+fn Vir_to_temp(lw: *VirLower, op: i64, t: *Ty, node: *ASTNode) -> i64
+    const p: i64 = Vir_temp(lw, t)
+    Vir_emit1(lw, VIR_S_ASSIGN, VIR_R_USE, p, op, "", node)
+    return p
+end
+
+fn Vir_goto(lw: *VirLower, target: i64)
+    mut f: *VirFrame = lw.f
+    const blk: i64 = Vir_open(f)
+    Vir_term(f.b, blk, VIR_T_GOTO, 0 - 1, target, 0 - 1)
+end
+
+// The condition @field(op) of a branch at @field(node). One that reads memory
+// through a pointer is read by a statement, which has the line it is read at.
+fn Vir_condition(lw: *VirLower, op: i64, node: *ASTNode) -> i64
+    const b: *VirBody = lw.f.b
+    if op < 0 or b.o_kind[op] != VIR_O_COPY return op end
+    mut p: i64 = b.o_a[op]
+    loop
+        if b.p_parent[p] < 0 return op end
+        if b.p_kind[p] == VIR_P_DEREF or b.p_kind[p] == VIR_P_INDEX break end
+        p = b.p_parent[p]
+    end
+    return Vir_copy(lw.f.b, Vir_to_temp(lw, op, null, node))
+end
+
+fn Vir_switch(lw: *VirLower, op: i64, yes: i64, no: i64)
+    mut f: *VirFrame = lw.f
+    const blk: i64 = Vir_open(f)
+    Vir_term(f.b, blk, VIR_T_SWITCH, op, yes, no)
+end
+
+fn Vir_enter(lw: *VirLower, blk: i64)
+    lw.f.cur = blk
+end
+
+@doc(
+    purpose: "Lower @field(node) as UNSUPPORTED(@field(kind)): a statement naming the kind, the body marked incomplete, the kind counted."
+    why: "A node the lowerer does not model is never dropped: a body that skipped one would count as lowered and make the coverage figure a lie, the shape of a check that never ran."
+)
+fn Vir_unsupported(lw: *VirLower, node: *ASTNode, kind: string) -> i64
+    lw.f.b.complete = false
+    Vir_tally(lw.pa, &lw.prog.uns_kind, &lw.prog.uns_count, kind)
+    Vir_emit0(lw, VIR_S_UNSUPPORTED, 0, 0 - 1, kind, node)
+    return Vir_const(lw.f.b, "?")
+end
+
+// --- Expressions ----------------------------------------------------------
+
+// Is @field(e) an expression that denotes a place (a binding, a field, an
+// element, a dereference)?
+fn Vir_is_place_expr(e: *ASTNode) -> bool
+    if e == null return false end
+    if e.type == NodeType.Identifier return e.binding_id > 0 or e.lexeme.eq("ambient") end
+    if e.type == NodeType.BinaryOp return e.lexeme.eq(".") or e.lexeme.eq("[]") end
+    if e.type == NodeType.UnaryOp return e.lexeme.eq("*") end
+    return false
+end
+
+// May evaluating @field(e) write memory or stop the program in a way an
+// earlier operand's read can observe (a call, an allocation, an f-string)?
+// Read off the subtree's kind summary (AST_may_hold).
+fn Vir_may_write(e: *ASTNode) -> bool
+    // A closure literal runs nothing where it is written.
+    if e == null or e.type == NodeType.FunctionLiteral return false end
+    return AST_may_hold(e, NodeType.FunctionCall) or AST_may_hold(e, NodeType.MethodCall) or AST_may_hold(e, NodeType.Pipeline) or AST_may_hold(e, NodeType.InterpolatedString) or AST_may_hold(e, NodeType.AllocExpr) or AST_may_hold(e, NodeType.SpawnExpr)
+end
+
+// The operand @field(op), copied into a temporary when it reads a place and
+// an operand evaluated after it may write (@field(later)): the value the
+// order Blitz states reads is the one before the write.
+fn Vir_settle(lw: *VirLower, op: i64, later: bool, t: *Ty, node: *ASTNode) -> i64
+    mut b: *VirBody = lw.f.b
+    // A temporary is written once, where it is made: no later operand can.
+    if later and b.o_kind[op] == VIR_O_COPY and b.l_kind[b.p_local[b.o_a[op]]] != VIR_L_TEMP
+        return Vir_copy(b, Vir_to_temp(lw, op, t, node))
+    end
+    return op
+end
+
+// Is @field(e) an `Arena` value that flows into a slot the typechecker recorded
+// as `*Arena` (ASTNode.slot_ty)? In an instance, by the types bound there.
+fn Vir_is_addr_conversion(lw: *VirLower, e: *ASTNode) -> bool
+    if e == null or e.slot_ty == null or e.value_ty == null return false end
+    return Ty_is_arena_ptr(Vir_vt(lw, e.slot_ty)) and Ty_is_named(Vir_vt(lw, e.value_ty), "Arena")
+end
+
+@doc(
+    purpose: "The address of the `Arena` @field(e) where a `*Arena` is stored or passed (Vir_is_addr_conversion): of its place, or of a temporary holding it."
+    why: "The emitted program writes `&` for the conversion wherever the typechecker recorded it — an argument, a field of a literal, a declaration, an assignment, a return, an element, a payload (CodeGen_slot_autoref) — so every value is asked in one place here too (Vir_expr). Read as a copy, a borrow of a binding is a second handle to it. A call's result has no place, and no program that passes one there builds: its temporary ends with the statement."
+)
+fn Vir_converted(lw: *VirLower, e: *ASTNode) -> i64
+    lw.prog.addr_conversions = lw.prog.addr_conversions + 1
+    if Vir_is_place_expr(e) return Vir_addr_of(lw, Vir_place(lw, e)) end
+    const op: i64 = Vir_value(lw, e)
+    if lw.f.b.o_kind[op] == VIR_O_COPY return Vir_addr_of(lw, lw.f.b.o_a[op]) end
+    return Vir_addr_of(lw, Vir_to_temp(lw, op, Vir_vt(lw, e.value_ty), e))
+end
+
+fn Vir_memo_get(f: *VirFrame, e: *ASTNode) -> i64
+    mut i: i64 = f.memo_nodes.length - 1
+    loop
+        if i < 0 break end
+        if f.memo_nodes[i] == e return f.memo_ops[i] end
+        i = i - 1
+    end
+    return 0 - 1
+end
+
+fn Vir_memo_put(f: *VirFrame, e: *ASTNode, op: i64)
+    f.memo_nodes.push(e)
+    f.memo_ops.push(op)
+end
+
+// Which list of emitted calls the instance being lowered has at @field(node)
+// (ASTNode_inst_emits_kind); INST_EMITS_TEMPLATE outside an instance.
+fn Vir_inst_emits(lw: *VirLower, node: *ASTNode) -> i64
+    if lw.env == null or lw.env.inst == null or node == null or node.annex == null return INST_EMITS_TEMPLATE end
+    return ASTNode_inst_emits_kind(lw.a, node, lw.env.inst_key)
+end
+
+@doc(
+    purpose: "What the subscript @field(e) indexes in the body being lowered: the typechecker's record of it (ASTNode.index_class), and in an instance, where the template's walk recorded none, what its receiver's type bound to the instance says, by the rule codegen emits the subscript by (IndexClass_of_type)."
+    why: "A subscript of a value typed by a type parameter has no class as written; codegen decides it per instance from the bound type (CodeGen_index_class), and so does the element it reads: `x[0]` on `x: T` at `T = *Vec<*Arena>` is a dereference and then an element."
+)
+fn Vir_index_class(lw: *VirLower, e: *ASTNode) -> IndexClass
+    if e.index_class != IndexClass.None or lw.env == null or lw.env.inst == null or e.left == null return e.index_class end
+    const l: *ASTNode = e.left
+    mut buffer: bool = false
+    if l.type == NodeType.BinaryOp and (l.lexeme.eq(".") or l.lexeme.eq("?.")) and l.right != null and l.right.lexeme.eq("data") and l.left != null
+        const owner: IndexClass = IndexClass_of_type(lw.a, Vir_vt(lw, l.left.value_ty), false, false)
+        buffer = owner == IndexClass.Vec or owner == IndexClass.Str
+    end
+    return IndexClass_of_type(lw.a, Vir_vt(lw, l.value_ty), buffer, e.in_raw)
+end
+
+// The operand the expression @field(e) gives the slot it flows into: its value
+// (Vir_value), or the address of it (Vir_converted).
+fn Vir_expr(lw: *VirLower, e: *ASTNode) -> i64
+    if Vir_is_addr_conversion(lw, e) return Vir_converted(lw, e) end
+    const op: i64 = Vir_value(lw, e)
+    if Vir_ovf_converts(lw, e) Vir_ovf_fails(lw, e) end
+    return op
+end
+
+@doc(
+    purpose: "The operand the expression @field(e) evaluates to, its evaluation lowered into the current block: a constant, a read of a place, or a temporary its statements assign; then the calls the emitted program makes at @field(e) that no node spells (Vir_emitted)."
+    why: "A node whose result an emitted call names (the literal an invariant checks, the value a Show renders) is remembered for the statement (@field(lw)'s memo), so the emitted call reads that value instead of evaluating the node again. The emitted C holds it in a temporary where it has no place, and that ends with the calls: `({ K t = mk(); K_toString(&t, a); })`."
+)
+fn Vir_value(lw: *VirLower, e: *ASTNode) -> i64
+    mut f: *VirFrame = lw.f
+    if e == null return Vir_const(f.b, "void") end
+    const m: i64 = Vir_memo_get(f, e)
+    if m >= 0 return m end
+    mut op: i64 = Vir_expr_inner(lw, e)
+    // (o_b of a copy: the value leaves its place, `__move_out(place)`.)
+    if ASTNode_moves_out(e) and lw.f.b.o_kind[op] == VIR_O_COPY f.b.o_b[op] = 1 end
+    if ASTNode_emit_count(e) > 0 or ASTNode_emits(e).length > 0 or Vir_inst_emits(lw, e) != INST_EMITS_TEMPLATE
+        if lw.f.last_emitted == e
+            Vir_memo_put(lw.f, e, op)
+            return op
+        end
+        op = Vir_held(lw, e, op)
+        Vir_memo_put(lw.f, e, op)
+        const mark: i64 = lw.f.taken.length
+        Vir_emitted(lw, e)
+        op = Vir_held_end(lw, e, op, mark)
+    end
+    return op
+end
+
+// The value @field(op) of @field(e), which emitted calls are handed by pointer: as
+// it is where @field(e) is a place; else in a temporary of its own, a part of
+// another value included (`mk().k`).
+fn Vir_held(lw: *VirLower, e: *ASTNode, op: i64) -> i64
+    const b: *VirBody = lw.f.b
+    if b.o_kind[op] != VIR_O_COPY or Operand_is_place(lw.pa, e, Vir_bind(lw)) return op end
+    const p: i64 = b.o_a[op]
+    if b.p_parent[p] < 0 and b.l_kind[b.p_local[p]] == VIR_L_TEMP return op end
+    return Vir_copy(lw.f.b, Vir_to_temp(lw, op, Vir_vt(lw, e.value_ty), e))
+end
+
+// The temporaries emitted calls of @field(e) were handed by address, noted since
+// entry @field(mark) of VirFrame.taken, end here. The value @field(op) that is in
+// one outlives it as the copy the emitted C yields.
+fn Vir_held_end(lw: *VirLower, e: *ASTNode, op: i64, mark: i64) -> i64
+    mut out: i64 = op
+    for i in mark .. lw.f.taken.length
+        const l: i64 = lw.f.taken[i]
+        if lw.f.b.o_kind[out] == VIR_O_COPY and lw.f.b.p_local[lw.f.b.o_a[out]] == l
+            out = Vir_copy(lw.f.b, Vir_to_temp(lw, out, Vir_vt(lw, e.value_ty), e))
+            Vir_memo_put(lw.f, e, out)
+        end
+        Vir_dead(lw, l)
+    end
+    lw.f.taken.truncate(mark)
+    return out
+end
+
+// The type arguments of the instance being lowered; null as written.
+fn Vir_bind(lw: *VirLower) -> *TyBindings
+    if lw.env == null return null end
+    return lw.env.inst
+end
+
+fn Vir_expr_inner(lw: *VirLower, e: *ASTNode) -> i64
+    mut b: *VirBody = lw.f.b
+    const t: NodeType = e.type
+    if t == NodeType.NumberLiteral or t == NodeType.StringLiteral return Vir_const(b, e.lexeme) end
+    if t == NodeType.Identifier return Vir_ident(lw, e) end
+    if t == NodeType.BinaryOp return Vir_binary(lw, e) end
+    if t == NodeType.UnaryOp return Vir_unary(lw, e) end
+    if t == NodeType.FunctionCall or t == NodeType.MethodCall return Vir_call(lw, e, false) end
+    if t == NodeType.Pipeline
+        if e.right != null and (e.right.type == NodeType.FunctionCall or e.right.type == NodeType.MethodCall) and ASTNode_piped(e.right) == e.left
+            return Vir_call(lw, e.right, false)
+        end
+        return Vir_unsupported(lw, e, "Pipeline-unrecorded")
+    end
+    if t == NodeType.InterpolatedString return Vir_fstring(lw, e) end
+    if t == NodeType.FormatSpec return Vir_expr(lw, e.left) end
+    if t == NodeType.FunctionLiteral return Vir_closure(lw, e) end
+    if t == NodeType.AllocExpr return Vir_alloc(lw, e) end
+    if t == NodeType.SpawnExpr return Vir_spawn(lw, e) end
+    if t == NodeType.OverflowForm return Vir_ovf_form(lw, e) end
+    if t == NodeType.OldExpr
+        for i in 0 .. lw.f.old_nodes.length
+            if lw.f.old_nodes[i] == e return Vir_copy(b, lw.f.old_temps[i]) end
+        end
+        return Vir_unsupported(lw, e, "OldExpr-outside-ensure")
+    end
+    return Vir_unsupported(lw, e, Vir_kind_name(t))
+end
+
+@doc(
+    purpose: "The type place @field(p) of the current body has, from the lowered form alone: a root's declared type, a dereference's pointee, a field's member type off its aggregate's declaration. null where none of those is known (an index, an untyped local)."
+    why: "A unit the compiler emits (`src/emitted_body.blz`) is AST built after the typechecker, so its expressions record no type; its places still have one, read off the locals' declared types and the declarations, and a field through a pointer needs it to be a dereference."
+)
+fn Vir_place_ty(lw: *VirLower, p: i64) -> *Ty
+    const b: *VirBody = lw.f.b
+    const k: i64 = b.p_kind[p]
+    if b.p_parent[p] < 0 return b.l_ty[b.p_local[p]] end
+    const pt: *Ty = Vir_place_ty(lw, b.p_parent[p])
+    if pt == null return null end
+    if k == VIR_P_DEREF
+        if Ty_is_pointer(pt) return Ty_pointee(lw.a, pt) end
+        return null
+    end
+    if k == VIR_P_FIELD
+        const def: *ASTNode = DeclIndex_aggregate(lw.decls, pt)
+        if def == null return null end
+        const ms: Vec<*Ty> = ArenaHint_member_tys(lw.a, lw.decls, pt)
+        for i in 0 .. ms.length
+            if i < def.children.length and def.children[i] != null and def.children[i].lexeme.eq(b.p_text[p]) return ms[i] end
+        end
+    end
+    return null
+end
+
+fn Vir_ident(lw: *VirLower, e: *ASTNode) -> i64
+    mut f: *VirFrame = lw.f
+    if e.binding_id > 0
+        const p: i64 = Vir_ident_place(lw, e)
+        // A `with arena` binding names its arena by address (the language
+        // types it `*Arena`; the object is the local).
+        if lw.f.b.l_kind[lw.f.b.p_local[p]] == VIR_L_ARENA return Vir_operand(lw.f.b, VIR_O_ADDR, p, "") end
+        return Vir_copy(lw.f.b, p)
+    end
+    if e.lexeme.eq("ambient")
+        const am: i64 = Vir_ambient_op(lw)
+        if am < 0 return Vir_unsupported(lw, e, "ambient-without-arena") end
+        return am
+    end
+    if f.by_name
+        const l: i64 = Vir_name_lookup(f, e.lexeme)
+        if l >= 0 return Vir_copy(f.b, f.b.l_root[l]) end
+    end
+    if e.lexeme.eq("true") or e.lexeme.eq("false") or e.lexeme.eq("null") return Vir_const(f.b, e.lexeme) end
+    // A top-level name: a `const`, a function, an enum member or a tag. The
+    // typechecker's record that it resolved to a top-level `const` is kept
+    // (o_b = 1), so the checker can tell it from a lost binding.
+    const g: i64 = Vir_operand(f.b, VIR_O_GLOBAL, 0 - 1, e.lexeme)
+    if ASTNode_names_top_const(e) f.b.o_b[g] = 1 end
+    return g
+end
+
+// The root place of the binding the Identifier @field(e) names (its id).
+fn Vir_ident_place(lw: *VirLower, e: *ASTNode) -> i64
+    mut f: *VirFrame = lw.f
+    if f.in_ensure and e.lexeme.eq("result") and Vir_bid_lookup(f, e.binding_id) < 0 and f.ret >= 0
+        Vir_bid_set(f, e.binding_id, f.ret)
+    end
+    const l: i64 = Vir_named_local(lw, e, e)
+    return f.b.l_root[l]
+end
+
+@doc(
+    purpose: "The local the name @field(via) is bound to in the body being lowered (Vir_bid_local); where no frame declares it, the implicit local made for it and an unsupported statement at @field(node)."
+    why: "A name bound to nothing has no value the body can be judged by: whatever is stored through it or freed through it goes nowhere, and the body would count as complete. A copy of an expression whose records still name the nodes it was copied from reads this way — the operand of an emitted check, a bare field name no `self` was put before — and so does any lowering that reaches a use before its declaration."
+)
+fn Vir_named_local(lw: *VirLower, node: *ASTNode, via: *ASTNode) -> i64
+    mut root: *VirFrame = lw.f
+    loop
+        if root.parent == null break end
+        root = root.parent
+    end
+    const before: i64 = root.b.l_kind.length
+    const l: i64 = Vir_bid_local(lw.f, via.binding_id, via.lexeme, Vir_vt(lw, via.value_ty))
+    if root.b.l_kind.length > before and root.b.l_kind[before] == VIR_L_IMPLICIT Vir_unsupported(lw, node, "name-bound-to-nothing") end
+    return l
+end
+
+@doc(
+    purpose: "The place the expression @field(e) denotes: a binding's root, a field (a dereference first when the base is a pointer: one `.` reads through both), an element (its bounds assertion first, for a checked container), a dereference — and for any other expression a temporary holding its value."
+    why: "Evaluated left to right, as Blitz states: the base, then the index."
+)
+fn Vir_place(lw: *VirLower, e: *ASTNode) -> i64
+    mut b: *VirBody = lw.f.b
+    if e == null return Vir_temp(lw, null) end
+    // What an emitted call is handed is the value evaluated for it (Vir_value).
+    const held: i64 = Vir_memo_get(lw.f, e)
+    if held >= 0 and b.o_kind[held] == VIR_O_COPY return b.o_a[held] end
+    if e.type == NodeType.Identifier and (e.binding_id > 0 or lw.f.by_name)
+        if e.binding_id > 0 return Vir_ident_place(lw, e) end
+        const l: i64 = Vir_name_lookup(lw.f, e.lexeme)
+        if l >= 0 return b.l_root[l] end
+    end
+    if e.type == NodeType.Identifier and e.lexeme.eq("ambient")
+        const am: VirAmb = Vir_ambient(lw.f)
+        if am.l >= 0 and am.addr == false return b.l_root[am.l] end
+    end
+    if e.type == NodeType.BinaryOp and e.lexeme.eq(".") and e.right != null
+        mut base: i64 = Vir_place(lw, e.left)
+        // A field through a pointer is a dereference, then the field: the
+        // left's recorded type says which, or, in a unit the compiler emits
+        // (whose AST records no types), the type the place itself has.
+        mut lty: *Ty = null
+        if e.left != null lty = Vir_vt(lw, e.left.value_ty) end
+        if lty == null lty = Vir_place_ty(lw, base) end
+        if Ty_is_pointer(lty) base = Vir_proj(lw.f.b, base, VIR_P_DEREF, 0 - 1, "") end
+        // (The payload of a variant, in a cleanup function: Emitted_destroy_place.)
+        if e.right.lexeme.startsWith("#") return Vir_proj(lw.f.b, base, VIR_P_PAYLOAD, 0 - 1, e.right.lexeme.slice(lw.pa, 1, e.right.lexeme.length)) end
+        return Vir_proj(lw.f.b, base, VIR_P_FIELD, 0 - 1, e.right.lexeme)
+    end
+    if e.type == NodeType.BinaryOp and e.lexeme.eq("[]")
+        mut base: i64 = Vir_place(lw, e.left)
+        const idx: i64 = Vir_expr(lw, e.right)
+        const cls: IndexClass = Vir_index_class(lw, e)
+        // An element through a pointer to a container is a dereference, then
+        // the element; a raw subscript of that same pointer (`raw(p[i])`) steps
+        // the pointer, and yields a container. Which one it is, the
+        // typechecker recorded, or the instance's bound type says
+        // (Vir_index_class).
+        mut lty: *Ty = null
+        if e.left != null lty = Vir_vt(lw, e.left.value_ty) end
+        if lty == null lty = Vir_place_ty(lw, base) end
+        if Ty_is_pointer(lty) and cls == IndexClass.Vec
+            base = Vir_proj(lw.f.b, base, VIR_P_DEREF, 0 - 1, "")
+        end
+        // The check reads a Vec's length, and nothing that its elements lead to. (A string's reads the bytes' memory too.)
+        if (cls == IndexClass.Vec or cls == IndexClass.Str) and e.in_raw == false
+            mut asked: i64 = base
+            if cls == IndexClass.Vec asked = Vir_proj(lw.f.b, base, VIR_P_FIELD, 0 - 1, "length") end
+            Vir_emit2(lw, VIR_S_ASSERT, VIR_A_BOUNDS, 0 - 1, Vir_copy(lw.f.b, asked), idx, "", e)
+        end
+        return Vir_proj(lw.f.b, base, VIR_P_INDEX, idx, "")
+    end
+    if e.type == NodeType.UnaryOp and e.lexeme.eq("*")
+        return Vir_proj(lw.f.b, Vir_place(lw, e.right), VIR_P_DEREF, 0 - 1, "")
+    end
+    const op: i64 = Vir_expr(lw, e)
+    if lw.f.b.o_kind[op] == VIR_O_COPY return lw.f.b.o_a[op] end
+    return Vir_to_temp(lw, op, Vir_vt(lw, e.value_ty), e)
+end
+
+// Is @field(op) an operator whose integer result is exact or stops?
+fn Vir_ovf_op(op: string) -> bool
+    return op.eq("+") or op.eq("-") or op.eq("*") or op.eq("/") or op.eq("%") or op.eq("<<")
+end
+
+fn Vir_binary(lw: *VirLower, e: *ASTNode) -> i64
+    const op: string = e.lexeme
+    if op.eq(".") or op.eq("[]") return Vir_copy(lw.f.b, Vir_place(lw, e)) end
+    if op.eq("and") or op.eq("or") return Vir_shortcircuit(lw, e) end
+    if op.eq("??") return Vir_coalesce(lw, e) end
+    if op.eq("?.") return Vir_nullchain(lw, e) end
+    if op.eq("..=") or op.eq("..") return Vir_unsupported(lw, e, "range-outside-pattern") end
+    const l: i64 = Vir_settle(lw, Vir_expr(lw, e.left), Vir_may_write(e.right), Vir_vt(lw, e.left.value_ty), e)
+    const r: i64 = Vir_expr(lw, e.right)
+    const d: i64 = Vir_temp(lw, Vir_vt(lw, e.value_ty))
+    Vir_emit2(lw, VIR_S_ASSIGN, VIR_R_BINARY, d, l, r, op, e)
+    Vir_ovf_assert(lw, e, d, op)
+    return Vir_copy(lw.f.b, d)
+end
+
+// An integer operation's exactness, asserted after it: in an exact context, on
+// a value of an integer type, where the range pass proved nothing.
+fn Vir_ovf_assert(lw: *VirLower, e: *ASTNode, d: i64, op: string)
+    if e.ovf_proven or Ty_int_bits(Vir_vt(lw, e.value_ty)) == 0 or Vir_ovf_op(op) == false return end
+    if lw.f.ovf_mode == VIR_OVF_CHECKED Vir_ovf_fails(lw, e) end
+    if lw.f.ovf_mode != VIR_OVF_EXACT return end
+    Vir_emit1(lw, VIR_S_ASSERT, VIR_A_OVF, 0 - 1, Vir_copy(lw.f.b, d), op, e)
+end
+
+// The step @field(e) of a `checked(…)` may fail: then the form is an Error, and nothing after the step runs.
+fn Vir_ovf_fails(lw: *VirLower, e: *ASTNode)
+    if lw.f.ovf_fail < 0 lw.f.ovf_fail = Vir_block(lw.f.b) end
+    const past: i64 = Vir_maybe(lw, e)
+    const run: i64 = lw.f.cur
+    Vir_enter(lw, past)
+    Vir_goto(lw, lw.f.ovf_fail)
+    Vir_enter(lw, run)
+end
+
+// Is @field(e) a value that a `checked(…)` converts to an integer type which may not hold it? Every one the
+// typechecker recorded (CodeGen_ovf_conversion).
+fn Vir_ovf_converts(lw: *VirLower, e: *ASTNode) -> bool
+    if lw.f.ovf_mode != VIR_OVF_CHECKED or e == null or e.slot_ty == null or e.value_ty == null or TC_is_untyped_const(e) return false end
+    const from: string = Ty_int_name(Vir_vt(lw, e.value_ty))
+    const to: string = Ty_int_name(Vir_vt(lw, e.slot_ty))
+    return from.length > 0 and to.length > 0 and TC_int_conv_preserves(from, to) == false
+end
+
+fn Vir_shortcircuit(lw: *VirLower, e: *ASTNode) -> i64
+    const d: i64 = Vir_temp(lw, Vir_vt(lw, e.value_ty))
+    const l: i64 = Vir_expr(lw, e.left)
+    Vir_emit1(lw, VIR_S_ASSIGN, VIR_R_USE, d, l, "", e)
+    const rhs: i64 = Vir_block(lw.f.b)
+    const join: i64 = Vir_block(lw.f.b)
+    if e.lexeme.eq("and")
+        Vir_switch(lw, Vir_copy(lw.f.b, d), rhs, join)
+    else
+        Vir_switch(lw, Vir_copy(lw.f.b, d), join, rhs)
+    end
+    Vir_enter(lw, rhs)
+    const r: i64 = Vir_expr(lw, e.right)
+    Vir_emit1(lw, VIR_S_ASSIGN, VIR_R_USE, d, r, "", e)
+    Vir_goto(lw, join)
+    Vir_enter(lw, join)
+    return Vir_copy(lw.f.b, d)
+end
+
+// `t.ok` as a bool temporary: the test a `?`, `??` or Result match reads.
+fn Vir_test_ok(lw: *VirLower, t: i64, node: *ASTNode) -> i64
+    const c: i64 = Vir_temp(lw, null)
+    Vir_emit1(lw, VIR_S_ASSIGN, VIR_R_TEST, c, Vir_copy(lw.f.b, t), "ok", node)
+    return Vir_copy(lw.f.b, c)
+end
+
+fn Vir_coalesce(lw: *VirLower, e: *ASTNode) -> i64
+    const t: i64 = Vir_place(lw, e.left)
+    const d: i64 = Vir_temp(lw, Vir_vt(lw, e.value_ty))
+    const yes: i64 = Vir_block(lw.f.b)
+    const no: i64 = Vir_block(lw.f.b)
+    const join: i64 = Vir_block(lw.f.b)
+    Vir_switch(lw, Vir_test_ok(lw, t, e), yes, no)
+    Vir_enter(lw, yes)
+    Vir_emit1(lw, VIR_S_ASSIGN, VIR_R_USE, d, Vir_copy(lw.f.b, Vir_proj(lw.f.b, t, VIR_P_PAYLOAD, 0 - 1, "Ok")), "", e)
+    Vir_goto(lw, join)
+    Vir_enter(lw, no)
+    const r: i64 = Vir_expr(lw, e.right)
+    Vir_emit1(lw, VIR_S_ASSIGN, VIR_R_USE, d, r, "", e)
+    Vir_goto(lw, join)
+    Vir_enter(lw, join)
+    return Vir_copy(lw.f.b, d)
+end
+
+fn Vir_nullchain(lw: *VirLower, e: *ASTNode) -> i64
+    const t: i64 = Vir_place(lw, e.left)
+    const d: i64 = Vir_temp(lw, Vir_vt(lw, e.value_ty))
+    const c: i64 = Vir_temp(lw, null)
+    Vir_emit1(lw, VIR_S_ASSIGN, VIR_R_TEST, c, Vir_copy(lw.f.b, t), "nonnull", e)
+    const yes: i64 = Vir_block(lw.f.b)
+    const no: i64 = Vir_block(lw.f.b)
+    const join: i64 = Vir_block(lw.f.b)
+    Vir_switch(lw, Vir_copy(lw.f.b, c), yes, no)
+    Vir_enter(lw, yes)
+    mut fname: string = ""
+    if e.right != null fname = e.right.lexeme end
+    const fp: i64 = Vir_proj(lw.f.b, Vir_proj(lw.f.b, t, VIR_P_DEREF, 0 - 1, ""), VIR_P_FIELD, 0 - 1, fname)
+    Vir_emit1(lw, VIR_S_ASSIGN, VIR_R_USE, d, Vir_copy(lw.f.b, fp), "", e)
+    Vir_goto(lw, join)
+    Vir_enter(lw, no)
+    Vir_emit1(lw, VIR_S_ASSIGN, VIR_R_USE, d, Vir_const(lw.f.b, "null"), "", e)
+    Vir_goto(lw, join)
+    Vir_enter(lw, join)
+    return Vir_copy(lw.f.b, d)
+end
+
+fn Vir_unary(lw: *VirLower, e: *ASTNode) -> i64
+    const op: string = e.lexeme
+    if op.eq("?") return Vir_try(lw, Vir_expr(lw, e.right), e, e.right) end
+    if op.eq("&") return Vir_addr_of(lw, Vir_place(lw, e.right)) end
+    if op.eq("*") return Vir_copy(lw.f.b, Vir_place(lw, e)) end
+    if op.eq("-") or op.eq("not") or op.eq("~")
+        const v: i64 = Vir_expr(lw, e.right)
+        const d: i64 = Vir_temp(lw, Vir_vt(lw, e.value_ty))
+        Vir_emit1(lw, VIR_S_ASSIGN, VIR_R_UNARY, d, v, op, e)
+        if op.eq("-") Vir_ovf_assert(lw, e, d, op) end
+        return Vir_copy(lw.f.b, d)
+    end
+    return Vir_unsupported(lw, e, "UnaryOp ".concat(lw.pa, op))
+end
+
+@doc(
+    purpose: "`e?` on the operand @field(op): a branch on its state — the payload when Ok, and when Error the function's result made of its error, every exit scope run, the `ensure`s asserted and a return."
+    why: "The error edge is an exit edge like a `return`'s, so the same unwinding places the `defer`s and `with arena` frees on it."
+)
+fn Vir_try(lw: *VirLower, op: i64, node: *ASTNode, inner: *ASTNode) -> i64
+    mut t: i64 = 0 - 1
+    if lw.f.b.o_kind[op] == VIR_O_COPY
+        t = lw.f.b.o_a[op]
+    else
+        mut ity: *Ty = null
+        if inner != null ity = Vir_vt(lw, inner.value_ty) end
+        t = Vir_to_temp(lw, op, ity, node)
+    end
+    const ok: i64 = Vir_block(lw.f.b)
+    const err: i64 = Vir_block(lw.f.b)
+    Vir_switch(lw, Vir_test_ok(lw, t, node), ok, err)
+    Vir_enter(lw, err)
+    if lw.f.ret >= 0
+        const ep: i64 = Vir_proj(lw.f.b, t, VIR_P_ERR, 0 - 1, "")
+        Vir_emit1(lw, VIR_S_ASSIGN, VIR_R_AGG, lw.f.b.l_root[lw.f.ret], Vir_copy(lw.f.b, ep), "Error", node)
+    end
+    Vir_exit_fn(lw, node)
+    Vir_enter(lw, ok)
+    return Vir_copy(lw.f.b, Vir_proj(lw.f.b, t, VIR_P_PAYLOAD, 0 - 1, "Ok"))
+end
+
+// --- Calls ----------------------------------------------------------------
+
+@doc(
+    purpose: "The declaration a call names and the class of its callee: a direct callee (a function, a generic template, a method, an emitted unit), a SET (a generic body's call whose instances name different callees), a closure parameter, a runtime intrinsic, an aggregate the call spells (a struct literal, a variant, `Ok`/`Error`), or unresolved."
+    why: "Read off the typechecker's records (ASTNode_callee, ASTNode_callees_n, ASTNode_member) and the program's declarations, never off the spelling, so the two spellings of one call are one callee."
+)
+struct VirCallee
+    cls: i64
+    agg: bool
+    synth: bool
+    name: string
+    decl: *ASTNode
+    clo: i64
+end
+
+// Does @field(own), a callee the typechecker recorded, name a declaration of
+// the program — a callable or an emitted unit?
+fn Vir_names_decl(lw: *VirLower, own: string) -> bool
+    if own.length == 0 return false end
+    const d: *ASTNode = lw.decls.callables.get(own) ?? null
+    return d != null or Emitted_unit(lw.decls, own) != null
+end
+
+// The composition whose guard the call @field(call) goes by (Compose_route), or null.
+fn Vir_guarded_by(lw: *VirLower, call: *ASTNode) -> *ASTNode
+    const x: *ASTNode = Compose_fired_on(call)
+    if x == null or lw.decls.composes.length == 0 return null end
+    return Compose_route(lw.a, lw.decls, call, Vir_vt(lw, x.value_ty))
+end
+
+fn Vir_callee(lw: *VirLower, call: *ASTNode) -> VirCallee
+    mut r: VirCallee = VirCallee { cls: VIR_C_UNRESOLVED, agg: false, synth: false, name: "", decl: null, clo: 0 - 1 }
+    if call.type == NodeType.FunctionCall and call.condition != null
+        r.agg = true
+        r.name = call.lexeme
+        return r
+    end
+    // A call through a closure parameter: its callee names the binding.
+    if call.type == NodeType.FunctionCall
+        mut via: *ASTNode = null
+        if call.left != null and call.left.binding_id > 0 via = call.left end
+        if via == null and call.binding_id > 0 via = call end
+        if via != null
+            r.cls = VIR_C_CLOSURE
+            r.clo = Vir_named_local(lw, call, via)
+            r.name = via.lexeme
+            return r
+        end
+    end
+    // The declarations the call names: one, or one per instance of a generic
+    // body (ASTNode_callees_n), read as the union.
+    mut n: i64 = ASTNode_callees_n(call)
+    mut own: string = ASTNode_callees_at(call, 0)
+    // In an instance: the one declaration the call names there.
+    if lw.env != null and lw.env.inst != null
+        own = ASTNode_callee_in(call, lw.env.inst_key)
+        n = 0
+        if own.length > 0 n = 1 end
+    end
+    // A fused iterator chain's head names no declaration (Iter_is_prefix_head,
+    // Iter_is_receiver_head). A call that names one is that declaration's call,
+    // whatever its callee is spelled: `x.iter()` on a type with its own `iter`.
+    if (Iter_is_prefix_head(call) or Iter_is_receiver_head(call)) and n < 2 and Vir_names_decl(lw, own) == false
+        r.cls = VIR_C_INTRINSIC
+        r.name = "iter.head"
+        return r
+    end
+    // DEBT(vir-generic-instances): what BLITZ_VIR prints lowers a generic
+    // body once, as its template is written; a call whose
+    // callee differs per instance is one `set` call naming the first.
+    // Where bodies are lowered per instance (VirEnv.per_inst) a set is left
+    // only in a template read as written, which names no one callee: the
+    // statement is unsupported.
+    if n >= 2 and lw.env != null and lw.env.per_inst
+        Vir_unsupported(lw, call, "callee-set")
+        return r
+    end
+    if n >= 2
+        r.cls = VIR_C_SET
+        r.name = ASTNode_callees_at(call, 0)
+        return r
+    end
+    if own.length > 0
+        // An event that a composition guards is its composition's function.
+        const through: *ASTNode = Vir_guarded_by(lw, call)
+        if through != null own = Compose_event_unit(lw.pa, through, call.left.right.lexeme, call.lexeme) end
+        r.name = own
+        const d: *ASTNode = lw.decls.callables.get(own) ?? null
+        if d != null
+            r.cls = VIR_C_DIRECT
+            r.decl = d
+            return r
+        end
+        const u: *ASTNode = Emitted_unit(lw.decls, own)
+        if u != null
+            r.cls = VIR_C_DIRECT
+            r.decl = u
+            return r
+        end
+        if call.type == NodeType.FunctionCall
+            // A Result's constructor has one name here, its type argument written or not (`Ok<Vec<T>>(x)`).
+            const ok: bool = Vir_is_result_ctor(lw, call, "Ok")
+            const err: bool = ok == false and Vir_is_result_ctor(lw, call, "Error")
+            if ok r.name = "Ok" end
+            if err r.name = "Error" end
+            if ok or err or ASTNode_is_variant(call)
+                r.agg = true
+                return r
+            end
+        end
+        // A compiler intrinsic (intrinsics.blz) or the type-dispatched print
+        // family: codegen lowers the call itself.
+        if TC_is_print_family(own)
+            r.cls = VIR_C_INTRINSIC
+            return r
+        end
+        for i in 0 .. lw.tc.intrinsics.length
+            if lw.tc.intrinsics[i].name.eq(own)
+                r.cls = VIR_C_INTRINSIC
+                return r
+            end
+        end
+        // A runtime builtin no declaration spells (Arena_destroy, the
+        // intrinsics): the typechecker registered its signature.
+        if FnSigRegistry_has(lw.tc.fn_sigs, own)
+            r.cls = VIR_C_DIRECT
+            return r
+        end
+        if Ty_type_slot_of(lw.a, own) >= 0
+            r.cls = VIR_C_INTRINSIC
+            return r
+        end
+        // A function the compiler synthesizes (a generic struct's allocator,
+        // a Result constructor per type, a registrar of a cleanup — a
+        // resource's tracked constructor, TC_cleanup_table):
+        // a callee with no body of its own in the lowered form.
+        if TC_is_synthesized_callee(lw.tc, own) or lw.tc.cleanup_of.has(own)
+            r.cls = VIR_C_DIRECT
+            r.synth = true
+            return r
+        end
+        return r
+    end
+    // A fused iterator chain's link names no declaration (Iter_is_terminal).
+    if call.type == NodeType.MethodCall and (Iter_is_terminal(call.lexeme) or Iter_is_intermediate(call.lexeme) or call.lexeme.eq("iter"))
+        r.cls = VIR_C_INTRINSIC
+        r.name = "iter.".concat(lw.pa, call.lexeme)
+        return r
+    end
+    r.name = call.lexeme
+    return r
+end
+
+// How many operands a call of @field(name) (declared by @field(decl), or
+// null) takes: the signature the typechecker registered — -1, an arity it
+// does not check (a parameterless FFI stub, an intrinsic) — else the
+// declaration's parameters; the ambient arena counted for an `allocs` callee.
+fn Vir_arity(lw: *VirLower, name: string, decl: *ASTNode) -> i64
+    mut n: i64 = 0 - 1
+    if FnSigRegistry_has(lw.tc.fn_sigs, name)
+        n = FnSigRegistry_arity(lw.tc.fn_sigs, name)
+    elif decl != null
+        n = decl.children.length
+    end
+    if n < 0 return n end
+    if decl != null and decl.is_allocs n = n + 1 end
+    return n
+end
+
+// Is the call @field(call) the Result constructor @field(ctor) — written
+// plain (`Ok(x)`) or with its type argument (`Ok<Vec<T>>(x)`, whose lexeme is
+// the mangled `Ok_Vec_T`; the name before the splice is its callee's
+// `targ_at`)?
+fn Vir_is_result_ctor(lw: *VirLower, call: *ASTNode, ctor: string) -> bool
+    if call.lexeme.eq(ctor) return true end
+    // The splice point is recorded on the callee as written (`left`).
+    mut named: *ASTNode = call
+    if call.left != null and call.left.type == NodeType.Identifier named = call.left end
+    const at: i64 = ASTNode_targ_at(named)
+    if at <= 0 or at > named.lexeme.length return false end
+    // The name before the arguments is written as a segment (Ty_instance_name).
+    return Ty_segment_at(named.lexeme, 0, ctor, 0, ctor.length) == at
+end
+
+// Does parameter @field(k) of the callee @field(name) (@field(decl)) take a
+// pointer — by its registered signature, else its declaration?
+fn Vir_param_is_ptr(lw: *VirLower, name: string, decl: *ASTNode, k: i64) -> bool
+    const rt: *Ty = FnSigRegistry_param_type(lw.tc.fn_sigs, name, k)
+    if rt != null return Ty_is_pointer(rt) end
+    if decl == null or k < 0 or k >= decl.children.length return false end
+    const p: *ASTNode = decl.children[k]
+    if p == null return false end
+    if p.value_ty != null return Ty_is_pointer(p.value_ty) end
+    if p.condition == null return false end
+    const wt: *Ty = Ty_of_written(lw.a, p.condition)
+    return wt != null and Ty_is_pointer(wt)
+end
+
+@doc(
+    purpose: "Lower the call @field(call): its operands in the order they are written (the piped value, the receiver, the written arguments), then arranged in the callee's parameter order (ASTNode_call_operand) with the ambient arena first for an `allocs` callee; then the call — a FREE for an arena's free, preceded by the cleanups it runs; a CLEANUP registration after a registrar; a SPAWN when @field(as_spawn)."
+    why: "One form for every spelling: a reader of the lowered form sees `String_concat(a, s, x)` whether the source wrote `s.concat(a, x)`, `String.concat(a, s, x)` or `s |> String.concat(a, x)`. An operand the slot accessor names that was not evaluated is UNSUPPORTED, never a guess."
+)
+fn Vir_call(lw: *VirLower, call: *ASTNode, as_spawn: bool) -> i64
+    const ce: VirCallee = Vir_callee(lw, call)
+    if ce.agg return Vir_aggregate(lw, call, ce.name) end
+    const helper: string = Vir_key_helper(lw, call, &ce)
+    if helper.length > 0 return Vir_key_call(lw, call, helper) end
+    // The struct values an assertion compares: its `_equal` and `_toString` are
+    // handed them by pointer (Vir_emitted).
+    const compares: bool = ce.cls == VIR_C_INTRINSIC and ASTNode_emitted_n(call) > 0 and Intrinsic_asserts_two(ce.name)
+    // Operands in written order.
+    mut nodes: Vec<*ASTNode> = Vec.new(lw.a, call.children.length + 2)
+    const piped: *ASTNode = ASTNode_piped(call)
+    if piped != null nodes.push(piped) end
+    mut recv: *ASTNode = null
+    if call.type == NodeType.MethodCall and call.left != null and Vir_recv_slot(lw, call) >= 0
+        recv = call.left
+        nodes.push(recv)
+    end
+    for i in 0 .. call.children.length
+        nodes.push(call.children[i])
+    end
+    // A fused chain's links and an unresolved callee take their written
+    // operands in order: there is no declaration to arrange them by.
+    const by_slot: bool = ce.cls == VIR_C_DIRECT or ce.cls == VIR_C_SET
+    mut recv_addr: bool = false
+    if recv != null and ce.cls == VIR_C_DIRECT and Vir_param_is_ptr(lw, ce.name, ce.decl, Vir_recv_slot(lw, call)) and Ty_is_pointer(Vir_vt(lw, recv.value_ty)) == false
+        recv_addr = true
+    end
+    if call.type == NodeType.MethodCall and call.left != null and Vir_recv_slot(lw, call) < 0 and by_slot == false
+        // An unresolved receiver call: its receiver is still an operand.
+        recv = call.left
+        nodes.insertAt(0, recv)
+    end
+    mut vals: Vec<i64> = Vec.new(lw.a, nodes.length)
+    // The operands handed by an address no `&` spells (a receiver the callee
+    // takes by address, an `Arena` in a `*Arena` slot), kept with the call.
+    mut ia: Vec<i64> = Vec.new(lw.a, 1)
+    // The temporary a receiver of no place of its own is in (-1: none).
+    mut recv_temp: i64 = 0 - 1
+    // (BLITZ_LC_MODEL_SELFTEST=address: the value, where such an address belongs. Vir_check has to tell.)
+    const by_value: bool = lw.env != null and lw.env.model != null and lw.env.model.fault == LCM_FAULT_ADDRESS
+    for i in 0 .. nodes.length
+        const nd: *ASTNode = nodes[i]
+        mut later: bool = false
+        for j in i + 1 .. nodes.length
+            if Vir_may_write(nodes[j]) later = true end
+        end
+        if nd == recv and recv_addr
+            // (An event through a composition is handed the composition, whose other members its guard reads.)
+            mut of: *ASTNode = nd
+            if Vir_guarded_by(lw, call) != null of = nd.left end
+            mut at: i64 = Vir_place(lw, of)
+            if of != nd and Ty_is_pointer(Vir_vt(lw, of.value_ty)) at = Vir_proj(lw.f.b, at, VIR_P_DEREF, 0 - 1, "") end
+            // One with no place is in a temporary of its own, a payload or a field
+            // of a call's result too (`f()?.m()`).
+            if Operand_is_place(lw.pa, of, Vir_bind(lw)) == false at = lw.f.b.o_a[Vir_held(lw, of, Vir_copy(lw.f.b, at))] end
+            const before: i64 = lw.f.taken.length
+            if by_value vals.push(Vir_copy(lw.f.b, at)) else vals.push(Vir_addr_of(lw, at)) end
+            if lw.f.taken.length > before recv_temp = lw.f.taken[before] end
+            ia.push(i)
+        elif compares
+            mut next: *ASTNode = null
+            if i + 1 < nodes.length next = nodes[i + 1] end
+            vals.push(Vir_handed(lw, nd, next))
+        else
+            const implied: bool = Vir_is_addr_conversion(lw, nd)
+            if implied ia.push(i) end
+            mut given: i64 = 0 - 1
+            if implied and by_value given = Vir_value(lw, nd) else given = Vir_expr(lw, nd) end
+            vals.push(Vir_settle(lw, given, later, Vir_vt(lw, nd.value_ty), call))
+        end
+    end
+    for i in 0 .. ia.length
+        if lw.f.b.o_kind[vals[ia[i]]] == VIR_O_ADDR lw.f.b.o_b[vals[ia[i]]] = VIR_B_IMPLIED end
+    end
+    mut args: Vec<i64> = Vec.new(lw.a, nodes.length + 1)
+    // Which argument each of the nodes is.
+    mut slot: Vec<i64> = Vec.filled(lw.a, nodes.length, 0 - 1)
+    mut flags: i64 = 0
+    if lw.emitted_flag flags = flags | VIR_F_EMITTED end
+    if recv_addr flags = flags | VIR_F_RECV_ADDR end
+    // A callee that is handed the ambient arena, or whose C builds its result there.
+    if (ce.decl != null and ce.decl.is_allocs) or (ce.cls == VIR_C_INTRINSIC and Intrinsic_in_ambient(&lw.tc.intrinsics, ce.name))
+        const amb: i64 = Vir_ambient_op(lw)
+        if amb < 0 return Vir_unsupported(lw, call, "ambient-missing-at-allocs-call") end
+        args.push(amb)
+        flags = flags | VIR_F_AMBIENT
+        lw.prog.ambient_calls = lw.prog.ambient_calls + 1
+    end
+    if by_slot
+        // The receiver's slot is the declaration's, so an instance's own; the
+        // piped value's is recorded once for every instance, so where they
+        // fill different ones this instance's is not known.
+        mut key: string = ""
+        if lw.env != null and lw.env.inst != null
+            key = lw.env.inst_key
+            if ASTNode_pipe_slot(call) == PIPE_SLOT_VARIES return Vir_unsupported(lw, call, "instance-pipe-slot") end
+        end
+        const rs: i64 = ASTNode_callee_recv_in(call, key)
+        const slots: i64 = ASTNode_call_slots_at(call, rs)
+        for k in 0 .. slots
+            const nd: *ASTNode = ASTNode_call_operand_at(call, k, rs)
+            mut found: i64 = 0 - 1
+            for i in 0 .. nodes.length
+                if nodes[i] == nd found = i end
+            end
+            if found < 0 return Vir_unsupported(lw, call, "call-operand-unmapped") end
+            slot[found] = args.length
+            args.push(vals[found])
+        end
+    else
+        for i in 0 .. vals.length
+            slot[i] = args.length
+            args.push(vals[i])
+        end
+    end
+    if recv_addr lw.prog.recv_addr = lw.prog.recv_addr + 1 end
+    lw.prog.calls = lw.prog.calls + 1
+    if lw.emitted_flag lw.prog.emitted_calls = lw.prog.emitted_calls + 1 end
+    if ce.cls == VIR_C_SET lw.prog.set_calls = lw.prog.set_calls + 1 end
+    if ce.cls == VIR_C_UNRESOLVED lw.prog.unresolved_calls = lw.prog.unresolved_calls + 1 end
+    if ce.synth lw.prog.synth_calls = lw.prog.synth_calls + 1 end
+    // An arena's free: the cleanups it runs, then the free.
+    if as_spawn == false and ce.cls == VIR_C_DIRECT and ArenaHint_is_free_op(ce.name) and args.length > 0
+        Vir_free_cleanups(lw, call, args[0])
+        const s: i64 = Vir_emit(lw, VIR_S_FREE, 0, 0 - 1, &args, ce.name, call)
+        if ASTNode_unkept(call) lw.f.b.s_flags[s] = VIR_F_UNKEPT end
+        lw.f.last_emitted = call
+        return Vir_const(lw.f.b, "void")
+    end
+    // A result the typechecker gave no type is a value of unknown type, never
+    // void.
+    mut dst: i64 = 0 - 1
+    if Vir_vt(lw, call.value_ty) == null or Ty_is_named(Vir_vt(lw, call.value_ty), "void") == false dst = Vir_temp(lw, Vir_vt(lw, call.value_ty)) end
+    mut kind: i64 = VIR_S_CALL
+    if as_spawn kind = VIR_S_SPAWN end
+    const cname: string = Vir_generic_callee(lw, call, &ce)
+    const s: i64 = Vir_emit(lw, kind, ce.cls, dst, &args, cname, call)
+    lw.f.b.s_flags[s] = flags
+    for i in 0 .. ia.length
+        lw.f.b.ia_stmt.push(s)
+        lw.f.b.ia_arg.push(slot[ia[i]])
+    end
+    if ce.cls == VIR_C_CLOSURE lw.f.b.s_aux[s] = ce.clo end
+    if ce.cls == VIR_C_DIRECT lw.f.b.s_aux[s] = Vir_arity(lw, ce.name, ce.decl) end
+    // A registrar registers its cleanup on the arena it is given.
+    const cleanup: string = lw.tc.cleanup_of.get(ce.name) ?? ""
+    if cleanup.length > 0 and args.length > 0 and dst >= 0
+        Vir_emit2(lw, VIR_S_CLEANUP, 0, 0 - 1, args[0], Vir_copy(lw.f.b, dst), cleanup, call)
+    end
+    // Codegen keeps the receiver's temporary for the call alone (`({ T t = e; f(&t); })`).
+    if recv_temp >= 0 Vir_dead(lw, recv_temp) end
+    if dst < 0 return Vir_const(lw.f.b, "void") end
+    // A chain's sum is its additions: each exact, as a written `+`.
+    if ce.cls == VIR_C_INTRINSIC and Iter_sums(call) Vir_ovf_assert(lw, call, dst, "+") end
+    return Vir_copy(lw.f.b, dst)
+end
+
+@doc(
+    purpose: "Evaluate @field(e), a struct value an emitted call is handed by pointer, and remember it for that call: its place where the C hands its address, the place's own or that of a value with none, else a temporary that holds what it is before the operand @field(later) runs (Operand_by_address, the question CodeGen_hold_handed asks)."
+)
+fn Vir_handed(lw: *VirLower, e: *ASTNode, later: *ASTNode) -> i64
+    mut op: i64 = 0
+    if Operand_by_address(lw.pa, e, later, Vir_bind(lw))
+        op = Vir_copy(lw.f.b, Vir_place(lw, e))
+    else
+        op = Vir_held(lw, e, Vir_expr(lw, e))
+        if lw.f.b.o_kind[op] != VIR_O_COPY or Operand_is_place(lw.pa, e, Vir_bind(lw)) op = Vir_copy(lw.f.b, Vir_to_temp(lw, op, Vir_vt(lw, e.value_ty), e)) end
+    end
+    Vir_memo_put(lw.f, e, op)
+    return op
+end
+
+// The helper the key intrinsic @field(call) runs in the instance being lowered:
+// the `_hash` or `_equal` of its key's struct (TC_note_key_callee); "" for any other
+// call, a key C hashes and compares itself, and a body no instance is read for.
+fn Vir_key_helper(lw: *VirLower, call: *ASTNode, ce: *VirCallee) -> string
+    if lw.env == null or lw.env.inst == null or call.children.length == 0 return "" end
+    const hash: bool = ce.name.eq(KEY_HASH_OP)
+    if hash == false and ce.name.eq(KEY_EQ_OP) == false return "" end
+    const t: *Ty = Vir_vt(lw, call.children[0].value_ty)
+    if t == null or t.ptrs > 0 or Ty_is_named(t, "string") return "" end
+    const base: string = TypeChecker_struct_base_name(lw.tc, t)
+    mut trait: string = "Equal"
+    if hash trait = "Hash" end
+    if base.length == 0 or TC_struct_has_helper(lw.tc, base, trait) == false return "" end
+    return base.concat(lw.a, TC_trait_helper_suffix(trait))
+end
+
+// The key intrinsic @field(call) as the C runs it: a call of @field(helper) on the
+// address of each key.
+fn Vir_key_call(lw: *VirLower, call: *ASTNode, helper: string) -> i64
+    const mark: i64 = lw.f.taken.length
+    mut args: Vec<i64> = Vec.new(lw.a, 2)
+    for i in 0 .. call.children.length
+        mut next: *ASTNode = null
+        if i + 1 < call.children.length next = call.children[i + 1] end
+        const op: i64 = Vir_handed(lw, call.children[i], next)
+        args.push(Vir_addr_of(lw, lw.f.b.o_a[op]))
+    end
+    const d: i64 = Vir_temp(lw, Vir_vt(lw, call.value_ty))
+    const s: i64 = Vir_emit(lw, VIR_S_CALL, VIR_C_DIRECT, d, &args, helper, call)
+    lw.f.b.s_flags[s] = VIR_F_EMITTED
+    lw.f.b.s_aux[s] = call.children.length
+    lw.prog.calls = lw.prog.calls + 1
+    lw.prog.emitted_calls = lw.prog.emitted_calls + 1
+    return Vir_held_end(lw, call, Vir_copy(lw.f.b, d), mark)
+end
+
+// The cleanups the free @field(call) may run, which are all the program has: each
+// a call on the arena operand @field(arena).
+// DEBT(vir-cleanup-object): a cleanup runs on each object registered on the
+// arena, which the call here does not name (it is handed the arena).
+fn Vir_free_cleanups(lw: *VirLower, call: *ASTNode, arena: i64)
+    for i in 0 .. lw.tc.cleanup_all.length
+        const name: string = lw.tc.cleanup_all[i]
+        mut one: Vec<i64> = Vec.new(lw.a, 1)
+        one.push(arena)
+        const s: i64 = Vir_emit(lw, VIR_S_CALL, VIR_C_DIRECT, 0 - 1, &one, name, call)
+        lw.f.b.s_flags[s] = VIR_F_EMITTED | VIR_F_CLEANUP_OF_FREE
+        lw.f.b.s_aux[s] = 0 - 1
+        lw.prog.emitted_calls = lw.prog.emitted_calls + 1
+        lw.prog.calls = lw.prog.calls + 1
+    end
+end
+
+// What is lowered next runs on some paths and not on others, and no test the
+// program holds says on which: a branch on a value of its own, which no other
+// branch shares (LcmSplit_expr). Enters the arm that runs it, and returns the
+// block the other one goes to.
+fn Vir_maybe(lw: *VirLower, node: *ASTNode) -> i64
+    const c: i64 = Vir_temp(lw, Ty_named(lw.pa, "bool"))
+    Vir_emit1(lw, VIR_S_ASSIGN, VIR_R_TEST, c, Vir_const(lw.f.b, "?"), "may run", node)
+    const run: i64 = Vir_block(lw.f.b)
+    const past: i64 = Vir_block(lw.f.b)
+    Vir_switch(lw, Vir_copy(lw.f.b, c), run, past)
+    Vir_enter(lw, run)
+    return past
+end
+
+// One emitted call of @field(node): always run, or one that may run
+// (ASTAnnex.emit_always).
+fn Vir_emitted_call(lw: *VirLower, node: *ASTNode, call: *ASTNode)
+    if ASTNode_emit_always(call)
+        Vir_call(lw, call, false)
+        return
+    end
+    const past: i64 = Vir_maybe(lw, call)
+    Vir_call(lw, call, false)
+    Vir_goto(lw, past)
+    Vir_enter(lw, past)
+end
+
+@doc(
+    purpose: "Lower the calls the emitted program makes at @field(node) that no node spells: each recorded call node (ASTAnnex.emit_calls) as a CALL flagged emitted, its operands the ones the node hands it; a name-only record is counted by the node's kind (it is the node's own lowering, an f-string's builder, or — on a free — the cleanups Vir_free_cleanups places). A call the emission does not run every time it runs the node — the text of an assertion that failed — is lowered as one that may run, and that is what a call is unless its recorder says otherwise (ASTAnnex.emit_always)."
+)
+fn Vir_emitted(lw: *VirLower, node: *ASTNode)
+    lw.f.last_emitted = node
+    const n: i64 = ASTNode_emit_count(node)
+    const saved: bool = lw.emitted_flag
+    lw.emitted_flag = true
+    // In an instance the calls are the instance's own list, in the order its
+    // walk decided them (ASTNode_inst_emit_entries): the template's recorded
+    // calls it makes too, and the call nodes of its own.
+    const kind: i64 = Vir_inst_emits(lw, node)
+    if kind == INST_EMITS_OWN
+        const entries: Vec<i64> = ASTNode_inst_emit_entries(lw.a, node, lw.env.inst_key)
+        for i in 0 .. entries.length
+            if entries[i] >= 0
+                Vir_emitted_call(lw, node, ASTNode_emit_call(node, entries[i]))
+            else
+                Vir_emitted_call(lw, node, node.annex.own_calls[0 - 1 - entries[i]])
+            end
+        end
+    else
+        // The program as written makes each recorded call, and where a node
+        // makes more calls of one callee than its record holds, those too, in
+        // the order kept for it (TC_emit_call_more).
+        mut more: Vec<i64> = Vec.new(lw.a, 0)
+        if n > 0 and node.annex.inst_emits.length > 0 and (lw.env == null or lw.env.inst == null)
+            more = ASTNode_inst_emit_entries(lw.a, node, AS_WRITTEN_EMITS)
+        end
+        if more.length > 0
+            for i in 0 .. more.length
+                if more[i] >= 0
+                    Vir_emitted_call(lw, node, ASTNode_emit_call(node, more[i]))
+                else
+                    Vir_emitted_call(lw, node, node.annex.own_calls[0 - 1 - more[i]])
+                end
+            end
+        else
+            for i in 0 .. n
+                Vir_emitted_call(lw, node, ASTNode_emit_call(node, i))
+            end
+        end
+    end
+    // An instance whose list cannot be read at this node — the template's
+    // record holds calls and no instance walk decided them — is judged by
+    // no reader: the statement is unsupported.
+    if kind == INST_EMITS_UNKNOWN Vir_unsupported(lw, node, "instance-emitted-call") end
+    lw.emitted_flag = saved
+    lw.f.last_emitted = node
+    const names: i64 = ASTNode_emits_count(node)
+    if names > n and ArenaHint_is_free_op(ASTNode_callees_at(node, 0)) == false
+        for k in 0 .. names - n
+            Vir_tally(lw.pa, &lw.prog.nameonly_kind, &lw.prog.nameonly_count, Vir_kind_name(node.type))
+        end
+    end
+end
+
+@doc(
+    purpose: "The body the direct call @field(call) of @field(ce) runs, where generic functions are lowered per instance: the instance the typechecker recorded the call as making (ASTAnnex.makes_inst), else the declaration's own name."
+    why: "An instance's body is the one codegen emits for the call, so what it frees, keeps and returns is read with its type parameters bound. A generic with a body that the call names by its template alone has no such body: in a template read as written that is the callee's template, which is then lowered as written too (VirEnv.tmpl_need); anywhere else the instance is one the lowering was not told of, and the statement is unsupported, so the body is not judged against a template whose type parameters hold nothing."
+)
+fn Vir_generic_callee(lw: *VirLower, call: *ASTNode, ce: *VirCallee) -> string
+    if lw.env == null or lw.env.per_inst == false or ce.cls != VIR_C_DIRECT return ce.name end
+    const unit: *ASTNode = lw.decls.units.get(ce.name) ?? null
+    if unit != null and unit.type == NodeType.GenericDef
+        const checker: string = Vir_checker_instance(lw, call)
+        if checker.length > 0 return checker end
+        // A template read as written checks the struct as written, its
+        // parameters bound to nothing, as it calls a generic by its template.
+        if lw.env.as_tmpl
+            lw.env.checker_need.push(ce.name)
+        else
+            Vir_unsupported(lw, call, "generic-struct-invariant-without-instance")
+        end
+        return ce.name
+    end
+    if call.annex != null and call.annex.makes_inst > 0 and call.annex.makes_inst <= lw.env.inst_names.length
+        const iname: string = lw.env.inst_names[call.annex.makes_inst - 1]
+        if iname.length > 0 return iname end
+    end
+    const g: *ASTNode = TypeChecker_generic_fn_template(lw.tc, ce.name)
+    if g == null or g.body == null or g.body.type != NodeType.FunctionDef or Vir_bodyless(g.body) return ce.name end
+    if lw.env.as_tmpl
+        lw.env.tmpl_need.push(g)
+    else
+        Vir_unsupported(lw, call, "generic-call-without-instance")
+    end
+    return ce.name
+end
+
+// The name the invariant checker of the instance of the generic struct
+// @field(base) at @field(args) is lowered under: the instance as an author
+// writes it (Ty_source), then the checker's suffix.
+fn Vir_checker_name(a: *Arena, base: string, args: *Vec<*Ty>) -> string
+    return base.concat(a, "<").concat(a, Ty_list_source(a, args)).concat(a, ">__check_invariants")
+end
+
+@doc(
+    purpose: "The invariant checker the emitted call @field(call) of a generic struct's checker runs: that of the struct instance its operand points at, read with the body's type parameters bound (VirEnv.inv_names); \"\" where the operand's type names no instance the typechecker walked — in a template read as written, whose own parameters are bound to nothing."
+    why: "Codegen emits one checker per instance of the struct, and what it frees depends on what the struct's parameters are bound to: `invariant chk(v.ar)` reads through `v` where `T` is a pointer. The call's operand is a pointer to the struct checked, and its type is the instance."
+)
+fn Vir_checker_instance(lw: *VirLower, call: *ASTNode) -> string
+    if call.children.length == 0 or call.children[0] == null return "" end
+    const t: *Ty = Vir_vt(lw, call.children[0].value_ty)
+    if t == null or t.ptrs != 1 or t.args.length == 0 return "" end
+    const want: string = Ty_source(lw.a, Ty_pointee(lw.a, t)).concat(lw.a, "__check_invariants")
+    for k in 0 .. lw.env.inv_names.length
+        if lw.env.inv_names[k].eq(want) return lw.env.inv_names[k] end
+    end
+    return ""
+end
+
+@doc(
+    purpose: "An aggregate the call @field(call) spells: a struct literal (the aggregate, then each part in the order written — a field's value stored into it, a spread's source stored over the whole of it, an earlier field's value included, whose expression has run all the same — then the declared default of each field it leaves out — TC_literal_leaves_out, the question the emitted C asks), a variant, `Ok`/`Error`."
+    why: "A field is a place like any other, so a literal's fields are stores into the temporary's fields: a one-field literal and a ten-field one are the same instructions."
+)
+fn Vir_aggregate(lw: *VirLower, call: *ASTNode, name: string) -> i64
+    const d: i64 = Vir_temp(lw, Vir_vt(lw, call.value_ty))
+    if call.condition == null
+        mut ops: Vec<i64> = Vec.new(lw.a, call.children.length)
+        for i in 0 .. call.children.length
+            mut later: bool = false
+            for j in i + 1 .. call.children.length
+                if Vir_may_write(call.children[j]) later = true end
+            end
+            ops.push(Vir_settle(lw, Vir_expr(lw, call.children[i]), later, Vir_vt(lw, call.children[i].value_ty), call))
+        end
+        // An Error is made of its text; its kind is a number, evaluated above.
+        if ASTNode_is_error_ctor(call)
+            Vir_emit1(lw, VIR_S_ASSIGN, VIR_R_AGG, d, ops[ops.length - 1], name, call)
+            return Vir_copy(lw.f.b, d)
+        end
+        Vir_emit(lw, VIR_S_ASSIGN, VIR_R_AGG, d, &ops, name, call)
+        return Vir_copy(lw.f.b, d)
+    end
+    Vir_emit0(lw, VIR_S_ASSIGN, VIR_R_AGG, d, name, call)
+    for i in 0 .. call.children.length
+        const c: *ASTNode = call.children[i]
+        if c == null continue end
+        if c.type == NodeType.FieldInit
+            const v: i64 = Vir_expr(lw, c.left)
+            Vir_emit1(lw, VIR_S_ASSIGN, VIR_R_USE, Vir_proj(lw.f.b, d, VIR_P_FIELD, 0 - 1, c.lexeme), v, "", c)
+        elif c.type == NodeType.SpreadField
+            const v: i64 = Vir_expr(lw, c.left)
+            Vir_emit1(lw, VIR_S_ASSIGN, VIR_R_USE, d, v, "...", c)
+        else
+            Vir_unsupported(lw, c, "struct-literal-child")
+        end
+    end
+    const sd: *ASTNode = lw.decls.struct_defs.get(name) ?? null
+    if sd != null
+        for i in 0 .. sd.children.length
+            const fld: *ASTNode = sd.children[i]
+            if fld == null or fld.right == null continue end
+            if TC_literal_leaves_out(call, fld.lexeme) == false continue end
+            Vir_emit1(lw, VIR_S_ASSIGN, VIR_R_USE, Vir_proj(lw.f.b, d, VIR_P_FIELD, 0 - 1, fld.lexeme), Vir_const(lw.f.b, fld.right.lexeme), "default", fld)
+        end
+    end
+    return Vir_copy(lw.f.b, d)
+end
+
+// An f-string: each part evaluated in order, the Show calls it makes, then the
+// build in the ambient arena (an intrinsic: the builder's calls are its own).
+fn Vir_fstring(lw: *VirLower, e: *ASTNode) -> i64
+    mut ops: Vec<i64> = Vec.new(lw.a, e.children.length + 1)
+    const amb: i64 = Vir_ambient_op(lw)
+    if amb < 0 return Vir_unsupported(lw, e, "fstring-without-arena") end
+    ops.push(amb)
+    const s0: i64 = lw.f.b.s_kind.length
+    for i in 0 .. e.children.length
+        mut later: bool = false
+        for j in i + 1 .. e.children.length
+            if Vir_may_write(e.children[j]) later = true end
+        end
+        const c: *ASTNode = e.children[i]
+        ops.push(Vir_settle(lw, Vir_expr(lw, c), later, Vir_vt(lw, c.value_ty), e))
+    end
+    Vir_emitted(lw, e)
+    // The C builds the text while it evaluates the parts (VIR_F_IN_BUILD).
+    Vir_in_build(lw, s0)
+    const d: i64 = Vir_temp(lw, Vir_vt(lw, e.value_ty))
+    const bs: i64 = Vir_emit(lw, VIR_S_CALL, VIR_C_INTRINSIC, d, &ops, "fstring", e)
+    lw.f.b.s_flags[bs] = lw.f.b.s_flags[bs] | VIR_F_BUILD
+    lw.prog.calls = lw.prog.calls + 1
+    return Vir_copy(lw.f.b, d)
+end
+
+// `alloc T { … }`: the literal, the allocation in the ambient arena, the store.
+// Every statement emitted since @field(s0) runs while an object is being built
+// in an arena, an order the lowered form does not state (VIR_F_IN_BUILD).
+fn Vir_in_build(lw: *VirLower, s0: i64)
+    for s in s0 .. lw.f.b.s_kind.length
+        lw.f.b.s_flags[s] = lw.f.b.s_flags[s] | VIR_F_IN_BUILD
+    end
+end
+
+fn Vir_alloc(lw: *VirLower, e: *ASTNode) -> i64
+    const s0: i64 = lw.f.b.s_kind.length
+    const lit: i64 = Vir_expr(lw, e.left)
+    // The C allocates the object before it evaluates the literal's fields.
+    Vir_in_build(lw, s0)
+    const amb: i64 = Vir_ambient_op(lw)
+    if amb < 0 return Vir_unsupported(lw, e, "alloc-without-arena") end
+    const d: i64 = Vir_temp(lw, Vir_vt(lw, e.value_ty))
+    const bs: i64 = Vir_emit1(lw, VIR_S_ASSIGN, VIR_R_ALLOC, d, amb, e.lexeme, e)
+    lw.f.b.s_flags[bs] = lw.f.b.s_flags[bs] | VIR_F_BUILD
+    Vir_emit1(lw, VIR_S_ASSIGN, VIR_R_USE, Vir_proj(lw.f.b, d, VIR_P_DEREF, 0 - 1, ""), lit, "", e)
+    return Vir_copy(lw.f.b, d)
+end
+
+// `spawn(a) f(x)` / `spawn(a) fn … end`: a SPAWN whose first operand is the
+// arena its task is joined to.
+fn Vir_spawn(lw: *VirLower, e: *ASTNode) -> i64
+    // A binding of type `Arena` is handed by its address, in a slot of the form
+    // and not of a declaration (CodeGen_emit_arena_ptr).
+    mut arena: i64 = 0 - 1
+    if e.left != null and e.left.type == NodeType.Identifier and Ty_is_named(Vir_vt(lw, e.left.value_ty), "Arena")
+        arena = Vir_converted(lw, e.left)
+    else
+        arena = Vir_expr(lw, e.left)
+    end
+    if e.right != null and e.right.type == NodeType.FunctionLiteral
+        const saved: *ASTNode = lw.task
+        lw.task = e.right
+        const clo: i64 = Vir_closure(lw, e.right)
+        lw.task = saved
+        Vir_emit2(lw, VIR_S_SPAWN, VIR_C_CLOSURE, 0 - 1, arena, clo, "literal", e)
+        return Vir_const(lw.f.b, "void")
+    end
+    if e.right != null and (e.right.type == NodeType.FunctionCall or e.right.type == NodeType.MethodCall)
+        // The task's call, then its arena as an operand of the spawn.
+        const before: i64 = lw.f.b.s_kind.length
+        Vir_call(lw, e.right, true)
+        if lw.f.b.s_kind.length > before and lw.f.b.s_kind[lw.f.b.s_kind.length - 1] == VIR_S_SPAWN
+            const s: i64 = lw.f.b.s_kind.length - 1
+            mut ops: Vec<i64> = Vec.new(lw.a, lw.f.b.s_n[s] + 1)
+            ops.push(arena)
+            for i in 0 .. lw.f.b.s_n[s]
+                ops.push(lw.f.b.pool[lw.f.b.s_a0[s] + i])
+            end
+            lw.f.b.s_a0[s] = Vir_pool(lw.f.b, &ops)
+            lw.f.b.s_n[s] = ops.length
+            lw.f.b.s_aux[s] = 0 - 1
+            // The spawn is the statement's node: the call is what it starts.
+            lw.f.b.s_node[s] = e
+        end
+        return Vir_const(lw.f.b, "void")
+    end
+    return Vir_unsupported(lw, e, "spawn-target")
+end
+
+fn Vir_ovf_form(lw: *VirLower, e: *ASTNode) -> i64
+    if e.children.length != 1 return Vir_unsupported(lw, e, "OverflowForm-arity") end
+    const saved: i64 = lw.f.ovf_mode
+    const outer: i64 = lw.f.ovf_fail
+    lw.f.ovf_fail = 0 - 1
+    if e.lexeme.eq("checked")
+        lw.f.ovf_mode = VIR_OVF_CHECKED
+    else
+        lw.f.ovf_mode = VIR_OVF_WRAPPING
+    end
+    const v: i64 = Vir_expr(lw, e.children[0])
+    const fail: i64 = lw.f.ovf_fail
+    lw.f.ovf_mode = saved
+    lw.f.ovf_fail = outer
+    if e.lexeme.eq("checked") == false return v end
+    const d: i64 = Vir_temp(lw, Vir_vt(lw, e.value_ty))
+    Vir_emit1(lw, VIR_S_ASSIGN, VIR_R_AGG, d, v, "Ok", e)
+    if fail >= 0
+        const join: i64 = Vir_block(lw.f.b)
+        Vir_goto(lw, join)
+        Vir_enter(lw, fail)
+        Vir_emit1(lw, VIR_S_ASSIGN, VIR_R_AGG, d, Vir_const(lw.f.b, "\"overflow\""), "Error", e)
+        Vir_goto(lw, join)
+        Vir_enter(lw, join)
+    end
+    return Vir_copy(lw.f.b, d)
+end
+
+@doc(
+    purpose: "A closure literal @field(e): lowered as a body of its own (its parameters, its statements, its exits), then a CLOSURE operand naming that body with one operand per binding of the enclosing frames it captures."
+    why: "Captures are found while the literal's body is lowered (Vir_bid_local), so the operand is made after it."
+)
+fn Vir_closure(lw: *VirLower, e: *ASTNode) -> i64
+    const parent: *VirFrame = lw.f
+    lw.clo_count = lw.clo_count + 1
+    const name: string = parent.b.name.concat(lw.a, "$fn").concat(lw.a, String.fromInt(lw.a, lw.clo_count))
+    const idx: i64 = Vir_lower_body(lw, e, name, parent, null)
+    lw.f = parent
+    const cb: *VirBody = lw.group[idx]
+    mut caps: Vec<i64> = Vec.new(lw.a, cb.cap_outer.length)
+    for i in 0 .. cb.cap_outer.length
+        caps.push(Vir_copy(parent.b, parent.b.l_root[cb.cap_outer[i]]))
+    end
+    const o: i64 = Vir_operand(parent.b, VIR_O_CLOSURE, idx, name)
+    parent.b.o_b[o] = Vir_pool(parent.b, &caps)
+    parent.b.o_n[o] = caps.length
+    return o
+end
+
+// --- Exits ----------------------------------------------------------------
+
+@doc(
+    purpose: "Place every exit-scope entry from the top down to @field(down_to) on the current edge, in the order they run (LIFO): a `defer`'s expression, lowered here (its `?` an exit edge of its own that runs only the entries below it), a `with arena`'s free."
+    why: "Lowered again at each placement, so a reader of the lowered form sees the free where it runs on every edge; the DRUN mark before each lets the checker prove no exit lacks one."
+)
+fn Vir_unwind(lw: *VirLower, down_to: i64)
+    mut f: *VirFrame = lw.f
+    mut top: i64 = f.sc_kind.length
+    if f.defer_limit >= 0 and f.defer_limit < top top = f.defer_limit end
+    mut j: i64 = top - 1
+    loop
+        if j < down_to break end
+        const s: i64 = Vir_emit0(lw, VIR_S_DRUN, 0, 0 - 1, "", f.sc_node[j])
+        f.b.s_aux[s] = f.sc_id[j]
+        const saved_limit: i64 = f.defer_limit
+        const saved_nodes: Vec<*ASTNode> = f.memo_nodes
+        const saved_ops: Vec<i64> = f.memo_ops
+        f.memo_nodes = Vec.new(lw.a, 4)
+        f.memo_ops = Vec.new(lw.a, 4)
+        f.defer_limit = j
+        const node: *ASTNode = f.sc_node[j]
+        if f.sc_kind[j] == VIR_SC_DEFER
+            const v: i64 = Vir_expr(lw, node.right)
+            if node.scope.eq("?") Vir_try(lw, v, node, node.right) end
+        else
+            Vir_expr(lw, node.right)
+        end
+        f.defer_limit = saved_limit
+        f.memo_nodes = saved_nodes
+        f.memo_ops = saved_ops
+        j = j - 1
+    end
+end
+
+// Leave the function at @field(node), the `return`, the `?` or, for the end of the
+// body, the declaration: every exit scope, the `ensure`s that exit checks, the
+// return.
+fn Vir_exit_fn(lw: *VirLower, node: *ASTNode)
+    Vir_unwind(lw, 0)
+    if lw.f.ens != null and node != lw.f.b.decl Vir_exit_ensures(lw, node) end
+    const blk: i64 = Vir_open(lw.f)
+    Vir_term(lw.f.b, blk, VIR_T_RETURN, 0 - 1, 0 - 1, 0 - 1)
+end
+
+@doc(
+    purpose: "The `ensure`s checked at the exit @field(node), a `return` or a `?`: none where an Error leaves — a `?`, a `return Error(...)` — all of them where a value that is no Result, or an `Ok(...)`, does, and under the test of its state where a computed Result does."
+    why: "A postcondition describes the successful outcome, and the emitted program asks none on an Error (CodeGen_return_kind, CodeGen_post_exit_end): what a clause frees is not freed there. A body whose return type nothing records, or is a type parameter some instance binds to a Result, is asked as one that may leave an Error."
+)
+fn Vir_exit_ensures(lw: *VirLower, node: *ASTNode)
+    if node.type != NodeType.ReturnStmt return end
+    mut rty: *Ty = lw.f.b.l_ty[lw.f.ret]
+    if Vir_param_may_be_result(lw, rty) rty = null end
+    const e: *ASTNode = node.right
+    if e == null or (rty != null and Ty_is_result(rty) == false)
+        Vir_ensures(lw, false)
+        return
+    end
+    if e.type == NodeType.FunctionCall
+        if Vir_is_result_ctor(lw, e, "Error") return end
+        if Vir_is_result_ctor(lw, e, "Ok")
+            Vir_ensures(lw, false)
+            return
+        end
+    end
+    mut past: i64 = 0 - 1
+    if rty == null
+        past = Vir_maybe(lw, node)
+    else
+        const run: i64 = Vir_block(lw.f.b)
+        past = Vir_block(lw.f.b)
+        Vir_switch(lw, Vir_test_ok(lw, lw.f.b.l_root[lw.f.ret], node), run, past)
+        Vir_enter(lw, run)
+    end
+    Vir_ensures(lw, false)
+    Vir_goto(lw, past)
+    Vir_enter(lw, past)
+end
+
+// Is @field(t) a type parameter of the generic being lowered that an instance of it
+// binds to a Result? (One no instance is recorded of may be.)
+fn Vir_param_may_be_result(lw: *VirLower, t: *Ty) -> bool
+    if t == null or t.ptrs > 0 return false end
+    const name: string = lw.group[0].name
+    const g: *ASTNode = TypeChecker_generic_fn_template(lw.tc, name)
+    if g == null return false end
+    mut at: i64 = 0
+    loop
+        const p: string = Parser_name_at(lw.a, g.lexeme, at)
+        if p.length == 0 return false end
+        if p.eq(t.base) break end
+        at = at + 1
+    end
+    mut none: bool = true
+    for i in 0 .. lw.tc.instances.inst_names.length
+        if lw.tc.instances.inst_is_struct[i] or lw.tc.instances.inst_names[i].eq(name) == false or at >= lw.tc.instances.inst_arg_tys[i].length continue end
+        none = false
+        if Ty_is_result(lw.tc.instances.inst_arg_tys[i][at]) return true end
+    end
+    return none
+end
+
+// Each `ensure` of the body, asserted (`result` the return slot). At the
+// body's end (@field(end_of_body)) nothing was returned, and a clause that names
+// `result` is not checked (CodeGen_emit_fallthrough_ensures).
+fn Vir_ensures(lw: *VirLower, end_of_body: bool)
+    mut f: *VirFrame = lw.f
+    mut c: *ASTNode = f.ens
+    const saved: bool = f.in_ensure
+    f.in_ensure = true
+    loop
+        if c == null break end
+        if c.type == NodeType.EnsureClause and c.condition != null and (end_of_body == false or AST_names_result(c.condition) == false)
+            const v: i64 = Vir_expr(lw, c.condition)
+            Vir_emit1(lw, VIR_S_ASSERT, VIR_A_ENSURE, 0 - 1, v, "", c)
+        end
+        c = c.right
+    end
+    f.in_ensure = saved
+end
+
+// --- Statements -----------------------------------------------------------
+
+// The scope of every binding (a declared local or a `with arena` binding)
+// the body declared at or after local @field(from) ends here, and the storage
+// of every temporary since whose address was taken (VirFrame.taken).
+// Every block's end states the death of every local declared in it or in a
+// block inside it: an inner block's own `dead` covers the paths through that
+// block's end, and at an enclosing block's end those paths have joined others
+// (a loop's exit, a branch that skipped the inner block), where only this
+// statement says the local is dead on all of them. So a local nested k deep
+// is stated dead at each of its k enclosing ends — by design, not a repeat.
+fn Vir_dead_from(lw: *VirLower, from: i64)
+    mut b: *VirBody = lw.f.b
+    const n: i64 = b.l_kind.length
+    for l in from .. n
+        const k: i64 = lw.f.b.l_kind[l]
+        if k == VIR_L_LOCAL or k == VIR_L_ARENA Vir_dead(lw, l) end
+    end
+    for i in 0 .. lw.f.taken.length
+        if lw.f.taken[i] >= from Vir_dead(lw, lw.f.taken[i]) end
+    end
+end
+
+fn Vir_dead(lw: *VirLower, l: i64)
+    const s: i64 = Vir_emit0(lw, VIR_S_DEAD, 0, 0 - 1, "", null)
+    lw.f.b.s_aux[s] = l
+end
+
+// The storage of the temporaries whose address was taken since @field(mark)
+// entries of VirFrame.taken ends here, on the path that gets here.
+fn Vir_taken_end(lw: *VirLower, mark: i64)
+    if lw.f.b.b_term[lw.f.cur] == VIR_T_NONE
+        for i in mark .. lw.f.taken.length
+            Vir_dead(lw, lw.f.taken[i])
+        end
+    end
+    lw.f.taken.truncate(mark)
+end
+
+// The scope the binding(s) declared from local @field(from) on are in ends:
+// on the path that gets here their storage dies, and no later statement is in
+// it (VirFrame.open).
+fn Vir_scope_end(lw: *VirLower, from: i64)
+    if lw.f.b.b_term[lw.f.cur] == VIR_T_NONE Vir_dead_from(lw, from) end
+    loop
+        const n: i64 = lw.f.open.length
+        if n == 0 or lw.f.open[n - 1] < from break end
+        lw.f.open.truncate(n - 1)
+    end
+end
+
+// Lower the statements of @field(blk) in a scope of their own: its exit
+// entries placed at its end and dropped, then its bindings' scopes ended.
+fn Vir_block_stmts(lw: *VirLower, blk: *ASTNode)
+    mut f: *VirFrame = lw.f
+    const mark: i64 = f.sc_kind.length
+    const lmark: i64 = f.b.l_kind.length
+    const tmark: i64 = f.taken.length
+    f.marks.push(mark)
+    if blk != null
+        for i in 0 .. blk.children.length
+            Vir_block_stmt(lw, blk.children[i])
+        end
+    end
+    if lw.f.b.b_term[lw.f.cur] == VIR_T_NONE Vir_unwind(lw, mark) end
+    Vir_scope_end(lw, lmark)
+    lw.f.taken.truncate(tmark)
+    lw.f.sc_kind.truncate(mark)
+    lw.f.sc_node.truncate(mark)
+    lw.f.sc_id.truncate(mark)
+    lw.f.marks.truncate(lw.f.marks.length - 1)
+end
+
+// The statement @field(s) of a block. One of a body the compiler makes is lowered
+// as one that may run, unless the emitted body runs it whenever it is entered
+// (ASTAnnex.emit_always, Emitted_always): a unit added later is read that way
+// until its emission has been.
+fn Vir_block_stmt(lw: *VirLower, s: *ASTNode)
+    if lw.f.b.synthesized == false or s == null or ASTNode_emit_always(s)
+        Vir_stmt_node(lw, s)
+        return
+    end
+    const past: i64 = Vir_maybe(lw, s)
+    Vir_stmt_node(lw, s)
+    Vir_goto_open(lw, past)
+    Vir_enter(lw, past)
+end
+
+fn Vir_stmt_node(lw: *VirLower, s: *ASTNode)
+    if s == null return end
+    mut f: *VirFrame = lw.f
+    f.memo_nodes.clear()
+    f.memo_ops.clear()
+    const tmark: i64 = f.taken.length
+    Vir_stmt_inner(lw, s)
+    if lw.f.last_emitted != s and (ASTNode_emit_count(s) > 0 or ASTNode_emits(s).length > 0 or Vir_inst_emits(lw, s) != INST_EMITS_TEMPLATE) and s.type != NodeType.WithArenaStmt
+        Vir_emitted(lw, s)
+    end
+    Vir_taken_end(lw, tmark)
+end
+
+// The write to @field(target) runs invariant checks after it, on the structs that own the field
+// (TC_emit_invariant_write). The emitted C evaluates the owner once, before the write, and writes and
+// checks through it (CodeGen_emit_invariant_write). An owner that is reached by a pointer read from
+// memory is that pointer as it was before the write: it is read into a temporary here.
+fn Vir_owner_held(lw: *VirLower, target: *ASTNode)
+    mut r: *ASTNode = target
+    loop
+        if r == null or r.type != NodeType.BinaryOp or r.lexeme.eq(".") == false return end
+        r = r.left
+        if r != null and Ty_is_pointer(Vir_vt(lw, r.value_ty)) break end
+    end
+    if r.type == NodeType.Identifier return end
+    Vir_memo_put(lw.f, r, Vir_copy(lw.f.b, Vir_to_temp(lw, Vir_expr(lw, r), Vir_vt(lw, r.value_ty), r)))
+end
+
+// Remember the place of each owner of the field @field(target), whose place is @field(p), for those checks.
+fn Vir_owners(lw: *VirLower, target: *ASTNode, p: i64)
+    mut r: *ASTNode = target
+    mut q: i64 = p
+    loop
+        if r == null or r.type != NodeType.BinaryOp or r.lexeme.eq(".") == false or lw.f.b.p_kind[q] != VIR_P_FIELD return end
+        r = r.left
+        q = lw.f.b.p_parent[q]
+        if lw.f.b.p_kind[q] == VIR_P_DEREF and Ty_is_pointer(Vir_vt(lw, r.value_ty)) return end
+        Vir_memo_put(lw.f, r, Vir_copy(lw.f.b, q))
+    end
+end
+
+fn Vir_stmt_inner(lw: *VirLower, s: *ASTNode)
+    const t: NodeType = s.type
+    if t == NodeType.VariableDecl
+        if s.right != null
+            const v: i64 = Vir_expr(lw, s.right)
+            const l: i64 = Vir_declare(lw, s, VIR_L_LOCAL)
+            Vir_emit1(lw, VIR_S_ASSIGN, VIR_R_USE, lw.f.b.l_root[l], v, "", s)
+        else
+            Vir_declare(lw, s, VIR_L_LOCAL)
+        end
+        return
+    end
+    if t == NodeType.Assignment
+        const v: i64 = Vir_expr(lw, s.right)
+        // `_ = e` writes no binding: the value is evaluated and dropped.
+        if s.left != null and s.left.type == NodeType.Identifier and s.left.lexeme.eq("_") and s.left.binding_id == 0
+            Vir_to_temp(lw, v, null, s)
+            return
+        end
+        const owned: bool = ASTNode_emit_count(s) > 0 or Vir_inst_emits(lw, s) != INST_EMITS_TEMPLATE
+        if owned Vir_owner_held(lw, s.left) end
+        const p: i64 = Vir_place(lw, s.left)
+        if owned Vir_owners(lw, s.left, p) end
+        Vir_emit1(lw, VIR_S_ASSIGN, VIR_R_USE, p, v, "", s)
+        return
+    end
+    if t == NodeType.ReturnStmt
+        if s.right != null
+            const v: i64 = Vir_expr(lw, s.right)
+            if lw.f.ret >= 0 Vir_emit1(lw, VIR_S_ASSIGN, VIR_R_USE, lw.f.b.l_root[lw.f.ret], v, "", s) end
+        end
+        Vir_exit_fn(lw, s)
+        return
+    end
+    if t == NodeType.IfStmt
+        Vir_if(lw, s)
+        return
+    end
+    if t == NodeType.LoopStmt
+        Vir_loop(lw, s)
+        return
+    end
+    if t == NodeType.ForStmt
+        Vir_for(lw, s)
+        return
+    end
+    if t == NodeType.MatchStmt
+        Vir_match(lw, s)
+        return
+    end
+    if t == NodeType.DeferStmt
+        Vir_register(lw, s, VIR_SC_DEFER)
+        return
+    end
+    if t == NodeType.WithArenaStmt
+        Vir_with(lw, s)
+        return
+    end
+    if t == NodeType.Block
+        // A block written as a statement — a destructure's declarations —
+        // declares into the enclosing scope.
+        for i in 0 .. s.children.length
+            Vir_stmt_node(lw, s.children[i])
+        end
+        return
+    end
+    if t == NodeType.Identifier and s.binding_id == 0 and (s.lexeme.eq("break") or s.lexeme.eq("continue"))
+        mut f: *VirFrame = lw.f
+        if f.loop_break.length == 0
+            Vir_unsupported(lw, s, "break-outside-loop")
+            return
+        end
+        const k: i64 = f.loop_break.length - 1
+        Vir_unwind(lw, f.loop_mark[k])
+        Vir_dead_from(lw, lw.f.loop_lmark[k])
+        if s.lexeme.eq("break")
+            Vir_goto(lw, lw.f.loop_break[k])
+        else
+            Vir_goto(lw, lw.f.loop_cont[k])
+        end
+        return
+    end
+    Vir_expr(lw, s)
+end
+
+fn Vir_register(lw: *VirLower, s: *ASTNode, kind: i64)
+    mut f: *VirFrame = lw.f
+    const id: i64 = f.b.d_node.length
+    f.b.d_node.push(s)
+    const st: i64 = Vir_emit0(lw, VIR_S_DREG, kind, 0 - 1, Vir_kind_name(s.type), s)
+    f.b.s_aux[st] = id
+    f.sc_kind.push(kind)
+    f.sc_node.push(s)
+    f.sc_id.push(id)
+end
+
+// `with arena(n) as a … end`: the arena made, registered as an exit entry,
+// the ambient arena for the body, freed at the body's end and on every exit
+// edge that leaves it.
+fn Vir_with(lw: *VirLower, s: *ASTNode)
+    const size: i64 = Vir_expr(lw, s.left)
+    const l: i64 = Vir_declare(lw, s, VIR_L_ARENA)
+    Vir_emit1(lw, VIR_S_ARENA_NEW, 0, lw.f.b.l_root[l], size, "", s)
+    lw.f.last_emitted = s
+    mut f: *VirFrame = lw.f
+    const mark: i64 = f.sc_kind.length
+    Vir_register(lw, s, VIR_SC_WITH)
+    f.amb.push(l)
+    Vir_block_stmts(lw, s.body)
+    if lw.f.b.b_term[lw.f.cur] == VIR_T_NONE Vir_unwind(lw, mark) end
+    Vir_scope_end(lw, l)
+    lw.f.amb.truncate(lw.f.amb.length - 1)
+    lw.f.sc_kind.truncate(mark)
+    lw.f.sc_node.truncate(mark)
+    lw.f.sc_id.truncate(mark)
+end
+
+fn Vir_if(lw: *VirLower, s: *ASTNode)
+    const c: i64 = Vir_condition(lw, Vir_expr(lw, s.condition), s.condition)
+    const yes: i64 = Vir_block(lw.f.b)
+    const no: i64 = Vir_block(lw.f.b)
+    const join: i64 = Vir_block(lw.f.b)
+    Vir_switch(lw, c, yes, no)
+    Vir_enter(lw, yes)
+    Vir_block_stmts(lw, s.body)
+    Vir_goto_open(lw, join)
+    Vir_enter(lw, no)
+    if s.alt_body != null
+        if s.alt_body.type == NodeType.Block
+            Vir_block_stmts(lw, s.alt_body)
+        else
+            Vir_stmt_node(lw, s.alt_body)
+        end
+    end
+    Vir_goto_open(lw, join)
+    Vir_enter(lw, join)
+end
+
+// A goto to @field(target) from the current block, unless it already left.
+fn Vir_goto_open(lw: *VirLower, target: i64)
+    if lw.f.b.b_term[lw.f.cur] == VIR_T_NONE Vir_goto(lw, target) end
+end
+
+fn Vir_loop_push(lw: *VirLower, brk: i64, cont: i64)
+    mut f: *VirFrame = lw.f
+    f.loop_break.push(brk)
+    f.loop_cont.push(cont)
+    f.loop_mark.push(f.sc_kind.length)
+    f.loop_lmark.push(f.b.l_kind.length)
+end
+
+fn Vir_loop_pop(lw: *VirLower)
+    mut f: *VirFrame = lw.f
+    f.loop_break.truncate(f.loop_break.length - 1)
+    f.loop_cont.truncate(f.loop_cont.length - 1)
+    f.loop_mark.truncate(f.loop_mark.length - 1)
+    f.loop_lmark.truncate(f.loop_lmark.length - 1)
+end
+
+fn Vir_loop(lw: *VirLower, s: *ASTNode)
+    const head: i64 = Vir_block(lw.f.b)
+    const exit: i64 = Vir_block(lw.f.b)
+    Vir_goto(lw, head)
+    Vir_enter(lw, head)
+    Vir_loop_push(lw, exit, head)
+    Vir_block_stmts(lw, s.body)
+    Vir_goto_open(lw, head)
+    Vir_loop_pop(lw)
+    Vir_enter(lw, exit)
+end
+
+// `for i in a .. b`: both bounds evaluated once, in order; `i` the binding.
+fn Vir_for(lw: *VirLower, s: *ASTNode)
+    const lo: i64 = Vir_settle(lw, Vir_expr(lw, s.left), Vir_may_write(s.right), null, s)
+    const hi: i64 = Vir_copy(lw.f.b, Vir_to_temp(lw, Vir_expr(lw, s.right), null, s))
+    const l: i64 = Vir_declare(lw, s, VIR_L_LOCAL)
+    // The binding holds the range's integers: its type is its bounds'.
+    if lw.f.b.l_ty[l] == null and s.left != null lw.f.b.l_ty[l] = Vir_vt(lw, s.left.value_ty) end
+    const ip: i64 = lw.f.b.l_root[l]
+    Vir_emit1(lw, VIR_S_ASSIGN, VIR_R_USE, ip, lo, "", s)
+    const head: i64 = Vir_block(lw.f.b)
+    const body: i64 = Vir_block(lw.f.b)
+    const latch: i64 = Vir_block(lw.f.b)
+    const exit: i64 = Vir_block(lw.f.b)
+    Vir_goto(lw, head)
+    Vir_enter(lw, head)
+    const c: i64 = Vir_temp(lw, null)
+    Vir_emit2(lw, VIR_S_ASSIGN, VIR_R_BINARY, c, Vir_copy(lw.f.b, ip), hi, "<", s)
+    Vir_switch(lw, Vir_copy(lw.f.b, c), body, exit)
+    Vir_enter(lw, body)
+    Vir_loop_push(lw, exit, latch)
+    Vir_block_stmts(lw, s.body)
+    Vir_goto_open(lw, latch)
+    Vir_loop_pop(lw)
+    Vir_enter(lw, latch)
+    Vir_emit2(lw, VIR_S_ASSIGN, VIR_R_BINARY, ip, Vir_copy(lw.f.b, ip), Vir_const(lw.f.b, "1"), "+", s)
+    Vir_goto(lw, head)
+    Vir_enter(lw, exit)
+    Vir_scope_end(lw, l)
+end
+
+// May a guard of the `match` @field(s) write (Vir_may_write)?
+fn Vir_guard_may_write(s: *ASTNode) -> bool
+    for i in 0 .. s.children.length
+        if s.children[i] != null and Vir_may_write(s.children[i].right) return true end
+    end
+    return false
+end
+
+@doc(
+    purpose: "`match`: the scrutinee evaluated once into a place, then each arm a test of its pattern (and of each or-alternative), its bindings assigned from the payload or the fields they name, its guard, its body; an exhaustive match's fall-through is unreachable."
+    why: "A test chain, as codegen emits it, rather than a multiway switch: or-patterns, guards, literals and ranges are each one more test, so every pattern shape is the same two instructions — a TEST and a branch."
+    why: "The arms are asked of the value that the match was given, and a guard may write the place it came from. So it is copied before the first arm then, as an operand is that a later one may write (Vir_settle), and as codegen does (CodeGen_guard_may_write); where none writes, the copy and the place are the same value."
+)
+fn Vir_match(lw: *VirLower, s: *ASTNode)
+    mut t: i64 = 0 - 1
+    const copied: bool = Vir_guard_may_write(s)
+    if copied == false and Vir_is_place_expr(s.condition)
+        t = Vir_place(lw, s.condition)
+    else
+        t = Vir_to_temp(lw, Vir_expr(lw, s.condition), Vir_vt(lw, s.value_ty), s)
+    end
+    const join: i64 = Vir_block(lw.f.b)
+    for i in 0 .. s.children.length
+        const arm: *ASTNode = s.children[i]
+        if arm == null or arm.type != NodeType.Block or arm.lexeme.eq("case") == false
+            Vir_unsupported(lw, arm, "match-arm-shape")
+            continue
+        end
+        const next: i64 = Vir_block(lw.f.b)
+        const body: i64 = Vir_block(lw.f.b)
+        mut tst: i64 = Vir_pattern_test(lw, t, arm.condition, arm.children.length == 0)
+        for k in 0 .. arm.children.length
+            const alt: i64 = Vir_pattern_test(lw, t, arm.children[k], false)
+            if tst >= 0 and alt >= 0
+                const d: i64 = Vir_temp(lw, null)
+                Vir_emit2(lw, VIR_S_ASSIGN, VIR_R_BINARY, d, tst, alt, "or", arm)
+                tst = Vir_copy(lw.f.b, d)
+            elif alt < 0
+                tst = 0 - 1
+            end
+        end
+        // codegen copies a scrutinee that is not a name before any arm, so one
+        // that no test of the first arm reads is read all the same.
+        if i == 0 and tst < 0 and copied == false and s.condition != null and s.condition.type != NodeType.Identifier and Vir_is_place_expr(s.condition)
+            Vir_to_temp(lw, Vir_copy(lw.f.b, t), null, s)
+        end
+        // `case Error(E.M)` is two questions, and the value that fails the
+        // second is an Error all the same.
+        if arm.children.length == 0 and arm.condition != null and arm.condition.type == NodeType.Identifier and arm.condition.children.length > 0
+            const failed: i64 = Vir_block(lw.f.b)
+            Vir_switch(lw, tst, failed, next)
+            Vir_enter(lw, failed)
+            tst = Vir_kind_test(lw, t, arm.condition)
+        end
+        if tst >= 0
+            Vir_switch(lw, tst, body, next)
+        else
+            Vir_goto(lw, body)
+        end
+        Vir_enter(lw, body)
+        const amark: i64 = lw.f.b.l_kind.length
+        Vir_pattern_bind(lw, t, arm.condition, arm.left)
+        for k in 0 .. arm.children.length
+            const alt: *ASTNode = arm.children[k]
+            if ASTNode_alternative_binds(alt) != null and alt.left.binding_id > 0 and alt.left.binding_id != Vir_bid_of(arm.left)
+                Vir_unsupported(lw, alt, "or-pattern-binding-own-id")
+            end
+        end
+        if arm.right != null
+            const g: i64 = Vir_condition(lw, Vir_expr(lw, arm.right), arm.right)
+            const go: i64 = Vir_block(lw.f.b)
+            // A guard that fails leaves the arm: its bindings end there too.
+            const leave: i64 = Vir_block(lw.f.b)
+            Vir_switch(lw, g, go, leave)
+            Vir_enter(lw, leave)
+            Vir_dead_from(lw, amark)
+            Vir_goto(lw, next)
+            Vir_enter(lw, go)
+        end
+        Vir_block_stmts(lw, arm.body)
+        Vir_scope_end(lw, amark)
+        Vir_goto_open(lw, join)
+        Vir_enter(lw, next)
+    end
+    // Exhaustiveness is the typechecker's: no arm matching cannot happen.
+    const blk: i64 = Vir_open(lw.f)
+    Vir_term(lw.f.b, blk, VIR_T_UNREACHABLE, 0 - 1, 0 - 1, 0 - 1)
+    Vir_enter(lw, join)
+end
+
+fn Vir_bid_of(n: *ASTNode) -> i64
+    if n == null return 0 end
+    return n.binding_id
+end
+
+// The bool operand asking whether the Error in place @field(t) is of a kind the
+// pattern @field(p) names. Which it is, only the run knows.
+fn Vir_kind_test(lw: *VirLower, t: i64, p: *ASTNode) -> i64
+    const c: i64 = Vir_temp(lw, null)
+    Vir_emit1(lw, VIR_S_ASSIGN, VIR_R_TEST, c, Vir_copy(lw.f.b, t), "kind", p)
+    return Vir_copy(lw.f.b, c)
+end
+
+// The bool operand testing place @field(t) against the pattern @field(p), or
+// -1 for a pattern that matches anything (`_`).
+// @field(alone): an `Error` that names kinds is asked here whether it is an Error
+// only, and its kinds after that, by a branch of their own (Vir_match).
+fn Vir_pattern_test(lw: *VirLower, t: i64, p: *ASTNode, alone: bool) -> i64
+    if p == null return 0 - 1 end
+    if p.type == NodeType.Identifier and p.binding_id <= 0
+        if p.lexeme.eq("_") return 0 - 1 end
+        const c: i64 = Vir_temp(lw, null)
+        Vir_emit1(lw, VIR_S_ASSIGN, VIR_R_TEST, c, Vir_copy(lw.f.b, t), "is ".concat(lw.a, p.lexeme), p)
+        if p.children.length == 0 or alone return Vir_copy(lw.f.b, c) end
+        const d: i64 = Vir_temp(lw, null)
+        Vir_emit2(lw, VIR_S_ASSIGN, VIR_R_BINARY, d, Vir_copy(lw.f.b, c), Vir_kind_test(lw, t, p), "and", p)
+        return Vir_copy(lw.f.b, d)
+    end
+    if p.type == NodeType.BinaryOp and p.lexeme.eq("..=")
+        const lo: i64 = Vir_expr(lw, p.left)
+        const hi: i64 = Vir_expr(lw, p.right)
+        mut ops: Vec<i64> = Vec.new(lw.a, 3)
+        ops.push(Vir_copy(lw.f.b, t))
+        ops.push(lo)
+        ops.push(hi)
+        const c: i64 = Vir_temp(lw, null)
+        Vir_emit(lw, VIR_S_ASSIGN, VIR_R_TEST, c, &ops, "range", p)
+        return Vir_copy(lw.f.b, c)
+    end
+    if p.type == NodeType.FunctionCall
+        // A struct pattern (a call shape in pattern position is one, as
+        // codegen reads it): the test that the value is the struct, then a
+        // test per literal field and a nested pattern per struct field; a
+        // binding field tests nothing.
+        const sc: i64 = Vir_temp(lw, null)
+        Vir_emit1(lw, VIR_S_ASSIGN, VIR_R_TEST, sc, Vir_copy(lw.f.b, t), "struct ".concat(lw.a, p.lexeme), p)
+        mut tst: i64 = Vir_copy(lw.f.b, sc)
+        for i in 0 .. p.children.length
+            const fi: *ASTNode = p.children[i]
+            if fi == null or fi.type != NodeType.FieldInit continue end
+            if fi.binding_id > 0 or Vir_bid_of(fi.left) > 0 continue end
+            const fp: i64 = Vir_proj(lw.f.b, t, VIR_P_FIELD, 0 - 1, fi.lexeme)
+            const sub: i64 = Vir_pattern_test(lw, fp, fi.left, false)
+            if sub < 0 continue end
+            if tst < 0
+                tst = sub
+            else
+                const d: i64 = Vir_temp(lw, null)
+                Vir_emit2(lw, VIR_S_ASSIGN, VIR_R_BINARY, d, tst, sub, "and", p)
+                tst = Vir_copy(lw.f.b, d)
+            end
+        end
+        return tst
+    end
+    const v: i64 = Vir_expr(lw, p)
+    const c: i64 = Vir_temp(lw, null)
+    Vir_emit2(lw, VIR_S_ASSIGN, VIR_R_TEST, c, Vir_copy(lw.f.b, t), v, "==", p)
+    return Vir_copy(lw.f.b, c)
+end
+
+// Assign the bindings the pattern @field(p) (and the arm's payload binding
+// @field(bind)) makes from the place @field(t).
+fn Vir_pattern_bind(lw: *VirLower, t: i64, p: *ASTNode, bind: *ASTNode)
+    if p == null return end
+    if bind != null and bind.type == NodeType.Identifier and bind.binding_id > 0
+        mut src: i64 = 0 - 1
+        if p.lexeme.eq("Error")
+            src = Vir_proj(lw.f.b, t, VIR_P_ERR, 0 - 1, "")
+        else
+            src = Vir_proj(lw.f.b, t, VIR_P_PAYLOAD, 0 - 1, p.lexeme)
+        end
+        const l: i64 = Vir_declare(lw, bind, VIR_L_LOCAL)
+        Vir_emit1(lw, VIR_S_ASSIGN, VIR_R_USE, lw.f.b.l_root[l], Vir_copy(lw.f.b, src), "", bind)
+    end
+    if p.type == NodeType.FunctionCall
+        for i in 0 .. p.children.length
+            const fi: *ASTNode = p.children[i]
+            if fi == null or fi.type != NodeType.FieldInit continue end
+            const fp: i64 = Vir_proj(lw.f.b, t, VIR_P_FIELD, 0 - 1, fi.lexeme)
+            if fi.binding_id > 0
+                const l: i64 = Vir_declare(lw, fi, VIR_L_LOCAL)
+                Vir_emit1(lw, VIR_S_ASSIGN, VIR_R_USE, lw.f.b.l_root[l], Vir_copy(lw.f.b, fp), "", fi)
+            elif fi.left != null and fi.left.type == NodeType.Identifier and fi.left.binding_id > 0
+                const l: i64 = Vir_declare(lw, fi.left, VIR_L_LOCAL)
+                Vir_emit1(lw, VIR_S_ASSIGN, VIR_R_USE, lw.f.b.l_root[l], Vir_copy(lw.f.b, fp), "", fi.left)
+            else
+                Vir_pattern_bind(lw, fp, fi.left, null)
+            end
+        end
+    end
+end
+
+// --- Bodies ---------------------------------------------------------------
+
+// `self.state` of the event being lowered.
+fn Vir_event_state(lw: *VirLower) -> i64
+    const self_: i64 = lw.f.b.l_root[Vir_name_lookup(lw.f, "self")]
+    return Vir_proj(lw.f.b, Vir_proj(lw.f.b, self_, VIR_P_DEREF, 0 - 1, ""), VIR_P_FIELD, 0 - 1, "state")
+end
+
+// The state @field(name) of the machine of @field(unit).
+fn Vir_state_named(lw: *VirLower, unit: *VirUnit, name: string) -> i64
+    return Vir_operand(lw.f.b, VIR_O_GLOBAL, 0 - 1, unit.owner.concat(lw.pa, "_").concat(lw.pa, name))
+end
+
+@doc(
+    purpose: "How the event @field(unit) starts: it goes on where the machine is in a state that the arm fires from, one or any of several, and returns an Error in any other."
+    why: "The emitted program tests the state first (CodeGen_emit_machine_transitions), so where it refuses none of the arm's clauses run. The guard of a composition is not tested here: it is the composition's own function that tests it (Emitted_guarded)."
+)
+fn Vir_event_starts(lw: *VirLower, unit: *VirUnit)
+    const arm: *ASTNode = unit.event
+    mut from: Vec<string> = Vec.new(lw.a, 2)
+    if arm.type == NodeType.TransitionDef
+        from.push(arm.right.lexeme)
+    else
+        from.push(arm.left.lexeme)
+        for i in 0 .. arm.children.length
+            from.push(arm.children[i].lexeme)
+        end
+    end
+    const bool_: *Ty = Ty_named(lw.pa, "bool")
+    mut may: i64 = 0 - 1
+    for i in 0 .. from.length
+        const is: i64 = Vir_temp(lw, bool_)
+        Vir_emit2(lw, VIR_S_ASSIGN, VIR_R_BINARY, is, Vir_copy(lw.f.b, Vir_event_state(lw)), Vir_state_named(lw, unit, from[i]), "==", arm)
+        if may < 0
+            may = is
+            continue
+        end
+        const any: i64 = Vir_temp(lw, bool_)
+        Vir_emit2(lw, VIR_S_ASSIGN, VIR_R_BINARY, any, Vir_copy(lw.f.b, may), Vir_copy(lw.f.b, is), "or", arm)
+        may = any
+    end
+    const run: i64 = Vir_block(lw.f.b)
+    const refused: i64 = Vir_block(lw.f.b)
+    Vir_switch(lw, Vir_copy(lw.f.b, may), run, refused)
+    Vir_enter(lw, refused)
+    Vir_emit1(lw, VIR_S_ASSIGN, VIR_R_AGG, lw.f.b.l_root[lw.f.ret], Vir_const(lw.f.b, "\"the event cannot fire from this state\""), "Error", arm)
+    Vir_exit_fn(lw, lw.f.b.decl)
+    Vir_enter(lw, run)
+end
+
+// EVIDENCE(src-vir-lower): each body is lowered here; what is not handled is UNSUPPORTED
+@doc(
+    purpose: "Lower the function-like declaration @field(decl) (a function, a test, a closure literal, an emitted unit) as a body named @field(name) whose enclosing frame is @field(parent); its index in the group."
+    why: "The entry block holds the parameters' arrival, each `require` as an ASSUME and each `old(...)` an `ensure` reads captured into a temporary; the fall-through end is an exit edge like a `return`."
+)
+fn Vir_lower_body(lw: *VirLower, decl: *ASTNode, name: string, parent: *VirFrame, unit: *VirUnit) -> i64
+    mut pi: i64 = 0 - 1
+    if parent != null pi = parent.idx end
+    const idx: i64 = lw.group.length
+    // The body is written into the columns the group before left
+    // (VirBody_renew): one set for each body a group holds at once.
+    if idx < lw.prog.spare.length
+        VirBody_renew(lw.prog.spare[idx], decl, name, lw.file, pi)
+    else
+        lw.prog.spare.push(VirBody_new(lw.pa, decl, name, lw.file, pi, Vir_count_nodes(decl)))
+    end
+    mut b: *VirBody = lw.prog.spare[idx]
+    if lw.env != null b.walk = lw.env.inst_walk end
+    if parent != null
+        b.unit = parent.b.unit
+        b.of = parent.b.of
+    end
+    lw.group.push(b)
+    mut f: *VirFrame = Vir_frame_new(lw.a, b, idx, parent)
+    lw.f = f
+    f.task = lw.task != null and lw.task == decl
+    // A unit the compiler emits is an AST it builds itself, after the
+    // typechecker: its bindings carry no id, so it is the one body whose
+    // locals are found by name.
+    // DEBT(vir-units-by-name): the units (emitted_body.blz) are built as AST
+    // with no binding ids and no types, so their locals are keyed by name and
+    // their places are typed from the locals' declarations (Vir_place_ty),
+    // not from the typechecker's record; built in the lowered form, with ids
+    // and types, they would be lowered like any other body.
+    if parent == null and lw.file.eq("<emitted>")
+        f.by_name = true
+        b.synthesized = true
+    end
+    mut rty: *Ty = null
+    if decl.condition != null and decl.type != NodeType.TestDef
+        rty = Vir_vt(lw, decl.condition.denotes)
+        // (An emitted unit's is only written, as its parameters' are.)
+        if rty == null and f.by_name rty = Ty_of_written(lw.pa, decl.condition) end
+    end
+    f.ret = Vir_local(b, VIR_L_RET, 0, "ret", rty)
+    if decl.is_allocs or decl.type == NodeType.TestDef or (parent == null and decl.lexeme.eq("main"))
+        f.amb.push(Vir_local(b, VIR_L_AMBIENT, 0, "ambient", null))
+    end
+    if decl.type != NodeType.TestDef
+        for i in 0 .. decl.children.length
+            if decl.children[i] != null Vir_declare(lw, decl.children[i], VIR_L_PARAM) end
+        end
+    end
+    mut req: *ASTNode = decl.left
+    mut ens: *ASTNode = decl.alt_body
+    mut body: *ASTNode = decl.body
+    const event: bool = unit != null and unit.event != null
+    if event
+        // (An arm with no clause holds the states it fires from there.)
+        req = null
+        ens = null
+        body = null
+        if unit.event.type == NodeType.TransitionDef
+            req = unit.event.left
+            ens = unit.event.alt_body
+        end
+        Vir_event_starts(lw, unit)
+    end
+    if decl.type != NodeType.TestDef
+        mut c: *ASTNode = req
+        loop
+            if c == null break end
+            if c.type == NodeType.RequireClause and c.condition != null
+                const v: i64 = Vir_expr(lw, c.condition)
+                Vir_emit1(lw, VIR_S_ASSUME, VIR_A_REQUIRE, 0 - 1, v, "", c)
+            end
+            c = c.right
+        end
+        f.ens = ens
+        mut olds: Vec<*ASTNode> = Vec.new(lw.a, 2)
+        Vir_olds(ens, &olds)
+        for i in 0 .. olds.length
+            const v: i64 = Vir_expr(lw, olds[i].condition)
+            lw.f.old_nodes.push(olds[i])
+            lw.f.old_temps.push(Vir_to_temp(lw, v, Vir_vt(lw, olds[i].value_ty), olds[i]))
+        end
+    end
+    if unit != null and unit.predicates and body != null
+        for i in 0 .. body.children.length
+            const v: i64 = Vir_expr(lw, body.children[i])
+            Vir_emit1(lw, VIR_S_ASSERT, VIR_A_INVARIANT, 0 - 1, v, "", body.children[i])
+        end
+    elif decl.type == NodeType.TestDef and decl.condition != null
+        // A table-driven test runs its body once per row of its cases array,
+        // each time in a new arena, the test's ambient, that the whole array is
+        // built in first. No run sees another's memory, so one stands for them
+        // all: every row built in order, then the body with any one of them as
+        // `case` (an implicit local: no node declares it).
+        const rows: Vec<*ASTNode> = decl.condition.children
+        mut built: Vec<i64> = Vec.new(lw.a, rows.length + 1)
+        for i in 0 .. rows.length
+            built.push(Vir_to_temp(lw, Vir_expr(lw, rows[i]), Vir_vt(lw, rows[i].value_ty), rows[i]))
+        end
+        if rows.length > 0
+            lw.f.row = Vir_local(lw.f.b, VIR_L_IMPLICIT, 0, CASE_BINDING, Vir_vt(lw, rows[0].value_ty))
+            const run: i64 = Vir_block(lw.f.b)
+            for i in 0 .. rows.length
+                const take: i64 = Vir_block(lw.f.b)
+                const next: i64 = Vir_block(lw.f.b)
+                const c: i64 = Vir_temp(lw, null)
+                Vir_emit1(lw, VIR_S_ASSIGN, VIR_R_TEST, c, Vir_const(lw.f.b, String.fromInt(lw.a, i)), "row", rows[i])
+                Vir_switch(lw, Vir_copy(lw.f.b, c), take, next)
+                Vir_enter(lw, take)
+                Vir_emit1(lw, VIR_S_ASSIGN, VIR_R_USE, lw.f.b.l_root[lw.f.row], Vir_copy(lw.f.b, built[i]), "", rows[i])
+                Vir_goto(lw, run)
+                Vir_enter(lw, next)
+            end
+            const none: i64 = Vir_open(lw.f)
+            Vir_term(lw.f.b, none, VIR_T_UNREACHABLE, 0 - 1, 0 - 1, 0 - 1)
+            Vir_enter(lw, run)
+        end
+        lw.f.b.row_stmts = lw.f.b.s_kind.length
+        Vir_block_stmts(lw, body)
+    elif event
+        // The state moves past the `require`s, and the `ensure`s read it moved.
+        mut to: string = ""
+        if unit.event.type == NodeType.TransitionDef to = ASTNode_condition_name(unit.event) else to = unit.event.right.lexeme end
+        Vir_emit1(lw, VIR_S_ASSIGN, VIR_R_USE, Vir_event_state(lw), Vir_state_named(lw, unit, to), "", unit.event)
+        Vir_ensures(lw, false)
+        Vir_emit0(lw, VIR_S_ASSIGN, VIR_R_AGG, lw.f.b.l_root[lw.f.ret], "Ok", unit.event)
+    else
+        Vir_block_stmts(lw, body)
+        // The body's end, past the block's `defer`s.
+        if lw.f.b.b_term[lw.f.cur] == VIR_T_NONE Vir_ensures(lw, true) end
+    end
+    if lw.f.b.b_term[lw.f.cur] == VIR_T_NONE Vir_exit_fn(lw, decl) end
+    if b.runs == VIR_RUNS_MAIN and body != null Vir_mainsOwn(lw, b, body) end
+    return idx
+end
+
+// The ends of the locals of `main`, @field(b), that a statement of its outermost block declares, marked. The
+// emitted C destroys the ambient arena before that block closes, whether `main`
+// falls through its end or leaves by `return`, so these alone are there still. Any
+// other local has ended by then, wherever its end is stated: a `for`'s, a pattern's, a
+// `with arena`'s, one of a block inside, a temporary of a call. (A `test`'s are none: its function has returned.)
+fn Vir_mainsOwn(lw: *VirLower, b: *VirBody, body: *ASTNode)
+    mut own: Vec<bool> = Vec.filled(lw.a, b.l_kind.length, false)
+    for i in 0 .. body.children.length
+        const s: *ASTNode = body.children[i]
+        if s == null or s.type != NodeType.VariableDecl or s.binding_id <= 0 continue end
+        for l in 0 .. b.l_kind.length
+            if b.l_kind[l] == VIR_L_LOCAL and b.l_bid[l] == s.binding_id own[l] = true end
+        end
+    end
+    for s in 0 .. b.s_kind.length
+        if b.s_kind[s] == VIR_S_DEAD and own[b.s_aux[s]] b.s_flags[s] = b.s_flags[s] | VIR_F_MAINS end
+    end
+end
+
+fn Vir_olds(n: *ASTNode, out: *Vec<*ASTNode>)
+    if n == null return end
+    if n.type == NodeType.OldExpr
+        out.push(n)
+        return
+    end
+    Vir_olds(n.left, out)
+    Vir_olds(n.right, out)
+    Vir_olds(n.condition, out)
+    for i in 0 .. n.children.length
+        Vir_olds(n.children[i], out)
+    end
+end
+
+// --- The driver -----------------------------------------------------------
+
+// Is @field(d) a declaration with no body of its own: an FFI function, an
+// `@extern` binding, a declaration that states a signature?
+fn Vir_bodyless(d: *ASTNode) -> bool
+    if d.body == null return true end
+    if ASTNode_is_extern(d) return true end
+    return d.body.children.length == 0 and CodeGen_is_ffi_builtin(d.lexeme)
+end
+
+@doc(
+    purpose: "Lower one top-level declaration's bodies (the declaration's, its closures'), check them, count them, report them, in the run's arena. The columns they are written into are the next group's too (VirBody_renew); the model keeps a copy of each body at its size (VirBody_kept)."
+    why: "One arena, the caller's: a lowering made in an arena of its own and freed per declaration holds the program's nodes and its own memory in one table, which the lifetime checker cannot tell apart from a keep of its memory into the program's."
+)
+fn Vir_group(env: *VirEnv, decl: *ASTNode, name: string, file: string, unit: *VirUnit)
+    Vir_group_in(env.pa, env, decl, name, file, unit)
+end
+
+// Does BLITZ_VIR_DUMP's comma-joined list @field(dump) name @field(b): a
+// pattern contained in `<file>:<name>`?
+fn Vir_dump_wanted(g: *Arena, dump: string, b: *VirBody) -> bool
+    const key: string = b.file.concat(g, ":").concat(g, b.name)
+    const pats: Vec<string> = dump.split(g, ",")
+    for i in 0 .. pats.length
+        if pats[i].length > 0 and key.contains(pats[i]) return true end
+    end
+    return false
+end
+
+fn Vir_group_in(g: *Arena, env: *VirEnv, decl: *ASTNode, name: string, file: string, unit: *VirUnit)
+    mut lw: VirLower = VirLower { a: g, pa: env.pa, tc: env.tc, decls: env.decls, prog: env.prog, f: null, group: Vec.new(g, 4), file: file, dump: env.dump, bodies_line: env.bodies_line, emitted_flag: false, clo_count: 0, task: null, ops: Vec.new(g, 4), env: env }
+    const before: i64 = g.footprint()
+    Vir_lower_body(&lw, decl, name, null, unit)
+    env.prog.lower_bytes = env.prog.lower_bytes + g.footprint() - before
+    for i in 0 .. lw.group.length
+        mut b: *VirBody = lw.group[i]
+        b.part = env.tc.named.reach
+        const fails: i64 = Vir_check(g, b, &lw.group)
+        Vir_account(g, &lw, b, fails)
+        // A form its own check refuses is judged by no reader.
+        if fails > 0 b.complete = false end
+        if lw.dump.length > 0 and Vir_dump_wanted(g, lw.dump, b) Vir_dump(g, b) end
+    end
+    if env.model != null
+        const start: i64 = env.model.bodies.length
+        for i in 0 .. lw.group.length
+            if env.as_tmpl env.model.as_written.insert(env.model.bodies.length, env.tmpl_params) end
+            Lcm_add(env.model, VirBody_kept(env.pa, lw.group[i]), start)
+        end
+    end
+end
+
+fn Vir_account(a: *Arena, lw: *VirLower, b: *VirBody, fails: i64)
+    mut p: *VirProg = lw.prog
+    p.n_bodies = p.n_bodies + 1
+    if b.complete p.n_complete = p.n_complete + 1 end
+    mut has_set: bool = false
+    mut uns: string = ""
+    for s in 0 .. b.s_kind.length
+        if b.s_kind[s] == VIR_S_CALL and b.s_sub[s] == VIR_C_SET has_set = true end
+        if b.s_kind[s] == VIR_S_UNSUPPORTED
+            if uns.length > 0 uns = uns.concat(lw.a, ",") end
+            uns = uns.concat(lw.a, b.s_text[s])
+        end
+    end
+    if has_set p.n_with_set = p.n_with_set + 1 end
+    for l in 0 .. b.l_kind.length
+        if b.l_kind[l] == VIR_L_IMPLICIT
+            p.implicit_locals = p.implicit_locals + 1
+            Vir_tally(lw.pa, &p.implicit_kind, &p.implicit_count, b.l_name[l])
+        end
+    end
+    p.n_stmts = p.n_stmts + b.s_kind.length
+    p.n_blocks = p.n_blocks + b.b_first.length
+    p.n_places = p.n_places + b.p_kind.length
+    p.n_locals = p.n_locals + b.l_kind.length
+    p.n_operands = p.n_operands + b.o_kind.length
+    p.n_pool = p.n_pool + b.pool.length
+    // The form's own size at its lengths: 8 bytes an integer or pointer
+    // column, 16 a string column (texts point into the tree, uncounted).
+    p.form_bytes = p.form_bytes + b.l_kind.length * 48 + b.p_kind.length * 48 + b.o_kind.length * 48 + b.s_kind.length * 88 + b.b_first.length * 48 + b.pool.length * 8
+    p.check_fail = p.check_fail + fails
+    if lw.bodies_line
+        mut line: i64 = 0
+        if b.decl != null line = b.decl.line end
+        mut c: i64 = 0
+        if b.complete c = 1 end
+        mut hs: i64 = 0
+        if has_set hs = 1 end
+        mut synth: i64 = 0
+        if b.synthesized synth = 1 end
+        eprintln(f"VIRBODY\t{b.file}\t{b.name}\t{line}\t{c}\t{hs}\t{fails}\t{b.s_kind.length}\t{b.b_first.length}\t{synth}\t{uns}")
+    end
+end
+
+@doc(
+    purpose: "Lower each generic function instance the typechecker walked as a body of its own, named `<template><<type arguments>>`, its type parameters bound to the instance's (VirEnv.inst)."
+    why: "Codegen emits one function per instance, and what an instance frees, keeps or calls depends on what its parameters are bound to: `T`'s Show helper, a method of `*T`, a `T` that holds an Arena by value. Read once as written, the template answers for none of them. The calls an instance's walk made are marked for the time its body is lowered (TC_mark_inst_calls), so a generic call inside it names the instance it makes there."
+)
+fn Vir_instances(env: *VirEnv, tc: *TypeChecker, made0: i64)
+    mut made: i64 = made0
+    for k in 0 .. env.inst_names.length
+        if env.inst_names[k].length == 0 continue end
+        const ti: i64 = tc.instances.inst_tmpl[k]
+        const g: *ASTNode = tc.instances.tmpl_nodes[ti]
+        const key: string = TC_instance_key(env.pa, g.lexeme, &tc.instances.inst_arg_tys[k])
+        mut bind: *TyBindings = TC_instance_bindings(tc, g.lexeme, &tc.instances.inst_arg_tys[k])
+        bind.deps = tc.instances.deps.get(key) ?? null
+        env.inst = bind
+        env.inst_key = key
+        env.inst_walk = tc.instances.inst_walk_ids[k]
+        const first: i64 = made
+        made = TC_mark_inst_calls(tc, tc.instances.inst_walk_ids[k], first)
+        Vir_group(env, g.body, env.inst_names[k], tc.instances.tmpl_files[ti], null)
+        TC_unmark_inst_calls(tc, first, made)
+    end
+    env.inst = null
+    env.inst_key = ""
+    env.inst_walk = 0
+end
+
+@doc(
+    purpose: "Lower the invariant checker of each instance of a generic struct the typechecker walked (VirEnv.inv_names) as a body of its own, the struct's type parameters bound to the instance's."
+    why: "The predicate is copied for the instance while that instance's walk's records are on its nodes — the instance a generic call makes there (TC_mark_inst_calls) — and read under the instance's key, as a generic function's body is (Vir_instances)."
+)
+fn Vir_struct_checkers(env: *VirEnv, tc: *TypeChecker, made0: i64)
+    mut made: i64 = made0
+    for k in 0 .. env.inv_names.length
+        if env.inv_names[k].length == 0 continue end
+        const g: *ASTNode = tc.instances.tmpl_nodes[tc.instances.inst_tmpl[k]]
+        const key: string = TC_instance_key(env.pa, g.lexeme, &tc.instances.inst_arg_tys[k])
+        mut bind: *TyBindings = TC_instance_bindings(tc, g.lexeme, &tc.instances.inst_arg_tys[k])
+        bind.deps = tc.instances.deps.get(key) ?? null
+        env.inst = bind
+        env.inst_key = key
+        env.inst_walk = tc.instances.inst_walk_ids[k]
+        const first: i64 = made
+        made = TC_mark_inst_calls(tc, tc.instances.inst_walk_ids[k], first)
+        mut un: VirUnit = VirUnit { event: null, owner: "", predicates: true }
+        Vir_group(env, Emitted_invariant_checker(env.decls, g, env.inv_names[k]), env.inv_names[k], "<emitted>", &un)
+        TC_unmark_inst_calls(tc, first, made)
+    end
+    env.inst = null
+    env.inst_key = ""
+    env.inst_walk = 0
+end
+
+// Has the typechecker walked an instance of the generic function @field(g)
+// that is lowered as a body (VirEnv.inst_names)?
+fn Vir_has_instance(env: *VirEnv, tc: *TypeChecker, g: *ASTNode) -> bool
+    if tc.instances == null return false end
+    for k in 0 .. env.inst_names.length
+        if env.inst_names[k].length > 0 and tc.instances.tmpl_nodes[tc.instances.inst_tmpl[k]] == g return true end
+    end
+    return false
+end
+
+@doc(
+    purpose: "Lower the generic function @field(g) of @field(file) as its template is written, its type parameters bound to nothing."
+    why: "A generic nothing instantiates has no instance to be read as, and its author is still owed an answer about the body as written. The generic calls it makes that name no instance are calls of the callee's template (Vir_generic_callee)."
+)
+fn Vir_template(env: *VirEnv, g: *ASTNode, file: string)
+    env.as_tmpl = true
+    env.tmpl_params = g.lexeme
+    Vir_group(env, g.body, g.body.lexeme, file, null)
+    env.tmpl_params = ""
+    env.as_tmpl = false
+end
+
+@doc(
+    purpose: "Lower, as written, each held template that a template read as written calls (VirEnv.tmpl_need), and those they call in turn."
+    why: "Which generics are read as written is decided by one rule: one the program writes and nothing instantiates, and whatever such a body calls by its template. A standard-library template no instance and no such body reaches is not lowered: nothing the program runs is its body."
+)
+fn Vir_templates(env: *VirEnv)
+    mut at: i64 = 0
+    loop
+        if at >= env.tmpl_need.length break end
+        const g: *ASTNode = env.tmpl_need[at]
+        at = at + 1
+        for i in 0 .. env.tmpl_held.length
+            if env.tmpl_held[i] == g
+                env.tmpl_held[i] = null
+                Vir_template(env, g, env.tmpl_file[i])
+                break
+            end
+        end
+    end
+end
+
+@doc(
+    purpose: "Lower, as written, the invariant checker of each generic struct a template read as written checks (VirEnv.checker_need), and whatever those call by their template."
+    why: "A generic struct's checker is otherwise lowered per instance of the struct (Vir_struct_checkers); a template nothing instantiates names no instance, and its author is owed an answer about the body as written."
+)
+fn Vir_template_checkers(env: *VirEnv)
+    mut at: i64 = 0
+    loop
+        if at >= env.checker_need.length break end
+        const name: string = env.checker_need[at]
+        at = at + 1
+        mut done: bool = false
+        for i in 0 .. at - 1
+            if env.checker_need[i].eq(name) done = true end
+        end
+        if done continue end
+        const u: *ASTNode = Emitted_unit(env.decls, name)
+        if u == null or u.body == null continue end
+        env.as_tmpl = true
+        mut un: VirUnit = VirUnit { event: null, owner: "", predicates: true }
+        Vir_group(env, u, name, "<emitted>", &un)
+        env.as_tmpl = false
+        Vir_templates(env)
+    end
+end
+
+// The file that program @field(ast) is asked about: the parser puts its boundary first.
+fn Vir_entry_file(ast: *ASTNode) -> string
+    if ast.children.length > 0 and ast.children[0] != null and ast.children[0].type == NodeType.FileBoundary return ast.children[0].lexeme end
+    return ""
+end
+
+// What file each file with a `test` is, for the names of its bodies: by the path that the parser knows it by, however an import
+// spells it. The model has no typechecker to ask, and asks nothing for a name.
+fn Vir_testFiles(env: *VirEnv, ast: *ASTNode)
+    const entry: string = TC_imports_canon(env.tc, Vir_entry_file(ast))
+    for i in 0 .. env.model.bodies.length
+        const b: *VirBody = env.model.bodies[i]
+        if b.unit == null or b.unit.type != NodeType.TestDef or env.model.test_files.has(b.file) continue end
+        env.model.test_files.insert(b.file, VirFile_from(env.pa, entry, TC_imports_canon(env.tc, b.file)))
+    end
+end
+
+fn Vir_run(work: *Arena, tc: *TypeChecker, ast: *ASTNode, mode: string, of_text: bool) -> *LcmProg
+    if mode.length == 0 or ast == null return null end
+    const t0: i64 = Time.monotonicMillis()
+    const before: i64 = work.footprint()
+    TC_cleanup_table(tc)
+    // The bodies as the lifetime model is handed them: for it, or to print the
+    // addresses they state (vir_addr.blz).
+    const as_model: bool = mode.eq("model") or mode.eq("tell") or mode.eq("addr") or mode.eq("runs")
+    mut env: VirEnv = VirEnv { pa: work, tc: tc, decls: DeclIndex_for(tc), prog: VirProg_new(work), dump: OS.getenv(work, "BLITZ_VIR_DUMP"), bodies_line: OS.getenv(work, "BLITZ_VIR_BODIES").length > 0, model: null, per_inst: as_model, inst: null, inst_key: "", inst_walk: 0, inst_names: Vec.new(work, 4), inv_names: Vec.new(work, 4), checker_need: Vec.new(work, 2), as_tmpl: false, tmpl_params: "", tmpl_held: Vec.new(work, 4), tmpl_file: Vec.new(work, 4), tmpl_need: Vec.new(work, 4) }
+    if as_model
+        env.model = Lcm_new(work, Ask_new(work, tc, env.decls))
+        if mode.eq("tell")
+            env.model.telling = true
+            env.model.why = true
+            // (The walk before it printed them; what is told is this one's: Lcm_say.)
+            env.model.loud = false
+        end
+        env.model.of_text = of_text
+        env.model.wide = LcUnkept_reading(work, ast) == LC_UNKEPT_WIDENED
+    end
+    mut inst_made: i64 = 0
+    if env.per_inst and tc.instances != null
+        for k in 0 .. tc.instances.inst_names.length
+            mut nm: string = ""
+            if k < tc.instances.inst_tmpl.length and tc.instances.inst_tmpl[k] >= 0 and tc.instances.inst_is_struct[k] == false
+                const tg: *ASTNode = tc.instances.tmpl_nodes[tc.instances.inst_tmpl[k]]
+                if tg.body != null and tg.body.type == NodeType.FunctionDef and Vir_bodyless(tg.body) == false
+                    nm = tc.instances.inst_names[k].concat(work, "<").concat(work, Ty_list_source(work, &tc.instances.inst_arg_tys[k])).concat(work, ">")
+                end
+            end
+            env.inst_names.push(nm)
+            mut inv: string = ""
+            if k < tc.instances.inst_tmpl.length and tc.instances.inst_tmpl[k] >= 0 and tc.instances.inst_is_struct[k]
+                const sg: *ASTNode = tc.instances.tmpl_nodes[tc.instances.inst_tmpl[k]]
+                if sg.body != null and sg.body.type == NodeType.StructDef and sg.body.alt_body != null
+                    inv = Vir_checker_name(work, tc.instances.inst_names[k], &tc.instances.inst_arg_tys[k])
+                end
+            end
+            env.inv_names.push(inv)
+        end
+        // The calls the as-written walk made name their instances while the
+        // bodies it walked are lowered.
+        inst_made = TC_mark_inst_calls(tc, 0, 0)
+    end
+    if mode.eq("model") and OS.getenv(work, "BLITZ_LC_MODEL_COST").eq("1") eprintln("LCMODEL cost-program\tat=before-lowering\tkept_kb=".concat(work, String.fromInt(work, before / 1024))) end
+    mut file: string = ""
+    for i in 0 .. ast.children.length
+        const c: *ASTNode = ast.children[i]
+        if c == null continue end
+        if c.type == NodeType.FileBoundary
+            file = c.lexeme
+            continue
+        end
+        if c.type == NodeType.FunctionDef
+            if Vir_bodyless(c)
+                env.prog.bodyless = env.prog.bodyless + 1
+            else
+                Vir_group(&env, c, c.lexeme, file, null)
+            end
+        elif c.type == NodeType.GenericDef and c.body != null and c.body.type == NodeType.FunctionDef
+            if Vir_bodyless(c.body)
+                env.prog.bodyless = env.prog.bodyless + 1
+            elif env.per_inst == false
+                Vir_group(&env, c.body, c.body.lexeme, file, null)
+            elif Vir_has_instance(&env, tc, c) or TC_file_is_std(tc, file)
+                // Read per instance (Vir_instances); a standard-library
+                // template with none, only where one read as written calls it.
+                env.tmpl_held.push(c)
+                env.tmpl_file.push(file)
+            else
+                Vir_template(&env, c, file)
+            end
+        elif c.type == NodeType.ImplementDef
+            for k in 0 .. c.children.length
+                const m: *ASTNode = c.children[k]
+                if m != null and m.type == NodeType.FunctionDef and Vir_bodyless(m) == false Vir_group(&env, m, m.lexeme, file, null) end
+            end
+        elif c.type == NodeType.TestDef
+            if TestDef_is_rejects(c)
+                env.prog.rejects = env.prog.rejects + 1
+            else
+                Vir_group(&env, c, c.lexeme, file, null)
+            end
+        end
+    end
+    // The units the compiler emits: an invariant checker, a machine event, a
+    // derived helper, a deep cleanup, a key intrinsic.
+    Emitted_index_units(env.decls)
+    const names: Vec<string> = env.decls.units.keys(work)
+    for i in 0 .. names.length
+        mut u: *ASTNode = Emitted_unit(env.decls, names[i])
+        if env.model != null u = Emitted_unit_reading(env.decls, names[i]) end
+        if u == null or u.body == null continue end
+        // A generic struct's checker is lowered once per instance of the
+        // struct (Vir_struct_checkers), never as written.
+        if env.per_inst and (env.decls.units.get(names[i]) ?? null).type == NodeType.GenericDef continue end
+        // What the unit is, read as Emitted_unit reads it: a machine event is
+        // lowered from its arm (Vir_lower_body); an invariant checker's body is
+        // its predicates (each asserted).
+        const root: *ASTNode = env.decls.units.get(names[i]) ?? null
+        const owner: *ASTNode = env.decls.unit_owner.get(names[i]) ?? null
+        mut un: VirUnit = VirUnit { event: null, owner: "", predicates: false }
+        if root != null and owner != null and owner.type == NodeType.MachineDef
+            un.event = root
+            un.owner = owner.lexeme
+        end
+        if root != null and root != env.decls.program and owner == null un.predicates = true end
+        mut first: i64 = 0
+        if env.model != null first = env.model.bodies.length end
+        Vir_group(&env, u, names[i], "<emitted>", &un)
+        // (A key intrinsic's stands for the helpers of every key type, any of which it may be: it runs in no program.)
+        if env.model != null and root != null and root == env.decls.program env.model.stands_for.insert(first, true) end
+    end
+    if env.per_inst
+        // (A file of std/ that is asked about by itself is its author's: its templates are read as written, as any
+        // program's are. The file asked about has the first boundary.)
+        const asked: string = Vir_entry_file(ast)
+        if of_text and TC_file_is_std(tc, asked)
+            for i in 0 .. env.tmpl_held.length
+                if env.tmpl_file[i].eq(asked) env.tmpl_need.push(env.tmpl_held[i]) end
+            end
+        end
+        Vir_templates(&env)
+        Vir_template_checkers(&env)
+        if tc.instances != null
+            TC_unmark_inst_calls(tc, 0, inst_made)
+            Vir_instances(&env, tc, inst_made)
+            Vir_struct_checkers(&env, tc, inst_made)
+        end
+    end
+    // The model reports on its own; the form's counts are not its output.
+    if env.model != null
+        Vir_testFiles(&env, ast)
+        if mode.eq("addr") or mode.eq("runs") VirAddr_run(env.model, env.decls, mode.eq("runs")) else Lcm_run(env.model) end
+        return env.model
+    end
+    const ms: i64 = Time.monotonicMillis() - t0
+    mut p: *VirProg = env.prog
+    const bytes: i64 = work.footprint() - before
+    eprintln(f"VIR mode={mode} bodies={p.n_bodies} complete={p.n_complete} with_set={p.n_with_set} set_calls={p.set_calls} calls={p.calls} emitted_calls={p.emitted_calls} ambient_calls={p.ambient_calls} recv_addr={p.recv_addr} unresolved_calls={p.unresolved_calls} addr_conversions={p.addr_conversions} implicit_locals={p.implicit_locals} synth_calls={p.synth_calls} form_bytes={p.form_bytes} stmts={p.n_stmts} blocks={p.n_blocks} places={p.n_places} locals={p.n_locals} operands={p.n_operands} pool={p.n_pool} bytes={bytes} lower_bytes={p.lower_bytes} check_fail={p.check_fail} bodyless={p.bodyless} rejects={p.rejects} ms={ms}")
+    for i in 0 .. p.uns_kind.length
+        eprintln(f"VIR unsupported\t{p.uns_kind[i]}\t{p.uns_count[i]}")
+    end
+    for i in 0 .. p.nameonly_kind.length
+        eprintln(f"VIR nameonly\t{p.nameonly_kind[i]}\t{p.nameonly_count[i]}")
+    end
+    for i in 0 .. p.implicit_kind.length
+        eprintln(f"VIR implicit\t{p.implicit_kind[i]}\t{p.implicit_count[i]}")
+    end
+    return null
+end

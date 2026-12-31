@@ -1,0 +1,525 @@
+// =========================================================================
+// tc_error_judge.blz — what the inferred sets of kinds refuse
+// =========================================================================
+// Which kinds a function fails with is known once every body is walked
+// (tc_error_sets.blz), so what is asked of a set is asked then: a `match` on a Result
+// covers its set and names nothing outside it; a signature lists every kind that its
+// body fails with, and a `pub` one always says them.
+//
+// An arm is refused only for a kind that is not in the set, and a set never loses one
+// to a later version of the inference: order plays no part in it.
+//
+// Defines: TC_hold_error_match, TC_hold_enum_match, TC_judge_error_match,
+//          TC_judge_enum_match, TC_check_fn_error_sets
+
+import "src/ffi_registry.blz"
+import "src/parser.blz"
+import "src/pkg_qualify.blz"
+import "src/tc_compose.blz"
+import "src/tc_error_kind.blz"
+import "src/tc_ends.blz"
+import "src/tc_error_sets.blz"
+import "src/tc_effects.blz"
+import "src/tc_kind_reads.blz"
+import "src/tc_hints.blz"
+import "src/tc_imports.blz"
+import "src/tc_inferred.blz"
+import "src/tc_registries.blz"
+import "src/tc_templates.blz"
+import "src/tc_typenames.blz"
+import "src/tc_typeresolve.blz"
+import "src/ty.blz"
+import "src/typechecker.blz"
+
+@doc(
+    purpose: "Hold the `match` @field(node) on a Result until the sets are known, when an arm names a kind of Error or no arm takes every one; @field(handled) are its unguarded patterns."
+    why: "A generic body is walked once as written and once in each instance, and a set is the function's, not an instance's: the walk as written holds it."
+)
+fn TC_hold_error_match(tc: *TypeChecker, node: *ASTNode, handled: *Vec<string>, has_wildcard: bool)
+    if tc.inst != null return end
+    mut catches: bool = has_wildcard
+    mut has_ok: bool = has_wildcard
+    for i in 0 .. handled.length
+        if handled[i].eq("Error") catches = true end
+        if handled[i].eq("Ok") has_ok = true end
+    end
+    // (With no arm for `Ok` either, both have been reported as one.)
+    if ErrSets_names_kinds(node) == false and (catches or has_ok == false) return end
+    mut ann: *ASTAnnex = ASTNode_annex(tc.arena, node)
+    if ann.error_kind < 0 return end
+    ann.error_kind = ERRK_HELD
+    // Whether its `return` gives a Result is asked here, where the closure that holds it is known.
+    mut passes: i64 = 0
+    if TC_ty_is_result(tc, TC_written_ty(tc, TC_result_ctx_node(tc))) passes = 1 end
+    TC_hold(tc, HeldKind.ErrorMatch, node, "", "", "", passes)
+end
+
+@doc(
+    purpose: "Judge the held `match` @field(node) on a Result against the set of what it matches: E_ERROR_KIND for a kind named where no set is written, E_ARM_UNREACHABLE for a kind that is not in the set, E_MATCH_EXHAUSTIVE for one that no arm covers."
+    why: "`rest`, the bit of a whole enum, counts only for an enum that is somebody else's: a member that std/ or a package adds must not break a match written before it, so a match that names its members covers the rest too. A program's own enum gets a member and its matches together."
+)
+fn TC_judge_error_match(tc: *TypeChecker, node: *ASTNode, passes: bool)
+    const arena: *Arena = tc.arena
+    const g: *ErrSets = tc.error_sets
+    const at: i64 = ERRK_HELD - 1 - ASTNode_error_kind(node)
+    if g == null or at < 0 or at >= g.matches.length
+        TC_match_open(tc, node)
+        TCHint_match_non_exhaustive(tc, "Error", node.line)
+        return
+    end
+    mut m: ErrMatch = g.matches[at]
+    const names: bool = ErrSets_names_kinds(node)
+    mut unknown: i64 = ErrSets_given(g, m.from)
+    if ErrSets_has(g, m.from, ERRS_UNLISTED) or (unknown == ERRS_GIVEN and g.fn_at[m.from] >= 0) unknown = ERRS_UNLISTED end
+    // Which arm is for an Error that was refused where it is built is known when it has
+    // a kind. So of an arm nothing is told beside one, and what is told holds for any kind.
+    const refused: bool = ErrSets_has(g, m.from, ERRS_REFUSED)
+    if refused TC_match_open(tc, node) end
+    if names and unknown >= 0
+        TC_match_open(tc, node)
+        const shown: string = TC_first_kind(tc, node)
+        TC_report_error_kind(tc, f"an arm of this match names `{shown}`, and nothing says which kinds the failure can be of: it comes from {ErrSets_path(tc, g, m.from, unknown)}.", node.line, "Match the call that makes it, whose set is known; or take it whole with `case Error(e) =>`.")
+        return
+    end
+    const site: string = g.whose.get(tc.current_file) ?? ""
+    const fails: string = ErrSets_text(tc, g, m.from, site)
+    for i in 0 .. node.children.length
+        if refused break end
+        const arm: *ASTNode = node.children[i]
+        TC_judge_arm(tc, g, &m, arm.condition, arm.line, fails, site)
+        for j in 0 .. arm.children.length
+            TC_judge_arm(tc, g, &m, arm.children[j], arm.line, fails, site)
+        end
+    end
+    if m.catches or (m.unwritten and TC_rest_is_read(tc, node, &m, at)) return end
+    if unknown >= 0 or ErrSets_has(g, m.from, ERRS_TEXT)
+        TC_match_open(tc, node)
+        if m.unwritten
+            TC_report_unread_kinds(tc, node, "any other kind", "")
+        elif names
+            TypeChecker_error_with_fix(tc, "E_MATCH_EXHAUSTIVE: the arms of this match name some kinds of Error, and an Error of any other kind has none.", node.line, TCHintAction_insert(), node.line, "", "case Error(e) => ...", "Add `case Error(e) =>` for every other failure, after the arms that name a kind.")
+        else
+            TCHint_match_non_exhaustive(tc, "Error", node.line)
+        end
+        return
+    end
+    // Asked of the sets as they are, and printed of those that this compile prints.
+    const first: i64 = ErrSets_uncovered(g, &m, site)
+    if first < 0
+        if refused and names == false TCHint_match_non_exhaustive(tc, "Error", node.line) end
+        return
+    end
+    TC_match_open(tc, node)
+    ErrSets_as_printed(tc, g)
+    const left: i64 = ErrSets_node(g)
+    // Somebody else's enum that is partly named, and whether a member of it is left.
+    mut partly: string = ""
+    mut every: bool = false
+    for e in 0 .. g.enums.length
+        const rest: i64 = ErrSets_rest(g, e)
+        const whole: bool = ErrSets_printed(g, m.from, rest) and g.origins[e].eq(site) == false
+        mut named: bool = false
+        mut some: bool = false
+        for b in g.first[e] .. rest
+            if ErrSets_mask_has(g, m.covered, b)
+                named = true
+            elif whole or ErrSets_printed(g, m.from, b)
+                some = true
+                ErrSets_put(g, left, b)
+            end
+        end
+        if ErrSets_printed(g, m.from, rest) == false or ErrSets_mask_has(g, m.covered, rest) continue end
+        ErrSets_put(g, left, rest)
+        if whole == false continue end
+        if named
+            partly = g.enums[e]
+            every = some == false
+        end
+    end
+    const missing: string = ErrSets_text(tc, g, left, site)
+    const imports: string = TC_kinds_imports(tc, g, left, tc.current_file)
+    if m.unwritten
+        mut others: string = f"`{missing}`"
+        if partly.length > 0 others = f"{others} other than those that it names" end
+        TC_report_unread_kinds(tc, node, others, ErrSets_path(tc, g, m.from, first))
+        return
+    end
+    if every and missing.eq(PkgQ_source_name(tc.arena, partly))
+        TC_report_open_enum(tc, partly, f"`case Error({missing}) =>` after them{imports}, or `case Error(e) =>`", node.line)
+        return
+    end
+    mut said: string = "takes an Error"
+    mut after: string = ""
+    if partly.length > 0
+        said = "takes every Error"
+        after = " after those that are there"
+    end
+    mut left_to: string = "."
+    if passes left_to = ": `return Error(e)` there passes it on." end
+    TypeChecker_error_with_fix(tc, f"E_MATCH_EXHAUSTIVE: no arm of this match {said} of `{missing}`, which comes from {ErrSets_path(tc, g, m.from, first)}.", node.line, TCHintAction_insert(), node.line, "", f"case Error({missing}) => ...", f"Add `case Error({missing}) =>`{after}{imports}, or `case Error(e) =>` for every failure that is left{left_to}")
+end
+
+// The first kind of @field(m)'s set that no arm covers, for the code of @field(site): of
+// somebody else's enum that is all there, the bit for all of it; -1 for none.
+fn ErrSets_uncovered(g: *ErrSets, m: *ErrMatch, site: string) -> i64
+    for e in 0 .. g.enums.length
+        const rest: i64 = ErrSets_rest(g, e)
+        if ErrSets_whole(g, m.from, e, site)
+            if ErrSets_mask_has(g, m.covered, rest) == false return rest end
+            continue
+        end
+        for b in g.first[e] .. rest
+            if ErrSets_has(g, m.from, b) and ErrSets_mask_has(g, m.covered, b) == false return b end
+        end
+    end
+    return -1
+end
+
+@doc(
+    purpose: "Does the node @field(node) have the bit @field(bit) once the signatures refused in this compile are written as they are printed (ErrSets_as_printed)?"
+    why: "What is printed beside them is written with them, so it is read off the same sets: an arm for three kinds is refused once the callee's signature says the whole enum."
+)
+fn ErrSets_printed(g: *ErrSets, node: i64, bit: i64) -> bool
+    if g.wide.length == 0 return ErrSets_has(g, node, bit) end
+    const at: i64 = node * g.words + bit / ERRS_WORD
+    const on: i64 = 1 << (bit % ERRS_WORD)
+    if g.exact[ErrSets_enum_of(g, bit)] return (g.least[at] & on) != 0 end
+    return (g.wide[at] & on) != 0
+end
+
+@doc(
+    purpose: "The imports that the file @field(file) lacks to name the enums of node @field(node), as the end of a hint: `, and at the top of the file `import \"x.blz\"``; \"\" for none."
+    why: "A set is printed to be written where it is printed, in a signature or an arm, so it comes with the names it needs."
+)
+fn TC_kinds_imports(tc: *TypeChecker, g: *ErrSets, node: i64, file: string) -> string
+    const arena: *Arena = tc.arena
+    mut imports: Vec<string> = Vec_new<string>(tc.arena, 2)
+    for e in 0 .. g.enums.length
+        mut some: bool = false
+        for b in g.first[e] .. ErrSets_rest(g, e) + 1
+            if ErrSets_has(g, node, b) some = true end
+        end
+        if some == false continue end
+        const from: string = TC_imports_missing(tc, g.enums[e], file)
+        mut said: bool = from.length == 0
+        for i in 0 .. imports.length
+            if imports[i].eq(from) said = true end
+        end
+        if said == false ErrSets_sorted(&imports, from) end
+    end
+    if imports.length == 0 return "" end
+    return f", and at the top of the file {String.join(tc.arena, imports, ", ")}"
+end
+
+// E_MATCH_EXHAUSTIVE for a match that names each member of the enum @field(name),
+// somebody else's, and has no arm for the rest: @field(arm) is the one to add.
+fn TC_report_open_enum(tc: *TypeChecker, name: string, arm: string, line: i64)
+    const arena: *Arena = tc.arena
+    const shown: string = PkgQ_source_name(tc.arena, name)
+    const add: string = arm.replace(tc.arena, "{E}", shown)
+    TypeChecker_error_with_fix(tc, f"E_MATCH_EXHAUSTIVE: this match names every member that `{shown}` has today, and whoever declares it may add one: the kinds of error of std/ and of a package are open.", line, TCHintAction_hint(), line, "", "", f"Add {add}.")
+end
+
+// Mark the held match @field(node) as one that some value can fall through.
+fn TC_match_open(tc: *TypeChecker, node: *ASTNode)
+    mut ann: *ASTAnnex = ASTNode_annex(tc.arena, node)
+    ann.error_kind = ERRK_OPEN_MATCH
+    // Not each is reported: one is left open for an Error refused where it is built.
+    TC_note_refusal(tc, node.line)
+end
+
+// The kinds that the pattern @field(pat) names, as written.
+fn TC_kinds_written(tc: *TypeChecker, pat: *ASTNode) -> string
+    mut out: Vec<string> = Vec_new<string>(tc.arena, 2)
+    for i in 0 .. pat.children.length
+        out.push(TC_kind_shown(tc.arena, pat.children[i]))
+    end
+    return String.join(tc.arena, out, " | ")
+end
+
+// The first kind that an arm of @field(m) names, as written.
+fn TC_first_kind(tc: *TypeChecker, m: *ASTNode) -> string
+    for i in 0 .. m.children.length
+        const arm: *ASTNode = m.children[i]
+        if arm.condition != null and TC_arm_covers(arm.condition).eq("Error(") return TC_kind_shown(tc.arena, arm.condition.children[0]) end
+        for j in 0 .. arm.children.length
+            if TC_arm_covers(arm.children[j]).eq("Error(") return TC_kind_shown(tc.arena, arm.children[j].children[0]) end
+        end
+    end
+    return ""
+end
+
+// E_ARM_UNREACHABLE for each kind that the pattern @field(pat) names and the set
+// of @field(m) has not; @field(fails) is that set, for the code of @field(site).
+fn TC_judge_arm(tc: *TypeChecker, g: *ErrSets, m: *ErrMatch, pat: *ASTNode, line: i64, fails: string, site: string)
+    const arena: *Arena = tc.arena
+    if pat == null or TC_arm_covers(pat).eq("Error(") == false return end
+    for i in 0 .. pat.children.length
+        const k: *ASTNode = pat.children[i]
+        mut first: i64 = 0
+        mut last: i64 = -1
+        if ErrSets_range(tc, g, k, &first, &last) == false continue end
+        mut there: bool = ErrSets_whole(g, m.from, ErrSets_enum_of(g, first), site)
+        for b in first .. last + 1
+            if ErrSets_has(g, m.from, b) there = true end
+        end
+        if there continue end
+        ErrSets_as_printed(tc, g)
+        for b in first .. last + 1
+            if ErrSets_printed(g, m.from, b) there = true end
+        end
+        if there continue end
+        mut what: string = "it never fails with a kind"
+        if fails.length > 0 what = f"it fails with `{fails}`" end
+        TypeChecker_error_with_fix(tc, f"E_ARM_UNREACHABLE: this arm names `{TC_kind_shown(tc.arena, k)}`, and no failure of that kind reaches this match: {what}.", line, TCHintAction_hint(), line, "", "", "Delete the name here. A kind that was handled where it was made is gone from what the callers see.")
+    end
+end
+
+// Hold the exhaustive `match` @field(node) on the enum @field(name) when it is
+// another module's: whether it is a kind of error there is known with the sets.
+fn TC_hold_enum_match(tc: *TypeChecker, node: *ASTNode, name: string)
+    if tc.inst != null or VisibilityRegistry_module(tc.visibility, name).eq(tc.current_module) return end
+    TC_hold(tc, HeldKind.EnumMatch, node, name, "", "", 0)
+end
+
+fn TC_judge_enum_match(tc: *TypeChecker, node: *ASTNode, name: string)
+    const g: *ErrSets = tc.error_sets
+    if g == null return end
+    const whose: string = g.given.get(name) ?? ""
+    if g.open.has(name) == false or whose.eq(g.whose.get(tc.current_file) ?? "") return end
+    TC_report_open_enum(tc, name, "`case _ =>`", node.line)
+end
+
+// Is there, under @field(n), a match on a Result that waits for the sets, or waited;
+// or, with ERRK_OPEN_MATCH for @field(how), one that some value can fall through?
+fn TC_has_match(n: *ASTNode, how: i64) -> bool
+    if n == null or n.type == NodeType.FunctionLiteral return false end
+    if n.type == NodeType.MatchStmt
+        const mark: i64 = ASTNode_error_kind(n)
+        if mark == ERRK_OPEN_MATCH or (how == ERRK_HELD and mark < 0) return true end
+    end
+    if TC_has_match(n.body, how) or TC_has_match(n.alt_body, how) return true end
+    for i in 0 .. n.children.length
+        if TC_has_match(n.children[i], how) return true end
+    end
+    return false
+end
+
+// The first kind, of the enum at @field(only) alone when that is not -1, that the body
+// of the function at @field(at) fails with and its signature leaves out; -1 for none,
+// and for a function that is not asked.
+fn ErrSets_lacks(g: *ErrSets, at: i64, only: i64) -> i64
+    const f: *ErrFn = &g.fns[at]
+    if f.wrote < 0 and f.is_pub == false return -1 end
+    const site: string = g.whose.get(f.file) ?? ""
+    for e in 0 .. g.enums.length
+        if only >= 0 and e != only continue end
+        const rest: i64 = ErrSets_rest(g, e)
+        if ErrSets_whole(g, f.body, e, site)
+            if f.wrote < 0 or ErrSets_mask_has(g, f.wrote, rest) == false return rest end
+            continue
+        end
+        for b in g.first[e] .. rest
+            if ErrSets_has(g, f.body, b) and (f.wrote < 0 or ErrSets_mask_has(g, f.wrote, b) == false) return b end
+        end
+    end
+    return -1
+end
+
+@doc(
+    purpose: "Where a function's signature is refused for a kind it leaves out: note each such function (@field(g).prints), and find the bits that every node has once each of them has its set as it is printed (@field(g).wide)."
+    why: "The sets of one compile are written together, so each is computed from the others as printed: a function whose callee is told to write `FsError` fails with all of it from then on. A set names an enum where it has most of its members, and only where nothing that is right as it stands would be refused for the ones it doesn't have (@field(g).exact)."
+)
+fn ErrSets_as_printed(tc: *TypeChecker, g: *ErrSets)
+    if g.judged return end
+    g.judged = true
+    mut some: bool = false
+    for i in 0 .. g.fns.length
+        if ErrSets_lacks(g, i, -1) >= 0
+            some = true
+            break
+        end
+    end
+    if some == false return end
+    // What a body fails with beside what its signature lists is in the set to write, so
+    // the callers of the function have it too.
+    const as_is: Vec<i64> = g.bits
+    g.bits = Vec.clone(&as_is, tc.arena)
+    mut queue: Vec<i64> = Vec_new<i64>(tc.arena, 64)
+    mut masks: HashMap<string, i64> = HashMap.new(tc.arena, 4)
+    for i in 0 .. g.fns.length
+        const f: ErrFn = g.fns[i]
+        if f.wrote < 0 or CodeGen_is_ffi_decl(f.def) continue end
+        const own: string = g.whose.get(f.file) ?? ""
+        mut mask: i64 = masks.get(own) ?? -1
+        if mask < 0
+            mask = ErrSets_mask(g)
+            for e in 0 .. g.enums.length
+                for b in g.first[e] .. ErrSets_rest(g, e) + 1
+                    if b < ErrSets_rest(g, e) or g.origins[e].eq(own) == false ErrSets_mask_put(g, mask, b) end
+                end
+            end
+            masks.insert(own, mask)
+        end
+        ErrSets_edge(g, f.body, f.set, mask, f.def.line)
+        queue.push(f.body)
+    end
+    g.ways_kind = -1
+    ErrSets_solve(tc, g, &queue, false)
+    for i in 0 .. g.fns.length
+        if ErrSets_lacks(g, i, -1) < 0 or ErrSets_has(g, g.fns[i].body, ERRS_UNLISTED) continue end
+        g.prints[i] = true
+        queue.push(g.fns[i].set)
+    end
+    const real: Vec<i64> = g.bits
+    g.bits = Vec.clone(&real, tc.arena)
+    ErrSets_solve(tc, g, &queue, true)
+    g.wide = g.bits
+    for e in 0 .. g.enums.length
+        g.exact.push(false)
+        for i in 0 .. g.fns.length
+            if g.exact[e] or g.prints[i] or ErrSets_has(g, g.fns[i].body, ERRS_UNLISTED) continue end
+            if ErrSets_lacks(g, i, e) >= 0 g.exact[e] = true end
+        end
+    end
+    for i in 0 .. g.matches.length
+        const m: ErrMatch = g.matches[i]
+        if m.catches or ErrSets_names_kinds(m.node) == false continue end
+        const site: string = g.whose.get(m.file) ?? ""
+        for e in 0 .. g.enums.length
+            for b in g.first[e] .. ErrSets_rest(g, e) + 1
+                if ErrSets_has(g, m.from, b) == false or ErrSets_mask_has(g, m.covered, b) continue end
+                if b == ErrSets_rest(g, e) and g.origins[e].eq(site) continue end
+                if (real[m.from * g.words + b / ERRS_WORD] & (1 << (b % ERRS_WORD))) == 0 g.exact[e] = true end
+            end
+        end
+    end
+    g.least = real
+    g.bits = as_is
+end
+
+@doc(
+    purpose: "What to do about the signature of the function at @field(at), refused for the kinds it leaves out: the return type to write, with the imports that its enums need, or, where one of them can't be named there, what to do with that one."
+    why: "A set is printed to be pasted, so it is one that the next compile accepts."
+)
+fn ErrSets_write_fix(tc: *TypeChecker, g: *ErrSets, at: i64) -> string
+    const arena: *Arena = tc.arena
+    const f: ErrFn = g.fns[at]
+    const module: string = TC_module_of_file(tc, f.file)
+    const all: i64 = ErrSets_node(g)
+    for e in 0 .. g.enums.length
+        mut some: bool = false
+        for b in g.first[e] .. ErrSets_rest(g, e) + 1
+            if ErrSets_printed(g, f.set, b) == false continue end
+            some = true
+            ErrSets_put(g, all, b)
+        end
+        if some == false continue end
+        const shown: string = PkgQ_source_name(tc.arena, g.enums[e])
+        if VisibilityRegistry_is_pub(tc.visibility, g.enums[e]) == false and (f.is_pub or VisibilityRegistry_module(tc.visibility, g.enums[e]).eq(module) == false)
+            return f"`{shown}` is private, so this signature can't name it: declare it `pub enum {shown}`, or handle the failure here, or give it a kind that a caller can name, `case Error(e) => return Error(LoadError.Broken, e)`."
+        end
+    end
+    mut payload: string = "void"
+    if f.def.condition != null
+        const ret: *Ty = TC_denotes(tc, f.def.condition)
+        if ret.args.length > 0 payload = Ty_source(arena, ret.args[0]) end
+    end
+    return f"Write `-> Result<{payload}, {ErrSets_text(tc, g, all, g.whose.get(f.file) ?? "")}>`{TC_kinds_imports(tc, g, all, f.file)}."
+end
+
+@doc(
+    purpose: "E_ERROR_SET for each function whose signature leaves out what its body fails with: a `pub` one that writes no set and has one, or passes on a failure whose kinds nothing says; and any one that writes a set and fails with a kind outside it."
+    why: "A `pub` function's failures are a promise to code that is elsewhere, so they are written, and a failure deep inside that is new is refused here, with the way it came, instead of at each caller. A failure that the function was given is not its own: the signature shows the parameter or the closure it comes from."
+)
+fn TC_check_fn_error_sets(tc: *TypeChecker)
+    const arena: *Arena = tc.arena
+    const g: *ErrSets = tc.error_sets
+    if g == null return end
+    ErrSets_as_printed(tc, g)
+    if g.wide.length > 0
+        // (A report has made nodes since, with no failure of a function in them.)
+        for i in g.least.length .. g.bits.length
+            g.least.push(0)
+        end
+        g.bits = g.least
+    end
+    const prev_file: string = tc.current_file
+    const prev_func: string = tc.current_func
+    for i in 0 .. g.fns.length
+        const f: ErrFn = g.fns[i]
+        const written: bool = ASTNode_error_set(f.def) != null
+        const c_built: bool = CodeGen_is_ffi_decl(f.def)
+        // (A program's own binding of a C function returns no Result (E_EXTERN_TYPE), so
+        // its C builds no Error.)
+        if c_built and (written or ASTNode_is_extern(f.def)) continue end
+        if f.is_pub == false and written == false and c_built == false continue end
+        tc.current_file = f.file
+        tc.current_func = f.name
+        const shown: string = PkgQ_source_name(tc.arena, f.name)
+        if c_built
+            TC_report_kind_name(tc, "E_ERROR_SET", f"the body of `{shown}` is C's, and its declaration doesn't say which kinds of Error it builds.", f.def.line, "Write them in its return type, `-> Result<T, FsError>`.")
+            continue
+        end
+        mut reached: string = "is `pub`"
+        if f.method reached = "is a method of a `pub` type" end
+        if ErrSets_has(g, f.body, ERRS_UNLISTED)
+            mut why_said: string = reached
+            if written why_said = "writes the kinds it fails with" end
+            TC_report_kind_name(tc, "E_ERROR_SET", f"`{shown}` {why_said}, and passes on a failure whose kinds nothing says: it comes from {ErrSets_path(tc, g, f.body, ERRS_UNLISTED)}.", f.def.line, ErrSets_kind_fix(tc, g, f.body))
+            continue
+        end
+        // A text alone is refused where it is built, with its own message (ERRS_REFUSED).
+        // One that wasn't was built where no check looked.
+        if ErrSets_has(g, f.body, ERRS_TEXT)
+            TC_report_kind_name(tc, "E_ERROR_SET", f"`{shown}` {reached}, and fails with an Error that has no kind: it comes from {ErrSets_path(tc, g, f.body, ERRS_TEXT)}.", f.def.line, f"Give it a kind where it is built, `{TC_error_form(tc)}`.")
+            continue
+        end
+        const first: i64 = ErrSets_lacks(g, i, -1)
+        if first < 0 continue end
+        const kind: string = ErrSets_bit_text(tc, g, first)
+        mut msg: string = f"`{shown}` {reached}, and its signature doesn't say what it fails with: `{kind}` comes from {ErrSets_path(tc, g, f.body, first)}."
+        if written msg = f"`{shown}` fails with `{kind}`, which its signature doesn't list: it comes from {ErrSets_path(tc, g, f.body, first)}." end
+        TC_report_kind_name(tc, "E_ERROR_SET", msg, f.def.line, ErrSets_write_fix(tc, g, i))
+    end
+    tc.current_file = prev_file
+    tc.current_func = prev_func
+end
+
+@doc(
+    purpose: "Why the Error that a statement drops with the call @field(call) of @field(name) is more than an allocation budget: the first kind of its set and the way it comes; \"\" where the set has nothing but std/'s `LimitError.ArenaBudget`. (A null @field(call) asks of the function alone.)"
+    why: "The set is the one answer to what a call can fail with, so a statement may drop a `Result<void>` exactly where it is empty, and one that nobody lists is not. One kind may be dropped, by its name: the program chose an arena's budget, and `arena.overflowed()` says that it was reached. An Error of any other kind, or of none, is asked for wherever it is built, under a null `Arena_tryAllocBytes` too. A call that is handed a failure has a set of its own (ErrSets_call); of any other it is its function's. What codegen lowers itself says what it reports (tc_failure.blz)."
+)
+fn TC_dropped_why(tc: *TypeChecker, call: *ASTNode, name: string) -> string
+    const arena: *Arena = tc.arena
+    const g: *ErrSets = tc.error_sets
+    const at: i64 = g.fn_index.get(name) ?? -1
+    if at < 0
+        return TC_event_witness(tc, call, name, FiredIn.ThisWalk)
+    end
+    mut node: i64 = g.fns[at].set
+    if ASTNode_error_kind(call) >= ERRK_CLOSURE node = ASTNode_error_kind(call) - ERRK_CLOSURE end
+    const budget: i64 = ErrSets_budget(g)
+    for b in 0 .. g.words * ERRS_WORD
+        // (UNLISTED counts where LOST is with it, and LOST by itself is no failure's. What
+        // is REFUSED was told where it is built.)
+        if b == ERRS_UNLISTED or b == ERRS_REFUSED or b == budget or ErrSets_has(g, node, b) == false continue end
+        mut of: i64 = b
+        if b == ERRS_LOST of = ERRS_UNLISTED end
+        // (Where no member is known to be left, its enum says that one can be.)
+        if b >= g.kinds_at and ErrSets_was_handled(tc, g, node, b) continue end
+        const way: string = ErrSets_path(tc, g, node, of)
+        if b >= g.kinds_at and b == ErrSets_rest(g, ErrSets_enum_of(g, b)) return f"it can be another member of `{ErrSets_bit_text(tc, g, b)}`, which comes from {way}" end
+        if b >= g.kinds_at return f"it can be `{ErrSets_bit_text(tc, g, b)}`, which comes from {way}" end
+        return f"it comes from {way}"
+    end
+    return ""
+end
+
+// The kind of the bit @field(bit), `E.M`, or `E` for the one that is all of it.
+fn ErrSets_bit_text(tc: *TypeChecker, g: *ErrSets, bit: i64) -> string
+    const e: i64 = ErrSets_enum_of(g, bit)
+    const shown: string = PkgQ_source_name(tc.arena, g.enums[e])
+    if bit == ErrSets_rest(g, e) return shown end
+    return shown.concat(tc.arena, ".").concat(tc.arena, g.defs[e].children[bit - g.first[e]].lexeme)
+end

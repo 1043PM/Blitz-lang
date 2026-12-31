@@ -1,0 +1,842 @@
+// =========================================================================
+// vir_clo.blz — closure conversion of the lowered form, for its verifiers
+// =========================================================================
+// A closure is not a value in Blitz: it is written as a literal in a call and
+// called through the callee's parameter, or through a literal that captures
+// that parameter (E_FN_VALUE, E_CLOSURE_STORE). So every closure parameter has
+// one literal per call that hands it one, known from the form alone, and a
+// function that takes a closure is read as one INSTANCE per literal:
+//
+//   - the instance's body is the template's with the call through the
+//     parameter made a direct call of the literal's own instance;
+//   - what the literal captures is handed along: the ENVIRONMENT, one operand
+//     per captured binding, its ADDRESS (a closure writes a `mut` binding it
+//     captures, and two literals of one call may share one), appended to the
+//     call's operands and to the callee's parameters;
+//   - in the literal's body a captured binding's root place becomes what its
+//     environment parameter points to;
+//   - a literal that captures a closure parameter is an instance per literal
+//     that parameter is, and its environment holds the inner one's.
+//
+// A fused iterator chain that holds a literal is the loop it is fused into: a
+// body of its own, which reads an element and calls each link's literal in
+// order, called where the chain's terminal stood.
+//
+// The instances are finitely many, but where a literal captures a parameter
+// that the same literal may be: each instance then asks for another, without
+// end, and the program has no meaning (E_CLOSURE_RECURSION, which code
+// generation tells). That stops the conversion (VirClo.endless). Past VCLO_MAX the
+// rest keep the closure call as written. Whatever is not converted keeps its
+// VIR_C_CLOSURE call or its VIR_O_CLOSURE operand, which a reader must refuse.
+//
+// Defines: VirClo_run.
+// Inbound: Lcm_run (lc_model.blz).
+// =========================================================================
+
+import "src/vir.blz"
+import "src/parser.blz"
+import "src/ty.blz"
+
+const VCLO_MAX: i64 = 20000
+
+@doc(
+    purpose: "The conversion of a program's bodies: a BINDING is a literal with, per capture, the binding of the closure parameter it captures (-1 a captured value); an INSTANCE is a template with one binding per closure it takes."
+    why: "Columns over the caller's arena, as the form is: @field(pool) holds each binding's captures and each instance's bindings."
+)
+struct VirClo
+    a: *Arena
+    bodies: *Vec<*VirBody>
+    grp: *Vec<i64>
+    by_name: *HashMap<string, i64>
+    pool: Vec<i64>
+    bd_lit: Vec<i64>
+    bd_at: Vec<i64>
+    in_tmpl: Vec<i64>
+    in_at: Vec<i64>
+    in_n: Vec<i64>
+    in_body: Vec<i64>
+    // A literal wraps itself: what is converted is not all there is, and no
+    // reader is to judge it.
+    endless: bool
+    // Per body: the template it is an instance of (-1), whether it is a
+    // template some instance stands for, and whether it is a chain's loop,
+    // whose element, source and result are of a type it does not name.
+    tmpl: Vec<i64>
+    used: Vec<bool>
+    untyped: Vec<bool>
+    // The chains met in the body being converted.
+    chains: i64
+    // What file each file with a `test` is, by the path that a body has it by.
+    test_files: *HashMap<string, string>
+end
+
+fn VirClo_copy_ints(a: *Arena, v: *Vec<i64>) -> Vec<i64>
+    mut out: Vec<i64> = Vec.new(a, v.length + 8)
+    for i in 0 .. v.length
+        out.push(v[i])
+    end
+    return out
+end
+
+fn VirClo_copy_texts(a: *Arena, v: *Vec<string>) -> Vec<string>
+    mut out: Vec<string> = Vec.new(a, v.length + 8)
+    for i in 0 .. v.length
+        out.push(v[i])
+    end
+    return out
+end
+
+// @field(b) with the columns the conversion writes its own.
+fn VirClo_fork(a: *Arena, b: *VirBody, name: string) -> *VirBody
+    mut n: *VirBody = VirBody.alloc(a)
+    *n = *b
+    n.name = name
+    n.l_kind = VirClo_copy_ints(a, &b.l_kind)
+    n.l_bid = VirClo_copy_ints(a, &b.l_bid)
+    n.l_name = VirClo_copy_texts(a, &b.l_name)
+    n.l_ty = Vec.new(a, b.l_ty.length + 8)
+    for i in 0 .. b.l_ty.length
+        Vec_push<*Ty>(&n.l_ty, b.l_ty[i])
+    end
+    n.l_root = VirClo_copy_ints(a, &b.l_root)
+    n.p_parent = VirClo_copy_ints(a, &b.p_parent)
+    n.p_local = VirClo_copy_ints(a, &b.p_local)
+    n.p_kind = VirClo_copy_ints(a, &b.p_kind)
+    n.p_arg = VirClo_copy_ints(a, &b.p_arg)
+    n.p_text = VirClo_copy_texts(a, &b.p_text)
+    n.o_kind = VirClo_copy_ints(a, &b.o_kind)
+    n.o_a = VirClo_copy_ints(a, &b.o_a)
+    n.o_b = VirClo_copy_ints(a, &b.o_b)
+    n.o_n = VirClo_copy_ints(a, &b.o_n)
+    n.o_text = VirClo_copy_texts(a, &b.o_text)
+    n.s_kind = VirClo_copy_ints(a, &b.s_kind)
+    n.s_sub = VirClo_copy_ints(a, &b.s_sub)
+    n.s_a0 = VirClo_copy_ints(a, &b.s_a0)
+    n.s_n = VirClo_copy_ints(a, &b.s_n)
+    n.s_aux = VirClo_copy_ints(a, &b.s_aux)
+    n.s_text = VirClo_copy_texts(a, &b.s_text)
+    n.pool = VirClo_copy_ints(a, &b.pool)
+    return n
+end
+
+fn VirClo_is_fn(t: *Ty) -> bool
+    return t != null and t.ptrs == 0 and Ty_is_fn_phantom(t.base)
+end
+
+// The slots of @field(b) a call's operands fill, in order: an `allocs`
+// function's ambient arena, then the parameters.
+fn VirClo_slots(a: *Arena, b: *VirBody) -> Vec<i64>
+    mut out: Vec<i64> = Vec.new(a, 8)
+    if b.decl != null and b.decl.is_allocs
+        for l in 0 .. b.l_kind.length
+            if b.l_kind[l] == VIR_L_AMBIENT out.push(l) end
+        end
+    end
+    for l in 0 .. b.l_kind.length
+        if b.l_kind[l] == VIR_L_PARAM out.push(l) end
+    end
+    return out
+end
+
+// The closure parameters of @field(b), in slot order.
+fn VirClo_params(a: *Arena, b: *VirBody) -> Vec<i64>
+    mut out: Vec<i64> = Vec.new(a, 2)
+    for l in 0 .. b.l_kind.length
+        if b.l_kind[l] == VIR_L_PARAM and VirClo_is_fn(b.l_ty[l]) out.push(l) end
+    end
+    return out
+end
+
+// How many operands binding @field(bd)'s environment is.
+fn VirClo_env_n(c: *VirClo, bd: i64) -> i64
+    mut n: i64 = 0
+    const lit: *VirBody = c.bodies[c.bd_lit[bd]]
+    for i in 0 .. lit.cap_inner.length
+        const sub: i64 = c.pool[c.bd_at[bd] + i]
+        if sub >= 0
+            n = n + VirClo_env_n(c, sub)
+        else
+            n = n + 1
+        end
+    end
+    return n
+end
+
+// The types of binding @field(bd)'s environment: a pointer to each captured binding.
+fn VirClo_env_ty(c: *VirClo, bd: i64, out: *Vec<*Ty>)
+    const lit: *VirBody = c.bodies[c.bd_lit[bd]]
+    for i in 0 .. lit.cap_inner.length
+        const sub: i64 = c.pool[c.bd_at[bd] + i]
+        if sub >= 0
+            VirClo_env_ty(c, sub, out)
+            continue
+        end
+        const t: *Ty = VirClo_cap_ty(c, c.bd_lit[bd], i)
+        if t == null
+            Vec_push<*Ty>(out, null)
+        else
+            Vec_push<*Ty>(out, Ty_with_ptrs(c.a, t, t.ptrs + 1))
+        end
+    end
+end
+
+// The type of what capture @field(k) of literal @field(lit) holds: a `with
+// arena` binding holds the arena, whatever its reads are typed as; an ambient
+// arena, which the form types nowhere, is a pointer to one, however many
+// literals it is captured through.
+fn VirClo_cap_ty(c: *VirClo, lit: i64, k: i64) -> *Ty
+    mut at: i64 = lit
+    mut l: i64 = c.bodies[lit].cap_inner[k]
+    loop
+        const b: *VirBody = c.bodies[at]
+        if b.l_kind[l] == VIR_L_ARENA return Ty_named(c.a, "Arena") end
+        if b.l_ty[l] != null return b.l_ty[l] end
+        if b.l_kind[l] == VIR_L_AMBIENT return Ty_with_ptrs(c.a, Ty_named(c.a, "Arena"), 1) end
+        if b.parent < 0 return null end
+        mut outer: i64 = -1
+        for i in 0 .. b.cap_inner.length
+            if b.cap_inner[i] == l outer = b.cap_outer[i] end
+        end
+        if outer < 0 return null end
+        l = outer
+        at = c.grp[at] + b.parent
+    end
+end
+
+// The binding of literal @field(lit) (a body) whose captures bind as @field(caps).
+fn VirClo_binding(c: *VirClo, lit: i64, caps: *Vec<i64>) -> i64
+    for i in 0 .. c.bd_lit.length
+        if c.bd_lit[i] != lit continue end
+        mut same: bool = true
+        for k in 0 .. caps.length
+            if c.pool[c.bd_at[i] + k] != caps[k] same = false end
+        end
+        if same return i end
+    end
+    c.bd_lit.push(lit)
+    c.bd_at.push(c.pool.length)
+    for k in 0 .. caps.length
+        c.pool.push(caps[k])
+    end
+    return c.bd_lit.length - 1
+end
+
+// What file @field(file) is, one that has a `test`. (Without its row two files would have one name.)
+fn VirClo_testFile(c: *VirClo, file: string) -> string
+    require c.test_files.has(file)
+    return c.test_files.get(file) ?? ""
+end
+
+// Body @field(k) of those the lowering made, in a name that no other of them has. A `test`'s name is its file's alone (two
+// files may have a test "works" each), so before a name that starts with one stand its file and how many bytes each of the two
+// has: a path and a title may hold any character.
+fn VirClo_say(c: *VirClo, k: i64, out: *StringBuilder)
+    out.append(c.bodies[k].in_file)
+    out.append(c.bodies[k].name)
+end
+
+// The first part of that name, "" for a body that is no `test`'s.
+fn VirClo_fileOf(c: *VirClo, b: *VirBody) -> string
+    if b.unit == null or b.unit.type != NodeType.TestDef return "" end
+    const a: *Arena = c.a
+    const file: string = VirClo_testFile(c, b.file)
+    return f"{{{file.length}:{file},{b.name.length}}}"
+end
+
+// Binding @field(bd): its literal and, where that captures closures, the binding of each (`-` for a value). One said already
+// (@field(said)) is its place among those: a binding that two captures share is said once, so the text grows with the
+// bindings and not with the ways to reach them.
+fn VirClo_say_binding(c: *VirClo, bd: i64, said: *Vec<i64>, out: *StringBuilder)
+    for i in 0 .. said.length
+        if said[i] != bd continue end
+        out.append("^")
+        out.append(String.fromInt(c.a, i))
+        return
+    end
+    said.push(bd)
+    const lit: i64 = c.bd_lit[bd]
+    VirClo_say(c, lit, out)
+    const n: i64 = c.bodies[lit].cap_outer.length
+    mut any: bool = false
+    for i in 0 .. n
+        if c.pool[c.bd_at[bd] + i] >= 0 any = true end
+    end
+    if any == false return end
+    for i in 0 .. n
+        if i == 0 out.append("[") else out.append(",") end
+        const sub: i64 = c.pool[c.bd_at[bd] + i]
+        if sub < 0 out.append("-") else VirClo_say_binding(c, sub, said, out) end
+    end
+    out.append("]")
+end
+
+@doc(
+    purpose: "The name of the instance of body @field(t) under @field(binds): `apply@[main$fn1]`, the template and the closures it is handed, down through what they capture."
+    why: "Two instances have one name exactly where they are one instance (VirClo_instance), and a name rests on nothing but those: numbered by when it was made, an instance got another name, and its callers another form, from an edit above that made one more. Groups are walked in the order of their names (Lcm_name_cmp)."
+)
+fn VirClo_name(c: *VirClo, t: i64, binds: *Vec<i64>) -> string
+    mut out: StringBuilder = StringBuilder.new(c.a, 64)
+    VirClo_say(c, t, &out)
+    out.append("@")
+    mut said: Vec<i64> = Vec.new(c.a, 4)
+    for i in 0 .. binds.length
+        if i == 0 out.append("[") else out.append(",") end
+        VirClo_say_binding(c, binds[i], &said, &out)
+    end
+    out.append("]")
+    return out.build()
+end
+
+// The instance of body @field(t) under @field(binds), made (and left to be
+// converted) the first time it is asked; -1 past the cap.
+fn VirClo_instance(c: *VirClo, t: i64, binds: *Vec<i64>) -> i64
+    for i in 0 .. c.in_tmpl.length
+        if c.in_tmpl[i] != t or c.in_n[i] != binds.length continue end
+        mut same: bool = true
+        for k in 0 .. binds.length
+            if c.pool[c.in_at[i] + k] != binds[k] same = false end
+        end
+        if same return c.in_body[i] end
+    end
+    if c.in_tmpl.length >= VCLO_MAX return -1 end
+    const k: i64 = c.bodies.length
+    const name: string = VirClo_name(c, t, binds)
+    // Its name and group now: a recursive instance finds itself by name.
+    mut inst: *VirBody = VirClo_fork(c.a, c.bodies[t], name)
+    // (Its name says the template's file.)
+    inst.in_file = ""
+    Vec_push<*VirBody>(c.bodies, inst)
+    c.grp.push(c.grp[t])
+    c.by_name.insert(name, k)
+    c.tmpl.push(t)
+    c.used.push(false)
+    c.untyped.push(false)
+    c.used[t] = true
+    c.in_tmpl.push(t)
+    c.in_at.push(c.pool.length)
+    c.in_n.push(binds.length)
+    c.in_body.push(k)
+    for i in 0 .. binds.length
+        c.pool.push(binds[i])
+    end
+    return k
+end
+
+// Per local of the body being converted: the binding of the closure it is
+// (-1 none) and the first of its environment's parameters.
+struct VirCloScope
+    bind: Vec<i64>
+    env: Vec<i64>
+end
+
+// The environment parameters of binding @field(bd), appended to @field(b); the first.
+fn VirClo_env_params(c: *VirClo, b: *VirBody, bd: i64) -> i64
+    const first: i64 = b.l_kind.length
+    mut ts: Vec<*Ty> = Vec.new(c.a, 4)
+    VirClo_env_ty(c, bd, &ts)
+    for i in 0 .. ts.length
+        Vir_local(b, VIR_L_PARAM, -1, "env", ts[i])
+    end
+    return first
+end
+
+// Is binding @field(bd) of literal @field(lit), or does it hold one that is?
+fn VirClo_wraps(c: *VirClo, bd: i64, lit: i64) -> bool
+    if bd < 0 return false end
+    if c.bd_lit[bd] == lit return true end
+    for k in 0 .. c.bodies[c.bd_lit[bd]].cap_outer.length
+        if VirClo_wraps(c, c.pool[c.bd_at[bd] + k], lit) return true end
+    end
+    return false
+end
+
+// Literal operand @field(o) of @field(b) (body @field(bi)): its binding there.
+fn VirClo_literal(c: *VirClo, b: *VirBody, bi: i64, sc: *VirCloScope, o: i64) -> i64
+    const lit: i64 = c.grp[bi] + b.o_a[o]
+    const lb: *VirBody = c.bodies[lit]
+    mut caps: Vec<i64> = Vec.new(c.a, 4)
+    for i in 0 .. lb.cap_outer.length
+        caps.push(sc.bind[lb.cap_outer[i]])
+        if VirClo_wraps(c, sc.bind[lb.cap_outer[i]], lit) c.endless = true end
+    end
+    return VirClo_binding(c, lit, &caps)
+end
+
+// What the literal captures, as operands of @field(b): each captured binding's
+// address, a captured closure parameter's environment as this body has it.
+fn VirClo_env_ops(c: *VirClo, b: *VirBody, sc: *VirCloScope, bd: i64, ops: *Vec<i64>)
+    const lb: *VirBody = c.bodies[c.bd_lit[bd]]
+    for i in 0 .. lb.cap_outer.length
+        const outer: i64 = lb.cap_outer[i]
+        const sub: i64 = c.pool[c.bd_at[bd] + i]
+        if sub >= 0
+            VirClo_env_fwd(c, b, sc, outer, ops)
+        else
+            ops.push(Vir_operand(b, VIR_O_ADDR, b.l_root[outer], ""))
+        end
+    end
+end
+
+// The environment of the closure local @field(l) is, handed on.
+fn VirClo_env_fwd(c: *VirClo, b: *VirBody, sc: *VirCloScope, l: i64, ops: *Vec<i64>)
+    for i in 0 .. VirClo_env_n(c, sc.bind[l])
+        ops.push(Vir_copy(b, b.l_root[sc.env[l] + i]))
+    end
+end
+
+fn VirClo_set_ops(b: *VirBody, s: i64, ops: *Vec<i64>)
+    b.s_a0[s] = b.pool.length
+    b.s_n[s] = ops.length
+    for i in 0 .. ops.length
+        b.pool.push(ops[i])
+    end
+end
+
+// The instance a call of the literal of binding @field(bd) is of; "" past the cap.
+fn VirClo_lit_name(c: *VirClo, bd: i64) -> string
+    mut one: Vec<i64> = Vec.new(c.a, 1)
+    one.push(bd)
+    const k: i64 = VirClo_instance(c, c.bd_lit[bd], &one)
+    if k < 0 return "" end
+    return c.bodies[k].name
+end
+
+// `f(x)` with @field(f) a closure the scope binds: a direct call of its literal.
+fn VirClo_call_through(c: *VirClo, b: *VirBody, sc: *VirCloScope, s: i64)
+    const l: i64 = b.s_aux[s]
+    if l < 0 or l >= sc.bind.length or sc.bind[l] < 0 return end
+    const name: string = VirClo_lit_name(c, sc.bind[l])
+    if name.length == 0 return end
+    mut ops: Vec<i64> = Vec.new(c.a, b.s_n[s] + 4)
+    for i in 0 .. b.s_n[s]
+        ops.push(b.pool[b.s_a0[s] + i])
+    end
+    VirClo_env_fwd(c, b, sc, l, &ops)
+    VirClo_set_ops(b, s, &ops)
+    b.s_sub[s] = VIR_C_DIRECT
+    b.s_text[s] = name
+    b.s_aux[s] = -1
+end
+
+// A direct call that hands literals: the callee's instance for them.
+fn VirClo_call_with(c: *VirClo, b: *VirBody, bi: i64, sc: *VirCloScope, s: i64)
+    const g: i64 = c.by_name.get(b.s_text[s]) ?? -1
+    if g < 0 return end
+    const slots: Vec<i64> = VirClo_slots(c.a, c.bodies[g])
+    const fns: Vec<i64> = VirClo_params(c.a, c.bodies[g])
+    mut binds: Vec<i64> = Vec.new(c.a, 2)
+    mut ops: Vec<i64> = Vec.new(c.a, b.s_n[s] + 4)
+    if b.s_n[s] != slots.length return end
+    for i in 0 .. b.s_n[s]
+        const o: i64 = b.pool[b.s_a0[s] + i]
+        if b.o_kind[o] == VIR_O_CLOSURE
+            if VirClo_is_fn(c.bodies[g].l_ty[slots[i]]) == false return end
+            binds.push(VirClo_literal(c, b, bi, sc, o))
+            ops.push(Vir_const(b, "closure"))
+        else
+            ops.push(o)
+        end
+    end
+    // One literal per closure parameter, in slot order.
+    if binds.length == 0 or binds.length != fns.length return end
+    const k: i64 = VirClo_instance(c, g, &binds)
+    if k < 0 return end
+    for i in 0 .. binds.length
+        VirClo_env_ops(c, b, sc, binds[i], &ops)
+    end
+    VirClo_set_ops(b, s, &ops)
+    b.s_text[s] = c.bodies[k].name
+end
+
+// --- fused chains ---------------------------------------------------------
+
+// The statement of @field(b) that made the temporary operand @field(o) copies
+// whole, when it is a chain's link; -1.
+fn VirClo_link(b: *VirBody, o: i64, before: i64) -> i64
+    if b.o_kind[o] != VIR_O_COPY return -1 end
+    const p: i64 = b.o_a[o]
+    if p < 0 or b.p_kind[p] != 0 return -1 end
+    mut s: i64 = before - 1
+    loop
+        if s < 0 return -1 end
+        if b.s_dst[s] == p
+            if b.s_kind[s] == VIR_S_CALL and b.s_sub[s] == VIR_C_INTRINSIC and b.s_text[s].startsWith("iter.") return s end
+            return -1
+        end
+        s = s - 1
+    end
+end
+
+// A chain link's name: `map` of `iter.map`.
+fn VirClo_iter_text(b: *VirBody, s: i64) -> string
+    return b.s_text[s].view(5, b.s_text[s].length - 5)
+end
+
+// Is @field(role) one VirClo_chain gives a meaning to? A role the parser's
+// table gains is not, until the lowering says what its literal's answer does:
+// a chain with such a link stays a call through a closure.
+fn VirClo_role_lowered(role: i64) -> bool
+    return role == ITER_L_MAP or role == ITER_L_FILTER or role == ITER_L_FOLD or role == ITER_L_EACH or role == ITER_L_ANY or role == ITER_L_ALL or role == ITER_L_SUM or role == ITER_L_COUNT
+end
+
+// Are the links of chain @field(links) (after its head) each a link of the
+// parser's one table (Iter_link_role) of a role the lowering knows, with
+// exactly the operands its role takes, an initial value before its literal?
+// The links are intrinsics with no declaration to read a signature from:
+// their meaning is the loop CodeGen_emit_iter_chain emits for each. A chain
+// that fails this stays a call through a closure, which the model does not
+// judge.
+fn VirClo_links_known(b: *VirBody, links: *Vec<i64>) -> bool
+    for i in 1 .. links.length
+        const ls: i64 = links[i]
+        const role: i64 = Iter_link_role(VirClo_iter_text(b, ls))
+        if VirClo_role_lowered(role) == false return false end
+        mut lits: i64 = 0
+        mut inits: i64 = 0
+        for k in 1 .. b.s_n[ls]
+            if b.o_kind[b.pool[b.s_a0[ls] + k]] == VIR_O_CLOSURE
+                lits = lits + 1
+            elif lits > 0
+                return false
+            else
+                inits = inits + 1
+            end
+        end
+        if lits != Iter_link_literals(role) or inits != Iter_link_inits(role) return false end
+    end
+    return true
+end
+
+@doc(
+    purpose: "The chain ending at terminal @field(s), when a link of it holds a literal: the loop it is fused into, as a body of its own, called here with the head's source, the links' other operands and the environments; the links before it become nothing."
+    why: "The links run interleaved, one element at a time, so a literal's effect is seen by every literal of the chain on the next element: judged link after link, a later link's free would never meet an earlier link's read."
+)
+fn VirClo_chain(c: *VirClo, b: *VirBody, bi: i64, sc: *VirCloScope, s: i64)
+    if Iter_is_terminal(VirClo_iter_text(b, s)) == false return end
+    mut links: Vec<i64> = Vec.new(c.a, 4)
+    mut at: i64 = s
+    mut lits: bool = false
+    loop
+        links.insertAt(0, at)
+        for i in 0 .. b.s_n[at]
+            if b.o_kind[b.pool[b.s_a0[at] + i]] == VIR_O_CLOSURE lits = true end
+        end
+        if b.s_text[at].eq("iter.head") or b.s_text[at].eq("iter.iter") break end
+        if b.s_n[at] == 0 return end
+        const up: i64 = VirClo_link(b, b.pool[b.s_a0[at]], at)
+        if up < 0 return end
+        at = up
+    end
+    if lits == false or b.s_n[links[0]] != 1 return end
+    if VirClo_links_known(b, &links) == false return end
+    c.chains = c.chains + 1
+    // (An instance's name is its own already.)
+    mut of: StringBuilder = StringBuilder.new(c.a, 64)
+    if c.tmpl[bi] >= 0 of.append(b.name) else VirClo_say(c, bi, &of) end
+    of.append("$chain")
+    of.append(String.fromInt(c.a, c.chains))
+    const name: string = of.build()
+    mut n: *VirBody = VirBody_new(c.a, null, name, b.file, -1, 64)
+    n.unit = b.unit
+    n.of = b.of
+    n.given = b.given.concat(c.a, "$chain").concat(c.a, String.fromInt(c.a, c.chains))
+    n.walk = b.walk
+    const node: *ASTNode = b.s_node[s]
+    const head: i64 = b.pool[b.s_a0[links[0]]]
+    mut ops: Vec<i64> = Vec.new(c.a, 8)
+    ops.push(head)
+    // The source: a container, or a pointer to one (its type is read at the call).
+    const ret: i64 = Vir_local(n, VIR_L_RET, -1, "", null)
+    const src: i64 = Vir_local(n, VIR_L_PARAM, -1, "src", null)
+    const x: i64 = Vir_local(n, VIR_L_TEMP, -1, "x", null)
+    const acc: i64 = Vir_local(n, VIR_L_TEMP, -1, "acc", null)
+    const b0: i64 = Vir_block(n)
+    const top: i64 = Vir_block(n)
+    const far: i64 = Vir_block(n)
+    const near: i64 = Vir_block(n)
+    mut run: i64 = Vir_block(n)
+    const out: i64 = Vir_block(n)
+    // Every parameter before any body that reads them: the environments are
+    // handed after the links' own operands, in link order. A binding of the
+    // caller's that several literals capture is one parameter, handed once:
+    // each literal is handed its address, so within the loop it is one place
+    // (an arena two literals capture is one arena, which one frees and the
+    // other's task is joined at). What a literal captures through a closure
+    // parameter is handed on as that closure's environment, apart.
+    // env_at: per link, where its slots start in env_l (the loop's locals).
+    mut env_at: Vec<i64> = Vec.new(c.a, 4)
+    mut env_l: Vec<i64> = Vec.new(c.a, 8)
+    mut seen_out: Vec<i64> = Vec.new(c.a, 4)
+    mut seen_l: Vec<i64> = Vec.new(c.a, 4)
+    mut bds: Vec<i64> = Vec.new(c.a, 4)
+    // The fold's initial accumulator, its one operand before its literal
+    // (VirClo_links_known): the chain has one fold at most, its terminal.
+    mut init: i64 = -1
+    for i in 1 .. links.length
+        const ls: i64 = links[i]
+        mut bd: i64 = -1
+        for k in 1 .. b.s_n[ls]
+            const o: i64 = b.pool[b.s_a0[ls] + k]
+            if b.o_kind[o] == VIR_O_CLOSURE
+                bd = VirClo_literal(c, b, bi, sc, o)
+            else
+                init = Vir_local(n, VIR_L_PARAM, -1, "init", null)
+                ops.push(o)
+            end
+        end
+        bds.push(bd)
+        env_at.push(env_l.length)
+        if bd < 0 continue end
+        const lb: *VirBody = c.bodies[c.bd_lit[bd]]
+        mut ts: Vec<*Ty> = Vec.new(c.a, 4)
+        VirClo_env_ty(c, bd, &ts)
+        mut slot: i64 = 0
+        for ci in 0 .. lb.cap_outer.length
+            const outer: i64 = lb.cap_outer[ci]
+            const sub: i64 = c.pool[c.bd_at[bd] + ci]
+            if sub >= 0
+                const k0: i64 = ops.length
+                VirClo_env_fwd(c, b, sc, outer, &ops)
+                for e in k0 .. ops.length
+                    env_l.push(Vir_local(n, VIR_L_PARAM, -1, "env", ts[slot]))
+                    slot = slot + 1
+                end
+                continue
+            end
+            mut have: i64 = -1
+            for q in 0 .. seen_out.length
+                if seen_out[q] == outer have = seen_l[q] end
+            end
+            if have < 0
+                have = Vir_local(n, VIR_L_PARAM, -1, "env", ts[slot])
+                ops.push(Vir_operand(b, VIR_O_ADDR, b.l_root[outer], ""))
+                seen_out.push(outer)
+                seen_l.push(have)
+            end
+            env_l.push(have)
+            slot = slot + 1
+        end
+    end
+    if init >= 0 VirClo_use(n, b0, n.l_root[acc], Vir_copy(n, n.l_root[init]), node) end
+    Vir_term(n, b0, VIR_T_GOTO, -1, top, -1)
+    Vir_term(n, top, VIR_T_SWITCH, Vir_const(n, "more"), far, out)
+    Vir_term(n, far, VIR_T_SWITCH, Vir_const(n, "direct"), near, run)
+    // An element of the container, or of the one the source points to: either.
+    const at0: i64 = Vir_const(n, "i")
+    const through: i64 = Vir_block(n)
+    n.b_t1[far] = through
+    VirClo_use(n, near, n.l_root[x], Vir_copy(n, Vir_proj(n, n.l_root[src], VIR_P_INDEX, at0, "")), node)
+    Vir_term(n, near, VIR_T_GOTO, -1, run, -1)
+    VirClo_use(n, through, n.l_root[x], Vir_copy(n, Vir_proj(n, Vir_proj(n, n.l_root[src], VIR_P_DEREF, -1, ""), VIR_P_INDEX, at0, "")), node)
+    Vir_term(n, through, VIR_T_GOTO, -1, run, -1)
+    mut ok: bool = true
+    for i in 1 .. links.length
+        const bd: i64 = bds[i - 1]
+        const role: i64 = Iter_link_role(VirClo_iter_text(b, links[i]))
+        if bd < 0 continue end
+        const callee: string = VirClo_lit_name(c, bd)
+        if callee.length == 0 ok = false end
+        mut args: Vec<i64> = Vec.new(c.a, 4)
+        if role == ITER_L_FOLD args.push(Vir_copy(n, n.l_root[acc])) end
+        args.push(Vir_copy(n, n.l_root[x]))
+        for e in 0 .. VirClo_env_n(c, bd)
+            args.push(Vir_copy(n, n.l_root[env_l[env_at[i - 1] + e]]))
+        end
+        const r: i64 = Vir_local(n, VIR_L_TEMP, -1, "r", null)
+        const a0: i64 = n.pool.length
+        for k in 0 .. args.length
+            n.pool.push(args[k])
+        end
+        Vir_stmt(n, run, VIR_S_CALL, VIR_C_DIRECT, n.l_root[r], a0, args.length, callee, node)
+        if role == ITER_L_MAP VirClo_use(n, run, n.l_root[x], Vir_copy(n, n.l_root[r]), node) end
+        if role == ITER_L_FOLD VirClo_use(n, run, n.l_root[acc], Vir_copy(n, n.l_root[r]), node) end
+        if role == ITER_L_FILTER or role == ITER_L_ANY or role == ITER_L_ALL
+            // On the literal's answer the element is dropped (`filter`), or the loop ends: at the first that
+            // holds (`any`), or that doesn't (`all`).
+            const next: i64 = Vir_block(n)
+            mut yes: i64 = next
+            mut no: i64 = top
+            if role == ITER_L_ALL no = out end
+            if role == ITER_L_ANY
+                yes = out
+                no = next
+            end
+            Vir_term(n, run, VIR_T_SWITCH, Vir_copy(n, n.l_root[r]), yes, no)
+            run = next
+        end
+    end
+    Vir_term(n, run, VIR_T_GOTO, -1, top, -1)
+    VirClo_use(n, out, n.l_root[ret], Vir_copy(n, n.l_root[acc]), node)
+    Vir_term(n, out, VIR_T_RETURN, -1, -1, -1)
+    if ok == false return end
+    const k: i64 = c.bodies.length
+    Vec_push<*VirBody>(c.bodies, n)
+    c.grp.push(k)
+    c.by_name.insert(name, k)
+    c.tmpl.push(-1)
+    c.used.push(false)
+    c.untyped.push(true)
+    for i in 0 .. links.length - 1
+        mut none: Vec<i64> = Vec.new(c.a, 1)
+        none.push(Vir_const(b, "link"))
+        b.s_kind[links[i]] = VIR_S_ASSIGN
+        b.s_sub[links[i]] = VIR_R_USE
+        b.s_text[links[i]] = ""
+        VirClo_set_ops(b, links[i], &none)
+    end
+    VirClo_set_ops(b, s, &ops)
+    b.s_sub[s] = VIR_C_DIRECT
+    b.s_text[s] = name
+    b.s_aux[s] = -1
+end
+
+fn VirClo_use(b: *VirBody, blk: i64, dst: i64, o: i64, node: *ASTNode)
+    const a0: i64 = b.pool.length
+    b.pool.push(o)
+    Vir_stmt(b, blk, VIR_S_ASSIGN, VIR_R_USE, dst, a0, 1, "", node)
+end
+
+// --- one body -------------------------------------------------------------
+
+fn VirClo_has_literal(b: *VirBody, s: i64) -> bool
+    for i in 0 .. b.s_n[s]
+        if b.o_kind[b.pool[b.s_a0[s] + i]] == VIR_O_CLOSURE return true end
+    end
+    return false
+end
+
+// `spawn(a) fn() … end`: a spawn of the literal's instance, what it captures
+// handed BY VALUE — the task has its own copy of each, made at the spawn.
+fn VirClo_spawn(c: *VirClo, b: *VirBody, bi: i64, sc: *VirCloScope, s: i64)
+    if b.s_n[s] != 2 return end
+    const o: i64 = b.pool[b.s_a0[s] + 1]
+    if b.o_kind[o] != VIR_O_CLOSURE return end
+    const bd: i64 = VirClo_literal(c, b, bi, sc, o)
+    const lit: *VirBody = c.bodies[c.bd_lit[bd]]
+    for i in 0 .. lit.cap_outer.length
+        if c.pool[c.bd_at[bd] + i] >= 0 return end
+    end
+    const name: string = VirClo_lit_name(c, bd)
+    if name.length == 0 return end
+    mut ops: Vec<i64> = Vec.new(c.a, b.o_n[o] + 1)
+    ops.push(b.pool[b.s_a0[s]])
+    for i in 0 .. b.o_n[o]
+        ops.push(b.pool[b.o_b[o] + i])
+    end
+    VirClo_set_ops(b, s, &ops)
+    b.s_sub[s] = VIR_C_DIRECT
+    b.s_text[s] = name
+end
+
+// Every statement of body @field(bi) that calls through a closure or hands a literal.
+fn VirClo_stmts(c: *VirClo, bi: i64, sc: *VirCloScope)
+    mut b: *VirBody = c.bodies[bi]
+    const n: i64 = b.s_kind.length
+    c.chains = 0
+    for s in 0 .. n
+        if b.s_kind[s] == VIR_S_SPAWN and b.s_sub[s] == VIR_C_CLOSURE
+            VirClo_spawn(c, b, bi, sc, s)
+            continue
+        end
+        if b.s_kind[s] != VIR_S_CALL continue end
+        if b.s_sub[s] == VIR_C_CLOSURE
+            if VirClo_has_literal(b, s) == false VirClo_call_through(c, b, sc, s) end
+        elif b.s_sub[s] == VIR_C_DIRECT
+            if VirClo_has_literal(b, s) VirClo_call_with(c, b, bi, sc, s) end
+        elif b.s_sub[s] == VIR_C_INTRINSIC and b.s_text[s].startsWith("iter.")
+            VirClo_chain(c, b, bi, sc, s)
+        end
+    end
+end
+
+// Instance @field(i): its closure parameters' environments made parameters,
+// a literal's captures read through theirs, then its statements.
+fn VirClo_convert(c: *VirClo, i: i64)
+    const bi: i64 = c.in_body[i]
+    const t: *VirBody = c.bodies[c.in_tmpl[i]]
+    mut b: *VirBody = c.bodies[bi]
+    const nl: i64 = t.l_kind.length
+    mut sc: VirCloScope = VirCloScope { bind: Vec.filled(c.a, nl, -1), env: Vec.filled(c.a, nl, -1) }
+    if t.parent >= 0
+        const bd: i64 = c.pool[c.in_at[i]]
+        for k in 0 .. t.cap_inner.length
+            const l: i64 = t.cap_inner[k]
+            const sub: i64 = c.pool[c.bd_at[bd] + k]
+            if sub >= 0
+                sc.bind[l] = sub
+                sc.env[l] = VirClo_env_params(c, b, sub)
+                b.l_kind[l] = VIR_L_LOCAL
+                continue
+            end
+            const ct: *Ty = VirClo_cap_ty(c, c.in_tmpl[i], k)
+            mut pt: *Ty = null
+            if ct != null pt = Ty_with_ptrs(c.a, ct, ct.ptrs + 1) end
+            const p: i64 = Vir_local(b, VIR_L_PARAM, -1, t.l_name[l], pt)
+            // Every place below the capture is now below what the parameter points to.
+            for q in 0 .. t.p_local.length
+                if t.p_local[q] == l b.p_local[q] = p end
+            end
+            b.p_kind[t.l_root[l]] = VIR_P_DEREF
+            b.p_parent[t.l_root[l]] = b.l_root[p]
+            b.l_kind[l] = VIR_L_LOCAL
+        end
+    else
+        const fns: Vec<i64> = VirClo_params(c.a, t)
+        for k in 0 .. fns.length
+            sc.bind[fns[k]] = c.pool[c.in_at[i] + k]
+            sc.env[fns[k]] = VirClo_env_params(c, b, sc.bind[fns[k]])
+        end
+    end
+    VirClo_stmts(c, bi, &sc)
+end
+
+// EVIDENCE(src-vir-clo): one instance of a function for each literal it is handed
+@doc(
+    purpose: "Convert every closure of the program @field(bodies) (@field(grp): each one's group, its first body's index): a body that hands a literal is rewritten in place, an instance is appended per template and literals; what each new body is an instance of, and which templates instances stand for, are in the result."
+    why: "A body that takes closures is never rewritten in place: it stays as written, for the call no instance covers. One nothing calls has no instance, so a reader that refuses a closure call refuses it."
+)
+fn VirClo_run(a: *Arena, test_files: *HashMap<string, string>, bodies: *Vec<*VirBody>, grp: *Vec<i64>, by_name: *HashMap<string, i64>) -> *VirClo
+    mut c: *VirClo = VirClo.alloc(a)
+    c.a = a
+    c.test_files = test_files
+    c.bodies = bodies
+    c.grp = grp
+    c.by_name = by_name
+    c.endless = false
+    c.pool = Vec.new(a, 64)
+    c.bd_lit = Vec.new(a, 16)
+    c.bd_at = Vec.new(a, 16)
+    c.in_tmpl = Vec.new(a, 16)
+    c.in_at = Vec.new(a, 16)
+    c.in_n = Vec.new(a, 16)
+    c.in_body = Vec.new(a, 16)
+    const n: i64 = bodies.length
+    c.tmpl = Vec.filled(a, n, -1)
+    c.used = Vec.filled(a, n, false)
+    c.untyped = Vec.filled(a, n, false)
+    for i in 0 .. n
+        bodies[i].in_file = VirClo_fileOf(c, bodies[i])
+    end
+    for i in 0 .. n
+        const b: *VirBody = bodies[i]
+        if b.parent >= 0 continue end
+        const fns: Vec<i64> = VirClo_params(a, b)
+        if fns.length > 0 continue end
+        mut any: bool = false
+        for s in 0 .. b.s_kind.length
+            if (b.s_kind[s] == VIR_S_CALL or b.s_kind[s] == VIR_S_SPAWN) and VirClo_has_literal(b, s) any = true end
+        end
+        if any == false continue end
+        bodies[i] = VirClo_fork(a, b, b.name)
+        mut sc: VirCloScope = VirCloScope { bind: Vec.filled(a, b.l_kind.length, -1), env: Vec.filled(a, b.l_kind.length, -1) }
+        VirClo_stmts(c, i, &sc)
+    end
+    // An instance's own statements ask for more.
+    mut at: i64 = 0
+    loop
+        if at >= c.in_tmpl.length or c.endless break end
+        VirClo_convert(c, at)
+        at = at + 1
+    end
+    return c
+end

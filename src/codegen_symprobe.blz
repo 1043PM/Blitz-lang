@@ -1,0 +1,535 @@
+// The symbol probe: a count-only instrument over every name the emitted C uses
+// in call, type and field position, asking whether a registry codegen owns
+// answers for it.
+//
+// The defect class it measures is "a stage emits before it has resolved"
+// (R57 §4): a name codegen built from strings and handed on without
+// asking whether anything declares it — `push` for `h.v.push(7)`, `StringBuilder`
+// in a file that never imported it. Each such escape used to be closed one at a
+// time, when an author hit it; this asks the question of every name at once, so
+// the class is a number rather than a hope.
+//
+// It reads the emitted translation unit back after CodeGen_close, so it covers
+// every emission site by construction — a new emitter is measured without being
+// listed here. A name is OWNED when:
+//   * the C environment defines it (src/c_env.blz: lib/preamble*.h and the libc
+//     headers they include), or it is C's own (a keyword, a `__builtin_`);
+//   * a codegen registry knows it: a declared or synthesized function
+//     (cg.declared_fns), a body or type codegen wrote (cg.emitted), an FFI
+//     builtin, a struct (cg.structs), a declaration of the program (DeclIndex);
+//   * it contains `__`, and this translation unit defines it. No author can
+//     spell a `__` name (E_RESERVED_NAME), so each one is codegen's own, and the
+//     one way it can fail is to be used without its definition.
+// A field (`.f`, `->f`, `.f =`) is owned when an aggregate whose type is owned
+// declares a member of that name, in this unit or in the runtime headers.
+//
+// It changes nothing it measures: with BLITZ_SYMBOL_PROBE unset the driver never
+// calls it, and when set it writes to stderr only. The value names what to scan:
+// `1` scans this compile's own output; a path to a `.c` file scans that file
+// against this compile's registries — the self-test's way of planting an
+// escape in an otherwise clean unit (tools/symbol_probe.sh --self-test).
+//
+// One line per unowned use, tab-separated, then one summary:
+//   SYMPROBE <position> <name> <file>:<line>
+//   SYMPROBE_SUMMARY <position>=<unowned>/<checked> ...
+// where <position> is call, decl (a function the unit declares at file scope),
+// type or field, and <file>:<line> is the Blitz source line the use was emitted
+// for (read off the unit's `#line` directives).
+
+import "src/codegen.blz"
+import "src/cg_registries.blz"
+import "src/c_env.blz"
+import "src/decl_index.blz"
+import "src/ffi_registry.blz"
+import "src/parser.blz"
+import "std/os.blz"
+import "src/chars.blz"
+
+const SYM_IDENT: i64 = 0
+const SYM_PUNCT: i64 = 1
+const SYM_LITERAL: i64 = 2
+
+@doc(
+    purpose: "The tokens of one C translation unit: each one's text, kind (SYM_IDENT / SYM_PUNCT / SYM_LITERAL), whether whitespace preceded it, its brace depth, and the Blitz source line its `#line` directive named."
+    why: "Built once and walked by every position test, so the unit is lexed once. Preprocessor lines are not tokens: a `#define` contributes the name it defines to @field(defined), a `#line` moves @field(files)/@field(lines), and everything else on such a line is skipped — a macro body is the runtime's or codegen's text, checked where it is used."
+)
+struct SymUnit
+    text: Vec<string>
+    kinds: Vec<i64>
+    spaced: Vec<bool>
+    depth: Vec<i64>
+    files: Vec<string>
+    lines: Vec<i64>
+    defined: NameSet
+    // Inside the parentheses of a GCC `__attribute__((...))`: the words there
+    // are the dialect's (`cleanup(f)`, `unused`), not uses of program names.
+    in_attr: Vec<bool>
+end
+
+fn Sym_is_space(c: i64) -> bool
+    return c == 32 or c == 9 or c == 13 or c == 10 or c == 12 or c == 11
+end
+
+@doc(
+    purpose: "Read a preprocessor line of @field(src) starting at @field(at) (the `#`): record a `#define`d name in @field(u) and a `#line` position; return the offset of the newline that ends it (continuations included)."
+)
+fn Sym_directive(arena: *Arena, src: string, at: i64, u: *SymUnit, pos: *SymPos) -> i64
+    mut i: i64 = at + 1
+    const n: i64 = src.length
+    mut end_at: i64 = i
+    loop
+        if end_at >= n break end
+        if src[end_at] == 10
+            if end_at > 0 and src[end_at - 1] == 92
+                end_at = end_at + 1
+                continue
+            end
+            break
+        end
+        end_at = end_at + 1
+    end
+    loop
+        if not (i < end_at and (src[i] == 32 or src[i] == 9)) break end
+        i = i + 1
+    end
+    mut w: i64 = i
+    loop
+        if not (w < end_at and Chars_isCIdentContinue(src[w])) break end
+        w = w + 1
+    end
+    const word: string = src.slice(arena, i, w)
+    mut j: i64 = w
+    loop
+        if not (j < end_at and (src[j] == 32 or src[j] == 9)) break end
+        j = j + 1
+    end
+    if word.eq("define")
+        mut k: i64 = j
+        loop
+            if not (k < end_at and Chars_isCIdentContinue(src[k])) break end
+            k = k + 1
+        end
+        if k > j NameSet_add(&u.defined, src.slice(arena, j, k)) end
+    elif word.eq("line")
+        mut k: i64 = j
+        mut num: i64 = 0
+        loop
+            if not (k < end_at and src[k] >= 48 and src[k] <= 57) break end
+            num = num * 10 + (src[k] - 48)
+            k = k + 1
+        end
+        loop
+            if not (k < end_at and src[k] != 34) break end
+            k = k + 1
+        end
+        if k < end_at
+            mut q: i64 = k + 1
+            loop
+                if not (q < end_at and src[q] != 34) break end
+                q = q + 1
+            end
+            pos.file = src.slice(arena, k + 1, q)
+        end
+        // The directive names the line AFTER it; the newline ending it is
+        // counted by the caller, so start one short.
+        pos.line = num - 1
+    end
+    return end_at
+end
+
+// Where the tokenizer stands in the Blitz source the unit was emitted from.
+struct SymPos
+    file: string
+    line: i64
+end
+
+fn Sym_push(u: *SymUnit, text: string, kind: i64, spaced: bool, depth: i64, pos: *SymPos)
+    u.text.push(text)
+    u.kinds.push(kind)
+    u.spaced.push(spaced)
+    u.depth.push(depth)
+    u.files.push(pos.file)
+    u.lines.push(pos.line)
+end
+
+@doc(
+    purpose: "Tokenize the C translation unit @field(src) into a SymUnit."
+    why: "Comments and string/char literals are skipped whole, so a name inside a diagnostic string (`overflow: v.capacity * 2`) is never read as a use."
+)
+fn Sym_lex(arena: *Arena, src: string) -> *SymUnit
+    mut u: *SymUnit = SymUnit.alloc(arena)
+    u.text = Vec.new(arena, 4096)
+    u.kinds = Vec.new(arena, 4096)
+    u.spaced = Vec.new(arena, 4096)
+    u.depth = Vec.new(arena, 4096)
+    u.files = Vec.new(arena, 4096)
+    u.lines = Vec.new(arena, 4096)
+    u.defined = NameSet.new(arena, 1024)
+    mut pos: SymPos = SymPos { file: "", line: 1 }
+    const n: i64 = src.length
+    mut i: i64 = 0
+    mut line_start: bool = true
+    mut spaced: bool = true
+    mut depth: i64 = 0
+    loop
+        if not (i < n) break end
+        const c: i64 = src[i]
+        if c == 10
+            pos.line = pos.line + 1
+            line_start = true
+            spaced = true
+            i = i + 1
+            continue
+        end
+        if Sym_is_space(c)
+            spaced = true
+            i = i + 1
+            continue
+        end
+        if c == 35 and line_start
+            i = Sym_directive(arena, src, i, u, &pos)
+            continue
+        end
+        line_start = false
+        if c == 47 and i + 1 < n and src[i + 1] == 47
+            loop
+                if not (i < n and src[i] != 10) break end
+                i = i + 1
+            end
+            continue
+        end
+        if c == 47 and i + 1 < n and src[i + 1] == 42
+            i = i + 2
+            loop
+                if not (i + 1 < n and (src[i] != 42 or src[i + 1] != 47)) break end
+                if src[i] == 10 pos.line = pos.line + 1 end
+                i = i + 1
+            end
+            i = i + 2
+            spaced = true
+            continue
+        end
+        if c == 34 or c == 39
+            mut k: i64 = i + 1
+            loop
+                if not (k < n and src[k] != c) break end
+                if src[k] == 92 k = k + 1 end
+                k = k + 1
+            end
+            Sym_push(u, "\"", SYM_LITERAL, spaced, depth, &pos)
+            spaced = false
+            i = k + 1
+            continue
+        end
+        if c >= 48 and c <= 57
+            mut k: i64 = i + 1
+            loop
+                if not (k < n and (Chars_isCIdentContinue(src[k]) or src[k] == 46)) break end
+                k = k + 1
+            end
+            Sym_push(u, "0", SYM_LITERAL, spaced, depth, &pos)
+            spaced = false
+            i = k
+            continue
+        end
+        if Chars_isCIdentStart(c)
+            mut k: i64 = i + 1
+            loop
+                if not (k < n and Chars_isCIdentContinue(src[k])) break end
+                k = k + 1
+            end
+            Sym_push(u, src.slice(arena, i, k), SYM_IDENT, spaced, depth, &pos)
+            spaced = false
+            i = k
+            continue
+        end
+        if c == 45 and i + 1 < n and src[i + 1] == 62
+            Sym_push(u, "->", SYM_PUNCT, spaced, depth, &pos)
+            spaced = false
+            i = i + 2
+            continue
+        end
+        if c == 125 depth = depth - 1 end
+        Sym_push(u, src.slice(arena, i, i + 1), SYM_PUNCT, spaced, depth, &pos)
+        if c == 123 depth = depth + 1 end
+        spaced = false
+        i = i + 1
+    end
+    u.in_attr = Vec.new(arena, u.text.length + 1)
+    mut parens: i64 = 0
+    mut pending: bool = false
+    for k in 0 .. u.text.length
+        if u.text[k].eq("__attribute__") pending = true end
+        if (pending or parens > 0) and u.text[k].eq("(")
+            parens = parens + 1
+            pending = false
+        end
+        u.in_attr.push(parens > 0)
+        if parens > 0 and u.text[k].eq(")") parens = parens - 1 end
+    end
+    return u
+end
+
+@doc(
+    purpose: "Is @field(w) a word of the C language itself — a keyword, a GCC keyword extension or a predefined identifier — and so never a name a registry is asked about?"
+    why: "This is the C grammar's word list, fixed by the standard and the dialect codegen targets (GNU C99), not a list of Blitz names: no input program can add to it."
+)
+fn Sym_c_word(w: string) -> bool
+    match w
+        case "auto" | "break" | "case" | "char" | "const" | "continue" | "default" | "do" => return true
+        case "double" | "else" | "enum" | "extern" | "float" | "for" | "goto" | "if" => return true
+        case "inline" | "int" | "long" | "register" | "restrict" | "return" | "short" => return true
+        case "signed" | "sizeof" | "static" | "struct" | "switch" | "typedef" | "union" => return true
+        case "unsigned" | "void" | "volatile" | "while" | "_Bool" | "_Complex" | "_Alignas" => return true
+        case "_Alignof" | "_Atomic" | "_Generic" | "_Noreturn" | "_Static_assert" | "_Thread_local" => return true
+        case "typeof" | "asm" | "__attribute__" | "__typeof__" | "__auto_type" => return true
+        case "__extension__" | "__restrict" | "__inline" | "__asm__" | "__thread" | "__label__" => return true
+        case "__alignof__" | "__volatile__" | "__func__" | "__FILE__" | "__LINE__" | "__VA_ARGS__" => return true
+        // The hosted environment's entry point (C99 5.1.2.2.1): C names it,
+        // and codegen writes it as the C standard does.
+        case "main" => return true
+        case _ => return w.startsWith("__builtin_")
+    end
+end
+
+@doc(
+    purpose: "The names the registries of @field(cg) answer for, gathered into one set: every function codegen declared or synthesized, every body and type it wrote, every struct it registered, and every declaration of the program."
+)
+fn Sym_owned_names(cg: *CodeGen) -> NameSet
+    const a: *Arena = cg.arena
+    mut s: NameSet = NameSet.new(a, 4096)
+    for i in 0 .. cg.declared_fns.items.length
+        NameSet_add(&s, cg.declared_fns.items[i])
+    end
+    for i in 0 .. cg.emitted.items.length
+        NameSet_add(&s, cg.emitted.items[i])
+    end
+    for i in 0 .. cg.structs.names.length
+        NameSet_add(&s, cg.structs.names[i])
+    end
+    const d: *DeclIndex = CodeGen_decls(cg)
+    const kinded: Vec<string> = d.kinded.keys(a)
+    for i in 0 .. kinded.length
+        NameSet_add(&s, kinded[i])
+    end
+    const consts: Vec<string> = d.consts.keys(a)
+    for i in 0 .. consts.length
+        NameSet_add(&s, consts[i])
+    end
+    const callables: Vec<string> = d.callables.keys(a)
+    for i in 0 .. callables.length
+        NameSet_add(&s, callables[i])
+        // An `@extern` is called by the C name its declaration gives.
+        const f: *ASTNode = d.callables.get(callables[i]) ?? null
+        if ASTNode_is_extern(f) and f.annex.extern_symbol.length > 0 NameSet_add(&s, f.annex.extern_symbol) end
+    end
+    return s
+end
+
+@doc(
+    purpose: "Does a registry of @field(cg), the C environment, or (for a `__` name) the unit @field(u) answer for @field(name)?"
+)
+fn Sym_owned(cg: *CodeGen, owned: *NameSet, u: *SymUnit, name: string) -> bool
+    if name.indexOf("__") >= 0
+        if NameSet_has(&u.defined, name) return true end
+        return C_env_class(name) != 0
+    end
+    if NameSet_has(owned, name) return true end
+    if CodeGen_is_ffi_builtin(name) return true end
+    return C_env_class(name) != 0
+end
+
+fn Sym_is(u: *SymUnit, k: i64, text: string) -> bool
+    if k < 0 or k >= u.text.length return false end
+    return u.text[k].eq(text)
+end
+
+fn Sym_is_name(u: *SymUnit, k: i64) -> bool
+    if k < 0 or k >= u.text.length return false end
+    return u.kinds[k] == SYM_IDENT and Sym_c_word(u.text[k]) == false
+end
+
+@doc(
+    purpose: "Record in @field(u) the names the unit itself defines: a function declared at file scope, a typedef name, and a struct/union/enum tag."
+    why: "Read before any use is judged, so a `__` helper used above its definition is still owned."
+)
+fn Sym_collect_definitions(u: *SymUnit)
+    mut in_typedef: bool = false
+    for k in 0 .. u.text.length
+        if u.depth[k] == 0
+            if Sym_is(u, k, "typedef") in_typedef = true end
+            if Sym_is(u, k, ";")
+                if in_typedef and Sym_is_name(u, k - 1) NameSet_add(&u.defined, u.text[k - 1]) end
+                in_typedef = false
+            end
+            if Sym_is_name(u, k) and Sym_is(u, k + 1, "(") NameSet_add(&u.defined, u.text[k]) end
+        end
+        if (Sym_is(u, k, "struct") or Sym_is(u, k, "union") or Sym_is(u, k, "enum")) and Sym_is_name(u, k + 1)
+            NameSet_add(&u.defined, u.text[k + 1])
+        end
+    end
+end
+
+@doc(
+    purpose: "What position the identifier at token @field(k) of @field(u) is used in: \"call\", \"decl\", \"type\", \"field\", or \"\" when it is in none of them (a value, a declarator, a label)."
+    why: "The rules are C's grammar read at the token level, in the spelling codegen emits: `f(` is a call (a file-scope one declares); a name directly before another name, or glued to a `*` that a declarator or `)` follows, or alone in parentheses before `{` (a compound literal), is a type, as is the tag after `struct`/`union`/`enum`; the name after `.` or `->` is a field."
+)
+fn Sym_position(u: *SymUnit, k: i64) -> string
+    if Sym_is_name(u, k) == false return "" end
+    if u.in_attr[k] return "" end
+    if Sym_is(u, k - 1, ".") or Sym_is(u, k - 1, "->") return "field" end
+    if Sym_is(u, k - 1, "struct") or Sym_is(u, k - 1, "union") or Sym_is(u, k - 1, "enum") return "type" end
+    if Sym_is(u, k + 1, "(")
+        if u.depth[k] == 0 return "decl" end
+        return "call"
+    end
+    if Sym_is_name(u, k + 1) return "type" end
+    if Sym_is(u, k + 1, "*") and u.spaced[k + 1] == false
+        mut j: i64 = k + 1
+        loop
+            if not (Sym_is(u, j, "*")) break end
+            j = j + 1
+        end
+        if Sym_is_name(u, j) or Sym_is(u, j, ")") or Sym_is(u, j, ",") return "type" end
+    end
+    // `(T){` is a compound literal unless the parenthesis belongs to a
+    // statement head or a call — `if (x) {`, `switch (v) {`: a word before
+    // the `(` other than `return`.
+    if Sym_is(u, k - 1, "(") and Sym_is(u, k + 1, ")") and Sym_is(u, k + 2, "{")
+        if Sym_is(u, k - 2, "return") or k < 2 or u.kinds[k - 2] != SYM_IDENT return "type" end
+    end
+    return ""
+end
+
+@doc(
+    purpose: "Every member name an OWNED aggregate of @field(u) declares: the field declarators inside the body of each struct/union whose type name @field(cg) owns."
+    why: "A field is judged by the aggregate that declares it, not by a list: `.payload`, `.tag` and a Result's `.ok` are owned because codegen emitted them inside a type it owns, and a member of a type nothing owns is not."
+)
+fn Sym_owned_fields(cg: *CodeGen, owned: *NameSet, u: *SymUnit, into: *NameSet)
+    for k in 0 .. u.text.length
+        if Sym_is(u, k, "{") == false continue end
+        // The aggregate's name: `struct X {` / `union X {`, or the typedef name
+        // after the closing brace of `typedef struct { ... } X;`.
+        mut name: string = ""
+        mut anon: bool = false
+        if Sym_is_name(u, k - 1) and (Sym_is(u, k - 2, "struct") or Sym_is(u, k - 2, "union")) name = u.text[k - 1] end
+        if Sym_is(u, k - 1, "struct") or Sym_is(u, k - 1, "union") anon = true end
+        if name.length == 0 and anon == false continue end
+        // The body: members at depth+1 up to the matching brace. A member's
+        // declarator is the name before `;`, `,`, `[` or `:` at that depth.
+        const body_depth: i64 = u.depth[k] + 1
+        mut j: i64 = k + 1
+        mut members: Vec<string> = Vec.new(cg.arena, 8)
+        // A nested anonymous aggregate's members are the enclosing one's — a
+        // union's `payload.Circle` — so every depth inside the body counts.
+        loop
+            if not (j < u.text.length and (Sym_is(u, j, "}") == false or u.depth[j] != u.depth[k])) break end
+            if u.depth[j] >= body_depth and Sym_is_name(u, j)
+                if Sym_is(u, j + 1, ";") or Sym_is(u, j + 1, ",") or Sym_is(u, j + 1, "[") or Sym_is(u, j + 1, ":")
+                    members.push(u.text[j])
+                end
+            end
+            j = j + 1
+        end
+        if anon and Sym_is_name(u, j + 1) name = u.text[j + 1] end
+        if name.length == 0 or Sym_owned(cg, owned, u, name) == false continue end
+        for m in 0 .. members.length
+            NameSet_add(into, members[m])
+        end
+    end
+end
+
+@doc(
+    purpose: "Scan the C translation unit @field(c_text), emitted by @field(cg), and report on stderr every name used in call, type or field position that no registry of @field(cg) owns, then one summary line of counts."
+    why: "Run by the driver after CodeGen_close, so the whole unit — every emitter's output — is read once; @field(runtime) is the text of the runtime headers, whose aggregates declare the fields of the types the C environment owns (`string`, `Arena`, `Result_void`)."
+)
+fn CodeGen_symbol_probe(cg: *CodeGen, c_text: string, runtime: string)
+    const a: *Arena = cg.arena
+    mut owned: NameSet = Sym_owned_names(cg)
+    mut u: *SymUnit = Sym_lex(a, c_text)
+    Sym_collect_definitions(u)
+    // A runtime helper is defined by the unit that includes the runtime.
+    mut rt: *SymUnit = Sym_lex(a, runtime)
+    Sym_collect_definitions(rt)
+    for i in 0 .. rt.defined.items.length
+        NameSet_add(&u.defined, rt.defined.items[i])
+    end
+    mut fields: NameSet = NameSet.new(a, 1024)
+    Sym_owned_fields(cg, &owned, u, &fields)
+    Sym_owned_fields(cg, &owned, rt, &fields)
+    mut n_call: i64 = 0
+    mut n_decl: i64 = 0
+    mut n_type: i64 = 0
+    mut n_field: i64 = 0
+    mut x_call: i64 = 0
+    mut x_decl: i64 = 0
+    mut x_type: i64 = 0
+    mut x_field: i64 = 0
+    for k in 0 .. u.text.length
+        const p: string = Sym_position(u, k)
+        if p.length == 0 continue end
+        const name: string = u.text[k]
+        mut ok: bool = false
+        if p.eq("field")
+            ok = NameSet_has(&fields, name)
+            n_field = n_field + 1
+            if ok == false x_field = x_field + 1 end
+        else
+            ok = Sym_owned(cg, &owned, u, name)
+            match p
+                case "call" =>
+                    n_call = n_call + 1
+                    if ok == false x_call = x_call + 1 end
+                case "decl" =>
+                    n_decl = n_decl + 1
+                    if ok == false x_decl = x_decl + 1 end
+                case _ =>
+                    n_type = n_type + 1
+                    if ok == false x_type = x_type + 1 end
+            end
+        end
+        if ok == false
+            eprintln(f"SYMPROBE\t{p}\t{name}\t{u.files[k]}:{u.lines[k]}")
+        end
+    end
+    eprintln(f"SYMPROBE_SUMMARY\tcall={x_call}/{n_call}\tdecl={x_decl}/{n_decl}\ttype={x_type}/{n_type}\tfield={x_field}/{n_field}")
+end
+
+@doc(
+    purpose: "Run the symbol probe for the compile that emitted @field(out_file) with @field(cg): scan that file when @field(setting) is `1`, else the C file @field(setting) names; the runtime headers are every `lib/preamble*.h` beside the std/ directory."
+    why: "The runtime's files are listed off the directory rather than named, the same set tools/c_env_names.sh derives the C environment from, so a header added to lib/ declares its aggregates' fields here without an edit."
+)
+@path(out_file)
+fn CodeGen_symbol_probe_run(cg: *CodeGen, setting: string, out_file: string) performs env, fs
+    const a: *Arena = cg.arena
+    mut target: string = out_file
+    if setting.eq("1") == false target = setting end
+    const c_text: Result<string> = File.read(a, target)
+    if c_text.ok == false
+        eprintln(f"SYMPROBE_ERROR\tcannot read {target}")
+        return
+    end
+    mut runtime: string = ""
+    const std_dir: string = Parser_std_dir(a)
+    if std_dir.length >= 3
+        const lib_dir: string = std_dir.slice(a, 0, std_dir.length - 3).concat(a, "lib")
+        // A lib/ that cannot be listed leaves `runtime` empty, which the line
+        // below reports as the probe's error.
+        const opened: Result<Dir> = Dir.open(a, lib_dir)
+        if opened.ok
+            const d: Dir = opened.value
+            defer d.close()?
+            loop
+                const entry: Result<string> = d.read(a)
+                if entry.ok == false break end
+                const name: string = entry.value
+                if name.startsWith("preamble") and name.endsWith(".h")
+                    const h: Result<string> = File.read(a, lib_dir.concat(a, "/").concat(a, name))
+                    if h.ok runtime = runtime.concat(a, h.value).concat(a, "\n") end
+                end
+            end
+        end
+    end
+    if runtime.length == 0 eprintln("SYMPROBE_ERROR\tno runtime headers found beside the std/ directory") end
+    CodeGen_symbol_probe(cg, c_text.value, runtime)
+end

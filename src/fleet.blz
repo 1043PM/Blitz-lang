@@ -1,0 +1,607 @@
+// --- `blz fleet <manifest.json>` — native SGPS orchestrator (Round 24 POC port). ---
+//
+// The V09 §3 loop as a compiler subcommand: manifest in → per round
+// { in-process decl index for CAS hashes → parallel blind worker fan-out
+// (one `( worker < prompt > payload ) & ... wait` shell line through
+// Command, so no spawn/Channel plumbing and no `performs` change to main)
+// → ONE `graph patch --partial [--strict-docs]` merge as a subprocess of
+// this same binary → per-op verdict routing (rejected ops retry with the
+// gate's diagnostics + their previous payload; skipped_conflict retries
+// against the committed source) } → converge or max_rounds.
+//
+// Quiet by design: stdout carries ONLY the final summary JSON; the per-round
+// audit trail (prompts, payloads, merge responses) lives under
+// <manifest-dir>/.fleet-runs/native-<epoch>/.
+//
+// Exit codes: 0 = all assignments applied (and the acceptance check passed,
+// if declared); 2 = partial convergence; 1 = infrastructure error.
+
+import "std/json.blz"
+import "src/graph.blz"
+import "src/json_emit.blz"
+import "std/os.blz"
+import "std/process.blz"
+import "src/cli_flags.blz"
+import "src/error_collector.blz"
+
+allow env, fs, time
+allow proc exec("/**")
+
+@doc(
+    purpose: "One fleet assignment: a target decl id, its spec, and the refinement state across rounds."
+    why: "@field(feedback) carries the previous round's gate verdict INTO the next prompt (stateless workers — refinement context travels in text, so any prompt-on-stdin CLI is a valid worker). @field(last_payload) is quoted back on rejection so the worker sees exactly what the gate refused."
+)
+struct FleetAssign
+    target: string
+    spec: string
+    feedback: string
+    last_payload: string
+    done: bool
+end
+
+fn Fleet_brief() -> string
+    return "Blitz syntax rules (this is NOT Rust/Python — follow exactly):\n- Blocks end with `end`. An if/elif/else chain takes ONE `end`. No braces.\n- `for i in 0 .. n` iterates 0..=n-1. The loop variable is implicit; no `mut`.\n- There is NO `while <cond>` loop. Use `for`, or `loop ... if <cond> break end ... end`.\n- Declare: `mut x: i64 = 0` or `const y = 5`. Assign: `x = x + 1`. No `+=`, `++`.\n- Vec<i64>: `v.length` (i64) is a read-only field; `v[i]` reads/writes element i and stops the program on an index outside 0 .. v.length (`v.at(i)` returns Result<i64> instead).\n- Copy a vector: `mut c: Vec<i64> = Vec.new(arena, v.length)` then `c.push(v[i])` per element.\n- Return success: `return Ok(value)`; failure: `return Error(LoadError.Missing, \"msg\")`, a member of an enum declared in the file, then the text. The type argument comes from the fn's declared Result<T> — do not repeat it.\n- Comparison/logic: `==`, `!=`, `<`, `>`, `and`, `or`, `not`. Integer division: `/`.\n- Every fn/struct/machine decl needs an @doc annotation directly above it:\n  @doc(\n      purpose: \"One line.\"\n      why: \"Implementation rationale.\"\n  )"
+end
+
+// Conservative shell-safety for values interpolated into the single-quoted
+// fan-out/merge command lines: reject quotes, backticks, dollar, backslash,
+// and newlines.
+fn Fleet_shell_ok(s: string) -> bool
+    for i in 0 .. s.length
+        const c: u8 = s[i]
+        if c == 34 or c == 39 or c == 96 or c == 36 or c == 92 or c == 10 or c == 13
+            return false
+        end
+    end
+    return true
+end
+
+fn Fleet_sanitize(arena: *Arena, id: string) -> string
+    mut sb: StringBuilder = StringBuilder.new(arena, 32)
+    for i in 0 .. id.length
+        const c: u8 = id[i]
+        if c == 58 or c == 47
+            sb.appendChar(95)
+        else
+            sb.appendChar(c)
+        end
+    end
+    return sb.build()
+end
+
+fn Fleet_last_slash(path: string) -> i64
+    mut last: i64 = -1
+    for i in 0 .. path.length
+        if path[i] == 47
+            last = i
+        end
+    end
+    return last
+end
+
+// Join a JSON array of command tokens with spaces ("" on any unsafe token).
+fn Fleet_join_tokens(arena: *Arena, node: *JSONNode) -> string
+    if node == null
+        return ""
+    end
+    mut sb: StringBuilder = StringBuilder.new(arena, 64)
+    for i in 0 .. JSON_count(node)
+        const tok: string = JSON_getString(JSON_index(node, i))
+        if Fleet_shell_ok(tok) == false
+            return ""
+        end
+        if i > 0
+            sb.appendChar(32)
+        end
+        sb.append(tok)
+    end
+    return sb.build()
+end
+
+fn Fleet_decl_index(idx: *GraphIndex, id: string) -> i64
+    for i in 0 .. idx.decls.length
+        mut d: GraphDecl = idx.decls[i]
+        if d.id.eq(id)
+            return i
+        end
+    end
+    return -1
+end
+
+fn Fleet_decl_source(arena: *Arena, idx: *GraphIndex, di: i64) -> string
+    mut d: GraphDecl = idx.decls[di]
+    mut sb: StringBuilder = StringBuilder.new(arena, 256)
+    for li in d.line - 1 .. d.end_line
+        if li > d.line - 1
+            sb.appendChar(10)
+        end
+        sb.append(idx.lines.items[li])
+    end
+    return sb.build()
+end
+
+@doc(
+    purpose: "Assemble one worker prompt: role + payload rules, current module source, the target decl, its spec, the syntax brief, and any prior-round gate feedback."
+    why: "Workers are BLIND by construction — this prompt is their entire world (they run in an empty scratch cwd with no repo access), which enforces the SGPS shared-context claim instead of assuming it. The one-decl rule relaxes only for a spec-required NEW helper, which is what makes two workers able to collide on the same helper and exercise skipped_conflict."
+)
+fn Fleet_prompt(arena: *Arena, module_src: string, target: string, decl_src: string, spec: string, feedback: string) -> string
+    mut sb: StringBuilder = StringBuilder.new(arena, 4096)
+    sb.append("You are one worker in a parallel agent fleet writing Blitz code.\n")
+    sb.append("Reply with ONLY raw Blitz code: the complete replacement declaration for `")
+    sb.append(target)
+    sb.append("` — the @doc annotation followed by the full decl through its final `end`. No markdown fences, no prose, no imports. Never re-emit a declaration that already exists in the module source. If (and only if) your specification requires a NEW top-level helper that the module does not have yet, include it in the same payload directly above your function, with its own @doc.\n\n")
+    sb.append("Current module source (other declarations are handled by other workers — do NOT re-emit them):\n---\n")
+    sb.append(module_src)
+    sb.append("\n---\n\nThe declaration you must replace (keep the signature and any require/ensure contract lines EXACTLY as they appear):\n---\n")
+    sb.append(decl_src)
+    sb.append("\n---\n\nSpecification: ")
+    sb.append(spec)
+    sb.append("\n\n")
+    sb.append(Fleet_brief())
+    if feedback.length > 0
+        sb.append("\n\n")
+        sb.append(feedback)
+    end
+    sb.append("\n")
+    return sb.build()
+end
+
+fn Fleet_errors_text(arena: *Arena, errs: *JSONNode) -> string
+    mut sb: StringBuilder = StringBuilder.new(arena, 512)
+    if errs == null
+        return ""
+    end
+    mut shown: i64 = 0
+    for i in 0 .. JSON_count(errs)
+        if shown < 6
+            mut e: *JSONNode = JSON_index(errs, i)
+            sb.append("[")
+            sb.append(JSON_getString(JSON_get(e, "code")))
+            sb.append("] line ")
+            sb.append(String.fromInt(arena, JSON_getInt(JSON_get(e, "line"))))
+            sb.append(": ")
+            sb.append(JSON_getString(JSON_get(e, "message")))
+            sb.appendChar(10)
+            shown = shown + 1
+        end
+    end
+    return sb.build()
+end
+
+@doc(
+    purpose: "Turn a per-op merge verdict into the feedback block for the worker's next prompt."
+    why: "The refinement contract: rejected → the gate's own diagnostics plus the exact payload it refused (the diagnostic text has proven sufficient as a fix spec); skipped_conflict → adapt-to-committed-state instruction, since the collision means someone else's op already landed the shared decl."
+)
+fn Fleet_feedback(arena: *Arena, op_node: *JSONNode, prev_payload: string) -> string
+    const status: string = JSON_getString(JSON_get(op_node, "status"))
+    mut sb: StringBuilder = StringBuilder.new(arena, 1024)
+    if status.eq("skipped_conflict")
+        sb.append("MERGE GATE VERDICT: skipped_conflict — your payload verifies alone but collides with an op another worker already landed (see errors). Adapt to the CURRENT module source shown above: do not re-declare anything that already exists there.\n\nGate diagnostics:\n")
+    else
+        sb.append("MERGE GATE VERDICT: rejected — the compiler gate refused your previous payload with these diagnostics. Fix them.\n\nGate diagnostics:\n")
+    end
+    sb.append(Fleet_errors_text(arena, JSON_get(op_node, "errors")))
+    sb.append("\nYour previous payload was:\n---\n")
+    sb.append(prev_payload)
+    sb.append("\n---")
+    return sb.build()
+end
+
+// What the line of shell @cmd prints; "" when it can't be started or read. How
+// it ended is dropped: every caller judges what came of it — the merge output is
+// parsed as JSON, a worker's output is written and read again, and the check's
+// is matched against expect_tail.
+fn Fleet_run_shell(arena: *Arena, cmd: string) -> string
+    mut sh: Command = Command.new(arena, "/bin/sh")
+    sh.arg("-c")
+    sh.arg(cmd)
+    sh.stdoutPipe()
+    const started: Result<Process> = sh.start(arena)
+    if started.ok == false return "" end
+    const out: Result<string> = started.value.readAll(arena)
+    _ = started.value.wait()
+    return out ?? ""
+end
+
+fn Fleet_fail(msg: string) -> i64
+    print("{")
+    JSON_emitToolIdent()
+    print("\"success\":false,\"error\":\"")
+    JSON_printEscaped(msg)
+    println("\"}")
+    return 1
+end
+
+@doc(
+    purpose: "The `blz fleet <manifest.json>` entry point: run the SGPS orchestrator loop to convergence or round budget."
+    why: "Dogfoods the fleet protocol as a native subcommand with zero new runtime surface: the decl index is read in-process (Graph_build_index), worker parallelism is one shell `( .. ) & wait` line through Command (no spawn, so main's effect row is untouched), and the merge is `graph patch --partial` run as a subprocess of THIS binary — the fleet exercises the same public protocol any external orchestrator would. stdout is ONLY the summary JSON; prompts/payloads/merge responses persist under .fleet-runs/ for audit."
+)
+fn Fleet_main(arena: *Arena) -> i64
+    const cl: CliArgs = Cli_parse(arena, "fleet", 2)
+    const problem: string = Cli_problem(arena, &cl, 1, "<manifest.json>")
+    if Cli_refuses(arena, problem) return Fleet_fail(problem) end
+    if cl.positionals.length < 1
+        return Fleet_fail("usage: blitzc fleet <manifest.json>")
+    end
+    const self_bin: string = OS.getArg(arena, 0)
+    const manifest_path: string = cl.positionals[0]
+    mut mr: Result<string> = File.read(arena, manifest_path)
+    if mr.ok == false
+        return Fleet_fail("cannot read manifest")
+    end
+    mut rootr: Result<*JSONNode> = JSON_parse(arena, mr.value)
+    if rootr.ok == false
+        return Fleet_fail(f"manifest is not valid JSON: {rootr.error}")
+    end
+    mut root: *JSONNode = rootr.value
+
+    // Resolve paths relative to the manifest's directory.
+    mut base_dir: string = "."
+    const ls: i64 = Fleet_last_slash(manifest_path)
+    if ls >= 0
+        base_dir = manifest_path.slice(arena, 0, ls)
+    end
+    const file_rel: string = JSON_getString(JSON_get(root, "file"))
+    if file_rel.length == 0
+        return Fleet_fail("manifest missing 'file'")
+    end
+    mut target_path: string = file_rel
+    if file_rel[0] != 47
+        target_path = String.concat(arena, base_dir.concat(arena, "/"), file_rel)
+    end
+
+    mut max_rounds: i64 = JSON_getInt(JSON_get(root, "max_rounds"))
+    if max_rounds <= 0
+        max_rounds = 3
+    end
+    mut strict_docs: bool = true
+    if JSON_get(root, "strict_docs") != null
+        strict_docs = JSON_getBool(JSON_get(root, "strict_docs"))
+    end
+    mut timeout_s: i64 = JSON_getInt(JSON_get(root, "worker_timeout_s"))
+    if timeout_s <= 0
+        timeout_s = 300
+    end
+    // Request hedging. A round's wall is the SLOWEST worker, and worker latency
+    // is heavy-tailed (measured: 8.5 s to 246.6 s within one round), so one bad
+    // draw holds up everything. Past this many seconds a duplicate is launched
+    // for the same unit and whichever lands first wins. 0 or absent = off, which
+    // is the pre-existing behaviour exactly. Explicit in the manifest rather than
+    // defaulted, because it is an experimental variable and hiding it behind a
+    // default would make the effect unmeasurable.
+    const hedge_after_s: i64 = JSON_getInt(JSON_get(root, "hedge_after_s"))
+    // Concurrency ceiling. Measured at N=40: the per-worker distribution shifts
+    // right as the fan-out widens (median +44%, p90 2.4x against N=20), so past
+    // some width every added worker makes every other worker slower and the wall
+    // grows faster than N. This bounds how many run at once; a slot frees and the
+    // next unit starts, so it is a ceiling rather than a batching scheme — chunked
+    // rounds would pay the slowest-worker cost once per chunk. 0 or absent = no
+    // ceiling, which is the pre-existing behaviour exactly.
+    const max_concurrent: i64 = JSON_getInt(JSON_get(root, "max_concurrent"))
+    const worker: string = Fleet_join_tokens(arena, JSON_get(root, "worker_cmd"))
+    if worker.length == 0
+        return Fleet_fail("manifest worker_cmd missing, empty, or shell-unsafe")
+    end
+    // A worker runs from the neutral scratch cwd, so a RELATIVE program path
+    // ("tools/w.sh", "./w.sh") would resolve against that empty dir and fail to
+    // execute. Reject it here instead of emitting a command that cannot run:
+    // an absolute path and a bare PATH name are both unaffected by the cd.
+    mut wprog: string = worker
+    const wsp: i64 = worker.indexOf(" ")
+    if wsp > 0
+        wprog = worker.slice(arena, 0, wsp)
+    end
+    if wprog[0] != 47 and Fleet_last_slash(wprog) >= 0
+        return Fleet_fail("manifest worker_cmd must be an absolute path or a bare PATH name; a relative program path cannot resolve from the worker's scratch cwd")
+    end
+    if Fleet_shell_ok(self_bin) == false or Fleet_shell_ok(target_path) == false or Fleet_shell_ok(base_dir) == false
+        return Fleet_fail("path contains shell metacharacters")
+    end
+
+    // Assignments
+    mut assigns: Vec<FleetAssign> = Vec.new(arena, 8)
+    mut anode: *JSONNode = JSON_get(root, "assignments")
+    if anode == null or JSON_count(anode) == 0
+        return Fleet_fail("manifest has no assignments")
+    end
+    for i in 0 .. JSON_count(anode)
+        mut a: *JSONNode = JSON_index(anode, i)
+        const tgt: string = JSON_getString(JSON_get(a, "target"))
+        if Fleet_shell_ok(tgt) == false or tgt.length == 0
+            return Fleet_fail("assignment target missing or shell-unsafe")
+        end
+        assigns.push(FleetAssign {
+            target: tgt,
+            spec: JSON_getString(JSON_get(a, "spec")),
+            feedback: "",
+            last_payload: "",
+            done: false
+        })
+    end
+
+    // Audit dir. Dir.create rather than a `mkdir -p` shell-out: every prompt,
+    // payload and merge response below is written under here, so a directory
+    // that could not be created has to abort the run rather than be discovered
+    // one File.write at a time.
+    const run_dir: string = String.concat(arena, base_dir.concat(arena, "/.fleet-runs/native-"), String.fromInt(arena, Time.epochSeconds()))
+    mut rdr: Result<void> = Dir.create(run_dir)
+    if rdr.ok == false
+        return Fleet_fail(f"cannot create audit dir: {rdr.error}")
+    end
+
+    // The scratch cwd every worker runs in. Empty by construction, so a worker
+    // that reaches for the filesystem finds nothing — which is what makes the
+    // prompt its whole world rather than merely its intended world.
+    const neutral_dir: string = run_dir.concat(arena, "/workdir")
+    mut ndr: Result<void> = Dir.create(neutral_dir)
+    if ndr.ok == false
+        return Fleet_fail(f"cannot create worker scratch dir: {ndr.error}")
+    end
+
+    const t_start_ms: i64 = Time.monotonicMillis()
+    mut rounds_used: i64 = 0
+    mut round_reports: *JSONNode = JSON_newArray(arena)
+
+    for rnd in 1 .. max_rounds + 1
+        mut pending: i64 = 0
+        for i in 0 .. assigns.length
+            mut a0: FleetAssign = assigns[i]
+            if a0.done == false
+                pending = pending + 1
+            end
+        end
+        if pending == 0
+            break
+        end
+        rounds_used = rnd
+
+        // Fresh source + decl index (CAS hashes) each round.
+        mut fr: Result<string> = File.read(arena, target_path)
+        if fr.ok == false
+            return Fleet_fail("cannot read target file")
+        end
+        const module_src: string = fr.value
+        mut idx: GraphIndex = Graph_build_index(arena, module_src, target_path)
+        if idx.parse_ok == false
+            mut pmsg: string = "target file does not parse"
+            if idx.errors != null and ErrorList_count(idx.errors) > 0 pmsg = f"{pmsg}: {idx.errors.messages[0]}" end
+            return Fleet_fail(pmsg)
+        end
+
+        // Phase 1 — write prompts, fan out ALL pending workers in one
+        // backgrounded shell line; the shell waits for the slowest.
+        mut fan: StringBuilder = StringBuilder.new(arena, 1024)
+        mut op_targets: Vec<string> = Vec.filled(arena, assigns.length + 1, "")
+        mut op_payloads: Vec<string> = Vec.filled(arena, assigns.length + 1, "")
+        mut op_count: i64 = 0
+        for i in 0 .. assigns.length
+            mut a: FleetAssign = assigns[i]
+            if a.done
+                continue
+            end
+            const di: i64 = Fleet_decl_index(&idx, a.target)
+            if di < 0
+                return Fleet_fail("assignment target not found in file")
+            end
+            const stem: string = String.concat(arena, String.concat(arena, String.concat(arena, run_dir.concat(arena, "/round"), String.fromInt(arena, rnd)), "_"), Fleet_sanitize(arena, a.target))
+            const ppath: string = stem.concat(arena, ".prompt.txt")
+            const opath: string = stem.concat(arena, ".blz")
+            const prompt: string = Fleet_prompt(arena, module_src, a.target, Fleet_decl_source(arena, &idx, di), a.spec, a.feedback)
+            mut wr: Result<void> = File.write(ppath, prompt)
+            if wr.ok == false
+                return Fleet_fail("cannot write prompt file")
+            end
+            // The worker runs with its cwd in an EMPTY scratch dir, which is what
+            // makes it blind — the prompt is its whole world. The redirects sit on
+            // the subshell, not on the command, so the parent opens them in the
+            // original cwd and ppath/opath may stay relative.
+            // Block before launching while the ceiling is full. `wait -n` returns
+            // on the first job to finish, so the next unit starts the moment a
+            // slot frees rather than at a batch boundary.
+            if max_concurrent > 0
+                fan.append("while [ $(jobs -rp | wc -l) -ge ")
+                fan.append(String.fromInt(arena, max_concurrent))
+                fan.append(" ] ; do wait -n 2>/dev/null ; done ; ")
+            end
+            if hedge_after_s <= 0
+                fan.append("( cd '")
+                fan.append(neutral_dir)
+                fan.append("' && timeout ")
+                fan.append(String.fromInt(arena, timeout_s))
+                fan.append(" ")
+                fan.append(worker)
+                fan.append(" ) < '")
+                fan.append(ppath)
+                fan.append("' > '")
+                fan.append(opath)
+                fan.append("' 2>/dev/null & ")
+            else
+                // Primary and hedge write to sibling files and `wait -n` returns on
+                // whichever exits first. The primary is preferred when it produced
+                // output at all, so a hedge that merely finished sooner cannot
+                // discard a good primary payload; when the primary produced NOTHING
+                // the hedge is waited out and used. Both are killed afterwards so a
+                // loser cannot outlive the round.
+                fan.append("( ( cd '")
+                fan.append(neutral_dir)
+                fan.append("' && timeout ")
+                fan.append(String.fromInt(arena, timeout_s))
+                fan.append(" ")
+                fan.append(worker)
+                fan.append(" ) < '")
+                fan.append(ppath)
+                fan.append("' > '")
+                fan.append(opath)
+                fan.append(".a' 2>/dev/null & pa=$! ; ( sleep ")
+                fan.append(String.fromInt(arena, hedge_after_s))
+                fan.append(" && cd '")
+                fan.append(neutral_dir)
+                fan.append("' && timeout ")
+                fan.append(String.fromInt(arena, timeout_s))
+                fan.append(" ")
+                fan.append(worker)
+                fan.append(" ) < '")
+                fan.append(ppath)
+                fan.append("' > '")
+                fan.append(opath)
+                fan.append(".b' 2>/dev/null & pb=$! ; wait -n $pa $pb 2>/dev/null ; if [ -s '")
+                fan.append(opath)
+                fan.append(".a' ] ; then kill $pb 2>/dev/null ; cat '")
+                fan.append(opath)
+                fan.append(".a' > '")
+                fan.append(opath)
+                fan.append("' ; else wait $pb 2>/dev/null ; kill $pa 2>/dev/null ; cat '")
+                fan.append(opath)
+                fan.append(".b' > '")
+                fan.append(opath)
+                fan.append("' 2>/dev/null ; fi ) & ")
+            end
+            op_targets[op_count] = a.target
+            op_payloads[op_count] = opath
+            op_count = op_count + 1
+        end
+        fan.append("wait")
+        Fleet_run_shell(arena, fan.build())
+
+        // Phase 2 — one --partial merge transaction via this same binary.
+        mut mc: StringBuilder = StringBuilder.new(arena, 1024)
+        mc.append("'")
+        mc.append(self_bin)
+        mc.append("' graph patch '")
+        mc.append(target_path)
+        mc.append("' --partial")
+        if strict_docs
+            mc.append(" --strict-docs")
+        end
+        for oi in 0 .. op_count
+            const di2: i64 = Fleet_decl_index(&idx, op_targets[oi])
+            mut d2: GraphDecl = idx.decls[di2]
+            mc.append(" --op 'replace ")
+            mc.append(op_targets[oi])
+            mc.append(" expect=")
+            mc.append(d2.hash)
+            mc.append(" payload=")
+            mc.append(op_payloads[oi])
+            mc.append("'")
+        end
+        mc.append(" 2>/dev/null")
+        const merge_out: string = Fleet_run_shell(arena, mc.build())
+        mut wr2: Result<void> = File.write(String.concat(arena, String.concat(arena, run_dir.concat(arena, "/round"), String.fromInt(arena, rnd)), "_merge.json"), merge_out)
+        if wr2.ok == false
+            return Fleet_fail("cannot write merge audit file")
+        end
+        mut resr: Result<*JSONNode> = JSON_parse(arena, merge_out)
+        if resr.ok == false
+            return Fleet_fail(f"merge output is not valid JSON: {resr.error}")
+        end
+        mut res: *JSONNode = resr.value
+        if JSON_get(res, "ops") == null
+            return Fleet_fail("merge produced no per-op verdicts")
+        end
+
+        // Phase 3 — route verdicts.
+        mut verdicts: *JSONNode = JSON_newObject(arena)
+        mut ops_node: *JSONNode = JSON_get(res, "ops")
+        for vi in 0 .. JSON_count(ops_node)
+            mut v: *JSONNode = JSON_index(ops_node, vi)
+            const opix: i64 = JSON_getInt(JSON_get(v, "op"))
+            const status: string = JSON_getString(JSON_get(v, "status"))
+            const tgt2: string = op_targets[opix]
+            JSON_set(arena, verdicts, tgt2, JSON_newString(arena, status))
+            for ai in 0 .. assigns.length
+                mut a2: FleetAssign = assigns[ai]
+                if a2.target.eq(tgt2)
+                    if status.eq("applied")
+                        a2.done = true
+                    else
+                        mut plr: Result<string> = File.read(arena, op_payloads[opix])
+                        mut prev: string = ""
+                        if plr.ok
+                            prev = plr.value
+                        end
+                        a2.last_payload = prev
+                        a2.feedback = Fleet_feedback(arena, v, prev)
+                    end
+                    assigns[ai] = a2
+                end
+            end
+        end
+        mut report: *JSONNode = JSON_newObject(arena)
+        JSON_set(arena, report, "round", JSON_newInt(arena, rnd))
+        JSON_set(arena, report, "applied", JSON_newInt(arena, JSON_getInt(JSON_get(res, "applied"))))
+        JSON_set(arena, report, "verdicts", verdicts)
+        JSON_push(arena, round_reports, report)
+    end
+
+    // Acceptance check (only meaningful after full convergence).
+    mut unresolved: *JSONNode = JSON_newArray(arena)
+    mut applied: *JSONNode = JSON_newArray(arena)
+    mut pending_final: i64 = 0
+    for i in 0 .. assigns.length
+        mut a3: FleetAssign = assigns[i]
+        if a3.done
+            JSON_push(arena, applied, JSON_newString(arena, a3.target))
+        else
+            JSON_push(arena, unresolved, JSON_newString(arena, a3.target))
+            pending_final = pending_final + 1
+        end
+    end
+
+    mut check_node: *JSONNode = JSON_newNull(arena)
+    mut check_failed: bool = false
+    mut cnode: *JSONNode = JSON_get(root, "check")
+    if cnode != null and pending_final == 0
+        const ccmd: string = Fleet_join_tokens(arena, JSON_get(cnode, "cmd"))
+        if ccmd.length > 0
+            const cout: string = Fleet_run_shell(arena, String.concat(arena, String.concat(arena, "cd '".concat(arena, base_dir), "' && "), ccmd.concat(arena, " 2>&1")))
+            const clines: Vec<string> = cout.split(arena, "\n")
+            mut tail: Vec<string> = Vec.filled(arena, clines.length + 1, "")
+            mut tcount: i64 = 0
+            for li in 0 .. clines.length
+                const t: string = String.trim(arena, clines[li])
+                if t.length > 0
+                    tail[tcount] = t
+                    tcount = tcount + 1
+                end
+            end
+            mut expect: *JSONNode = JSON_get(cnode, "expect_tail")
+            mut ok: bool = true
+            if expect != null and JSON_count(expect) > 0
+                if tcount < JSON_count(expect)
+                    ok = false
+                else
+                    for ei in 0 .. JSON_count(expect)
+                        const want: string = JSON_getString(JSON_index(expect, ei))
+                        const got: string = tail[tcount - JSON_count(expect) + ei]
+                        if want.eq(got) == false
+                            ok = false
+                        end
+                    end
+                end
+            end
+            check_node = JSON_newBool(arena, ok)
+            if ok == false
+                check_failed = true
+            end
+        end
+    end
+
+    mut summary: *JSONNode = JSON_newObject(arena)
+    JSON_set(arena, summary, "success", JSON_newBool(arena, pending_final == 0 and check_failed == false))
+    JSON_set(arena, summary, "rounds", JSON_newInt(arena, rounds_used))
+    JSON_set(arena, summary, "applied", applied)
+    JSON_set(arena, summary, "unresolved", unresolved)
+    JSON_set(arena, summary, "check_passed", check_node)
+    JSON_set(arena, summary, "total_wall_s", JSON_newInt(arena, (Time.monotonicMillis() - t_start_ms) / 1000))
+    JSON_set(arena, summary, "timings", round_reports)
+    JSON_set(arena, summary, "run_dir", JSON_newString(arena, run_dir))
+    println(JSON_stringify(arena, summary))
+
+    if pending_final == 0 and check_failed == false
+        return 0
+    end
+    if pending_final > 0
+        return 2
+    end
+    return 2
+end

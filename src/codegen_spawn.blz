@@ -1,0 +1,2336 @@
+// Spawn-wrapper code generation.
+//
+// Emits static trampoline wrappers at file scope for each SpawnExpr under a
+// FunctionDef. Named-call form: one wrapper per target function name.
+// Function-literal form: one wrapper per literal (and per instance of a body
+// emitted once per instance).
+// For function literals, captures are the parameters of the enclosing
+// function, and of the closures around the literal, that it reads
+// (AST_task_params).
+//
+// Defines: CodeGen_scan_spawns, CodeGen_scan_all_spawns,
+//          CodeGen_spawn_site, CodeGen_emit_spawn_call_noargs,
+//          CodeGen_emit_spawn_args_open/_close, CodeGen_emit_spawn_stmt,
+//          CodeGen_emit_spawn_copy, CodeGen_emit_spawn_copy_call
+//
+// External callers: CodeGen_visit's pre-pass over the Program node (trampolines)
+// and CodeGen_visit_stmt's SpawnExpr arm (CodeGen_emit_spawn_stmt).
+
+// ── spawn call-site emission ───────────────────────────────────────────────
+// The named-target and function-literal forms of `spawn` emit the same three
+// fragments, differing only in the id that suffixes the generated trampoline
+// and args-struct names (`<target>` vs `lit_<k>`, CodeGen_spawn_lit_id).
+
+import "src/arena_hint.blz"
+import "src/cg_registries.blz"
+import "src/codegen.blz"
+import "src/decl_index.blz"
+import "src/codegen_contract.blz"
+import "src/codegen_function.blz"
+import "src/codegen_generics.blz"
+import "src/codegen_overflow.blz"
+import "src/codegen_types.blz"
+import "src/codegen_typeresolve.blz"
+import "src/contract_verifier.blz"
+import "src/parser.blz"
+import "src/pkg_qualify.blz"
+import "src/tc_chain_slots.blz"
+import "src/tc_typeresolve.blz"
+import "src/ty.blz"
+
+@doc(
+    purpose: "The spawn site of @field(node) as the C literal body of a quoted JSON string — the last argument of every `blitz_spawn` call."
+    why: "`--trace=concurrency` prints it as the spawn event's `at`, the one thing that says which spawn a task came from: a named call and a function literal have the same kind of site, where only one of them has a name. It is a trace string like any other, so it is encoded by CodeGen_trace_json, the one encoder every trace string goes through."
+)
+fn CodeGen_spawn_site(cg: *CodeGen, node: *ASTNode) -> string
+    return CodeGen_trace_json(cg, CodeGen_site_text(cg, node.line))
+end
+
+// `blitz_spawn(<arena>, __blitz_spawn_wrap_<id>, NULL, "<at>");` — the no-argument form.
+fn CodeGen_emit_spawn_call_noargs(cg: *CodeGen, arena_node: *ASTNode, id: string, at: string)
+    CodeGen_indent(cg)
+    CodeGen_emit(cg, "blitz_spawn(")
+    CodeGen_emit_arena_ptr(cg, arena_node)
+    CodeGen_emit2(cg, ", __blitz_spawn_wrap_", id)
+    CodeGen_emit2(cg, ", NULL, \"", at)
+    CodeGen_emit_line(cg, "\");")
+end
+
+// Open the argument-passing block: the arena operand runs first, once, into
+// `__sa_in`, and the args struct is a local. The caller then fills `__sa->aN`, in
+// the order written, and closes with the epilogue below. Nothing is allocated
+// yet: an argument may reset the arena, or leave by `?`.
+fn CodeGen_emit_spawn_args_open(cg: *CodeGen, arena_node: *ASTNode, id: string)
+    CodeGen_indent(cg)
+    CodeGen_emit(cg, "{ Arena* __sa_in = ")
+    CodeGen_emit_arena_ptr(cg, arena_node)
+    CodeGen_emit3(cg, "; __blitz_spawn_args_", id, " __sa_v; __blitz_spawn_args_")
+    CodeGen_emit2(cg, id, "* __sa = &__sa_v;")
+end
+
+// Close it: every operand has run, so the args struct moves into the arena, its
+// by-value slots are copied there (CodeGen_emit_spawn_copy_call), and the
+// trampoline is spawned with it.
+fn CodeGen_emit_spawn_args_close(cg: *CodeGen, id: string, at: string)
+    CodeGen_emit3(cg, " __sa = (__blitz_spawn_args_", id, "*)arena_alloc_aligned(__sa_in, sizeof(__blitz_spawn_args_")
+    CodeGen_emit3(cg, id, "), _Alignof(__blitz_spawn_args_", id)
+    CodeGen_emit(cg, ")); *__sa = __sa_v;")
+    CodeGen_emit_spawn_copy_call(cg, id)
+    CodeGen_emit3(cg, " blitz_spawn(__sa_in, __blitz_spawn_wrap_", id, ", __sa, \"")
+    CodeGen_emit(cg, at)
+    CodeGen_emit_line(cg, "\"); }")
+end
+
+// True when a function named `target` is declared `allocs` — i.e. its C
+// signature carries the injected `Arena* __blitz_arena` first parameter, so
+// call sites must thread the ambient arena. A method of an `implement` block is
+// emitted with that parameter exactly as a top-level fn is, so it is looked up
+// in the same index (`fns_or_methods`); reading top-level fns alone left
+// `m.label()` on an `allocs` method one argument short at GCC.
+// Also recognizes GENERIC allocs functions. A generic call site uses the mangled
+// lexeme `template_<typeargs>` (e.g. `tagged_i64`), so an exact FunctionDef match
+// never fires. We match the GenericDef template name as a `template_`-prefix of
+// the mangled target. Exact non-generic FunctionDefs are checked FIRST so a real
+// function named like a mangled generic always wins.
+fn CodeGen_fn_is_allocs(cg: *CodeGen, target: string) -> bool
+    if cg.program == null return false end
+    const idx: *DeclIndex = CodeGen_decls(cg)
+    const f: Result<*ASTNode> = idx.fns_or_methods.get(target)
+    if f.ok return f.value.is_allocs end
+    // No exact non-generic match — try generic templates.
+    for i in 0 .. idx.generic_fn_list.length
+        const g: *ASTNode = idx.generic_fn_list[i]
+        if g.body.is_allocs and CodeGen_target_matches_generic(target, g.body.lexeme) return true end
+    end
+    return false
+end
+
+// True when `target` is the generic template `tname` named bare, or the C name
+// of one of its instances (Ty_instance_name): `tname` as a segment with its
+// arguments after it, or, for a member of a generic struct, the struct's name,
+// the arguments and the member's name — read by the decoders in src/ty.blz,
+// so `tag` never matches an unrelated `tagger_i64`.
+fn CodeGen_target_matches_generic(target: string, tname: string) -> bool
+    if target.eq(tname) return true end
+    return Ty_standalone_instance_of(target, tname) > 0 or Ty_member_instance_of(target, tname)
+end
+
+// The idx-th parameter's declared type of the top-level (or impl) function
+// `target` as written, or null when the function or the parameter isn't found.
+// Call-argument lowering reads it for scalar/pointer questions; a spawn slot
+// needs the full C type (CodeGen_spawn_target_param_types).
+fn CodeGen_lookup_param_ty(cg: *CodeGen, target: string, idx: i64) -> *Ty
+    if cg.program == null return null end
+    const f: Result<*ASTNode> = CodeGen_decls(cg).fns_or_methods.get(target)
+    if f.ok == false return null end
+    if idx < f.value.children.length return Ty_of_written(cg.arena, f.value.children[idx].condition) end
+    return null
+end
+
+
+
+@doc(
+    purpose: "Emit function literal body @field(body) as a C block nested inside the function it is lowered to."
+    why: "A literal's captures — and a spawn literal's task arguments — are PARAMETERS of the C function it is lowered to, named after the outer bindings they carry, while in Blitz the literal's body is a scope nested in the one it is written in, free to declare its own binding of such a name. Emitted straight into the function's outermost block, that declaration shared a C scope with the parameter (GCC: 'lim' redeclared as different kind of symbol). In a block of its own it shadows the parameter as Blitz scoping says it does, and the contract checks around it — the `require` checks and `old()` snapshots before, the fall-through `ensure` checks after — stay in the literal's own scope, where only its parameters and captures are."
+)
+fn CodeGen_emit_literal_body(cg: *CodeGen, body: *ASTNode)
+    if body == null return end
+    CodeGen_indent(cg)
+    CodeGen_emit_line(cg, "{")
+    cg.indent_level = cg.indent_level + 1
+    CodeGen_visit_scope(cg, body)
+    cg.indent_level = cg.indent_level - 1
+    CodeGen_indent(cg)
+    CodeGen_emit_line(cg, "}")
+end
+
+@doc(
+    purpose: "The C type a spawn trampoline slot is declared with for a parameter of type @field(type_node), or \"\" when the parameter has no value a slot could carry."
+    why: "A closure parameter's type is a phantom (`fn(i64) -> i64`, lexeme `__fn_type__`): a closure is lowered per CALL SITE into a helper and a monomorphized instance, never into a value, so nothing exists to store in a slot and hand to another thread. Answering its lexeme as a C type emitted `__fn_type__` into the args struct and reached GCC; \"\" makes the caller stop with E_SPAWN_TYPE instead."
+)
+fn CodeGen_spawn_slot_type(cg: *CodeGen, type_node: *ASTNode) -> string
+    if type_node == null return "" end
+    if ASTNode_is_fn_type(type_node) return "" end
+    return CodeGen_type_node_text(cg, type_node)
+end
+
+// The type a spawn trampoline slot holds for a parameter of type
+// @field(type_node) — null where CodeGen_spawn_slot_type answers "".
+fn CodeGen_spawn_slot_ty(cg: *CodeGen, type_node: *ASTNode) -> *Ty
+    if type_node == null or ASTNode_is_fn_type(type_node) return null end
+    return CodeGen_node_ty(cg, type_node)
+end
+
+@doc(
+    purpose: "The C function a spawn's named-call form @field(node) calls under the substitution in force: a generic worker's instance — its type arguments as written, else as the plain-call rule deduces them — or the callee as written."
+    why: "One answer read by the file-scope trampoline and by the call site, so the two agree on the id that names the args struct and the wrapper. It is computed, not recorded: a spawn in a generic body is one node for every instance of that body, so a name recorded on it by the collect pass was the LAST instance's (`forward_ok_i64` in the f64 instance too). Both the deduction and the written arguments are read off the typechecker's record under the active substitution, which the emission of each instance body sets before its trampolines and its body are emitted (CodeGen_emit_instance_spawns), as the collect pass did when it registered the instance."
+)
+fn CodeGen_spawn_target_name(cg: *CodeGen, node: *ASTNode) -> string
+    mut scall: *ASTNode = node.right
+    const ti: i64 = CodeGen_generic_fn_call_template(cg, scall)
+    if ti >= 0
+        mut tmpl: *ASTNode = cg.generic_store.templates[ti]
+        mut args: Vec<*Ty> = Vec_new<*Ty>(cg.arena, 1)
+        if scall.left.left != null
+            args = CodeGen_targ_tys(cg, scall.left.left)
+        else
+            args = CodeGen_deduce_tys_from_args(cg, scall, ti)
+        end
+        if args.length > 0 return CodeGen_mangle_generic_func(cg, tmpl.body.lexeme, args) end
+    end
+    return scall.left.lexeme
+end
+
+@doc(
+    purpose: "The declaration a spawn's wrapper keeps the task's Result in, `Result_i64 __blitz_r = `, for the spawned call @field(call); \"\" when the call returns no Result."
+    why: "Read off the type the checker recorded on the call, under the substitution in force. A task that returns no Result cannot end with an Error, and its wrapper is the bare call."
+)
+fn CodeGen_spawn_result_c(cg: *CodeGen, call: *ASTNode) -> string
+    const t: *Ty = CodeGen_recorded_ty(cg, call)
+    if t == null or t.ptrs > 0 or t.base.eq("Result") == false return "" end
+    return CodeGen_ty_c(cg, t).concat(cg.arena, " __blitz_r = ")
+end
+
+// The function the spawned call @field(call) names, as its author wrote it: a
+// generic's own name, whichever instance the call's is.
+fn CodeGen_spawn_shown(cg: *CodeGen, call: *ASTNode) -> string
+    const ti: i64 = CodeGen_generic_fn_call_template(cg, call)
+    if ti >= 0 return PkgQ_source_name(cg.arena, cg.generic_store.templates[ti].body.lexeme) end
+    return PkgQ_source_name(cg.arena, call.left.lexeme)
+end
+
+// The end of a wrapper whose task, @field(shown) in the report, left its Result
+// in `__blitz_r`: an Error is reported (__blitz_task_error, lib/preamble.h).
+fn CodeGen_emit_task_end(cg: *CodeGen, shown: string)
+    CodeGen_emit3(cg, "    if (!__blitz_r.ok) __blitz_task_error(\"", shown, "\", __blitz_r.error);\n")
+    CodeGen_emit_line(cg, "    return NULL;")
+end
+
+@doc(
+    purpose: "The id that suffixes the args struct, task body and trampoline of spawn function literal @field(node): the literal's ordinal in the program, and — in a body emitted once per instance — the instance being made."
+    why: "The ordinal is the literal's own (cg.cl.spawn_lits, by identity), so two literals never share C names. It used to be the literal's LINE, which two files of one program share: two spawns on line 4 of two files got one trampoline, and the second ran the first's task with its own arguments (a segfault, or a wrong value)."
+    why: "A literal in a generic body or a closure HOF is lowered once per instance (its captures and body are typed by the instance's arguments), so two instances need two sets of C names; the trampoline emission and the call site both read cg.site.body_inst, which each sets to the instance it is making."
+)
+fn CodeGen_spawn_lit_id(cg: *CodeGen, node: *ASTNode) -> string
+    mut id: string = "lit_".concat(cg.arena, String.fromInt(cg.arena, CodeGen_spawn_lit_at(cg, node.right)))
+    if cg.site.body_inst.length > 0 id = id.concat(cg.arena, "_").concat(cg.arena, cg.site.body_inst) end
+    return id
+end
+
+// The ordinal of spawn literal @field(lit) in the program (cg.cl.spawn_lits),
+// given to it the first time it is asked for.
+fn CodeGen_spawn_lit_at(cg: *CodeGen, lit: *ASTNode) -> i64
+    for i in 0 .. cg.cl.spawn_lits.length
+        if cg.cl.spawn_lits[i] == lit return i end
+    end
+    Vec_push<*ASTNode>(&cg.cl.spawn_lits, lit)
+    cg.cl.spawn_reads.push(Vec.new(cg.arena, 4))
+    return cg.cl.spawn_lits.length - 1
+end
+
+@doc(
+    purpose: "The C types of the parameters a spawn's named-call target DECLARES, in order — the instantiated types for a generic target (`wk_f64` → `f64`) — appended to @field(out). False when @field(target) names no function."
+    why: "A trampoline slot carries one argument from the spawning thread to the call inside the wrapper, so it must be declared with exactly the type of the parameter it feeds: that is what makes storing the argument into it the same conversion the direct call would perform, with no cast. A default slot type (`int64_t`) truncated an f64 through a generic worker to 2 and passed a `*Vec<i64>` parameter an integer; the target's own declaration is the only source that cannot disagree with the call inside the wrapper."
+    why: "A generic target is found as the REGISTERED instantiation whose C name is @field(target) — the name its body is emitted under — whether its type arguments were written or deduced, so there is one path for both. Its parameters are converted under that instantiation's substitution, the same conversion the instance's own C prototype is emitted with (CodeGen_type_node_text), and the substitution in force before is restored, so a caller mid-emission is unaffected."
+)
+fn CodeGen_spawn_target_param_types(cg: *CodeGen, target: string, out: *Vec<string>, out_tys: *Vec<*Ty>) -> bool
+    if cg.program == null return false end
+    const fd: Result<*ASTNode> = CodeGen_decls(cg).fns_or_methods.get(target)
+    if fd.ok
+        for pi in 0 .. fd.value.children.length
+            out.push(CodeGen_spawn_slot_type(cg, fd.value.children[pi].condition))
+            out_tys.push(CodeGen_spawn_slot_ty(cg, fd.value.children[pi].condition))
+        end
+        return true
+    end
+    for gi in 0 .. cg.instantiations.names.length
+        const ti: i64 = CodeGen_template_index_by_name(cg, cg.instantiations.names[gi])
+        if ti < 0 continue end
+        mut g: *ASTNode = cg.generic_store.templates[ti]
+        if g == null or g.body == null or g.body.type != NodeType.FunctionDef continue end
+        const arg_str: string = cg.instantiations.targs_c[gi]
+        if CodeGen_mangle_generic_func(cg, g.body.lexeme, cg.instantiations.arg_tys[gi]).eq(target) == false continue end
+        // Save the substitution in force, bind this instantiation's.
+        mut saved: *SubstitutionContext = SubstitutionContext.new(cg.arena, 4)
+        SubstitutionContext_copy(cg.arena, saved, cg.substitution)
+        CodeGen_set_substitution(cg, g.lexeme, arg_str)
+        for pi in 0 .. g.body.children.length
+            out.push(CodeGen_spawn_slot_type(cg, g.body.children[pi].condition))
+            out_tys.push(CodeGen_spawn_slot_ty(cg, g.body.children[pi].condition))
+        end
+        SubstitutionContext_copy(cg.arena, cg.substitution, saved)
+        return true
+    end
+    return false
+end
+
+@doc(
+    purpose: "Report E_SPAWN_TYPE: a spawn's argument or capture has no declared type to give its trampoline slot."
+    why: "The slot used to fall back to `int64_t`, which is a guess — right for an i64, a silent truncation for an f64, and a GCC error for a string or a struct. A spawn whose slot type cannot be read off a declaration stops here instead."
+)
+fn CodeGen_spawn_untyped(cg: *CodeGen, line: i64, what: string)
+    mut m: string = "E_SPAWN_TYPE: cannot type the spawn trampoline slot for ".concat(cg.arena, what)
+    m = m.concat(cg.arena, ": no declaration gives it a type.")
+    CodeGen_error(cg, line, m, "  hint: spawn a named function, whose parameters declare their types. A generic worker takes its type arguments the way a plain call to it does — from a literal or a typed argument — or written out (`wk<f64>(...)`). A closure argument is not a value a thread can carry: spawn a function literal that makes the call instead.")
+end
+
+@doc(
+    purpose: "Emit `__blitz_spawn_copy_<id>`, which replaces each slot of spawn @field(id)'s args struct — named by @field(members), of the types @field(tys) — that holds a value whose copy allocates with its copy in the spawn's arena; emits nothing when no slot does."
+    why: "What crosses into a task by value is copied, the way a channel copies its payload (`<T>__deep_clone`, the one per-type copy rule): a slot only bit-copied a Vec's header, so the task shared the parent's buffer — which the parent goes on writing, and which may live in an arena that dies while the task runs. The copy is made by the spawning thread before the task starts, into the arena the args struct lives in, whose reset joins the task, so it lives exactly as long as the task can run. Which slots copy is read off the type (CodeGen_dc_allocates) — a string, a container, a struct or union holding one — so a type nobody listed copies too, and a scalar or a channel handle stays a store."
+    why: "A slot of POINTER type is not copied: a pointer argument is how a task shares (`worker(&v)`), and the spawn arena outlives the task. A pointer reached inside a value is copied by the same rule a Clone field is."
+)
+fn CodeGen_emit_spawn_copy(cg: *CodeGen, id: string, members: *Vec<string>, tys: *Vec<*Ty>)
+    mut copied: Vec<i64> = Vec.new(cg.arena, members.length + 1)
+    for i in 0 .. members.length
+        // The one pointer whose copy allocates is a pointer to a Clone struct
+        // (its pointee is cloned); as an argument it is a share, so it stays.
+        const t: *Ty = tys[i]
+        if CodeGen_dc_allocates(cg, t) and CodeGen_dc_clone_pointee(cg, t).length == 0 copied.push(i) end
+    end
+    if copied.length == 0 return end
+    for k in 0 .. copied.length
+        CodeGen_ensure_deepclone(cg, tys[copied[k]])
+    end
+    const fname: string = "__blitz_spawn_copy_".concat(cg.arena, id)
+    NameSet_add(&cg.emitted, fname)
+    CodeGen_emit3(cg, "static void ", fname, "(__blitz_spawn_args_")
+    CodeGen_emit2(cg, id, "* __sa, Arena* __a) {")
+    CodeGen_emit_line(cg, "")
+    for k in 0 .. copied.length
+        const slot: string = "__sa->".concat(cg.arena, members[copied[k]])
+        CodeGen_emit_copy_line(cg, "    ", slot, CodeGen_dc_copy_expr(cg, tys[copied[k]], slot, "__a", DcMemo.None))
+    end
+    CodeGen_emit_line(cg, "}")
+end
+
+// At a spawn's call site, after the args struct is filled: copy its by-value
+// slots into the spawn arena when the trampoline pre-pass made a copy function
+// for @field(id) (CodeGen_emit_spawn_copy).
+fn CodeGen_emit_spawn_copy_call(cg: *CodeGen, id: string)
+    const fname: string = "__blitz_spawn_copy_".concat(cg.arena, id)
+    if NameSet_has(&cg.emitted, fname) == false return end
+    CodeGen_emit3(cg, " ", fname, "(__sa, __sa_in);")
+end
+
+// Scan a single function's body for SpawnExpr nodes, emitting wrappers.
+// `enclosing` is the FunctionDef the SpawnExpr appears in (needed to classify
+// captured identifiers for function-literal bodies). Each trampoline is
+// emitted once: its C name joins cg.emitted, the set of C bodies written
+// (CodeGen_spawn_claim).
+fn CodeGen_scan_spawns(cg: *CodeGen, node: *ASTNode, enclosing: *ASTNode)
+    if node == null return end
+    if AST_may_hold(node, NodeType.SpawnExpr) == false return end
+    // A closure is a C function of its own, which makes the tasks its body
+    // starts (CodeGen_emit_closure_helper).
+    if node.type == NodeType.FunctionLiteral return end
+
+    // Function-literal form: emit a unique static wrapper + args struct.
+    // Captures inferred as the enclosing function's params the literal reads.
+    if node.type == NodeType.SpawnExpr and node.right != null and node.right.type == NodeType.FunctionLiteral
+        mut lit: *ASTNode = node.right
+        // The tasks its body starts come first: that body names their wrappers.
+        for k in 0 .. FN_LITERAL_PARTS
+            CodeGen_scan_spawns(cg, FnLiteral_part(lit, k), enclosing)
+        end
+        mut lit_id: string = CodeGen_spawn_lit_id(cg, node)
+        if CodeGen_spawn_claim(cg, lit_id)
+
+            // The parameters the task is handed, each with the C type it is
+            // DECLARED with — the type the task body reads it as.
+            const caps: Vec<*ASTNode> = AST_task_params(cg.arena, enclosing, lit)
+            mut cap_names: Vec<string> = Vec.new(cg.arena, 4)
+            mut cap_keys: Vec<string> = Vec.new(cg.arena, 4)
+            mut cap_types: Vec<string> = Vec.new(cg.arena, 4)
+            mut cap_tys: Vec<*Ty> = Vec_new<*Ty>(cg.arena, 4)
+            mut reads: Vec<*ASTNode> = Vec.new(cg.arena, caps.length + 1)
+            for pi in 0 .. caps.length
+                const pn: *ASTNode = caps[pi]
+                reads.push(AST_literal_ref_to(cg.arena, enclosing, lit, pn))
+                const ct: string = CodeGen_spawn_slot_type(cg, pn.condition)
+                if ct.length == 0
+                    CodeGen_spawn_untyped(cg, node.line, "captured parameter '".concat(cg.arena, pn.lexeme).concat(cg.arena, "'"))
+                end
+                cap_names.push(ASTNode_c_name(pn))
+                cap_keys.push(pn.lexeme)
+                cap_types.push(ct)
+                cap_tys.push(CodeGen_spawn_slot_ty(cg, pn.condition))
+            end
+            cg.cl.spawn_reads[CodeGen_spawn_lit_at(cg, lit)] = reads
+
+            if cap_names.length > 0
+                CodeGen_emit(cg, "typedef struct { ")
+                for ci in 0 .. cap_names.length
+                    CodeGen_emit4(cg, cap_types[ci], " ", cap_names[ci], "; ")
+                end
+                CodeGen_emit2(cg, "} __blitz_spawn_args_", lit_id)
+                CodeGen_emit_line(cg, ";")
+            end
+            // The literal's body is a FUNCTION body, lowered exactly as a
+            // function declared with no return type is: `Result_void`, with the
+            // captures as its parameters. So `?` hands an Error up by returning
+            // it — running the body's defers on the way — and `return` is
+            // `return Ok_void()`. It used to be emitted inline in the `void*`
+            // wrapper, where no Result type is recorded, so a `?` took main()'s
+            // lowering: a cancelled send, recv or Arena.checkCancelled inside a spawn
+            // literal ended the whole PROCESS with "Fatal error propagating to
+            // main". The wrapper now does for a literal what it does for a
+            // named target: unpack the arguments, call the body, return.
+            //
+            // The captures are registered with their types, so the body's field
+            // reads pick the right separator (`v.length` on a `*Vec<i64>`).
+            const saved_ret: *Ty = cg.current_result_ty
+            mut saved_ensures: *ASTNode = cg.current_ensures
+            cg.current_ensures = null
+            CodeGen_clear_vars(cg)
+            cg.defers.clear()
+            const saved_frame: *ASTNode = cg.frame_node
+            cg.frame_node = lit
+            cg.defer_loop_base = 0
+            CodeGen_emit(cg, "static ")
+            CodeGen_emit_return_type(cg, null)
+            CodeGen_emit3(cg, " __blitz_spawn_body_", lit_id, "(")
+            for ci in 0 .. cap_names.length
+                if ci > 0 CodeGen_emit(cg, ", ") end
+                CodeGen_emit3(cg, cap_types[ci], " ", cap_names[ci])
+                VarRegistry_register(cg.arena, cg.vars, cap_keys[ci], cap_names[ci], cap_types[ci])
+            end
+            if cap_names.length == 0 CodeGen_emit(cg, "void") end
+            CodeGen_emit_line(cg, ") {")
+            // Its contracts are checked like any function's: a `require` names
+            // the `spawn` that started the task, since nothing else calls it.
+            cg.indent_level = 1
+            const saved_fn: string = cg.site.contract_fn
+            const saved_decl: string = cg.site.contract_decl
+            cg.site.contract_fn = ContractVerifier_closure_spawned()
+            cg.site.contract_decl = ""
+            CodeGen_emit_site_local(cg, lit, CodeGen_call_site_text(cg, node))
+            const names_saved: CgNames = CodeGen_names_open(cg)
+            CodeGen_emit_require_checks(cg, lit)
+            const site_saved: bool = CodeGen_body_site_open(cg, lit)
+            CodeGen_emit_old_captures(cg, lit)
+            cg.current_ensures = lit.alt_body
+            const saved_post: bool = cg.post_exit
+            CodeGen_post_exit_begin(cg, lit.alt_body, lit.body)
+            CodeGen_emit_literal_body(cg, lit.body)
+            CodeGen_emit_fallthrough_ensures(cg, lit.alt_body, lit.body)
+            CodeGen_emit_implicit_success(cg, lit.body)
+            CodeGen_post_exit_end(cg, lit.alt_body)
+            cg.post_exit = saved_post
+            cg.indent_level = 0
+            CodeGen_body_site_close(cg, site_saved)
+            CodeGen_emit_line(cg, "}")
+            CodeGen_names_close(cg, names_saved)
+            cg.site.contract_fn = saved_fn
+            cg.site.contract_decl = saved_decl
+            cg.frame_node = saved_frame
+            cg.current_result_ty = saved_ret
+            cg.current_ensures = saved_ensures
+
+            CodeGen_emit2(cg, "static void* __blitz_spawn_wrap_", lit_id)
+            CodeGen_emit_line(cg, "(void* __blitz_raw) {")
+            if cap_names.length > 0
+                CodeGen_emit2(cg, "    __blitz_spawn_args_", lit_id)
+                CodeGen_emit_line(cg, "* __a = __blitz_raw;")
+            else
+                CodeGen_emit_line(cg, "    (void)__blitz_raw;")
+            end
+            CodeGen_emit3(cg, "    Result_void __blitz_r = __blitz_spawn_body_", lit_id, "(")
+            for ci in 0 .. cap_names.length
+                if ci > 0 CodeGen_emit(cg, ", ") end
+                CodeGen_emit2(cg, "__a->", cap_names[ci])
+            end
+            CodeGen_emit_line(cg, ");")
+            CodeGen_emit_task_end(cg, "task literal")
+            CodeGen_emit_line(cg, "}")
+            CodeGen_emit_spawn_copy(cg, lit_id, &cap_names, &cap_tys)
+        end
+    end
+
+    if node.type == NodeType.SpawnExpr and node.right != null and node.right.type == NodeType.FunctionCall
+        // Named-call form: one args struct + wrapper per target. Each slot is
+        // declared with the type of the parameter it feeds, so the call site
+        // stores the argument with no cast and the wrapper passes it unchanged.
+        if node.right.left != null and node.right.left.type == NodeType.Identifier
+            const target: string = CodeGen_spawn_target_name(cg, node)
+            mut argc: i64 = node.right.children.length
+            // A target with a `require` takes the caller's site: each spawn of
+            // it stores its own in the args struct, which the wrapper passes on.
+            const takes_site: bool = CodeGen_callee_site_kind(cg, target) == SITE_CALL
+            if CodeGen_spawn_claim(cg, target)
+                const res_c: string = CodeGen_spawn_result_c(cg, node.right)
+                const shown: string = "task `".concat(cg.arena, CodeGen_spawn_shown(cg, node.right)).concat(cg.arena, "`")
+                if argc == 0 and takes_site == false
+                    CodeGen_emit2(cg, "static void* __blitz_spawn_wrap_", target)
+                    CodeGen_emit_line(cg, "(void* __blitz_raw) {")
+                    CodeGen_emit_line(cg, "    (void)__blitz_raw;")
+                    CodeGen_emit3(cg, "    ", res_c, target)
+                    CodeGen_emit_line(cg, "();")
+                    if res_c.length > 0 CodeGen_emit_task_end(cg, shown) else CodeGen_emit_line(cg, "    return NULL;") end
+                    CodeGen_emit_line(cg, "}")
+                else
+                    mut ptypes: Vec<string> = Vec.new(cg.arena, 4)
+                    mut ptys: Vec<*Ty> = Vec_new<*Ty>(cg.arena, 4)
+                    const found: bool = CodeGen_spawn_target_param_types(cg, target, &ptypes, &ptys)
+                    if found == false or ptypes.length != argc
+                        CodeGen_spawn_untyped(cg, node.line, "a call to '".concat(cg.arena, target).concat(cg.arena, "'"))
+                    end
+                    CodeGen_emit(cg, "typedef struct { ")
+                    for ai in 0 .. argc
+                        mut ptype: string = ""
+                        if ai < ptypes.length ptype = ptypes[ai] end
+                        if ptype.length == 0 and found and ptypes.length == argc
+                            mut what: string = "argument ".concat(cg.arena, String.fromInt(cg.arena, ai)).concat(cg.arena, " of '").concat(cg.arena, target).concat(cg.arena, "'")
+                            if node.right.children[ai].type == NodeType.FunctionLiteral
+                                what = what.concat(cg.arena, " (a closure: lowered per call site, it is not a value)")
+                            end
+                            CodeGen_spawn_untyped(cg, node.line, what)
+                        end
+                        CodeGen_emit(cg, ptype)
+                        CodeGen_emit3(cg, " a", String.fromInt(cg.arena, ai), "; ")
+                    end
+                    if takes_site CodeGen_emit(cg, "const char* __site; ") end
+                    CodeGen_emit2(cg, "} __blitz_spawn_args_", target)
+                    CodeGen_emit_line(cg, ";")
+                    CodeGen_emit2(cg, "static void* __blitz_spawn_wrap_", target)
+                    CodeGen_emit_line(cg, "(void* __blitz_raw) {")
+                    CodeGen_emit2(cg, "    __blitz_spawn_args_", target)
+                    CodeGen_emit_line(cg, "* __blitz_args = __blitz_raw;")
+                    CodeGen_emit3(cg, "    ", res_c, target)
+                    CodeGen_emit(cg, "(")
+                    for ai in 0 .. argc
+                        CodeGen_emit2(cg, "__blitz_args->a", String.fromInt(cg.arena, ai))
+                        if ai < (argc - 1)
+                            CodeGen_emit(cg, ", ")
+                        end
+                    end
+                    if takes_site
+                        if argc > 0 CodeGen_emit(cg, ", ") end
+                        CodeGen_emit(cg, "__blitz_args->__site")
+                    end
+                    CodeGen_emit_line(cg, ");")
+                    if res_c.length > 0 CodeGen_emit_task_end(cg, shown) else CodeGen_emit_line(cg, "    return NULL;") end
+                    CodeGen_emit_line(cg, "}")
+                    if ptypes.length == argc
+                        mut slots: Vec<string> = Vec.new(cg.arena, argc + 1)
+                        for ai in 0 .. argc
+                            slots.push("a".concat(cg.arena, String.fromInt(cg.arena, ai)))
+                        end
+                        CodeGen_emit_spawn_copy(cg, target, &slots, &ptys)
+                    end
+                end
+            end
+        end
+    end
+
+    if node.left != null CodeGen_scan_spawns(cg, node.left, enclosing) end
+    if node.right != null CodeGen_scan_spawns(cg, node.right, enclosing) end
+    if node.condition != null CodeGen_scan_spawns(cg, node.condition, enclosing) end
+    if node.body != null CodeGen_scan_spawns(cg, node.body, enclosing) end
+    if node.alt_body != null CodeGen_scan_spawns(cg, node.alt_body, enclosing) end
+    for i in 0 .. node.children.length
+        CodeGen_scan_spawns(cg, node.children[i], enclosing)
+    end
+end
+
+// Entry point: iterate Program's function defs and scan each. A body emitted
+// once per instance — a generic function's, a closure HOF's — is not here: its
+// spawns are made with each instance (CodeGen_emit_instance_spawns).
+fn CodeGen_scan_all_spawns(cg: *CodeGen, program: *ASTNode)
+    if program == null return end
+    for i in 0 .. program.children.length
+        mut child: *ASTNode = program.children[i]
+        if child.type == NodeType.FileBoundary CodeGen_set_src_file(cg, child.lexeme) end
+        if child.type == NodeType.FunctionDef and CodeGen_fn_has_closure_param(child) == false
+            CodeGen_scan_spawns(cg, child, child)
+        end
+        if child.type == NodeType.ImplementDef
+            for j in 0 .. child.children.length
+                if child.children[j].type == NodeType.FunctionDef
+                    CodeGen_scan_spawns(cg, child.children[j], child.children[j])
+                end
+            end
+        end
+        // A `test ... performs sync` body may contain spawn calls —
+        // scan it so the trampoline wrappers get emitted at file scope.
+        if child.type == NodeType.TestDef
+            CodeGen_scan_spawns(cg, child, child)
+        end
+    end
+end
+
+@doc(
+    purpose: "Emit — immediately before the body of instance @field(inst) of declaration @field(decl), under that instance's substitution — the trampolines of every spawn in the body, and make @field(inst) the instance the body's spawns name (cg.site.body_inst). Returns the instance in force before, for the caller to restore once the body is emitted."
+    why: "A body emitted once per instance — a generic function's per instantiation, a closure HOF's per call site — emits its spawns once per instance too, so what they name must exist once per instance: a literal's args struct and task are typed by the instance's arguments, and a generic worker's instance is deduced under them. They are made here, from the instance actually being emitted, as the body's closure sites are (CodeGen_emit_template_closure_sites), so a spawn exists for every body that performs it by construction. The trampolines used to be made for non-generic declarations only, so a generic instance named `__blitz_spawn_args_work`, a struct nothing declared, and the program reached GCC."
+)
+fn CodeGen_emit_instance_spawns(cg: *CodeGen, decl: *ASTNode, inst: string) -> string
+    const saved_inst: string = cg.site.body_inst
+    cg.site.body_inst = inst
+    CodeGen_scan_spawns(cg, decl, decl)
+    return saved_inst
+end
+
+@doc(
+    purpose: "True — and @field(id)'s trampoline is recorded as written — when no spawn trampoline named for @field(id) has been emitted yet."
+    why: "The trampoline is a C body like a monomorphized one, so it is recorded in the one set of C bodies written (cg.emitted): a worker spawned from a plain function, a generic instance and a closure-HOF instance alike gets one trampoline, wherever its first spawn is emitted."
+)
+fn CodeGen_spawn_claim(cg: *CodeGen, id: string) -> bool
+    const cname: string = "__blitz_spawn_wrap_".concat(cg.arena, id)
+    if NameSet_has(&cg.emitted, cname) return false end
+    NameSet_add(&cg.emitted, cname)
+    return true
+end
+
+// ============================================================================
+// Closures-as-arguments lowering.
+//
+// A closure `fn(...) ... end` is never a first-class value. When passed to a
+// higher-order function (HOF) — a function with a phantom `fn(...) -> T`
+// parameter (lexeme "__fn_type__") — codegen lowers it to:
+//   (1) a sibling C helper holding the closure body (captures as explicit
+//       params — v1 handles the zero-capture case), and
+//   (2) a per-call-site monomorphized instance of the HOF whose body calls the
+//       helper directly in place of the closure parameter.
+// The call-site is rewritten to call the instance, dropping the closure arg.
+// ============================================================================
+
+// True iff `fndef` declares at least one closure (fn-type) parameter.
+fn CodeGen_fn_has_closure_param(fndef: *ASTNode) -> bool
+    if fndef == null return false end
+    for i in 0 .. fndef.children.length
+        mut p: *ASTNode = fndef.children[i]
+        if ASTNode_is_fn_type(p.condition)
+            return true
+        end
+    end
+    return false
+end
+
+// Index of the first closure (fn-type) parameter, or -1.
+fn CodeGen_closure_param_index(fndef: *ASTNode) -> i64
+    if fndef == null return -1 end
+    for i in 0 .. fndef.children.length
+        mut p: *ASTNode = fndef.children[i]
+        if ASTNode_is_fn_type(p.condition)
+            return i
+        end
+    end
+    return -1
+end
+
+// Find a top-level FunctionDef by name.
+fn CodeGen_find_function(cg: *CodeGen, name: string) -> *ASTNode
+    if cg.program == null return null end
+    // A closure may be enclosed by a `test` block — matched by its (C-quoted)
+    // name so capture resolution finds the test body.
+    return CodeGen_decls(cg).fn_or_test.get(name) ?? null
+end
+
+// Find the GENERIC closure-HOF template a call resolves to. A call that wrote
+// its type arguments carries a pre-mangled name, matched by reconstructing each
+// candidate template's mangled name with the SAME mangler the parser used —
+// standalone (`fold2_i64`) and method-style (`Vec_i64_i64_fold`) alike; a call
+// that wrote none names its template bare (`ident`), and the instance is the
+// one its arguments or slot deduce (CodeGen_hof_call_tys). Returns the
+// GenericDef node (->lexeme = type-param list "T,R", ->body = FunctionDef).
+fn CodeGen_find_generic_hof_for_call(cg: *CodeGen, call: *ASTNode) -> *ASTNode
+    if call.left == null return null end
+    // Written without type arguments, the call names its template by name and
+    // takes its arguments from the plain-call rule (CodeGen_hof_call_tys).
+    if call.left.left == null
+        const ti: i64 = CodeGen_generic_fn_call_template(cg, call)
+        if ti < 0 return null end
+        mut t: *ASTNode = cg.generic_store.templates[ti]
+        if CodeGen_fn_has_closure_param(t.body) == false return null end
+        return t
+    end
+    const arg_tys: Vec<*Ty> = CodeGen_targ_tys(cg, call.left.left)
+    for i in 0 .. cg.program.children.length
+        mut g: *ASTNode = cg.program.children[i]
+        if g.type == NodeType.GenericDef and g.body != null and g.body.type == NodeType.FunctionDef and CodeGen_fn_has_closure_param(g.body)
+            mut expected: string = CodeGen_mangle_generic_func(cg, g.body.lexeme, arg_tys)
+            // Inside a template body the call's own mangled name still spells
+            // the template's parameters (`Vec_T_T_fold`); rebuilt under the
+            // substitution it is the instance name the expectation is built as.
+            if expected.eq(CodeGen_written_generic_name(cg, call.left)) return g end
+        end
+    end
+    return null
+end
+
+@doc(
+    purpose: "The type arguments of generic closure-HOF call @field(call) to template @field(gtmpl) in the instance being emitted: the ones it wrote, else the ones its arguments or its slot deduce (CodeGen_call_tys) — empty when neither supplies them."
+    why: "One answer for both spellings, and the one the inferred-call path names its instance by (CodeGen_emit_inferred_generic_call), so the instance a closure site is emitted under is the instance its call names. Reading only the written arguments left an inferred call without an instance: it reached GCC as an undeclared `ident_i64` called with the closure itself."
+)
+fn CodeGen_hof_call_tys(cg: *CodeGen, call: *ASTNode, gtmpl: *ASTNode) -> Vec<*Ty>
+    if call.left != null and call.left.left != null return CodeGen_targ_tys(cg, call.left.left) end
+    return CodeGen_call_tys(cg, call, CodeGen_generic_fn_call_template(cg, call), 0 - 1)
+end
+
+// --- Capture support ---------------------------------------------------
+
+// True iff `name` is a parameter of closure `clo`.
+fn CodeGen_clo_has_param(clo: *ASTNode, name: string) -> bool
+    for i in 0 .. clo.children.length
+        if String.eq(clo.children[i].lexeme, name) return true end
+    end
+    return false
+end
+
+// The first reference to @name in a closure body — an Identifier in VALUE
+// position (the right side of a member access is a field name, not a
+// reference) — or null.
+fn CodeGen_first_ref(node: *ASTNode, name: string) -> *ASTNode
+    if node == null return null end
+    if node.type == NodeType.BinaryOp and (node.lexeme.eq("->") or node.lexeme.eq(".") or node.lexeme.eq("?."))
+        return CodeGen_first_ref(node.left, name)
+    end
+    if node.type == NodeType.Identifier and node.lexeme.eq(name) return node end
+    mut r: *ASTNode = CodeGen_first_ref(node.left, name)
+    if r != null return r end
+    r = CodeGen_first_ref(node.right, name)
+    if r != null return r end
+    r = CodeGen_first_ref(node.condition, name)
+    if r != null return r end
+    r = CodeGen_first_ref(node.body, name)
+    if r != null return r end
+    r = CodeGen_first_ref(node.alt_body, name)
+    if r != null return r end
+    for i in 0 .. node.children.length
+        r = CodeGen_first_ref(node.children[i], name)
+        if r != null return r end
+    end
+    return null
+end
+
+@doc(
+    purpose: "The binding @field(name) read in closure @field(clo)'s declaration refers to, when it is declared OUTSIDE the closure (a capture) — or null when the name is the closure's own (a parameter or a local of its body) or no binding of @field(enclosing) at all (a global, a function, a type)."
+    why: "Resolved at the name's first reference by the lexical walk (AST_scope_walk), so the answer is the binding actually in scope there. The closure pushes itself as a marker on the way in: a binding pushed AFTER the marker was declared inside the closure and shadows anything outside."
+)
+fn CodeGen_capture_binding(cg: *CodeGen, enclosing: *ASTNode, clo: *ASTNode, name: string) -> *ASTNode
+    const b: *ASTNode = CodeGen_outer_binding(cg, enclosing, clo, name)
+    if CodeGen_is_closure_param_node(b) return null end
+    return b
+end
+
+// The binding in force for the closure parameter named @field(name), or null.
+fn CodeGen_binding_named(cg: *CodeGen, name: string) -> *ClosureParamBinding
+    mut pb: *ClosureParamBinding = cg.cl.cur_binding
+    loop
+        if pb == null return null end
+        if pb.name.eq(name) return pb end
+        pb = pb.next
+    end
+end
+
+// The binding in force for the closure parameter @field(param) (by identity),
+// or null; @field(base) receives the number of captures the bindings before it
+// carry — the offset of its first capture in the flattened list.
+fn CodeGen_binding_of(cg: *CodeGen, param: *ASTNode, base: *i64) -> *ClosureParamBinding
+    mut pb: *ClosureParamBinding = cg.cl.cur_binding
+    mut n: i64 = 0
+    loop
+        if pb == null return null end
+        if pb.param == param
+            raw(base[0]) = n
+            return pb
+        end
+        n = n + pb.caps.names.length
+        pb = pb.next
+    end
+end
+
+// The binding carrying capture @field(flat) of the flattened list, and (in
+// @field(at)) that capture's index within it.
+fn CodeGen_binding_cap(cg: *CodeGen, flat: i64, at: *i64) -> *ClosureParamBinding
+    mut pb: *ClosureParamBinding = cg.cl.cur_binding
+    mut rest: i64 = flat
+    loop
+        if pb == null return null end
+        if rest < pb.caps.names.length
+            raw(at[0]) = rest
+            return pb
+        end
+        rest = rest - pb.caps.names.length
+        pb = pb.next
+    end
+end
+
+// True when the binding @field(b) is a closure PARAMETER — a parameter typed by
+// the phantom `fn(...) -> R`, which is not a value.
+fn CodeGen_is_closure_param_node(b: *ASTNode) -> bool
+    if b == null return false end
+    return b.type == NodeType.Identifier and ASTNode_is_fn_type(b.condition)
+end
+
+@doc(
+    purpose: "The first reference to @field(name) in closure @field(clo)'s declaration (FnLiteral_part, in part order) that resolves to a binding declared OUTSIDE the closure — by @field(enclosing)'s lexical scopes — or null when every reference reads a binding of the closure's own."
+    why: "The closure's body is a nested scope that may declare its own binding of a name it also reads from outside: `seen = seen + n` after a block that declared a `seen` of its own, or a `require` (which runs before the body declares anything) reading a name the body redeclares. So no single reference answers for the name — the first one may read the closure's local while a later one reads the capture. Every reference is asked, through the lexical walk every capture question uses (AST_scope_walk); all those that resolve outside resolve to the same binding, the one in scope where the closure is written."
+)
+fn CodeGen_outer_ref(cg: *CodeGen, enclosing: *ASTNode, clo: *ASTNode, name: string) -> *ASTNode
+    if enclosing == null or clo == null return null end
+    for k in 0 .. FN_LITERAL_PARTS
+        if FnLiteral_part_binds(k, name) continue end
+        mut refs: Vec<*ASTNode> = Vec.new(cg.arena, 4)
+        AST_collect_refs(FnLiteral_part(clo, k), name, &refs)
+        for ri in 0 .. refs.length
+            mut found: Vec<*ASTNode> = Vec.new(cg.arena, 4)
+            if AST_scope_walk(enclosing, refs[ri], clo, name, &found) == false continue end
+            // The innermost entry is the closure marker: nothing inside shadows
+            // the name there, so the reference reads the binding before it.
+            if found.length >= 2 and found[found.length - 1] == clo return refs[ri] end
+        end
+    end
+    return null
+end
+
+@doc(
+    purpose: "The binding @field(name) read in closure @field(clo)'s declaration refers to when it is declared OUTSIDE the closure, of any kind — a closure parameter of @field(enclosing) included — or null."
+    why: "Read at a reference that resolves outside (CodeGen_outer_ref): the closure pushes itself as a marker on the way in, so the binding pushed just before the marker is the one in scope where the closure is written."
+)
+fn CodeGen_outer_binding(cg: *CodeGen, enclosing: *ASTNode, clo: *ASTNode, name: string) -> *ASTNode
+    const ref: *ASTNode = CodeGen_outer_ref(cg, enclosing, clo, name)
+    if ref == null return null end
+    mut found: Vec<*ASTNode> = Vec.new(cg.arena, 4)
+    AST_scope_walk(enclosing, ref, clo, name, &found)
+    return found[found.length - 2]
+end
+
+@doc(
+    purpose: "True when the reference @field(ref) to @field(name), emitted inside the closure helper being emitted (cg.cl.cur_helper_clo), reads that helper's BY-REFERENCE capture — a `T*` parameter, so the reference is spelled `(*name)`."
+    why: "The capture is the binding OUTSIDE the closure, and the closure's body is a nested scope that may declare its own binding of the same name: a reference after that declaration reads the local, which is a plain C variable. Deciding by the name alone dereferenced the local too. The answer is the lexical walk every capture question uses (AST_scope_walk), rooted at the closure: the reference reads the capture exactly when nothing the closure declares is in scope at it. A spelling of the name that is not a reference never reaches here: every field position emits its name verbatim. When the walk cannot place the reference, or there is no closure or reference to place, the answer is true, so a failure of the analysis is loud: dereferencing a plain local is a GCC error, while omitting `(*name)` on a `T*` capture would compile silently into pointer arithmetic or a printed address."
+)
+fn CodeGen_ref_reads_ptr_capture(cg: *CodeGen, ref: *ASTNode, name: string) -> bool
+    mut held: bool = false
+    for pc in 0 .. cg.cl.cur_helper_ptr_captures.length
+        if cg.cl.cur_helper_ptr_captures[pc].eq(name) held = true end
+    end
+    if held == false return false end
+    const clo: *ASTNode = cg.cl.cur_helper_clo
+    if clo == null or ref == null return true end
+    mut found: Vec<*ASTNode> = Vec.new(cg.arena, 4)
+    if AST_scope_walk(clo, ref, clo, name, &found) == false return true end
+    return found.length > 0 and found[found.length - 1] == clo
+end
+
+@doc(
+    purpose: "Collect onto @field(out), deduplicated and in part order, every candidate name function literal @field(clo) reads in its WHOLE declaration (FnLiteral_part) — not its own parameters, the literal keywords, or the contract binding `result` of its `ensure` chain. Which of them are captures is decided per name by CodeGen_outer_binding."
+    why: "A closure's `require` and `ensure` run in its helper, so a name only a contract reads is a capture like a name its body reads; collecting from the body alone emitted the contract's name as a bare C identifier."
+)
+fn CodeGen_literal_idents(cg: *CodeGen, clo: *ASTNode, out: *Vec<string>)
+    for k in 0 .. FN_LITERAL_PARTS
+        mut part: Vec<string> = Vec.new(cg.arena, 8)
+        CodeGen_collect_idents(FnLiteral_part(clo, k), clo, &part)
+        for i in 0 .. part.length
+            if FnLiteral_part_binds(k, part[i]) continue end
+            mut seen: bool = false
+            for j in 0 .. out.length
+                if out[j].eq(part[i]) seen = true end
+            end
+            if seen == false out.push(part[i]) end
+        end
+    end
+end
+
+@doc(
+    purpose: "True when closure @field(clo) — its whole declaration (FnLiteral_part), closures nested in it included — names a closure parameter of @field(enclosing), the function it is written in."
+    why: "Such a closure stands for different code in each instance of @field(enclosing), since each instance binds the parameter to its own call site's closure; so its helper, and the HOF instance its call site lowers to, are made per instance of @field(enclosing) instead of once (CodeGen_emit_template_closure_sites). The question is the one the capture set asks of every name, read off the binding the name resolves to."
+)
+fn CodeGen_closure_names_param(cg: *CodeGen, clo: *ASTNode, enclosing: *ASTNode) -> bool
+    if clo == null or clo.type != NodeType.FunctionLiteral return false end
+    if CodeGen_fn_has_closure_param(enclosing) == false return false end
+    mut raw: Vec<string> = Vec.new(cg.arena, 16)
+    CodeGen_literal_idents(cg, clo, &raw)
+    for i in 0 .. raw.length
+        if CodeGen_is_closure_param_node(CodeGen_outer_binding(cg, enclosing, clo, raw[i])) return true end
+    end
+    return false
+end
+
+@doc(
+    purpose: "The C type a captured binding @field(b) is passed to a closure helper as — or, when no declaration gives it one, E_DECL_TYPE (@field(report) true) / a placeholder (false, the forward declaration asking the same question)."
+    why: "A capture is a declaration of the binding on the helper's side, so it carries the binding's Blitz type exactly as the binding's own declaration does: a parameter's or annotated local's type node through the same mangler as any declaration, an unannotated local's or pattern binding's recorded type. A `for` binding records nothing on its node, so its type is the one the typechecker recorded on the reference @field(ref); a `with arena` alias is declared `Arena` by that construct's own emission."
+)
+fn CodeGen_capture_c_type(cg: *CodeGen, b: *ASTNode, ref: *ASTNode, name: string, report: bool) -> string
+    mut t: string = ""
+    if b.type == NodeType.VariableDecl
+        if b.condition != null
+            t = CodeGen_type_node_text(cg, b.condition)
+        else
+            t = CodeGen_ty_c(cg, b.value_ty)
+        end
+    elif b.type == NodeType.Identifier and b.condition != null
+        t = CodeGen_type_node_text(cg, b.condition)
+    elif b.type == NodeType.Identifier
+        t = CodeGen_ty_c(cg, b.value_ty)
+    elif b.type == NodeType.WithArenaStmt
+        t = "Arena"
+    elif b.type == NodeType.ForStmt
+        t = CodeGen_recorded_c_type(cg, ref)
+    end
+    if t.length > 0 return t end
+    if report == false return "__blitz_untyped" end
+    return CodeGen_binding_c_type(cg, null, name, b.line, "the captured binding")
+end
+
+// Resolve a capture's C type by name — the binding looked up as
+// CodeGen_capture_binding does. "" when `name` is not a capture.
+fn CodeGen_resolve_capture_type(cg: *CodeGen, enclosing: *ASTNode, clo: *ASTNode, name: string, report: bool) -> string
+    if name.eq(ARENA_HINT_CLOSURE_AMBIENT) return "Arena*" end
+    const b: *ASTNode = CodeGen_capture_binding(cg, enclosing, clo, name)
+    if b == null return "" end
+    return CodeGen_capture_c_type(cg, b, CodeGen_outer_ref(cg, enclosing, clo, name), name, report)
+end
+
+@doc(
+    purpose: "True when a capture is passed BY REFERENCE (`T*`): every capture that names a binding of the enclosing function — a local of any keyword, a parameter, a loop or pattern binding, a `with arena` alias. False for the closure's inherited ambient arena and for a name that is no binding (a global, a function)."
+    why: "The verifiers read every capture at the binding's own address (vir_clo.blz), so the emitter does too: what the closure does through a capture is what the enclosing function then sees. A copy differs from the binding wherever the closure writes or allocates through it — a `push` on a captured `Vec` parameter, an `insert` on a `HashMap`, an `append` on a `StringBuilder`, an allocation, reset or destroy through a captured `Arena` (a second handle of one arena, whose state never reaches the original) — and the verifiers judged the program with the reference, not the one emitted."
+    why: "Where the closure cannot write — a `const` or pattern binding, which E_ASSIGN_CONST keeps from every write — the reference reads what a copy would. A closure is never stored (E_CLOSURE_STORE), so it runs while the binding is in scope and the address is valid for every call."
+)
+fn CodeGen_capture_by_ref(cg: *CodeGen, enclosing: *ASTNode, clo: *ASTNode, name: string) -> bool
+    if name.eq(ARENA_HINT_CLOSURE_AMBIENT) return false end
+    return CodeGen_capture_binding(cg, enclosing, clo, name) != null
+end
+
+// Collect candidate identifier names used in a closure body (dedup; excluding
+// the closure's own params and the literal keywords). Filtering to actual
+// captures happens later via CodeGen_capture_binding.
+fn CodeGen_collect_idents(node: *ASTNode, clo: *ASTNode, out: *Vec<string>)
+    if node == null return end
+    // Member access (`obj->field` / `obj.field` / `obj?.field`): the RHS is a
+    // FIELD/METHOD name, not a variable reference. Only the object expression on
+    // the LHS can capture. Without this, a closure body `return c->id` would
+    // collect `id` and falsely capture an outer local also named `id`.
+    if node.type == NodeType.BinaryOp and (node.lexeme.eq("->") or node.lexeme.eq(".") or node.lexeme.eq("?."))
+        CodeGen_collect_idents(node.left, clo, out)
+        return
+    end
+    if node.type == NodeType.Identifier
+        mut nm: string = node.lexeme
+        mut skip: bool = nm.eq("true") or nm.eq("false") or nm.eq("null") or nm.eq("ambient") or nm.eq("_")
+        if skip == false and CodeGen_clo_has_param(clo, nm) == false
+            mut found: bool = false
+            for i in 0 .. out.length
+                if String.eq(out[i], nm) found = true end
+            end
+            if found == false
+                out.push(nm)
+            end
+        end
+    end
+    CodeGen_collect_idents(node.left, clo, out)
+    CodeGen_collect_idents(node.right, clo, out)
+    CodeGen_collect_idents(node.condition, clo, out)
+    CodeGen_collect_idents(node.body, clo, out)
+    CodeGen_collect_idents(node.alt_body, clo, out)
+    for ci in 0 .. node.children.length
+        CodeGen_collect_idents(node.children[ci], clo, out)
+    end
+end
+
+@doc(
+    purpose: "Compute the ordered captures of closure @field(clo) relative to @field(enclosing), the function it is written in: each name onto @field(out), and onto @field(held) the index of the enclosing closure parameter's capture it stands for, in the bindings' captures read in order (-1 for an ordinary capture). @field(line) is where a failure is reported, when @field(report) is true."
+    why: "A closure parameter the closure calls is not a value to capture, but what it stands for is: in the HOF instance being emitted it is a call site's helper and that helper's captures (the ClosureParamBinding). So the closure captures those captures, under the names the instance carries them — which is also the name every closure made for the instance declares them by, at any depth, so a call of the parameter reads the same names wherever it is emitted."
+    why: "A closure parameter with no binding in force is one this emission has no instance of; no call of it can be lowered, so it is reported (a broken invariant: such a closure is only ever emitted with its instance's binding), never a skipped capture that reaches GCC as an undeclared helper."
+)
+fn CodeGen_capture_entries(cg: *CodeGen, clo: *ASTNode, enclosing: *ASTNode, out: *Vec<string>, cnames: *Vec<string>, held: *Vec<i64>, line: i64, report: bool)
+    mut raw: Vec<string> = Vec.new(cg.arena, 16)
+    CodeGen_literal_idents(cg, clo, &raw)
+    for i in 0 .. raw.length
+        const b: *ASTNode = CodeGen_outer_binding(cg, enclosing, clo, raw[i])
+        if b == null continue end
+        if CodeGen_is_closure_param_node(b)
+            mut base: i64 = 0
+            const pb: *ClosureParamBinding = CodeGen_binding_of(cg, b, &base)
+            if pb == null
+                if report
+                    CodeGen_error(cg, line, "internal: the closure written here calls '".concat(cg.arena, raw[i]).concat(cg.arena, "', a closure parameter this emission has no instance of."), "  hint: a compiler defect — a closure that calls a closure parameter is made per instance of the function declaring it, with that parameter bound (CodeGen_emit_template_closure_sites).")
+                end
+                continue
+            end
+            for c in 0 .. pb.caps.names.length
+                out.push(pb.caps.names[c])
+                cnames.push(pb.caps.names[c])
+                held.push(base + c)
+            end
+            continue
+        end
+        out.push(raw[i])
+        cnames.push(ASTNode_c_name(b))
+        held.push(-1)
+    end
+    // The ambient arena of the scope the closure is written in is a capture
+    // too — last, as the lifetime checker reads the closure's owner candidates.
+    if ArenaHint_ambient_at(enclosing, clo).length > 0
+        out.push(ARENA_HINT_CLOSURE_AMBIENT)
+        cnames.push(ARENA_HINT_CLOSURE_AMBIENT)
+        held.push(-1)
+    end
+end
+
+@doc(
+    purpose: "The function, test or template body a recorded closure call site lies in — recorded by IDENTITY when the call site was collected."
+    why: "It used to be recovered by NAME from the call's scope tag, through a lookup that knew only top-level functions and tests: a closure inside an `impl` method or a `generic fn` body found no enclosing scope, so every capture was dropped and the helper named an undeclared variable."
+)
+fn CodeGen_closure_enclosing(cg: *CodeGen, call: *ASTNode) -> *ASTNode
+    for k in 0 .. cg.cl.closure_callsites.length
+        if cg.cl.closure_callsites[k] == call return cg.cl.closure_enclosings[k] end
+    end
+    // A pipeline call stand-in shares its FunctionLiteral children with the
+    // right-hand call node recorded at collection.
+    for ci in 0 .. call.children.length
+        const lit: *ASTNode = call.children[ci]
+        if lit == null or lit.type != NodeType.FunctionLiteral continue end
+        for k in 0 .. cg.cl.closure_callsites.length
+            const site: *ASTNode = cg.cl.closure_callsites[k]
+            for si in 0 .. site.children.length
+                if site.children[si] == lit return cg.cl.closure_enclosings[k] end
+            end
+        end
+    end
+    return null
+end
+
+// Pre-pass: tag every closure call-site (a call to a closure-HOF carrying a
+// FunctionLiteral argument) and record it, with the scope it lies in (by
+// identity), so the emit pass can iterate call-sites in id order and recompute
+// the captured-locals set against the right body. A call site inside a
+// `generic fn` TEMPLATE is recorded as pending (`tmpl` is its GenericDef): its
+// captures and its closure's own types may name the template's parameters, so
+// it becomes one site per instantiation, emitted with each instance body
+// (CodeGen_emit_template_closure_sites). So is a call site whose closure calls
+// a closure parameter of the HOF it lies in: the parameter is a different
+// helper in each instance of that HOF, so the site becomes one per instance.
+fn CodeGen_collect_closure_callsites(cg: *CodeGen, node: *ASTNode, enclosing: *ASTNode, tmpl: *ASTNode)
+    if node == null return end
+    if node.type == NodeType.FileBoundary cg.cl.collect_file = node.lexeme end
+    mut encl: *ASTNode = enclosing
+    mut in_tmpl: *ASTNode = tmpl
+    if node.type == NodeType.FunctionDef
+        encl = node
+    end
+    // A `test` block is an enclosing scope for closures in its body
+    // (captures resolve against the test body's locals, keyed by test name).
+    if node.type == NodeType.TestDef
+        encl = node
+    end
+    if node.type == NodeType.GenericDef and node.body != null and node.body.type == NodeType.FunctionDef
+        in_tmpl = node
+    end
+    if node.type == NodeType.FunctionCall and node.left != null and node.left.type == NodeType.Identifier
+        if ASTNode_has_closure_arg(node)
+            mut bound: *ASTNode = null
+            for ai in 0 .. node.children.length
+                if CodeGen_closure_names_param(cg, node.children[ai], encl) bound = encl end
+            end
+            if in_tmpl != null or bound != null
+                // Marked collected (the call rewrite reads the tag); the
+                // instance name is chosen per instantiation.
+                node.scope = "generic"
+                Vec_push<*ASTNode>(&cg.cl.pending_calls, node)
+                Vec_push<*ASTNode>(&cg.cl.pending_encl, encl)
+                cg.cl.pending_files.push(cg.cl.collect_file)
+                Vec_push<*ASTNode>(&cg.cl.pending_tmpl, in_tmpl)
+                Vec_push<*ASTNode>(&cg.cl.pending_hof, bound)
+            else
+                const iname: string = CodeGen_new_closure_iname(cg, node)
+                node.scope = iname
+                CodeGen_add_closure_site(cg, node, encl, "", "", "", iname, cg.cl.collect_file)
+            end
+        end
+    end
+    // Below this node only a closure literal makes a site. The node itself is
+    // handled first: a FileBoundary, which holds none, still names the file.
+    if AST_may_hold(node, NodeType.FunctionLiteral) == false return end
+    CodeGen_collect_closure_callsites(cg, node.left, encl, in_tmpl)
+    CodeGen_collect_closure_callsites(cg, node.right, encl, in_tmpl)
+    CodeGen_collect_closure_callsites(cg, node.condition, encl, in_tmpl)
+    CodeGen_collect_closure_callsites(cg, node.body, encl, in_tmpl)
+    CodeGen_collect_closure_callsites(cg, node.alt_body, encl, in_tmpl)
+    for ci in 0 .. node.children.length
+        CodeGen_collect_closure_callsites(cg, node.children[ci], encl, in_tmpl)
+    end
+end
+
+@doc(
+    purpose: "True when call @field(node) was collected as a closure call site (CodeGen_collect_closure_callsites tags its `scope`), so it is emitted as a call to the HOF instance made for it."
+    why: "Every emitter that could take the call — the closure-site rewrite and the inferred-generic path — asks this one question, so a closure site cannot be emitted as the plain instance its type arguments name, called with the closure literal as an argument."
+)
+fn CodeGen_is_closure_site_call(node: *ASTNode) -> bool
+    return node.left != null and node.left.type == NodeType.Identifier and node.scope.length > 0 and ASTNode_has_closure_arg(node)
+end
+
+// A fresh HOF-instance name for a closure call site: `<callee>__clo<id>`.
+fn CodeGen_new_closure_iname(cg: *CodeGen, call: *ASTNode) -> string
+    const id: i64 = cg.cl.closure_id_counter
+    cg.cl.closure_id_counter = id + 1
+    return call.left.lexeme.concat(cg.arena, "__clo").concat(cg.arena, String.fromInt(cg.arena, id))
+end
+
+// Record one closure site: the call, its enclosing scope, the enclosing
+// template's parameter names and this instantiation's arguments ("" for a
+// site outside any template), and the instance name.
+fn CodeGen_add_closure_site(cg: *CodeGen, call: *ASTNode, encl: *ASTNode, tparams: string, targs: string, inst: string, iname: string, file: string)
+    // Prefix form: an explicit type argument registers the Vec<*T>
+    // monomorphization (see ASTNode_addChild).
+    Vec_push<*ASTNode>(&cg.cl.closure_callsites, call)
+    Vec_push<*ASTNode>(&cg.cl.closure_enclosings, encl)
+    cg.cl.closure_tparams.push(tparams)
+    cg.cl.closure_targs.push(targs)
+    cg.cl.closure_inames.push(iname)
+    cg.cl.closure_insts.push(inst)
+    // The .blz file the call site is written in: the helper is emitted in a
+    // pass of its own, so the source map (and the file an overflow site names)
+    // reads it from here, never from emission order.
+    cg.cl.closure_files.push(file)
+end
+
+@doc(
+    purpose: "True when pending call site @field(p) is emitted with a body of @field(body): shared by every instance of a template (@field(inst) empty, the site's template is @field(body)'s), or made per instance of the HOF @field(body) (@field(inst) the instance, the site calls one of its closure parameters)."
+    why: "The two reasons a site is made per emitted body are independent — a template's type parameters, and a HOF's closure parameters — and a site with both is made per HOF instance, under that instance's arguments."
+)
+fn CodeGen_pending_site_of(cg: *CodeGen, p: i64, body: *ASTNode, inst: string) -> bool
+    if inst.length > 0 return cg.cl.pending_hof[p] == body end
+    if cg.cl.pending_hof[p] != null return false end
+    const gdef: *ASTNode = cg.cl.pending_tmpl[p]
+    return gdef != null and gdef.body == body
+end
+
+// DEBT(walks-on-the-stack): a closure that wraps a closure parameter is made
+// inside the instance that hands it on, one call inside another.
+@doc(
+    purpose: "Emit — immediately before a body of @field(tmpl_body) under the type arguments @field(args) — every closure call site that body is made with, and point each call at the instance made for THIS body (its `scope`). With @field(inst) empty those are the template's sites; with @field(inst) the HOF instance being emitted, the sites (and fused chains) whose closures call the HOF's closure parameter, emitted with @field(binding) — what the parameter stands for in that instance — in force."
+    why: "A template body is emitted once per instantiation, and a closure written in it may capture a binding of type `T` or declare `fn(x: T) -> T` itself — so its helper and HOF instance are different C functions in `g<i64>` and `g<f64>`. Emitting them here, from the instantiation actually being emitted, makes the site exist by construction for every body that uses it: there is no list of instantiations read ahead of time that a later instantiation could be missing from, and no lookup at the call that could fail."
+    why: "A closure that calls a closure parameter of the HOF it is written in is the same case one dimension over: each instance of the HOF binds the parameter to its own call site's helper and captures, so the closure is different code in each, and is made here per instance, capturing what the parameter stands for there."
+    why: "Each (body, arguments, instance) triple gets its sites once. One asked for again — a closure-HOF template whose per-call-site instance is emitted more than once, or a site whose own HOF instance re-enters the same template — reuses them, which is also what ends the recursion. A per-instance site asked for while its own expansion is in progress never reuses one — its instance is new each time — so that request is an expansion without end and is E_CLOSURE_RECURSION. The calls are pointed at this body's instances before any site body is emitted (a site nested in another's closure is called from that helper) and again after, because a nested request for the same template under different arguments overwrites them."
+)
+fn CodeGen_emit_template_closure_sites(cg: *CodeGen, tmpl_body: *ASTNode, args: string, inst: string, binding: *ClosureParamBinding)
+    if tmpl_body == null return end
+    // Nothing is made for a body with no site or chain of its own here — and
+    // nothing of the emission state is touched either.
+    mut any: bool = false
+    for p in 0 .. cg.cl.pending_calls.length
+        if CodeGen_pending_site_of(cg, p, tmpl_body, inst) any = true end
+    end
+    for ci in 0 .. cg.cl.iter_chains.length
+        if CodeGen_iter_chain_of(cg, ci, tmpl_body, inst) any = true end
+    end
+    if any == false and inst.length > 0 return end
+    mut saved_subst: *SubstitutionContext = SubstitutionContext.new(cg.arena, 4)
+    SubstitutionContext_copy(cg.arena, saved_subst, cg.substitution)
+    const saved_file: string = cg.site.src_file
+    // The sites are emitted between function bodies, so the per-function state
+    // the surrounding emission holds (a previous body's `ensure` clauses, its
+    // return type) must not reach them: they are emitted
+    // exactly as a site outside any template is, from a clean slate — with the
+    // closure parameter binding this body's sites are made under, and no other.
+    mut saved_ensures: *ASTNode = cg.current_ensures
+    const saved_ret: *Ty = cg.current_result_ty
+    const saved_binding: *ClosureParamBinding = cg.cl.cur_binding
+    cg.current_ensures = null
+    cg.current_result_ty = null
+    cg.cl.cur_binding = binding
+    // The group's site index per pending entry, -1 when it is not this body's.
+    mut group: Vec<i64> = Vec.new(cg.arena, 4)
+    mut fresh: Vec<i64> = Vec.new(cg.arena, 4)
+    for p in 0 .. cg.cl.pending_calls.length
+        if CodeGen_pending_site_of(cg, p, tmpl_body, inst) == false
+            group.push(-1)
+            continue
+        end
+        const call: *ASTNode = cg.cl.pending_calls[p]
+        mut k: i64 = -1
+        for ki in 0 .. cg.cl.closure_callsites.length
+            if cg.cl.closure_callsites[ki] == call and cg.cl.closure_targs[ki].eq(args) and cg.cl.closure_insts[ki].eq(inst) and (cg.cl.closure_tparams[ki].length > 0 or inst.length > 0)
+                k = ki
+                break
+            end
+        end
+        if k < 0 and inst.length > 0 and CodeGen_bound_in_progress(cg, call)
+            CodeGen_error(cg, call.line, "E_CLOSURE_RECURSION: '".concat(cg.arena, CodeGen_closure_hof_label(cg, call)).concat(cg.arena, "' is called here with a closure that calls a closure parameter of the function it is written in, and that call is reached again from its own instance: every instance needs another one, around a new closure, so the instances have no end."), "  hint: a closure is a new type at every call site, so a closure-taking function that recurses must not hand on its own closure parameter, bare or inside a closure — recurse in a loop in its own body, or in a helper that takes no closure.")
+            group.push(-1)
+            continue
+        end
+        if k < 0
+            k = cg.cl.closure_callsites.length
+            mut tparams: string = ""
+            if cg.cl.pending_tmpl[p] != null tparams = cg.cl.pending_tmpl[p].lexeme end
+            CodeGen_add_closure_site(cg, call, cg.cl.pending_encl[p], tparams, args, inst, CodeGen_new_closure_iname(cg, call), cg.cl.pending_files[p])
+            fresh.push(k)
+        end
+        group.push(k)
+    end
+    // Every declaration of the new sites before any of their bodies — a closure
+    // nested in another is registered after the one whose body calls it — and
+    // of the template's fused chains' helpers too: a closure body may hold a
+    // chain, and a chain closure may call a closure's HOF instance.
+    for fi in 0 .. fresh.length
+        CodeGen_emit_closure_site(cg, fresh[fi], true)
+    end
+    mut fresh_chains: Vec<i64> = Vec.new(cg.arena, 4)
+    CodeGen_template_iter_chains(cg, tmpl_body, args, inst, &fresh_chains, true)
+    CodeGen_point_group_calls(cg, &group)
+    for fi in 0 .. fresh.length
+        const call: *ASTNode = cg.cl.closure_callsites[fresh[fi]]
+        if inst.length > 0 Vec_push<*ASTNode>(&cg.cl.bound_stack, call) end
+        cg.cl.cur_binding = binding
+        CodeGen_emit_closure_site(cg, fresh[fi], false)
+        if inst.length > 0 cg.cl.bound_stack.truncate(cg.cl.bound_stack.length - 1) end
+        // A nested request may have re-pointed this body's calls.
+        CodeGen_point_group_calls(cg, &group)
+    end
+    cg.cl.cur_binding = binding
+    CodeGen_template_iter_chain_bodies(cg, args, &fresh_chains)
+    CodeGen_point_group_calls(cg, &group)
+    // Point each chain at THIS instantiation's helpers again: a nested request
+    // for the template under other arguments re-points them.
+    mut again: Vec<i64> = Vec.new(cg.arena, 1)
+    CodeGen_template_iter_chains(cg, tmpl_body, args, inst, &again, false)
+    SubstitutionContext_copy(cg.arena, cg.substitution, saved_subst)
+    CodeGen_set_src_file(cg, saved_file)
+    cg.current_ensures = saved_ensures
+    cg.current_result_ty = saved_ret
+    cg.cl.cur_binding = saved_binding
+end
+
+// Point every pending call of a group (@field(group): the site index per
+// pending entry, -1 when the entry is not the group's) at its site's instance.
+fn CodeGen_point_group_calls(cg: *CodeGen, group: *Vec<i64>)
+    for p in 0 .. group.length
+        if group[p] >= 0
+            cg.cl.pending_calls[p].scope = cg.cl.closure_inames[group[p]]
+        end
+    end
+end
+
+// True when the per-instance expansion of call site @field(call) is in progress.
+fn CodeGen_bound_in_progress(cg: *CodeGen, call: *ASTNode) -> bool
+    for i in 0 .. cg.cl.bound_stack.length
+        if cg.cl.bound_stack[i] == call return true end
+    end
+    return false
+end
+
+// The active substitution's arguments, as types.
+fn CodeGen_subst_arg_tys(cg: *CodeGen) -> Vec<*Ty>
+    mut out: Vec<*Ty> = Vec_new<*Ty>(cg.arena, 2)
+    for i in 0 .. cg.substitution.bound.names.length
+        out.push(TyBindings_type(&cg.substitution.bound, i))
+    end
+    return out
+end
+
+// The active substitution's arguments, joined as an instantiation lists them.
+fn CodeGen_subst_args_joined(cg: *CodeGen) -> string
+    mut out: string = ""
+    for i in 0 .. cg.substitution.param_types.length
+        if i > 0 out = out.concat(cg.arena, ",") end
+        out = out.concat(cg.arena, cg.substitution.param_types[i])
+    end
+    return out
+end
+
+// The captures of closure @field(clo) (CaptureSet, cg_registries.blz), each
+// typed as its binding is declared — or, for one standing for an enclosing
+// closure parameter's capture, as that capture is.
+fn CodeGen_capture_set(cg: *CodeGen, clo: *ASTNode, enclosing: *ASTNode, report: bool) -> CaptureSet
+    mut cs: CaptureSet = CaptureSet { names: Vec.new(cg.arena, 8), keys: Vec.new(cg.arena, 8), ctypes: Vec.new(cg.arena, 8), byref: Vec.new(cg.arena, 8), held: Vec.new(cg.arena, 8) }
+    mut names: Vec<string> = Vec.new(cg.arena, 8)
+    mut cnames: Vec<string> = Vec.new(cg.arena, 8)
+    mut held: Vec<i64> = Vec.new(cg.arena, 8)
+    CodeGen_capture_entries(cg, clo, enclosing, &names, &cnames, &held, clo.line, report)
+    for c in 0 .. names.length
+        cs.names.push(cnames[c])
+        cs.keys.push(names[c])
+        if held[c] >= 0
+            mut at: i64 = 0
+            const pb: *ClosureParamBinding = CodeGen_binding_cap(cg, held[c], &at)
+            cs.ctypes.push(pb.caps.ctypes[at])
+            cs.byref.push(pb.caps.byref[at])
+            cs.held.push(true)
+        else
+            cs.ctypes.push(CodeGen_resolve_capture_type(cg, enclosing, clo, names[c], report))
+            cs.byref.push(CodeGen_capture_by_ref(cg, enclosing, clo, names[c]))
+            cs.held.push(false)
+        end
+    end
+    return cs
+end
+
+// Emit a sibling helper holding the closure body. Captured outer locals are
+// appended to the parameter list after the closure's own parameters.
+//
+@doc(
+    purpose: "Emit a closure helper's FORWARD DECLARATION — its signature, terminated by `;`."
+    why: "Closure helpers are emitted in registration order, and a closure nested "
+         "inside another is registered AFTER the one whose body calls it. C needs "
+         "the callee declared first, so the nested helper's definition arrived too "
+         "late and GCC reported `implicit declaration of function 'apply__clo1'` "
+         "followed by `conflicting types` — for source the author did write, with "
+         "the front end entirely clean. Declaring every helper up front makes the "
+         "emission order stop mattering, which is the property that was missing "
+         "rather than a particular order being wrong. @field(clo) @field(helper)"
+    why: "Mirrors CodeGen_emit_closure_helper's parameter list exactly — the same "
+         "declared types, then the same captures in the same order, with a `*` on "
+         "the mutable ones — but registers NOTHING: the body emission clears and "
+         "rebuilds the variable table itself, and seeding it here would leave "
+         "bindings from a helper that has not begun."
+)
+fn CodeGen_emit_closure_forward(cg: *CodeGen, clo: *ASTNode, helper: string, cs: *CaptureSet)
+    CodeGen_emit(cg, "static ")
+    if clo.condition != null
+        CodeGen_emit_type_node(cg, clo.condition)
+    else
+        CodeGen_emit(cg, TY_RESULT_VOID_C)
+    end
+    CodeGen_emit3(cg, " ", helper, "(")
+    mut first: bool = true
+    for i in 0 .. clo.children.length
+        mut p: *ASTNode = clo.children[i]
+        if first == false CodeGen_emit(cg, ", ") end
+        first = false
+        if p.condition != null
+            CodeGen_emit_type_node(cg, p.condition)
+        else
+            CodeGen_emit(cg, "i64")
+        end
+        CodeGen_emit2(cg, " ", ASTNode_c_name(p))
+    end
+    CodeGen_emit_site_param(cg, clo, first)
+    if CodeGen_fn_takes_site(clo) first = false end
+    for c in 0 .. cs.names.length
+        if first == false CodeGen_emit(cg, ", ") end
+        first = false
+        CodeGen_emit(cg, cs.ctypes[c])
+        if cs.byref[c] CodeGen_emit(cg, "*") end
+        CodeGen_emit2(cg, " ", cs.names[c])
+    end
+    CodeGen_emit_line(cg, ");")
+end
+
+@doc(
+    purpose: "Emit a closure literal @field(clo) as its sibling C helper @field(helper): the closure's parameters, then the caller's site when it declares a `require`, then its captures; its contracts, its body, and its fall-through success return."
+    why: "A closure is a function like any other, so its `require` and `ensure` are checked like any other's (R69 D1) — the require naming the call of the closure the HOF wrote (`body(x)`), an ensure naming @field(label). They used to be neither typechecked nor emitted: a contract on a closure compiled and was silently never checked."
+)
+fn CodeGen_emit_closure_helper(cg: *CodeGen, clo: *ASTNode, enclosing: *ASTNode, helper: string, cs: *CaptureSet, label: string)
+    // The tasks its body starts are made with it, as an instance's are
+    // (CodeGen_emit_instance_spawns): a closure may be emitted once per
+    // instance of the body it is written in, each under types of its own.
+    const saved_inst: string = cg.site.body_inst
+    cg.site.body_inst = helper
+    for k in 0 .. FN_LITERAL_PARTS
+        CodeGen_scan_spawns(cg, FnLiteral_part(clo, k), enclosing)
+    end
+    CodeGen_clear_vars(cg)
+    cg.defers.clear()
+    cg.frame_node = clo
+    cg.defer_loop_base = 0
+    CodeGen_name_frame(cg, helper, label)
+    CodeGen_emit(cg, "static ")
+    CodeGen_emit_return_type(cg, clo.condition)
+    CodeGen_emit3(cg, " ", helper, "(")
+    mut first: bool = true
+    for i in 0 .. clo.children.length
+        mut p: *ASTNode = clo.children[i]
+        if first == false CodeGen_emit(cg, ", ") end
+        first = false
+        if p.condition != null
+            CodeGen_emit_type_node(cg, p.condition)
+            CodeGen_register_binding(cg, p, CodeGen_type_node_text(cg, p.condition))
+        else
+            CodeGen_emit(cg, "i64")
+            CodeGen_register_binding(cg, p, "i64")
+        end
+        CodeGen_emit2(cg, " ", ASTNode_c_name(p))
+    end
+    CodeGen_emit_site_param(cg, clo, first)
+    if CodeGen_fn_takes_site(clo) first = false end
+    mut ptrcaps: Vec<string> = Vec.new(cg.arena, 8)
+    for c in 0 .. cs.names.length
+        if first == false CodeGen_emit(cg, ", ") end
+        first = false
+        CodeGen_emit(cg, cs.ctypes[c])
+        if cs.byref[c]
+            CodeGen_emit(cg, "*")
+            ptrcaps.push(cs.keys[c])
+        end
+        CodeGen_emit2(cg, " ", cs.names[c])
+        VarRegistry_register(cg.arena, cg.vars, cs.keys[c], cs.names[c], cs.ctypes[c])
+    end
+    CodeGen_emit_line(cg, ") {")
+    cg.indent_level = cg.indent_level + 1
+    cg.cl.cur_helper_ptr_captures = ptrcaps
+    const saved_clo: *ASTNode = cg.cl.cur_helper_clo
+    cg.cl.cur_helper_clo = clo
+    // `ambient` in the body is the arena the closure inherited — until a
+    // `with arena` block of its own opens.
+    const saved_binding: string = cg.current_ambient_binding
+    const saved_closure_ambient: string = cg.closure_ambient
+    cg.current_ambient_binding = ""
+    cg.closure_ambient = ""
+    for c in 0 .. cs.names.length
+        if cs.names[c].eq(ARENA_HINT_CLOSURE_AMBIENT) cg.closure_ambient = ARENA_HINT_CLOSURE_AMBIENT end
+    end
+    const saved_ensures: *ASTNode = cg.current_ensures
+    const names_saved: CgNames = CodeGen_names_open(cg)
+    const saved_fn: string = cg.site.contract_fn
+    const saved_decl: string = cg.site.contract_decl
+    cg.site.contract_fn = label
+    cg.site.contract_decl = ""
+    CodeGen_emit_require_checks(cg, clo)
+    const site_saved: bool = CodeGen_body_site_open(cg, clo)
+    CodeGen_emit_old_captures(cg, clo)
+    cg.current_ensures = clo.alt_body
+    const saved_post: bool = cg.post_exit
+    CodeGen_post_exit_begin(cg, clo.alt_body, clo.body)
+    CodeGen_emit_literal_body(cg, clo.body)
+    CodeGen_emit_fallthrough_ensures(cg, clo.alt_body, clo.body)
+    CodeGen_emit_implicit_success(cg, clo.body)
+    CodeGen_post_exit_end(cg, clo.alt_body)
+    cg.post_exit = saved_post
+    cg.current_ensures = saved_ensures
+    CodeGen_names_close(cg, names_saved)
+    cg.site.contract_fn = saved_fn
+    cg.site.contract_decl = saved_decl
+    cg.cl.cur_helper_ptr_captures.clear()
+    cg.cl.cur_helper_clo = saved_clo
+    cg.current_ambient_binding = saved_binding
+    cg.closure_ambient = saved_closure_ambient
+    cg.indent_level = cg.indent_level - 1
+    CodeGen_body_site_close(cg, site_saved)
+    CodeGen_emit_line(cg, "}")
+    cg.site.body_inst = saved_inst
+end
+
+// Emit a per-call-site monomorphized instance of the HOF. The closure parameter
+// at `cidx` is dropped; captured outer locals are appended to the signature and
+// threaded into the `body(...)` helper calls (via the ClosureParamBinding in cur_binding).
+// Forward declaration for a closure-HOF INSTANCE (`apply__clo1`). The nested
+// case needs this one as much as the helper's: the OUTER closure body calls the
+// instance monomorphized for the INNER closure, and that instance is emitted
+// after it. Mirrors the signature below exactly — the injected ambient arena
+// first when the HOF is `allocs`, then every parameter but the closure slots,
+// then each closure's captures with a `*` on each one passed by reference — and registers
+// nothing, since the body emission clears and rebuilds the variable table
+// itself. @field(site) is the call site's bindings, one per closure parameter.
+fn CodeGen_emit_closure_hof_forward(cg: *CodeGen, hof: *ASTNode, iname: string, site: *ClosureParamBinding)
+    if hof.condition != null
+        CodeGen_emit_type_node(cg, hof.condition)
+    else
+        CodeGen_emit(cg, TY_RESULT_VOID_C)
+    end
+    CodeGen_emit3(cg, " ", iname, "(")
+    mut first: bool = true
+    if hof.is_allocs
+        CodeGen_emit(cg, "Arena* __blitz_arena")
+        first = false
+    end
+    for i in 0 .. hof.children.length
+        mut p: *ASTNode = hof.children[i]
+        if CodeGen_is_closure_param_node(p) continue end
+        if first == false CodeGen_emit(cg, ", ") end
+        first = false
+        if p.condition != null
+            CodeGen_emit_type_node(cg, p.condition)
+        else
+            CodeGen_emit(cg, "i64")
+        end
+        CodeGen_emit2(cg, " ", ASTNode_c_name(p))
+    end
+    CodeGen_emit_site_param(cg, hof, first)
+    if CodeGen_fn_takes_site(hof) first = false end
+    mut sb: *ClosureParamBinding = site
+    mut j: i64 = 0
+    loop
+        if sb == null break end
+        for c in 0 .. sb.caps.names.length
+            if first == false CodeGen_emit(cg, ", ") end
+            first = false
+            CodeGen_emit(cg, sb.caps.ctypes[c])
+            if sb.caps.byref[c] CodeGen_emit(cg, "*") end
+            CodeGen_emit2(cg, " ", CodeGen_hof_capture_param(cg, sb.caps.names[c], j))
+        end
+        sb = sb.next
+        j = j + 1
+    end
+    CodeGen_emit_line(cg, ");")
+end
+
+@doc(
+    purpose: "The name a HOF instance gives the parameter that carries capture @field(name) of the closure bound to its @field(j)-th closure parameter through to that closure's helper."
+    why: "A capture only passes through a HOF instance: the HOF's body never names it, and the helper that does declares it under its own name. The HOF's parameters and locals are the HOF author's names, chosen with no knowledge of what some caller's closure captures — so a capture spelled like one of them (`x` beside `apply(x: i64, body)`) redefined that parameter in C. The name is in the compiler's `__blitz_` namespace, which every hidden name it emits (`__blitz_arena`, `__blitz_ambient`, `__blitz_site`) already relies on and which C reserves to the implementation."
+    why: "Two closures of one call site may capture the same binding, and each passes its own copy through (a by-reference one as the same pointer), so each closure after the first carries its captures under its own prefix (`__blitz_cap1_x`)."
+)
+fn CodeGen_hof_capture_param(cg: *CodeGen, name: string, j: i64) -> string
+    if j == 0 return "__blitz_cap_".concat(cg.arena, name) end
+    return "__blitz_cap".concat(cg.arena, String.fromInt(cg.arena, j)).concat(cg.arena, "_").concat(cg.arena, name)
+end
+
+// The call site's bindings @field(site) (from its @field(j)-th closure
+// parameter on) as an instance sees them: the same helpers and closures, each
+// capture under the name the instance's signature gives it.
+fn CodeGen_instance_bindings(cg: *CodeGen, site: *ClosureParamBinding, j: i64) -> *ClosureParamBinding
+    if site == null return null end
+    mut ib: *ClosureParamBinding = ClosureParamBinding.alloc(cg.arena)
+    ib.param = site.param
+    ib.name = site.name
+    ib.helper = site.helper
+    ib.lit = site.lit
+    ib.caps = CaptureSet { names: Vec.new(cg.arena, 8), keys: Vec.new(cg.arena, 8), ctypes: site.caps.ctypes, byref: site.caps.byref, held: site.caps.held }
+    for c in 0 .. site.caps.names.length
+        const pname: string = CodeGen_hof_capture_param(cg, site.caps.names[c], j)
+        ib.caps.names.push(pname)
+        ib.caps.keys.push(pname)
+    end
+    ib.next = CodeGen_instance_bindings(cg, site.next, j + 1)
+    return ib
+end
+
+fn CodeGen_emit_closure_hof_instance(cg: *CodeGen, hof: *ASTNode, iname: string, site: *ClosureParamBinding)
+    // A generic HOF's body is a template body too: its own closure sites come
+    // first, under this instance's arguments (the substitution in force).
+    const hof_args: string = CodeGen_subst_args_joined(cg)
+    CodeGen_emit_template_closure_sites(cg, hof, hof_args, "", null)
+    // What each closure parameter stands for in THIS instance: the call site's
+    // helper, and its captures under the names this instance's signature
+    // gives them. The body reads it at each call of the parameter, and so does
+    // every closure in the body that calls the parameter — made here, per
+    // instance, before the body that calls them.
+    const pb: *ClosureParamBinding = CodeGen_instance_bindings(cg, site, 0)
+    CodeGen_emit_template_closure_sites(cg, hof, hof_args, iname, pb)
+    const saved_inst: string = CodeGen_emit_instance_spawns(cg, hof, iname)
+    CodeGen_clear_vars(cg)
+    cg.defers.clear()
+    cg.frame_node = hof
+    cg.defer_loop_base = 0
+    // The instance is the HOF's lines, from its signature on.
+    CodeGen_map_line(cg, hof)
+    // Named as the HOF: one instance per call site is the compiler's, not
+    // its author's; a generic HOF's with the arguments of this instance.
+    mut hof_name: string = hof.lexeme
+    if CodeGen_template_index_by_name(cg, hof.lexeme) >= 0
+        const inst: string = CodeGen_instance_spelling(cg, hof.lexeme, CodeGen_subst_arg_tys(cg), false)
+        if inst.length > 0 hof_name = inst end
+    end
+    CodeGen_name_frame(cg, iname, hof_name)
+    CodeGen_emit_return_type(cg, hof.condition)
+    CodeGen_emit3(cg, " ", iname, "(")
+    mut first: bool = true
+    // A generic `allocs` HOF taking a closure param must still receive the
+    // synthetic ambient arena as its first C param. The regular generic
+    // monomorphization injects it (codegen_generics.blz), but this
+    // closure-HOF instance path needs it too so `ambient` used in the HOF's
+    // own body has __blitz_arena in scope. Mirror it here (signature side);
+    // the call site threads the matching argument.
+    if hof.is_allocs
+        CodeGen_register_var(cg, "__blitz_arena", "Arena*")
+        CodeGen_emit(cg, "Arena* __blitz_arena")
+        first = false
+    end
+    for i in 0 .. hof.children.length
+        mut p: *ASTNode = hof.children[i]
+        if CodeGen_is_closure_param_node(p) continue end
+        if first == false CodeGen_emit(cg, ", ") end
+        first = false
+        if p.condition != null
+            CodeGen_emit_type_node(cg, p.condition)
+            CodeGen_register_binding(cg, p, CodeGen_type_node_text(cg, p.condition))
+        else
+            CodeGen_emit(cg, "i64")
+            CodeGen_register_binding(cg, p, "i64")
+        end
+        CodeGen_emit2(cg, " ", ASTNode_c_name(p))
+    end
+    CodeGen_emit_site_param(cg, hof, first)
+    if CodeGen_fn_takes_site(hof) first = false end
+    mut sb: *ClosureParamBinding = site
+    mut ib: *ClosureParamBinding = pb
+    loop
+        if sb == null break end
+        for c in 0 .. sb.caps.names.length
+            if first == false CodeGen_emit(cg, ", ") end
+            first = false
+            CodeGen_emit(cg, sb.caps.ctypes[c])
+            if sb.caps.byref[c] CodeGen_emit(cg, "*") end
+            const pname: string = ib.caps.names[c]
+            CodeGen_emit2(cg, " ", pname)
+            // The closure's inherited ambient only passes through the HOF to the
+            // helper: it is not an arena of the HOF's own body.
+            if sb.caps.names[c].eq(ARENA_HINT_CLOSURE_AMBIENT) == false
+                CodeGen_register_var(cg, pname, sb.caps.ctypes[c])
+            end
+        end
+        sb = sb.next
+        ib = ib.next
+    end
+    CodeGen_emit_line(cg, ") {")
+    cg.indent_level = cg.indent_level + 1
+    CodeGen_emit_param_aliases(cg, hof)
+    // The HOF's file's grants hold for its body, the closures it calls included.
+    CodeGen_emit_grants_enter(cg)
+    const saved_binding: *ClosureParamBinding = cg.cl.cur_binding
+    cg.cl.cur_binding = pb
+    cg.current_func_name = iname
+    CodeGen_note_fn_decl(cg, hof)
+    // The HOF's contracts, exactly as its un-specialized body would carry them:
+    // an instance is the HOF's own body, emitted once per call site.
+    const saved_ensures: *ASTNode = cg.current_ensures
+    const names_saved: CgNames = CodeGen_names_open(cg)
+    const saved_fn: string = cg.site.contract_fn
+    const saved_decl: string = cg.site.contract_decl
+    cg.site.contract_fn = hof.lexeme
+    cg.site.contract_decl = hof.lexeme
+    CodeGen_emit_require_checks(cg, hof)
+    const site_saved: bool = CodeGen_body_site_open(cg, hof)
+    CodeGen_emit_old_captures(cg, hof)
+    cg.current_ensures = hof.alt_body
+    const saved_post: bool = cg.post_exit
+    CodeGen_post_exit_begin(cg, hof.alt_body, hof.body)
+    CodeGen_emit_decl_body(cg, hof.body)
+    CodeGen_emit_fallthrough_ensures(cg, hof.alt_body, hof.body)
+    CodeGen_emit_implicit_success(cg, hof.body)
+    CodeGen_post_exit_end(cg, hof.alt_body)
+    cg.post_exit = saved_post
+    cg.current_ensures = saved_ensures
+    CodeGen_names_close(cg, names_saved)
+    cg.site.contract_fn = saved_fn
+    cg.site.contract_decl = saved_decl
+    cg.cl.cur_binding = saved_binding
+    cg.indent_level = cg.indent_level - 1
+    CodeGen_body_site_close(cg, site_saved)
+    CodeGen_emit_line(cg, "}")
+    cg.site.body_inst = saved_inst
+end
+
+@doc(
+    purpose: "The trailing capture arguments of a call of closure @field(clo)'s helper (or of the HOF instance made for it), as C text — each preceded by `, ` — resolved against @field(enclosing), the function or test the closure is written in."
+    why: "One emitter for every place a closure's captures are passed: a closure call site's HOF instance and a fused chain's helper calls alike, so a closure captures the same bindings the same way wherever it is written."
+    why: "A by-reference capture passes the binding's address — which, when the call is emitted inside another closure's helper that itself holds the binding by reference, is the pointer that helper already has: `&calls` there would be the address of the pointer. A by-value capture of such a binding reads through it. The inherited ambient arena is the call site's own (@field(line) names it if there is none)."
+)
+fn CodeGen_capture_args_text(cg: *CodeGen, clo: *ASTNode, enclosing: *ASTNode, line: i64) -> string
+    mut out: string = ""
+    if clo == null return out end
+    mut caps: Vec<string> = Vec.new(cg.arena, 8)
+    mut cnames: Vec<string> = Vec.new(cg.arena, 8)
+    mut held: Vec<i64> = Vec.new(cg.arena, 8)
+    CodeGen_capture_entries(cg, clo, enclosing, &caps, &cnames, &held, line, false)
+    for c in 0 .. caps.length
+        // The binding's Blitz name, which the lexical questions ask, and the
+        // C name it is written under.
+        const name: string = caps[c]
+        const cname: string = cnames[c]
+        out = out.concat(cg.arena, ", ")
+        if held[c] >= 0
+            // An enclosing closure parameter's capture: every function made
+            // for this instance declares it in the form it is passed in.
+            out = out.concat(cg.arena, cname)
+            continue
+        end
+        if name.eq(ARENA_HINT_CLOSURE_AMBIENT)
+            // The call site's own ambient arena: the one the closure inherits.
+            const amb: string = CodeGen_resolve_ambient(cg)
+            if amb.length == 0
+                CodeGen_error(cg, line, "L013: the closure passed here inherits an ambient arena, but none is in scope at the call.", "  hint: a compiler defect — ArenaHint_ambient_at and the emitter disagree about the ambient arena at this call.")
+                out = out.concat(cg.arena, "__blitz_ambient_requires_allocs_or_with_arena")
+                continue
+            end
+            out = out.concat(cg.arena, amb)
+            continue
+        end
+        // Held by reference when the binding this closure captures is the one
+        // the helper being emitted holds as a `T*` — not a local of that
+        // helper's body declared under the same name.
+        const held_by_ref: bool = CodeGen_ref_reads_ptr_capture(cg, CodeGen_outer_ref(cg, enclosing, clo, name), name)
+        if CodeGen_capture_by_ref(cg, enclosing, clo, name)
+            if held_by_ref == false out = out.concat(cg.arena, "&") end
+            out = out.concat(cg.arena, cname)
+        elif held_by_ref
+            out = out.concat(cg.arena, "(*").concat(cg.arena, cname).concat(cg.arena, ")")
+        else
+            out = out.concat(cg.arena, cname)
+        end
+    end
+    return out
+end
+
+// Append captured-value arguments at a closure call-site rewrite — every
+// closure argument's, in order, as the instance declares them. `firstarg`
+// tells whether any positional argument was already emitted.
+fn CodeGen_emit_callsite_capture_args(cg: *CodeGen, call: *ASTNode, firstarg: bool)
+    mut text: string = ""
+    for ai in 0 .. call.children.length
+        if call.children[ai].type == NodeType.FunctionLiteral
+            text = text.concat(cg.arena, CodeGen_capture_args_text(cg, call.children[ai], CodeGen_closure_enclosing(cg, call), call.line))
+        end
+    end
+    if text.length == 0 return end
+    if firstarg
+        CodeGen_emit(cg, text.slice(cg.arena, 2, text.length))
+    else
+        CodeGen_emit(cg, text)
+    end
+end
+
+// Drive the emission of all collected closure helpers + HOF instances. Handles
+// both monomorphic HOFs (FunctionDef) and generic HOFs (GenericDef template):
+// for a generic HOF the type-parameter substitution (e.g. T,R -> i64,i64) is set
+// active around the instance body so `mut acc: R` lowers to `mut acc: i64`. A
+// site inside a template is emitted under THAT template's substitution — its
+// closure is written in the template's terms — and its captures are resolved
+// there once, before the HOF's own substitution takes over for the instance.
+//
+// PASS 1 — every forward declaration, before ANY body. Returns the number of
+// sites declared, which is the bound PASS 2 takes.
+//
+// Emitting a declaration immediately before its own body is not enough: a
+// closure nested inside another is registered AFTER the one whose body calls
+// it, so its declaration still landed below the call. Declaring the whole set
+// first is what makes emission order stop mattering — the property that was
+// missing, rather than any particular order being right. The declarations also
+// precede the spawn trampolines, whose task bodies may call a closure's HOF
+// instance or a chain's helper.
+fn CodeGen_emit_closure_declarations(cg: *CodeGen) -> i64
+    // The sites known now are the ones outside every template. A template's
+    // sites are emitted with each of its bodies (CodeGen_emit_template_closure_sites),
+    // some of them from inside PASS 2 — which is why the bound is taken once,
+    // here, and not re-read as the list grows.
+    const n_sites: i64 = cg.cl.closure_callsites.length
+    for fk in 0 .. n_sites
+        CodeGen_emit_closure_site(cg, fk, true)
+    end
+    return n_sites
+end
+
+// PASS 2 — the bodies of the first @field(n_sites) sites.
+fn CodeGen_emit_closure_bodies(cg: *CodeGen, n_sites: i64)
+    for k in 0 .. n_sites
+        CodeGen_emit_closure_site(cg, k, false)
+    end
+end
+
+// The higher-order function a closure is passed to, by the name its author
+// wrote (ContractVerifier_written_callee — the certificate names it the same).
+fn CodeGen_closure_hof_label(cg: *CodeGen, call: *ASTNode) -> string
+    return ContractVerifier_written_callee(cg.arena, call)
+end
+
+// Emit closure site `k`: its helpers and HOF instance, as forward declarations
+// (`decl_only`) or as definitions. The call's closure arguments are paired, in
+// order, with the HOF's closure parameters; the first closure's helper is
+// `__clo_<k>` and each later one's `__clo_<k>_<j>`.
+fn CodeGen_emit_closure_site(cg: *CodeGen, k: i64, decl_only: bool)
+    const call: *ASTNode = cg.cl.closure_callsites[k]
+    const enclosing: *ASTNode = cg.cl.closure_enclosings[k]
+    const tparams: string = cg.cl.closure_tparams[k]
+    // The enclosing template's substitution (none outside a template): the
+    // closure, its captures and the HOF's type arguments are all written in it.
+    SubstitutionContext_clear(cg.substitution)
+    if tparams.length > 0 CodeGen_set_substitution(cg, tparams, cg.cl.closure_targs[k]) end
+    mut hof: *ASTNode = CodeGen_find_function(cg, call.left.lexeme)
+    mut gtmpl: *ASTNode = null
+    if hof == null
+        gtmpl = CodeGen_find_generic_hof_for_call(cg, call)
+        if gtmpl != null hof = gtmpl.body end
+    end
+    if hof == null or CodeGen_closure_param_index(hof) < 0
+        // The call was collected as a closure site and is emitted as a call to
+        // `iname`: a site with no HOF to make that instance from would reach
+        // GCC as an undeclared function.
+        if decl_only CodeGen_error(cg, call.line, "internal: the closure passed to '".concat(cg.arena, CodeGen_closure_hof_label(cg, call)).concat(cg.arena, "' here names no function with a closure parameter, so its call has no instance to name."), "  hint: a compiler defect — the typechecker accepted the call, so codegen must resolve the function it names (CodeGen_find_function, CodeGen_find_generic_hof_for_call).") end
+        SubstitutionContext_clear(cg.substitution)
+        return
+    end
+    mut hof_args: string = ""
+    if gtmpl != null
+        mut hof_tys: Vec<*Ty> = CodeGen_hof_call_tys(cg, call, gtmpl)
+        if hof_tys.length == 0
+            if decl_only CodeGen_error(cg, call.line, "internal: the type arguments of the call to '".concat(cg.arena, CodeGen_closure_hof_label(cg, call)).concat(cg.arena, "' here were not written and cannot be deduced, so its closure has no instance to be emitted in."), "  hint: a compiler defect — the typechecker accepted the call, so the arguments it deduced must be readable from its records (CodeGen_call_tys).") end
+            SubstitutionContext_clear(cg.substitution)
+            return
+        end
+        hof_args = Ty_list_c(cg.ty_print, cg.arena, &hof_tys)
+    end
+    // One binding per closure parameter, in order, each with its closure's
+    // captures as the helper declares them.
+    const site: *ClosureParamBinding = CodeGen_site_bindings(cg, call, hof, k, enclosing, decl_only == false)
+    if site == null
+        SubstitutionContext_clear(cg.substitution)
+        return
+    end
+    const iname: string = cg.cl.closure_inames[k]
+    // The helpers are the CALL SITE's code; the HOF instance below is the HOF's
+    // body, which may live in another file (std/iter.blz). Each names its own
+    // file in `#line` and in an overflow site's message.
+    CodeGen_set_src_file(cg, cg.cl.closure_files[k])
+    mut sb: *ClosureParamBinding = site
+    loop
+        if sb == null break end
+        if decl_only
+            CodeGen_emit_closure_forward(cg, sb.lit, sb.helper, &sb.caps)
+        else
+            // The forward declaration goes first so a helper this body calls but
+            // which is emitted LATER (a nested closure, registered after its
+            // caller) is already declared.
+            CodeGen_emit_closure_helper(cg, sb.lit, enclosing, sb.helper, &sb.caps, ContractVerifier_closure_passed(cg.arena, CodeGen_closure_hof_label(cg, call)))
+        end
+        sb = sb.next
+    end
+    // A generic HOF's signature and body name ITS type parameters, so the
+    // instance is emitted under the HOF's substitution.
+    SubstitutionContext_clear(cg.substitution)
+    if gtmpl != null
+        CodeGen_set_src_file(cg, CodeGen_file_of_decl(cg, gtmpl))
+    else
+        CodeGen_set_src_file(cg, CodeGen_file_of_decl(cg, hof))
+    end
+    if gtmpl != null CodeGen_set_substitution(cg, gtmpl.lexeme, hof_args) end
+    if decl_only
+        CodeGen_emit_closure_hof_forward(cg, hof, iname, site)
+    else
+        CodeGen_emit_closure_hof_instance(cg, hof, iname, site)
+    end
+    SubstitutionContext_clear(cg.substitution)
+end
+
+@doc(
+    purpose: "The bindings of closure site @field(k): one per closure parameter of @field(hof), in order, each paired with the call's closure argument in the same order and carrying that closure's helper name and captures (resolved against @field(enclosing), reported when @field(report)). Null when the call does not pass exactly one closure per closure parameter."
+    why: "Every closure parameter of a HOF is bound at its call site, not only the first: a second one used to reach the instance as a C parameter of the phantom type `__fn_type__`. Pairing in order is the pairing the typechecker checked, since a closure is only ever passed in a closure-typed slot."
+)
+fn CodeGen_site_bindings(cg: *CodeGen, call: *ASTNode, hof: *ASTNode, k: i64, enclosing: *ASTNode, report: bool) -> *ClosureParamBinding
+    mut head: *ClosureParamBinding = null
+    mut tail: *ClosureParamBinding = null
+    mut ai: i64 = 0
+    mut j: i64 = 0
+    for pi in 0 .. hof.children.length
+        const p: *ASTNode = hof.children[pi]
+        if CodeGen_is_closure_param_node(p) == false continue end
+        loop
+            if ai >= call.children.length break end
+            if call.children[ai].type == NodeType.FunctionLiteral break end
+            ai = ai + 1
+        end
+        if ai >= call.children.length return null end
+        mut b: *ClosureParamBinding = ClosureParamBinding.alloc(cg.arena)
+        b.param = p
+        b.name = p.lexeme
+        b.lit = call.children[ai]
+        b.helper = "__clo_".concat(cg.arena, String.fromInt(cg.arena, k))
+        if j > 0 b.helper = b.helper.concat(cg.arena, "_").concat(cg.arena, String.fromInt(cg.arena, j)) end
+        b.caps = CodeGen_capture_set(cg, b.lit, enclosing, report)
+        if head == null
+            head = b
+        else
+            tail.next = b
+        end
+        tail = b
+        ai = ai + 1
+        j = j + 1
+    end
+    for rest in ai .. call.children.length
+        if call.children[rest].type == NodeType.FunctionLiteral return null end
+    end
+    return head
+end
+
+// ============================================================================
+// Fused iterator chains.
+//
+// `v.iter().map(f).filter(g).fold(init, h)` lowers to ONE loop (a GCC
+// statement-expression) with zero intermediate allocation. Each combinator's
+// closure becomes a sibling helper (`__iter_clo_<id>_<k>`); the fused loop calls
+// them in source->terminal order. The chain head — `v.iter()`, or its prefix
+// spelling `Vec_iter<T>(&v)` — is a syntactic marker: it is never emitted; the
+// loop reads the source Vec (the receiver, or the prefix form's first arg)
+// directly. Terminals `fold`/`sum`/`count`/`any`/`all`/`for_each`;
+// intermediates `map`/`filter`. A chain closure captures like any closure: its
+// captures are trailing parameters of its helper (CodeGen_capture_set), passed
+// at each call the fused loop makes (CodeGen_capture_args_text).
+// ============================================================================
+
+fn CodeGen_iter_is_terminal(name: string) -> bool
+    return Iter_is_terminal(name)
+end
+
+fn CodeGen_iter_is_intermediate(name: string) -> bool
+    return Iter_is_intermediate(name)
+end
+
+// Walk a terminal MethodCall's receiver chain down to the head (Iter_chain_head,
+// the shape the typechecker reads too). A receiver-form head (`v.iter()`) is
+// one only on a Vec receiver — the question TC_iter_chain_head asked, whose
+// verdict travels on the head (`scope` = "chain"): this pass runs before any
+// binding has a C type to resolve the receiver by.
+fn CodeGen_iter_chain_head(tnode: *ASTNode) -> *ASTNode
+    return Iter_fused_head(tnode)
+end
+
+// Collect the chain's combinator MethodCalls in TERMINAL-first order into `out`
+// (terminal at index 0, then each intermediate down toward the source). Returns
+// the head FunctionCall.
+fn CodeGen_iter_collect_chain(tnode: *ASTNode, out: *Vec<*ASTNode>) -> *ASTNode
+    return Iter_links(tnode, out)
+end
+
+// Pre-pass: tag every fused-iterator terminal with a chain id in ->scope and
+// record it, with the function or test it lies in (by identity) and the
+// `generic fn` template around it (@field(tmpl), null outside one), for helper
+// emission + fused-loop lowering. A chain in a template is tagged "generic"
+// here; each instantiation gives it an id of its own. So is a chain one of
+// whose closures calls a closure parameter of the HOF it lies in: each
+// instance of that HOF gives it an id of its own.
+fn CodeGen_collect_iter_chains(cg: *CodeGen, node: *ASTNode, enclosing: *ASTNode, tmpl: *ASTNode)
+    mut encl: *ASTNode = enclosing
+    mut in_tmpl: *ASTNode = tmpl
+    if node.type == NodeType.FunctionDef or node.type == NodeType.TestDef encl = node end
+    if node.type == NodeType.GenericDef and node.body != null and node.body.type == NodeType.FunctionDef
+        in_tmpl = node
+    end
+    mut walk: ASTWalk = ASTWalk.new(cg.arena, AST_kind_bit(NodeType.FileBoundary) | AST_kind_bit(NodeType.FunctionDef) | AST_kind_bit(NodeType.TestDef) | AST_kind_bit(NodeType.GenericDef) | AST_kind_bit(NodeType.MethodCall))
+    walk.from(node)
+    loop
+        const n: *ASTNode = walk.next()
+        if n == null return end
+        if n.type == NodeType.FileBoundary cg.cl.collect_file = n.lexeme end
+        // What is in a declaration of its own is that one's.
+        if n != node and (n.type == NodeType.FunctionDef or n.type == NodeType.TestDef or n.type == NodeType.GenericDef)
+            walk.skip()
+            if AST_may_hold(n, NodeType.MethodCall) CodeGen_collect_iter_chains(cg, n, encl, in_tmpl) end
+            continue
+        end
+        if n.type != NodeType.MethodCall or CodeGen_iter_is_terminal(n.lexeme) == false continue end
+        if CodeGen_iter_chain_head(n) != null
+            mut bound: *ASTNode = null
+            mut links: Vec<*ASTNode> = Vec.new(cg.arena, 8)
+            CodeGen_iter_collect_chain(n, &links)
+            for li in 0 .. links.length
+                if CodeGen_closure_names_param(cg, CodeGen_iter_closure_of(links[li]), encl) bound = encl end
+            end
+            if in_tmpl != null or bound != null
+                n.scope = "generic"
+            else
+                const id: i64 = cg.cl.iter_chain_id_counter
+                cg.cl.iter_chain_id_counter = id + 1
+                n.scope = String.fromInt(cg.arena, id)
+            end
+            // Prefix form: an explicit type argument registers the Vec<*T>
+            // monomorphization (see ASTNode_addChild).
+            Vec_push<*ASTNode>(&cg.cl.iter_chains, n)
+            Vec_push<*ASTNode>(&cg.cl.iter_enclosings, encl)
+            Vec_push<*ASTNode>(&cg.cl.iter_tmpls, in_tmpl)
+            Vec_push<*ASTNode>(&cg.cl.iter_hofs, bound)
+            cg.cl.iter_files.push(cg.cl.collect_file)
+        end
+    end
+end
+
+// The function or test a tagged chain terminal lies in — recorded by identity
+// when the chain was collected.
+fn CodeGen_iter_enclosing(cg: *CodeGen, tnode: *ASTNode) -> *ASTNode
+    for k in 0 .. cg.cl.iter_chains.length
+        if cg.cl.iter_chains[k] == tnode return cg.cl.iter_enclosings[k] end
+    end
+    return null
+end
+
+// True when recorded chain @field(ci) is made with a body of @field(body): the
+// same two reasons as a pending call site's (CodeGen_pending_site_of).
+fn CodeGen_iter_chain_of(cg: *CodeGen, ci: i64, body: *ASTNode, inst: string) -> bool
+    if inst.length > 0 return cg.cl.iter_hofs[ci] == body end
+    if cg.cl.iter_hofs[ci] != null return false end
+    const gdef: *ASTNode = cg.cl.iter_tmpls[ci]
+    return gdef != null and gdef.body == body
+end
+
+// Put in force the substitution recorded chain @field(ci)'s helpers are written
+// in under the arguments @field(args): its template's, or none.
+fn CodeGen_iter_chain_subst(cg: *CodeGen, ci: i64, args: string)
+    SubstitutionContext_clear(cg.substitution)
+    if cg.cl.iter_tmpls[ci] != null CodeGen_set_substitution(cg, cg.cl.iter_tmpls[ci].lexeme, args) end
+end
+
+@doc(
+    purpose: "Point every fused chain made with the body @field(tmpl_body) — a template's (@field(inst) empty), or the HOF instance @field(inst)'s — at its helpers for the instantiation @field(args). When @field(emit) is true, a pair asked for the first time gets a fresh id and its helpers' DECLARATIONS, under that instantiation's substitution, and is pushed onto @field(fresh) as (chain index, id) so the caller emits the definitions after its own declarations (CodeGen_template_iter_chain_bodies). Called before any body of that instantiation."
+    why: "A chain closure written in a `generic fn` may declare `fn(x: T) -> T` or capture a binding of type `T`, so its helper is a different C function in `f<i64>` and `f<f64>`. Emitting it once from the template, un-substituted, handed GCC a function over `T`. This is the rule the template's closure call sites already follow (CodeGen_emit_template_closure_sites): the helper exists by construction for every instantiation that uses it."
+)
+fn CodeGen_template_iter_chains(cg: *CodeGen, tmpl_body: *ASTNode, args: string, inst: string, fresh: *Vec<i64>, emit: bool)
+    for ci in 0 .. cg.cl.iter_chains.length
+        if CodeGen_iter_chain_of(cg, ci, tmpl_body, inst) == false continue end
+        const tnode: *ASTNode = cg.cl.iter_chains[ci]
+        mut id: string = ""
+        for ii in 0 .. cg.cl.iter_inst_chains.length
+            if cg.cl.iter_inst_chains[ii] == tnode and cg.cl.iter_inst_args[ii].eq(args) and cg.cl.iter_inst_insts[ii].eq(inst)
+                id = cg.cl.iter_inst_ids[ii]
+                break
+            end
+        end
+        if id.length == 0 and emit
+            const n: i64 = cg.cl.iter_chain_id_counter
+            cg.cl.iter_chain_id_counter = n + 1
+            id = String.fromInt(cg.arena, n)
+            Vec_push<*ASTNode>(&cg.cl.iter_inst_chains, tnode)
+            cg.cl.iter_inst_args.push(args)
+            cg.cl.iter_inst_insts.push(inst)
+            cg.cl.iter_inst_ids.push(id)
+            tnode.scope = id
+            // The helpers are written in the template's terms.
+            CodeGen_iter_chain_subst(cg, ci, args)
+            CodeGen_emit_chain_helpers(cg, ci, true)
+            SubstitutionContext_clear(cg.substitution)
+            fresh.push(ci)
+            fresh.push(n)
+        end
+        if id.length > 0 tnode.scope = id end
+    end
+end
+
+// The definitions of the chain helpers CodeGen_template_iter_chains declared
+// for the instantiation @field(args): @field(fresh) holds (chain index, id)
+// pairs.
+fn CodeGen_template_iter_chain_bodies(cg: *CodeGen, args: string, fresh: *Vec<i64>)
+    mut k: i64 = 0
+    loop
+        if k + 1 >= fresh.length break end
+        const ci: i64 = fresh[k]
+        const tnode: *ASTNode = cg.cl.iter_chains[ci]
+        const saved: string = tnode.scope
+        tnode.scope = String.fromInt(cg.arena, fresh[k + 1])
+        CodeGen_iter_chain_subst(cg, ci, args)
+        CodeGen_emit_chain_helpers(cg, ci, false)
+        SubstitutionContext_clear(cg.substitution)
+        tnode.scope = saved
+        k = k + 2
+    end
+end
+
+// The closure argument of a combinator. `fold` takes (init, closure) so the
+// closure is children[1]. `sum`/`count` take no closure. Everything else with a
+// closure (map/filter/for_each/any/all) takes it as children[0].
+fn CodeGen_iter_closure_of(comb: *ASTNode) -> *ASTNode
+    return Iter_closure_of(comb)
+end
+
+// Emit one sibling helper per combinator closure, named __iter_clo_<id>_<k> in
+// source->terminal order (k = 0 for the combinator nearest the source).
+// Emit every iterator-chain closure helper: its forward declaration
+// (`decl_only`) or its definition. The declarations are emitted ahead of ALL
+// closure helper bodies, because a closure body may itself contain a fused
+// chain and so call a chain helper defined later.
+fn CodeGen_emit_iter_chain_helpers(cg: *CodeGen, decl_only: bool)
+    for ci in 0 .. cg.cl.iter_chains.length
+        // A chain in a `generic fn` template gets its helpers per
+        // instantiation, and one calling a HOF's closure parameter per
+        // instance of that HOF (CodeGen_template_iter_chains).
+        if cg.cl.iter_tmpls[ci] != null or cg.cl.iter_hofs[ci] != null continue end
+        CodeGen_emit_chain_helpers(cg, ci, decl_only)
+    end
+end
+
+// Emit the helpers of recorded chain @field(ci) under the id its terminal's
+// `scope` holds: forward declarations (@field(decl_only)) or definitions.
+fn CodeGen_emit_chain_helpers(cg: *CodeGen, ci: i64, decl_only: bool)
+    mut tnode: *ASTNode = cg.cl.iter_chains[ci]
+    mut chain: Vec<*ASTNode> = Vec.new(cg.arena, 8)
+    mut head: *ASTNode = CodeGen_iter_collect_chain(tnode, &chain)
+    if head == null return end
+    mut idstr: string = tnode.scope
+    mut k: i64 = 0
+    mut jj: i64 = chain.length - 1
+    loop
+        if jj < 0 break end
+        mut comb: *ASTNode = chain[jj]
+        mut clo: *ASTNode = CodeGen_iter_closure_of(comb)
+        if clo != null
+            CodeGen_set_src_file(cg, cg.cl.iter_files[ci])
+            mut hname: string = "__iter_clo_".concat(cg.arena, idstr)
+            hname = hname.concat(cg.arena, "_")
+            hname = hname.concat(cg.arena, String.fromInt(cg.arena, k))
+            // A chain closure captures like any closure: its captures are
+            // resolved against the function or test the chain lies in.
+            mut cs: CaptureSet = CodeGen_capture_set(cg, clo, cg.cl.iter_enclosings[ci], decl_only == false)
+            if decl_only
+                CodeGen_emit_closure_forward(cg, clo, hname, &cs)
+            else
+                CodeGen_emit_closure_helper(cg, clo, cg.cl.iter_enclosings[ci], hname, &cs, ContractVerifier_closure_passed(cg.arena, ".".concat(cg.arena, comb.lexeme)))
+            end
+        end
+        k = k + 1
+        jj = jj - 1
+    end
+end
+
+// Lower a tagged terminal chain to a fused statement-expression loop.
+// Build the C expression whose __typeof__ is the chain's final element type:
+// the `map` helpers composed over a sample source element. Filters don't change
+// the type. Used to type `sum`'s accumulator without source-level type info.
+fn CodeGen_iter_sample_typeexpr(cg: *CodeGen, chain: *Vec<*ASTNode>, idstr: string, enclosing: *ASTNode) -> string
+    mut sample: string = "__exact_it_src->data[0]"
+    mut k: i64 = 0
+    mut jj: i64 = chain.length - 1
+    loop
+        if jj < 1 break end
+        mut comb: *ASTNode = chain[jj]
+        if comb.lexeme.eq("map")
+            mut hname: string = "__iter_clo_".concat(cg.arena, idstr)
+            hname = hname.concat(cg.arena, "_")
+            hname = hname.concat(cg.arena, String.fromInt(cg.arena, k))
+            mut wrapped: string = hname.concat(cg.arena, "(")
+            wrapped = wrapped.concat(cg.arena, sample)
+            wrapped = wrapped.concat(cg.arena, CodeGen_iter_call_tail(cg, comb, enclosing))
+            sample = wrapped.concat(cg.arena, ")")
+        end
+        k = k + 1
+        jj = jj - 1
+    end
+    return sample
+end
+
+@doc(
+    purpose: "The trailing site argument (`, \"<site>\"`) of a fused chain's call to the helper of combinator @field(comb), or \"\" when that closure declares no `require`."
+    why: "No author wrote a call of a chain closure — the fused loop calls it — so its precondition names the construct that caused the call: the chain up to that combinator, as written, and its line."
+)
+fn CodeGen_iter_site_arg(cg: *CodeGen, comb: *ASTNode) -> string
+    if CodeGen_fn_takes_site(CodeGen_iter_closure_of(comb)) == false return "" end
+    return ", ".concat(cg.arena, CodeGen_site_literal(cg, CodeGen_call_site_text(cg, comb)))
+end
+
+// Everything a fused chain's call of a combinator's helper passes after the
+// element: the site when the closure declares a `require`, then its captures.
+fn CodeGen_iter_call_tail(cg: *CodeGen, comb: *ASTNode, enclosing: *ASTNode) -> string
+    const caps: string = CodeGen_capture_args_text(cg, CodeGen_iter_closure_of(comb), enclosing, comb.line)
+    return CodeGen_iter_site_arg(cg, comb).concat(cg.arena, caps)
+end
+
+// Build "__iter_clo_<id>_<k>".
+fn CodeGen_iter_helper_name(cg: *CodeGen, idstr: string, k: i64) -> string
+    mut hname: string = "__iter_clo_".concat(cg.arena, idstr)
+    hname = hname.concat(cg.arena, "_")
+    return hname.concat(cg.arena, String.fromInt(cg.arena, k))
+end
+
+// The integer type that the `sum()` at @field(tnode) adds in: its elements' own, and i64 for the members of an
+// enumeration, as `+` of two of them. "" for a float.
+fn CodeGen_iter_sum_int(cg: *CodeGen, tnode: *ASTNode) -> string
+    return Ty_int_name(TC_enum_as_int_tree(cg.tc, CodeGen_recorded_ty(cg, tnode)))
+end
+
+@doc(
+    purpose: "Emit one step of the `sum()` that ends the chain at @field(tnode): the element @field(elem), a C name, added to the accumulator."
+    why: "An integer's addition is exact or stops the program at its line, whoever writes the `+`: C's own wrapped, and 200 and 200 of a Vec<u8> were 144. So the step is what CodeGen_emit_ovf_binop makes of a written `+` in the same region: the runtime's helper at the elements' width, the jump to the form's label under `checked`, modular under `wrapping`. A float's addition has no such test."
+)
+fn CodeGen_emit_iter_sum(cg: *CodeGen, tnode: *ASTNode, elem: string)
+    const t: string = CodeGen_iter_sum_int(cg, tnode)
+    if t.length == 0
+        CodeGen_emit3(cg, "__it_acc = __it_acc + ", elem, "; ")
+        return
+    end
+    if cg.site.ovf_mode.eq("wrapping")
+        CodeGen_emit4(cg, "__it_acc = (", t, ")((uint64_t)__it_acc + (uint64_t)", elem)
+        CodeGen_emit(cg, "); ")
+        return
+    end
+    if cg.site.ovf_mode.eq("exact")
+        CodeGen_emit4(cg, "__it_acc = __blitz_ovf_add_", t, "(__it_acc, ", elem)
+        CodeGen_emit3(cg, ", \"", CodeGen_ovf_site_msg(cg, tnode), "\"); ")
+        return
+    end
+    CodeGen_emit3(cg, "if (__builtin_add_overflow(__it_acc, ", elem, ", &__it_acc)) ")
+    CodeGen_emit2(cg, CodeGen_ovf_fail_stmt(cg, tnode, "OutOfRange"), " ")
+end
+
+fn CodeGen_emit_iter_chain(cg: *CodeGen, tnode: *ASTNode)
+    mut chain: Vec<*ASTNode> = Vec.new(cg.arena, 8)
+    mut head: *ASTNode = CodeGen_iter_collect_chain(tnode, &chain)
+    if head == null return end
+    mut idstr: string = tnode.scope
+    mut term: string = tnode.lexeme
+    // The function or test the chain lies in: its closures' captures are its
+    // bindings, passed at every call of their helpers below.
+    const encl: *ASTNode = CodeGen_iter_enclosing(cg, tnode)
+
+    // The chain's own temporaries are EXACT-TYPED (the `__exact_` prefix
+    // tools/lint_auto_type.sh admits): `__exact_it_src` is the head's `*Vec<T>`
+    // argument, `__exact_it_s0` an element read out of its typed `data` array,
+    // and each later stage a call to a map helper declared with the closure's
+    // own return type. None is a literal or an arithmetic result, so C's
+    // deduced type is the Blitz type in every case.
+    // The source is a `*Vec<T>`: the prefix head's argument as written, or
+    // the receiver-form head's receiver — through a pointer as it is, and a
+    // value copied first (its header only; the elements are shared), so a
+    // receiver that is a call result has storage to point at.
+    if Iter_is_receiver_head(head)
+        const rt: *Ty = CodeGen_expr_ty(cg, head.left)
+        if rt == null
+            CodeGen_error(cg, head.line, "E_UFCS_RECV: the receiver of `.iter()` has no resolvable type, so the chain has no Vec to read.", "  hint: bind the receiver to an annotated local first (`const xs: Vec<i64> = ...`).")
+        end
+        if rt != null and rt.ptrs > 0
+            CodeGen_emit(cg, "({ __auto_type __exact_it_src = ")
+            CodeGen_visit_expr(cg, head.left)
+            CodeGen_emit(cg, "; ")
+        else
+            CodeGen_emit(cg, "({ __auto_type __exact_it_val = ")
+            CodeGen_visit_expr(cg, head.left)
+            CodeGen_emit(cg, "; __auto_type __exact_it_src = &__exact_it_val; ")
+        end
+    else
+        CodeGen_emit(cg, "({ __auto_type __exact_it_src = ")
+        if head.children.length >= 1
+            CodeGen_visit_expr(cg, head.children[0])
+        end
+        CodeGen_emit(cg, "; ")
+    end
+
+    // Accumulator declaration (varies by terminal).
+    if term.eq("fold")
+        // The accumulator is declared with the fold closure's OWN declared
+        // return type — the same type-node emitter every other closure-typed
+        // declaration in this file uses (CodeGen_emit_type_node, shared with
+        // CodeGen_emit_closure_forward/_helper) — not `__auto_type` deduced
+        // from the init EXPRESSION. An `__auto_type` reading a bare C literal
+        // (`0`) takes C's own default width for that literal (`int`), which
+        // can be narrower than the accumulator the closure actually computes
+        // in: `fold(0, fn(acc: i64, x: i64) -> i64 ...)` declared a 32-bit
+        // `int __it_acc`, so accumulating two 3e9 values wrapped to
+        // 1705032704 instead of 6000000000, and an f64 fold seeded with the
+        // bare literal `0` (rather than `0.0`) declared an `int` accumulator
+        // that silently truncated every fractional partial sum. A closure
+        // argument always carries an explicit return type in this position
+        // (the fused-chain grammar requires one); a closure without one has no
+        // type to declare the accumulator with, and is E_DECL_TYPE below.
+        mut fold_clo: *ASTNode = CodeGen_iter_closure_of(tnode)
+        if fold_clo != null and fold_clo.condition != null
+            CodeGen_emit_type_node(cg, fold_clo.condition)
+            CodeGen_emit(cg, " __it_acc = ")
+        else
+            // A fold whose closure declares no return type has no type for its
+            // accumulator; C deducing one from the init expression is the
+            // defect this declaration was fixed for, so it is a diagnostic.
+            CodeGen_error(cg, tnode.line, "E_DECL_TYPE: cannot declare the `fold` accumulator: its closure declares no return type.", "  hint: `fold(init, fn(acc: R, x: T) -> R ... end)` — the closure's return type is the accumulator's type.")
+            CodeGen_emit(cg, "__blitz_untyped __it_acc = ")
+        end
+        if tnode.children.length >= 1 CodeGen_visit_expr(cg, tnode.children[0]) end
+        CodeGen_emit(cg, "; ")
+    elif term.eq("count")
+        CodeGen_emit(cg, "i64 __it_acc = 0; ")
+    elif term.eq("for_each")
+        CodeGen_emit(cg, "i64 __it_acc = 0; ")
+    elif term.eq("any")
+        CodeGen_emit(cg, "bool __it_acc = false; ")
+    elif term.eq("all")
+        CodeGen_emit(cg, "bool __it_acc = true; ")
+    elif term.eq("sum")
+        mut acc: string = CodeGen_iter_sum_int(cg, tnode)
+        if acc.length == 0 acc = "__typeof__(".concat(cg.arena, CodeGen_iter_sample_typeexpr(cg, &chain, idstr, encl)).concat(cg.arena, ")") end
+        CodeGen_emit2(cg, acc, " __it_acc = 0; ")
+    end
+
+    // Each pass reads the Vec through its pointer and an element through its
+    // buffer: both checked (__BLZ_PD), as a written `v[i]` is.
+    if CodeGen_tags(cg)
+        CodeGen_emit(cg, "for (i64 __it_i = 0; __it_i < __BLZ_PD(__exact_it_src)->length; __it_i = __it_i + 1) { __auto_type __exact_it_s0 = __BLZ_PD(__BLZ_PD(__exact_it_src)->data)[__it_i]; ")
+    else
+        CodeGen_emit(cg, "for (i64 __it_i = 0; __it_i < __exact_it_src->length; __it_i = __it_i + 1) { __auto_type __exact_it_s0 = __exact_it_src->data[__it_i]; ")
+    end
+
+    // map/filter stages (source->terminal order; terminal at index 0 excluded).
+    mut stage: i64 = 0
+    mut k: i64 = 0
+    mut jj: i64 = chain.length - 1
+    loop
+        if jj < 1 break end
+        mut comb: *ASTNode = chain[jj]
+        mut hname: string = CodeGen_iter_helper_name(cg, idstr, k)
+        if comb.lexeme.eq("map")
+            // One that returns nothing hands nothing on, and no link after it reads (E_VOID_VALUE).
+            const from: i64 = stage
+            if TC_chain_hands_nothing(cg.tc, comb) == false
+                stage = stage + 1
+                CodeGen_emit3(cg, "__auto_type __exact_it_s", String.fromInt(cg.arena, stage), " = ")
+            end
+            CodeGen_emit(cg, hname)
+            CodeGen_emit4(cg, "(__exact_it_s", String.fromInt(cg.arena, from), CodeGen_iter_call_tail(cg, comb, encl), "); ")
+        elif comb.lexeme.eq("filter")
+            CodeGen_emit3(cg, "if (!", hname, "(__exact_it_s")
+            CodeGen_emit3(cg, String.fromInt(cg.arena, stage), CodeGen_iter_call_tail(cg, comb, encl), ")) continue; ")
+        end
+        k = k + 1
+        jj = jj - 1
+    end
+
+    mut sstage: string = String.fromInt(cg.arena, stage)
+    mut termhname: string = CodeGen_iter_helper_name(cg, idstr, chain.length - 1)
+    const tsite: string = CodeGen_iter_call_tail(cg, tnode, encl)
+
+    // Terminal action (varies by terminal).
+    if term.eq("fold")
+        CodeGen_emit3(cg, "__it_acc = ", termhname, "(__it_acc, __exact_it_s")
+        CodeGen_emit3(cg, sstage, tsite, "); ")
+    elif term.eq("sum")
+        CodeGen_emit_iter_sum(cg, tnode, "__exact_it_s".concat(cg.arena, sstage))
+    elif term.eq("count")
+        // (No test: a count is at most the Vec's length, an i64.)
+        CodeGen_emit(cg, "__it_acc = __it_acc + 1; ")
+    elif term.eq("for_each")
+        CodeGen_emit4(cg, termhname, "(__exact_it_s", sstage, tsite)
+        CodeGen_emit(cg, "); ")
+    elif term.eq("any")
+        CodeGen_emit3(cg, "if (", termhname, "(__exact_it_s")
+        CodeGen_emit3(cg, sstage, tsite, ")) { __it_acc = true; break; } ")
+    elif term.eq("all")
+        CodeGen_emit3(cg, "if (!", termhname, "(__exact_it_s")
+        CodeGen_emit3(cg, sstage, tsite, ")) { __it_acc = false; break; } ")
+    end
+
+    CodeGen_emit(cg, "} __it_acc; })")
+end
+
+// spawn(arena) worker(arg0, ...) — the named-call form, one typed slot per
+// argument; or spawn(arena) fn() ... end — the
+// function-literal form, whose captures are packed in the order
+// CodeGen_scan_spawns recorded them. Both reference a trampoline emitted at
+// file scope by the pre-pass above, so the ids here must match the ones it used.
+fn CodeGen_emit_spawn_stmt(cg: *CodeGen, node: *ASTNode)
+    const at: string = CodeGen_spawn_site(cg, node)
+    if node.right != null and node.right.type == NodeType.FunctionCall and node.right.left != null
+        const target: string = CodeGen_spawn_target_name(cg, node)
+        mut argc: i64 = node.right.children.length
+        const takes_site: bool = CodeGen_callee_site_kind(cg, target) == SITE_CALL
+        if argc == 0 and takes_site == false
+            CodeGen_emit_spawn_call_noargs(cg, node.left, target, at)
+        else
+            // N-arg: fill each slot of the args struct, then allocate it in
+            // the arena and call blitz_spawn.
+            CodeGen_emit_spawn_args_open(cg, node.left, target)
+            // Each slot is declared with the type of the parameter it feeds
+            // (CodeGen_scan_spawns), so a plain store is the conversion the
+            // direct call would perform.
+            for ai in 0 .. argc
+                CodeGen_emit3(cg, " __sa->a", String.fromInt(cg.arena, ai), " = (")
+                CodeGen_visit_expr(cg, node.right.children[ai])
+                CodeGen_emit(cg, ");")
+            end
+            if takes_site
+                CodeGen_emit3(cg, " __sa->__site = ", CodeGen_site_literal(cg, CodeGen_call_site_text(cg, node.right)), ";")
+            end
+            CodeGen_emit_spawn_args_close(cg, target, at)
+        end
+    elif node.right != null and node.right.type == NodeType.FunctionLiteral
+        // Function-literal: call the pre-emitted wrapper __blitz_spawn_wrap_lit_<k>.
+        mut lit_id: string = CodeGen_spawn_lit_id(cg, node)
+        const reads: Vec<*ASTNode> = cg.cl.spawn_reads[CodeGen_spawn_lit_at(cg, node.right)]
+        if reads.length == 0
+            CodeGen_emit_spawn_call_noargs(cg, node.left, lit_id, at)
+        else
+            CodeGen_emit_spawn_args_open(cg, node.left, lit_id)
+            // Each slot takes what the literal reads, read here, in the frame
+            // that starts the task: a closure holds its own captures by
+            // address. The slot has the parameter's declared type, so no cast.
+            for i in 0 .. reads.length
+                CodeGen_emit3(cg, " __sa->", ASTNode_c_name(reads[i]), " = (")
+                CodeGen_visit_expr(cg, reads[i])
+                CodeGen_emit(cg, ");")
+            end
+            CodeGen_emit_spawn_args_close(cg, lit_id, at)
+        end
+    else
+        CodeGen_error(cg, node.line, "E_SPAWN_FORM: `spawn` takes a named call (`spawn(arena) worker(x)`) or a function literal (`spawn(arena) fn() ... end`).", "")
+    end
+end

@@ -1,0 +1,840 @@
+// =========================================================================
+// loop_version.blz — which loops get a check-free copy (a pass before codegen)
+// =========================================================================
+// Every integer `+ - *` and every element access `v[i]` produces its exact
+// result or stops the program at that line (R63 D1, R64 D1).
+// The range pass (ovf_range.blz) removes the checks a compile-time proof
+// discharges; most of the rest sit in counted loops whose bounds are only known
+// when the loop starts. Loop versioning is the runtime half of the same idea:
+//
+//     if (precheck) { the loop, without the checks the precheck discharges }
+//     else          { the loop exactly as written }
+//
+// THE RULE. A check is left out of the fast copy only when the precheck —
+// computed before the first iteration, from values the body cannot change —
+// shows that in every iteration the checked operation's exact result lies in
+// its type (an overflow check) or its index lies in `0 .. length` (a bounds
+// check). A check that can never fire changes nothing when it is removed, so
+// the fast copy behaves exactly as the checked one; when the precheck cannot
+// show it, the checked copy runs and stops at the same operation, with the same
+// message, at the same line as before. The precheck itself reads, computes in
+// 128 bits and compares: it never stops the program, allocates or writes.
+//
+// SOUNDNESS rests on four facts:
+//   1. INTERVALS. Each expression the precheck reasons about is given an
+//      interval containing every value it takes in the loop: a literal or
+//      global const is itself; a value of a type narrower than 64 bits is in
+//      its type's range; a local or parameter the body never writes and
+//      nothing points at (ovf_range's "escapes": no `&x`, no receiver use, no
+//      mention from another closure body) holds its entry value; a container's
+//      `length` is its entry value (fact 3); `for i in a .. b` has i in
+//      [a, b - 1]; a guarded loop's variable lies in [i0, last] before its one
+//      write and [i0 + e, last + e] after it; a local declared in the body and
+//      never written is its initializer; a counter `k = k ± e` has run its
+//      write at most T times (T bounds the passes: `b - a`, or the guarded
+//      loop's pass count), so k lies in k0 + [min(0, T*elo), max(0, T*ehi)],
+//      and where its own write reads it, after at most T - 1 writes, in
+//      k0 + [min(0, (T-1)*elo), max(0, (T-1)*ehi)].
+//      An operation's interval is computed exactly from its operands'; one
+//      whose check stays in the fast copy is clamped to its type, since if it
+//      completes its value is in its type (D1).
+//   2. ONE PASS, ONE WRITE. Only innermost loops are versioned: no statement of
+//      the body runs twice in one pass, so a write in the body runs at most once
+//      per pass. A guarded loop has no `continue`, so every pass that gets past
+//      its guard either leaves or runs the variable's write.
+//   3. INVARIANCE. The precheck reads a container's length and a binding's
+//      value before the loop; the body must not change them. A container's
+//      fields are read-only outside std/ (R64 D5), so its header
+//      changes only through a store of a non-scalar value or a call that can
+//      reach one. The body may therefore store only a scalar (to a local, an
+//      element or a field), or any value to a local nothing points at; and
+//      every call must be one that can write no non-scalar location — its
+//      callee is declared, not `allocs`, takes no closure, and no parameter or
+//      argument type reaches a non-scalar location it could write (a pointer to
+//      a non-scalar, an arena, a container of non-scalars, a struct holding
+//      one). A CALL is every call the emitted C makes, not only the ones a
+//      call node spells: the invariant check a field write or a struct literal
+//      runs, the helper a comparison or an interpolation dispatches to — the
+//      typechecker records each where it decides the lowering
+//      (tc_emitted.blz), and the scan reads that record at every node
+//      (LoopVer_emitted_ok), under the same rule. A name with no declaration
+//      is no proof that the call does nothing. Blitz has no mutable globals,
+//      so a callee writes only what its arguments reach. A receiver is a path
+//      of struct fields from a binding
+//      not written in the body; each pointer along it is tested
+//      for null before the precheck reads through it. Whatever the precheck
+//      reads must also EXIST before the loop: its one binding is made outside
+//      the body, which is read off the node that makes it (OvfVar.at), so a
+//      match arm's payload binding is placed exactly as a declaration is.
+//   4. EXACT ARITHMETIC. The precheck computes in i64 with `__builtin_*_overflow`
+//      at every arithmetic step (an overflow fails the precheck), and every
+//      intermediate of a narrower type is tested or clamped to its type before
+//      it is used again.
+//
+// DEBT(lv-callee-checks): only the checks written in the loop's own body are
+// planned; a check inside a function the loop calls is discharged only by the
+// range pass's parameter facts (ovf_calls.blz), never by this precheck.
+// DEBT(lv-self-recursion): a self-recursive function is a loop to the range
+// pass, not to this planner, so a recursion whose depth is an input keeps its
+// counters' checks.
+//
+// PERFORMANCE CHOICES (declining is always sound, so none of these is a
+// correctness skip): a check whose operands include a 64-bit value with no
+// fact (a loaded i64, a written local) is not a candidate — its interval spans
+// the whole type, so its precheck could only pass by accident; a loop body
+// larger than LV_MAX_NODES is not duplicated; a loop whose precheck would
+// discharge nothing keeps one copy; a `for` whose end the body may change is
+// not planned, though its header reads the end once in both copies (#636) —
+// the set of planned loops is the one R64 §9 measured.
+//
+// Defines: LoopVer_state_new, LoopVer_walk
+
+import "std/os.blz"
+import "src/ast_flow.blz"
+import "src/contract_verifier.blz"
+import "src/lifetime_checker.blz"
+import "src/loop_version_ir.blz"
+import "src/live_elide.blz"
+import "src/ovf_range.blz"
+import "src/parser.blz"
+import "src/tc_registries.blz"
+import "src/tc_typeresolve.blz"
+import "src/ty.blz"
+import "src/typechecker.blz"
+
+// The largest loop body (in AST nodes) that is duplicated — a bound on what
+// one versioned loop can add to the emitted C. A performance choice, not a
+// correctness one: a larger body keeps its one checked copy. Measured over the
+// corpus (R64 §9): of 5,627 versioned loops the median body is 23
+// nodes, the 99th percentile 47 and the largest 101 — the rule that every call
+// in the body be harmless already keeps versionable bodies small — so the cap
+// sits at four times the largest seen and binds only on a body unlike any
+// measured.
+const LV_MAX_NODES: i64 = 400
+
+// The fewest passes for which the check-free copy is entered. A performance
+// choice, not a correctness one (the checked copy is always right), and the
+// one threshold that is right by construction: the precheck spends at least
+// one step on every check it discharges, and a pass saves one evaluation of
+// each, so a loop that runs once can only lose. Any higher bound is a guess
+// about the relative cost of a precheck step and a check, and measured
+// (R64 §9) it is a bad one: a threshold of passes-worth-of-precheck-
+// steps (5 to 7 for most plans) cost k_nucleotide 8-12% — its k-mer scan's inner
+// loop runs 1 to 3 passes per entry and still gains from its copy — and moved
+// the compiler's self-compile by less than its layout noise.
+const LV_MIN_TRIPS: i64 = 2
+
+@doc(purpose: "The working state of one loop's planning, in the declaration's scratch arena; the plan it builds lives in the program's arena.")
+struct LvLoop
+    ctx: *OvfCtx
+    lv: *LvState
+    tc: *TypeChecker
+    plan: *LvPlan
+    // The loop variable's binding (ASTNode.binding_id), 0 before it is known.
+    var: i64
+    guarded: bool
+    w_idx: i64
+    // The bindings the body writes, each once, with how often and where first.
+    write_ids: Vec<i64>
+    write_counts: Vec<i64>
+    write_nodes: Vec<*ASTNode>
+    nodes: i64
+    bad: bool
+    memo_n: Vec<*ASTNode>
+    memo_iv: Vec<*LvIv>
+    memo_on: bool
+    inv_mode: bool
+    no_counters: bool
+end
+
+// BLITZ_LV_EVERY_CHECK=1 plans no loop: every loop keeps its one copy, with
+// every check. It is the soundness reference of this file, as
+// BLITZ_LIVE_EVERY_READ is of live_elide.blz, and nothing else: a program that
+// stops under it and not without it is a check a wrong plan lost
+// (tools/g_grid.py runs its cells under both; test/test_emitted_calls_checks.blz
+// holds the shapes that once differed). No build, test or command sets it
+// otherwise.
+@doc(purpose: "Whether no loop gets a check-free copy (BLITZ_LV_EVERY_CHECK=1, the soundness reference of loop versioning).")
+fn LoopVer_every_check(arena: *Arena) -> bool
+    return OS.getenv(arena, "BLITZ_LV_EVERY_CHECK").eq("1")
+end
+
+// ── The program's declarations ────────────────────────────────────────────
+
+@doc(
+    purpose: "The loop-versioning state for the program @field(tc) checked: its non-generic functions and structs by name."
+    why: "Callees are resolved to their declarations so a call is judged by the parameter types it DECLARES; a generic template is left out, so a generic call never resolves and never counts as harmless."
+)
+fn LoopVer_state_new(tc: *TypeChecker, arena: *Arena) -> *LvState
+    mut lv: *LvState = LvState.alloc(arena)
+    lv.arena = arena
+    lv.plans = Vec_new<*LvPlan>(arena, 16)
+    lv.fns = HashMap_new<string, *ASTNode>(arena, 256)
+    lv.structs = HashMap_new<string, *ASTNode>(arena, 64)
+    lv.ns_memo = HashMap_new<string, i64>(arena, 64)
+    lv.epoch = 0
+    lv.epoch_seq = 0
+    lv.live_every_read = LiveElide_every_read(arena)
+    lv.live_seq = 0
+    lv.live_hoists = Vec_new<LiveHoist>(arena, 64)
+    lv.live_frees = HashMap_new<string, bool>(arena, 256)
+    lv.live_reach = HashMap_new<string, bool>(arena, 256)
+    lv.live_reach_done = false
+    lv.live_units = HashMap_new<string, bool>(arena, 64)
+    lv.lv_every_check = LoopVer_every_check(arena)
+    if tc.program == null return lv end
+    for i in 0 .. tc.program.children.length
+        mut d: *ASTNode = tc.program.children[i]
+        if d == null continue end
+        if d.type == NodeType.FunctionDef and lv.fns.has(d.lexeme) == false
+            lv.fns.insert(d.lexeme, d)
+        elif (d.type == NodeType.StructDef or d.type == NodeType.ResourceDef) and lv.structs.has(d.lexeme) == false
+            lv.structs.insert(d.lexeme, d)
+        end
+    end
+    return lv
+end
+
+// Is @field(t) a scalar: an integer, a float, `bool`, `char`, or an enum?
+fn LoopVer_is_scalar(tc: *TypeChecker, t: string) -> bool
+    if t.eq("void") return false end
+    if LC_is_scalar_type(t) return true end
+    return TC_is_enumerated(tc, t)
+end
+
+@doc(
+    purpose: "Can a callee holding a value of type @field(t) write a location of non-scalar type that exists before the call — a pointer, a container's header, a string, a struct?"
+    why: "What the INVARIANCE fact needs: a container's header and a receiver path's pointers are non-scalar locations, and a callee writes only what its arguments reach (Blitz has no mutable globals). A pointer to a scalar lets it write scalars only; a string is immutable bytes; a Vec of scalars lets it write scalar elements (its own copy's length, never the caller's). An arena answers yes: a reset runs destructors, which may do anything. Anything the planner cannot read off a declaration answers yes."
+)
+fn LoopVer_ns(lv: *LvState, tc: *TypeChecker, arena: *Arena, t: *Ty) -> bool
+    if t == null return true end
+    // A pointer to a scalar lets the callee write scalars only.
+    if t.ptrs > 0 return t.ptrs > 1 or t.args.length > 0 or LoopVer_is_scalar(tc, t.base) == false end
+    const plain: string = Ty_plain_name(t)
+    if LoopVer_is_scalar(tc, plain) or plain.eq("string") return false end
+    if t.args.length == 1 and t.base.eq("Result") return LoopVer_ns(lv, tc, arena, t.args[0]) end
+    if t.args.length == 1 and t.base.eq("Vec") return LoopVer_is_scalar(tc, Ty_plain_name(t.args[0])) == false end
+    // A declaration is known by its plain name; any other application is
+    // one the planner cannot read.
+    if plain.length == 0 return true end
+    const memo: Result<i64> = lv.ns_memo.get(plain)
+    if memo.ok return memo.value != 0 end
+    const sd: Result<*ASTNode> = lv.structs.get(plain)
+    if sd.ok == false return true end
+    // Provisional: a struct reaching itself does so through a pointer, which
+    // answers yes before any recursion.
+    lv.ns_memo.insert(plain, 1)
+    mut any: bool = false
+    for i in 0 .. sd.value.children.length
+        mut f: *ASTNode = sd.value.children[i]
+        if f == null or f.type != NodeType.Identifier continue end
+        if f.condition == null or LoopVer_ns(lv, tc, arena, TC_denotes(tc, f.condition))
+            any = true
+            break
+        end
+    end
+    if any == false lv.ns_memo.insert(plain, 0) end
+    return any
+end
+
+@doc(
+    purpose: "May the fast copy call the declaration named @field(name): a declared, non-generic, non-`allocs` function none of whose declared parameters reaches a non-scalar location it could write (LoopVer_ns)?"
+    why: "One rule for a call a node spells and for one the emitted program makes with no node (LoopVer_emitted_ok). A name this table holds no declaration for — a generic's instance, a machine's event, a struct's invariant checker, a derived helper — is no proof that the call does nothing: it is refused. A closure parameter is never harmless."
+)
+fn LoopVer_callee_ok(st: *LvLoop, name: string) -> bool
+    const fr: Result<*ASTNode> = st.lv.fns.get(name)
+    if fr.ok == false return false end
+    const f: *ASTNode = fr.value
+    if f.is_allocs return false end
+    for i in 0 .. f.children.length
+        mut p: *ASTNode = f.children[i]
+        if p == null or p.type != NodeType.Identifier or p.condition == null return false end
+        if ASTNode_is_fn_type(p.condition) return false end
+        if LoopVer_ns(st.lv, st.tc, st.ctx.arena, TC_denotes(st.tc, p.condition)) return false end
+    end
+    return true
+end
+
+@doc(
+    purpose: "Does every call the emitted program makes at @field(n) with no call node — an invariant check a field write or a literal runs, a helper a comparison or an interpolation dispatches to, as written and in every instance of a generic body (ASTNode_emitted_n) — leave every non-scalar location as it found it?"
+    why: "The INVARIANCE fact is about the C that runs, and the C calls more than the call nodes spell. Each such call is judged by the rule a written call is (LoopVer_callee_ok), so a construct is harmless only where what it runs is."
+)
+fn LoopVer_emitted_ok(st: *LvLoop, n: *ASTNode) -> bool
+    if n.annex == null return true end
+    for i in 0 .. ASTNode_emitted_n(n)
+        if LoopVer_callee_ok(st, ASTNode_emitted_at(st.ctx.arena, n, i)) == false return false end
+    end
+    return true
+end
+
+@doc(
+    purpose: "Does the call @field(call) leave every non-scalar location as it found it?"
+    why: "A value constructor (LiveElide_is_ctor) writes nothing itself; what building its value runs is the node's emitted calls (LoopVer_emitted_ok). Any other call must name declarations the fast copy may call (LoopVer_callee_ok), and none of its arguments may reach a non-scalar location the callee could write (LoopVer_ns)."
+)
+fn LoopVer_call_ok(st: *LvLoop, call: *ASTNode) -> bool
+    const arena: *Arena = st.ctx.arena
+    if LiveElide_is_ctor(call) return true end
+    // Every declaration the call names — one per instance of a generic body
+    // whose receiver is typed by a type parameter — must be one the fast copy
+    // may call; a call that names none may call anything.
+    const nc: i64 = ASTNode_callees_n(call)
+    if nc == 0 return false end
+    for c in 0 .. nc
+        if LoopVer_callee_ok(st, ASTNode_callees_at(call, c)) == false return false end
+    end
+    for i in 0 .. call.children.length
+        mut a: *ASTNode = call.children[i]
+        if a == null or a.type == NodeType.FunctionLiteral return false end
+        if LoopVer_ns(st.lv, st.tc, arena, a.value_ty) return false end
+    end
+    return true
+end
+
+// ── Per-loop bookkeeping ──────────────────────────────────────────────────
+
+fn LoopVer_write_at(st: *LvLoop, id: i64) -> i64
+    for i in 0 .. st.write_ids.length
+        if st.write_ids[i] == id return i end
+    end
+    return -1
+end
+
+fn LoopVer_writes(st: *LvLoop, id: i64) -> i64
+    const i: i64 = LoopVer_write_at(st, id)
+    if i < 0 return 0 end
+    return st.write_counts[i]
+end
+
+@doc(
+    purpose: "Is the one binding of @field(v) made inside the loop body, so that it names a value of the pass and has no value before the loop?"
+    why: "Read off the node the collect walk recorded for the binding (OvfVar.at), not off a list of the binding forms this pass knows: a `const` in the body, a match arm's payload binding, a pattern's field — whatever binds the name, it is inside the body exactly when that node is. A binding with no recorded node counts as inside, so the precheck never reads a name it cannot place."
+)
+fn LoopVer_bound_inside(st: *LvLoop, v: *OvfVar) -> bool
+    return v.at == null or AST_contains(st.plan.lp.body, v.at)
+end
+
+fn LoopVer_counter_at(st: *LvLoop, id: i64) -> i64
+    if id == 0 return -1 end
+    for i in 0 .. st.plan.counters.length
+        if st.plan.counters[i].id == id return i end
+    end
+    return -1
+end
+
+// Does @field(n) name the loop's variable?
+fn LoopVer_is_var(st: *LvLoop, n: *ASTNode) -> bool
+    return st.var != 0 and n.binding_id == st.var
+end
+
+@doc(
+    purpose: "May the body store to @field(target)?"
+    why: "The INVARIANCE fact: a scalar may be stored anywhere; a non-scalar only to a local that nothing points at — which can be neither a receiver's path nor reachable through one. What the store RUNS beside the write — the invariant check of every struct the written field is in — is the assignment's emitted calls, judged where every node's are (LoopVer_emitted_ok)."
+)
+fn LoopVer_store_ok(st: *LvLoop, target: *ASTNode) -> bool
+    if target == null return false end
+    const t: string = Ty_plain_name(target.value_ty)
+    if target.type == NodeType.Identifier
+        const v: *OvfVar = OvfRange_var(st.ctx, target.binding_id)
+        // An assignment's target carries no type of its own; the binding's
+        // declaration does.
+        if LoopVer_is_scalar(st.tc, t) return true end
+        if v != null and v.decl != null and LoopVer_is_scalar(st.tc, Ty_plain_name(v.decl.value_ty)) return true end
+        return v != null and v.escapes == false
+    end
+    if target.type != NodeType.BinaryOp return false end
+    if target.lexeme.eq("[]") return LoopVer_is_scalar(st.tc, t) end
+    if target.lexeme.eq(".") and target.left != null return LoopVer_is_scalar(st.tc, t) end
+    return false
+end
+
+@doc(
+    purpose: "Walk the loop body @field(n): count its nodes, record its writes to names, and set `bad` on anything the fast copy cannot be proven to share with the checked one."
+    why: "The body is accepted construct by construct — a nested loop (only innermost loops are versioned), a closure, a spawn, a defer, a `with arena`, an allocation or an f-string is refused outright rather than reasoned about."
+)
+fn LoopVer_scan(st: *LvLoop, n: *ASTNode)
+    if n == null or st.bad return end
+    st.nodes = st.nodes + 1
+    const t: NodeType = n.type
+    // Whatever the node is, the C it becomes may call what no node spells.
+    if LoopVer_emitted_ok(st, n) == false
+        st.bad = true
+        return
+    end
+    if t == NodeType.VariableDecl
+        LoopVer_scan(st, n.right)
+        return
+    end
+    if t == NodeType.Assignment
+        if LoopVer_store_ok(st, n.left) == false
+            st.bad = true
+            return
+        end
+        if n.left.type == NodeType.Identifier
+            const wi: i64 = LoopVer_write_at(st, n.left.binding_id)
+            if wi < 0
+                st.write_ids.push(n.left.binding_id)
+                st.write_counts.push(1)
+                st.write_nodes.push(n)
+            else
+                st.write_counts[wi] = st.write_counts[wi] + 1
+            end
+        else
+            LoopVer_scan(st, n.left)
+        end
+        LoopVer_scan(st, n.right)
+        return
+    end
+    if t == NodeType.FunctionCall or t == NodeType.MethodCall
+        if LoopVer_call_ok(st, n) == false
+            st.bad = true
+            return
+        end
+    elif t != NodeType.Block and t != NodeType.IfStmt and t != NodeType.ReturnStmt and t != NodeType.BinaryOp and t != NodeType.UnaryOp and t != NodeType.NumberLiteral and t != NodeType.StringLiteral and t != NodeType.Identifier and t != NodeType.FieldInit and t != NodeType.SpreadField and t != NodeType.OverflowForm and t != NodeType.MatchStmt
+        st.bad = true
+        return
+    end
+    LoopVer_scan(st, n.left)
+    LoopVer_scan(st, n.right)
+    LoopVer_scan(st, n.condition)
+    LoopVer_scan(st, n.body)
+    LoopVer_scan(st, n.alt_body)
+    for i in 0 .. n.children.length
+        LoopVer_scan(st, n.children[i])
+    end
+end
+
+// ── Intervals ─────────────────────────────────────────────────────────────
+
+fn LoopVer_new_iv(st: *LvLoop, kind: i64) -> *LvIv
+    mut x: *LvIv = LvIv.alloc(st.lv.arena)
+    x.kind = kind
+    x.ty = ""
+    return x
+end
+
+fn LoopVer_const(st: *LvLoop, iv: OvfIv) -> *LvIv
+    mut x: *LvIv = LoopVer_new_iv(st, LV_CONST)
+    x.lo = iv.lo
+    x.hi = iv.hi
+    return x
+end
+
+// Can the precheck compute with a value of type @field(t)? An integer type
+// whose range fits an i64: not u64 (its top does not), not char (whose
+// signedness is the platform's).
+fn LoopVer_int(t: string) -> bool
+    return Ty_int_width(t) > 0 and t.eq("u64") == false and t.eq("char") == false
+end
+
+@doc(
+    purpose: "The interval of a value of type @field(t) the planner has no fact for: its type's range when narrower than 64 bits, else none."
+    why: "Sound for any value (D1 keeps every value in its type). A 64-bit value with no fact is refused — the PERFORMANCE CHOICE in the header: its interval is the whole type, so a check combining it with anything but a constant could only pass its precheck by accident. An invariant expression has no such fallback: it must be one value."
+)
+fn LoopVer_loose(st: *LvLoop, t: string) -> *LvIv
+    if st.inv_mode or LoopVer_int(t) == false or Ty_int_width(t) == 64 return null end
+    return LoopVer_const(st, OvfRange_type(t))
+end
+
+fn LoopVer_is_arith(n: *ASTNode) -> bool
+    if n.type == NodeType.UnaryOp return n.lexeme.eq("-") and n.right != null end
+    if n.type != NodeType.BinaryOp or n.left == null or n.right == null return false end
+    return n.lexeme.eq("+") or n.lexeme.eq("-") or n.lexeme.eq("*")
+end
+
+// Is @field(e) a `.length` read of a checked container?
+fn LoopVer_is_length(st: *LvLoop, e: *ASTNode) -> bool
+    if e.type != NodeType.BinaryOp or e.lexeme.eq(".") == false return false end
+    if e.left == null or e.right == null or e.right.type != NodeType.Identifier or e.right.lexeme.eq("length") == false return false end
+    const b: string = Ty_base_name(e.left.value_ty)
+    return b.eq("Vec") or b.eq("string")
+end
+
+@doc(
+    purpose: "Is @field(e) a receiver the precheck can read before the loop and the body cannot change: a binding bound outside the body and not written in it, or a field of a struct reached from one?"
+    why: "The INVARIANCE fact. The root is one binding (ASTNode.binding_id); the path goes through fields of declared, non-generic structs only — not a union payload, not an element, not a call — so its every step is a location the body's allowed stores cannot reach."
+)
+fn LoopVer_path_ok(st: *LvLoop, e: *ASTNode) -> bool
+    if e == null return false end
+    if e.type == NodeType.Identifier
+        if LoopVer_is_var(st, e) or LoopVer_counter_at(st, e.binding_id) >= 0 return false end
+        const v: *OvfVar = OvfRange_var(st.ctx, e.binding_id)
+        if v == null return false end
+        return LoopVer_writes(st, v.id) == 0 and LoopVer_bound_inside(st, v) == false
+    end
+    if e.type == NodeType.BinaryOp and e.lexeme.eq(".") and e.left != null and e.right != null and e.right.type == NodeType.Identifier
+        if st.lv.structs.has(Ty_base_name(e.left.value_ty)) == false return false end
+        return LoopVer_path_ok(st, e.left)
+    end
+    return false
+end
+
+// The index of receiver @field(e) in the plan, registering it; -1 when it is
+// not an invariant path.
+fn LoopVer_recv(st: *LvLoop, e: *ASTNode) -> i64
+    if LoopVer_path_ok(st, e) == false return -1 end
+    const key: string = ContractVerifier_expr_str(st.lv.arena, e)
+    for i in 0 .. st.plan.recvs.length
+        if st.plan.recvs[i].key.eq(key) return i end
+    end
+    st.plan.recvs.push(LvRecv { node: e, key: key })
+    return st.plan.recvs.length - 1
+end
+
+fn LoopVer_iv_name(st: *LvLoop, n: *ASTNode, after: bool) -> *LvIv
+    const t: string = Ty_int_name(n.value_ty)
+    if LoopVer_is_var(st, n)
+        if st.inv_mode return null end
+        if st.guarded and after return LoopVer_new_iv(st, LV_VAR_AFTER) end
+        return LoopVer_new_iv(st, LV_VAR)
+    end
+    const ci: i64 = LoopVer_counter_at(st, n.binding_id)
+    if ci >= 0
+        if st.inv_mode or st.no_counters return null end
+        mut c: *LvIv = LoopVer_new_iv(st, LV_COUNTER)
+        if st.plan.counters[ci].pre == n c.kind = LV_COUNTER_PRE end
+        c.idx = ci
+        return c
+    end
+    if n.binding_id == 0
+        if ASTNode_names_top_const(n) == false return LoopVer_loose(st, t) end
+        const gi: i64 = GlobalConstRegistry_find(st.tc.global_consts, n.lexeme)
+        if gi >= 0 and st.tc.global_consts.fold_kind[gi].eq("i64")
+            const g: OvfIv = OvfRange_decimal(st.tc.global_consts.value_strs[gi])
+            if g.ok return LoopVer_const(st, g) end
+        end
+        return LoopVer_loose(st, t)
+    end
+    const v: *OvfVar = OvfRange_var(st.ctx, n.binding_id)
+    if v == null or v.escapes return LoopVer_loose(st, t) end
+    if LoopVer_bound_inside(st, v)
+        // Bound in the body: a value computed this pass. A declaration never
+        // written is its initializer — evaluated where the declaration stands;
+        // any other binding (a match arm's) has only its type.
+        if st.inv_mode or v.writes != 0 or v.decl == null or v.decl.right == null return LoopVer_loose(st, t) end
+        const top: i64 = LoopVer_top_of(st, v.decl)
+        const inner: *LvIv = LoopVer_iv(st, v.decl.right, st.guarded and top > st.w_idx, false)
+        if inner == null return LoopVer_loose(st, t) end
+        return inner
+    end
+    if LoopVer_writes(st, v.id) > 0 or LoopVer_int(t) == false return LoopVer_loose(st, t) end
+    mut p: *LvIv = LoopVer_new_iv(st, LV_POINT)
+    p.node = n
+    return p
+end
+
+@doc(
+    purpose: "The interval of @field(n) in the loop (see the header's INTERVALS), or null when the planner has none; @field(after) says a guarded loop's variable has been written in this pass, @field(wrap) that @field(n) is under `wrapping`."
+    why: "An integer operation whose check is governed here becomes a CHECK the plan records (a candidate the fast copy omits) unless its operands are all compile-time constants, in which case its interval is computed now and it is a check only when that interval fits. Under `wrapping` an operation is modular, so its exact interval is not its value: it is a leaf, the range of its type."
+)
+fn LoopVer_iv(st: *LvLoop, n: *ASTNode, after: bool, wrap: bool) -> *LvIv
+    if n == null return null end
+    if st.memo_on
+        for i in 0 .. st.memo_n.length
+            if st.memo_n[i] == n return st.memo_iv[i] end
+        end
+    end
+    const r: *LvIv = LoopVer_iv_build(st, n, after, wrap)
+    if st.memo_on
+        st.memo_n.push(n)
+        st.memo_iv.push(r)
+    end
+    return r
+end
+
+fn LoopVer_iv_build(st: *LvLoop, n: *ASTNode, after: bool, wrap: bool) -> *LvIv
+    const t: string = Ty_int_name(n.value_ty)
+    if n.type == NodeType.NumberLiteral
+        const d: OvfIv = OvfRange_decimal(n.lexeme)
+        if d.ok == false return null end
+        return LoopVer_const(st, d)
+    end
+    if n.type == NodeType.Identifier return LoopVer_iv_name(st, n, after) end
+    if LoopVer_is_length(st, n)
+        const r: i64 = LoopVer_recv(st, n.left)
+        if r < 0 return LoopVer_loose(st, t) end
+        mut x: *LvIv = LoopVer_new_iv(st, LV_LEN)
+        x.idx = r
+        return x
+    end
+    if wrap or LoopVer_is_arith(n) == false or LoopVer_int(t) == false return LoopVer_loose(st, t) end
+    const is_neg: bool = n.type == NodeType.UnaryOp
+    mut a: *LvIv = null
+    if is_neg == false a = LoopVer_iv(st, n.left, after, wrap) end
+    const b: *LvIv = LoopVer_iv(st, n.right, after, wrap)
+    if b == null or (is_neg == false and a == null) return LoopVer_loose(st, t) end
+    const governed: bool = TC_is_untyped_const(n) == false and n.ovf_proven == false
+    if b.kind == LV_CONST and (is_neg or a.kind == LV_CONST)
+        // Every operand is known now: so is the result.
+        mut s: OvfIv = OvfRange_none()
+        if is_neg
+            s = OvfRange_neg(OvfRange_iv(b.lo, b.hi))
+        elif n.lexeme.eq("+")
+            s = OvfRange_add(OvfRange_iv(a.lo, a.hi), OvfRange_iv(b.lo, b.hi))
+        elif n.lexeme.eq("-")
+            s = OvfRange_sub(OvfRange_iv(a.lo, a.hi), OvfRange_iv(b.lo, b.hi))
+        else
+            s = OvfRange_mul(OvfRange_iv(a.lo, a.hi), OvfRange_iv(b.lo, b.hi))
+        end
+        if s.ok == false or OvfRange_fits(s, t) == false return LoopVer_loose(st, t) end
+        mut c: *LvIv = LoopVer_const(st, s)
+        if governed and st.inv_mode == false
+            c.check = true
+            c.node = n
+            c.ty = t
+            st.plan.checks.push(c)
+        end
+        return c
+    end
+    mut kind: i64 = LV_NEG
+    if is_neg == false
+        kind = LV_MUL
+        if n.lexeme.eq("+") kind = LV_ADD end
+        if n.lexeme.eq("-") kind = LV_SUB end
+    end
+    mut x: *LvIv = LoopVer_new_iv(st, kind)
+    x.a = a
+    x.b = b
+    x.node = n
+    x.ty = t
+    if governed
+        // An invariant expression's operations run where the program writes
+        // them, checked as always; the precheck only reads their values.
+        if st.inv_mode return null end
+        x.check = true
+        st.plan.checks.push(x)
+    end
+    return x
+end
+
+// ── Candidates ────────────────────────────────────────────────────────────
+
+@doc(
+    purpose: "Record every check in @field(n) the precheck can discharge: each element access of a Vec or string through an invariant receiver whose index has an interval, and each governed integer operation with one."
+    why: "@field(after): past a guarded loop's write of its variable. @field(wrap): under `wrapping`, where an operation has no check and is modular, so only element accesses are candidates — their index intervals treat modular operations as leaves."
+)
+fn LoopVer_collect(st: *LvLoop, n: *ASTNode, after: bool, wrap: bool)
+    if n == null return end
+    mut w: bool = wrap
+    if n.type == NodeType.OverflowForm w = n.lexeme.eq("wrapping") end
+    if n.type == NodeType.BinaryOp and n.lexeme.eq("[]") and n.in_raw == false and (n.index_class == IndexClass.Vec or n.index_class == IndexClass.Str)
+        // The receiver is registered only for an access the precheck will
+        // test: a length read for nothing would only add a way to fail.
+        if LoopVer_path_ok(st, n.left)
+            const iv: *LvIv = LoopVer_iv(st, n.right, after, w)
+            if iv != null st.plan.bounds.push(LvBound { node: n, iv: iv, recv: LoopVer_recv(st, n.left) }) end
+        end
+    end
+    if w == false and LoopVer_is_arith(n) and LoopVer_int(Ty_int_name(n.value_ty))
+        LoopVer_iv(st, n, after, w)
+    end
+    LoopVer_collect(st, n.left, after, w)
+    LoopVer_collect(st, n.right, after, w)
+    LoopVer_collect(st, n.condition, after, w)
+    LoopVer_collect(st, n.body, after, w)
+    LoopVer_collect(st, n.alt_body, after, w)
+    for i in 0 .. n.children.length
+        LoopVer_collect(st, n.children[i], after, w)
+    end
+end
+
+// ── Loops ─────────────────────────────────────────────────────────────────
+
+@doc(
+    purpose: "Recognize a guarded `loop` for versioning — `if i <rel> E break end` first, then the one write `i = i + e` of `i` as a later top-level statement, no `continue`, E and e invariant — and fill the plan's guard. False when @field(lp) is not one."
+    why: "The same shape ovf_range recognizes at compile time (OvfRange_guard), with E and e read when the loop is entered instead of known when compiling. `i` must be a local declared before the loop that nothing points at, so the precheck's read of it is its value at the first guard; e must be at least 1 (tested by the precheck), and `==` needs e exactly 1 so `i` meets E."
+)
+fn LoopVer_guard(st: *LvLoop, lp: *ASTNode) -> bool
+    const body: *ASTNode = lp.body
+    if body.children.length < 2 return false end
+    const g: *ASTNode = body.children[0]
+    if g == null or g.type != NodeType.IfStmt or g.alt_body != null or g.body == null return false end
+    if g.body.children.length != 1 return false end
+    const brk: *ASTNode = g.body.children[0]
+    if brk == null or brk.type != NodeType.Identifier or brk.lexeme.eq("break") == false return false end
+    const relation: OvfRel = OvfRange_relation(g.condition, OVF_REL_EQ | OVF_REL_GE | OVF_REL_GT, 0)
+    if relation.rel == 0 return false end
+    const rel: string = OvfRange_rel_text(relation.rel)
+    const var_node: *ASTNode = relation.var
+    const bound_node: *ASTNode = relation.bound
+    const v: *OvfVar = OvfRange_var(st.ctx, var_node.binding_id)
+    if OvfRange_tracked(v) == false or LoopVer_bound_inside(st, v) return false end
+    if LoopVer_int(Ty_int_name(var_node.value_ty)) == false return false end
+    if LoopVer_writes(st, v.id) != 1 return false end
+    const wr: *ASTNode = st.write_nodes[LoopVer_write_at(st, v.id)]
+    mut w_idx: i64 = -1
+    for i in 1 .. body.children.length
+        if body.children[i] == wr w_idx = i end
+    end
+    if w_idx < 0 or OvfRange_has_continue(body) return false end
+    mut sub_slot: bool = false
+    const step_node: *ASTNode = OvfRange_step(wr, v.id, &sub_slot)
+    if step_node == null or sub_slot return false end
+    st.var = v.id
+    st.guarded = true
+    st.w_idx = w_idx
+    st.inv_mode = true
+    const bound: *LvIv = LoopVer_iv(st, bound_node, false, false)
+    const step: *LvIv = LoopVer_iv(st, step_node, false, false)
+    st.inv_mode = false
+    if bound == null or step == null return false end
+    if rel.eq("==") and (step.kind != LV_CONST or step.lo != 1 or step.hi != 1) return false end
+    st.plan.guarded = true
+    st.plan.var = var_node.lexeme
+    st.plan.rel = rel
+    st.plan.gbound = bound
+    st.plan.gstep = step
+    st.plan.gread = var_node
+    return true
+end
+
+@doc(
+    purpose: "Find the counters of the loop: locals declared before it, written once in its body as `k = k + e` / `k = e + k` / `k = k - e`, whose increment e has an interval that names no counter."
+    why: "A counter's interval rests on its write running at most once per pass (ONE PASS, ONE WRITE) and on its entry value, which the precheck reads — so it must be declared outside the body and nothing may point at it. An increment naming a counter would make two intervals depend on each other, so its interval is built with counters withheld, and a counter whose increment then has none is not one."
+)
+fn LoopVer_counters(st: *LvLoop)
+    for i in 0 .. st.write_ids.length
+        const id: i64 = st.write_ids[i]
+        if st.write_counts[i] != 1 or id == st.var continue end
+        const v: *OvfVar = OvfRange_var(st.ctx, id)
+        if OvfRange_tracked(v) == false or LoopVer_bound_inside(st, v) continue end
+        const wr: *ASTNode = st.write_nodes[i]
+        const ty: string = Ty_int_name(v.decl.value_ty)
+        if LoopVer_int(ty) == false continue end
+        mut sub_slot: bool = false
+        const step_node: *ASTNode = OvfRange_step(wr, id, &sub_slot)
+        if step_node == null continue end
+        mut pre: *ASTNode = wr.right.left
+        if pre == step_node pre = wr.right.right end
+        st.plan.counters.push(LvCounter { id: id, read: wr.left, pre: pre, step: null, sub: sub_slot, ty: ty })
+    end
+    if st.plan.counters.length == 0 return end
+    mut kept: Vec<LvCounter> = Vec.new(st.lv.arena, st.plan.counters.length)
+    st.memo_on = false
+    st.no_counters = true
+    for ci in 0 .. st.plan.counters.length
+        mut c: LvCounter = st.plan.counters[ci]
+        const wr: *ASTNode = st.write_nodes[LoopVer_write_at(st, c.id)]
+        mut sub_slot: bool = false
+        const step_node: *ASTNode = OvfRange_step(wr, c.id, &sub_slot)
+        const top: i64 = LoopVer_top_of(st, wr)
+        // Built with checks withheld: the step's operations are recorded as
+        // checks by the candidate walk, with counters in view.
+        const saved: i64 = st.plan.checks.length
+        c.step = LoopVer_iv(st, step_node, st.guarded and top > st.w_idx, false)
+        st.plan.checks.truncate(saved)
+        if c.step != null kept.push(c) end
+    end
+    st.no_counters = false
+    st.memo_on = true
+    st.plan.counters = kept
+end
+
+// The top-level statement of the body @field(n) is in (by identity), or -1.
+fn LoopVer_top_of(st: *LvLoop, n: *ASTNode) -> i64
+    const body: *ASTNode = st.plan.lp.body
+    for i in 0 .. body.children.length
+        if AST_contains(body.children[i], n) return i end
+    end
+    return -1
+end
+
+// Does @field(n) hold a loop (so a loop containing it is not innermost)?
+fn LoopVer_has_loop(n: *ASTNode) -> bool
+    if n == null return false end
+    if n.type == NodeType.ForStmt or n.type == NodeType.LoopStmt return true end
+    if LoopVer_has_loop(n.left) or LoopVer_has_loop(n.right) return true end
+    if LoopVer_has_loop(n.condition) or LoopVer_has_loop(n.body) return true end
+    if LoopVer_has_loop(n.alt_body) return true end
+    for i in 0 .. n.children.length
+        if LoopVer_has_loop(n.children[i]) return true end
+    end
+    return false
+end
+
+@doc(
+    purpose: "Plan @field(lp): decide whether it gets a check-free copy, and if so record what its precheck computes and mark the checks the copy omits (ASTNode.lv_ok, ASTNode.lv_plan)."
+    why: "Nothing is marked until the plan is complete, so a loop the planner gives up on halfway keeps every check."
+)
+fn LoopVer_try(ctx: *OvfCtx, lv: *LvState, tc: *TypeChecker, lp: *ASTNode)
+    if lv.lv_every_check or lp.body == null or LoopVer_has_loop(lp.body) return end
+    mut plan: *LvPlan = LvPlan.alloc(lv.arena)
+    plan.lp = lp
+    plan.var = ""
+    plan.rel = ""
+    plan.recvs = Vec_new<LvRecv>(lv.arena, 4)
+    plan.counters = Vec_new<LvCounter>(lv.arena, 2)
+    plan.checks = Vec_new<*LvIv>(lv.arena, 8)
+    plan.bounds = Vec_new<LvBound>(lv.arena, 4)
+    mut st: LvLoop = LvLoop {
+        ctx: ctx,
+        lv: lv,
+        tc: tc,
+        plan: plan,
+        var: 0,
+        guarded: false,
+        w_idx: 0,
+        write_ids: Vec.new(ctx.arena, 8),
+        write_counts: Vec.new(ctx.arena, 8),
+        write_nodes: Vec.new(ctx.arena, 8),
+        nodes: 0,
+        bad: false,
+        memo_n: Vec.new(ctx.arena, 32),
+        memo_iv: Vec.new(ctx.arena, 32),
+        memo_on: true,
+        inv_mode: false,
+        no_counters: false
+    }
+    for i in 0 .. lp.body.children.length
+        LoopVer_scan(&st, lp.body.children[i])
+    end
+    if st.bad or st.nodes > LV_MAX_NODES return end
+    if lp.type == NodeType.ForStmt
+        const v: *OvfVar = OvfRange_var(ctx, lp.binding_id)
+        if v == null return end
+        st.var = v.id
+        plan.var = lp.lexeme
+        // Both copies read the bounds evaluated once before the precheck, as
+        // every `for` does (SYNTAX.md "For Loop (range)"); a `b` the body may
+        // change is declined all the same (PERFORMANCE CHOICES above).
+        st.inv_mode = true
+        st.memo_on = false
+        const b: *LvIv = LoopVer_iv(&st, lp.right, false, false)
+        st.memo_on = true
+        st.inv_mode = false
+        if b == null return end
+    elif LoopVer_guard(&st, lp) == false
+        return
+    end
+    st.memo_n.truncate(0)
+    st.memo_iv.truncate(0)
+    LoopVer_counters(&st)
+    for i in 0 .. lp.body.children.length
+        LoopVer_collect(&st, lp.body.children[i], st.guarded and i > st.w_idx, false)
+    end
+    if plan.checks.length == 0 and plan.bounds.length == 0 return end
+    for i in 0 .. plan.checks.length
+        plan.checks[i].node.lv_ok = true
+    end
+    for i in 0 .. plan.bounds.length
+        plan.bounds[i].node.lv_ok = true
+    end
+    plan.min_trips = LV_MIN_TRIPS
+    lv.plans.push(plan)
+    plan.id = lv.plans.length
+    lp.lv_plan = plan.id
+end
+
+@doc(
+    purpose: "Plan every innermost loop in @field(body), a top-level declaration's body analysed in @field(ctx) (ovf_range's collect walk: who binds, writes and points at each name)."
+    why: "Closure and spawned bodies are walked too — their loops are versioned in whichever C function emits them — and their names were collected with the rest of the declaration, so a name shared with an enclosing body already counts as escaping."
+)
+fn LoopVer_walk(ctx: *OvfCtx, lv: *LvState, tc: *TypeChecker, body: *ASTNode)
+    if lv == null return end
+    mut walk: ASTWalk = ASTWalk.new(ctx.arena, AST_kind_bit(NodeType.ForStmt) | AST_kind_bit(NodeType.LoopStmt))
+    walk.from(body)
+    loop
+        const n: *ASTNode = walk.next()
+        if n == null return end
+        LoopVer_try(ctx, lv, tc, n)
+    end
+end

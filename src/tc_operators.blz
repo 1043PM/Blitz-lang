@@ -1,0 +1,565 @@
+// =========================================================================
+// tc_operators.blz — is an operator DEFINED on the operands it is given?
+// =========================================================================
+// Every Blitz operator lowers to the C operator of the same spelling, and C
+// defines each one on scalars only — so a struct, a Result, a union, a string or
+// a container value reaching `==`, `<`, `&`, `<<`, `and` or `+` compiled through
+// every Blitz stage and failed in GCC as `invalid operands to binary ==` against
+// generated C. T044 asked this question for the five arithmetic operators, and
+// read its operands through a resolver that answered for scalars only, so a
+// struct operand was "unknown" and silent — `s + 1`, `s == s` and `r() + 0`
+// all escaped.
+//
+// ONE table answers it (TC_op_admits), keyed on the operand's KIND — read off
+// TC_resolve_expr_type, the resolver every other check trusts — rather than on
+// a list of type names, so a declaration kind added later lands in the
+// "aggregate" row and is diagnosed rather than handed to C.
+//
+// Defines: TC_operand_kind, TC_op_admits, TC_binary_admits, TC_check_operator, TC_check_unary_operator,
+//          TC_unary_rejected, TC_binary_rejected, TC_comparable,
+//          TC_untyped_has_reason, TC_untyped_flush
+
+import "src/tc_chain_slots.blz"
+import "src/tc_error_kind.blz"
+import "src/contract_verifier.blz"
+import "src/foreign_prior.blz"
+import "src/parser.blz"
+import "src/tc_bounds.blz"
+import "src/scope.blz"
+import "src/tc_call.blz"
+import "src/tc_hints.blz"
+import "src/tc_members.blz"
+import "src/tc_registries.blz"
+import "src/tc_typenames.blz"
+import "src/tc_typeresolve.blz"
+import "src/tc_unknown_fn.blz"
+import "src/ty.blz"
+import "src/typechecker.blz"
+
+@doc(
+    purpose: "The KIND of value a resolved type denotes, as the operator table sees it: int, float, bool, string, pointer, null, result, aggregate, param, or unknown."
+    why: "An enum is an integer at the value level (the derivers cast it, `:x` renders it), so it answers `int`. A type parameter answers `param`: a template body is checked once with its parameters opaque, and an operator on one is judged per instantiation (R3), never here. `unknown` is the \"\" of the resolver: a position the checker cannot see into, which this table leaves alone."
+)
+fn TC_operand_kind(tc: *TypeChecker, t: string) -> string
+    return TC_operand_kind_ty(tc, TC_ty(tc, t))
+end
+
+// TC_operand_kind of a parsed type.
+fn TC_operand_kind_ty(tc: *TypeChecker, t: *Ty) -> string
+    if t == null return "unknown" end
+    if Ty_is_named(t, "null") return "null" end
+    if Ty_is_pointer(t) return "pointer" end
+    if TC_type_is_param(tc, t) return "param" end
+    const plain: string = Ty_plain_name(t)
+    if Ty_is_float(plain) return "float" end
+    if TC_is_numeric_type(plain) return "int" end
+    if plain.eq("bool") return "bool" end
+    if plain.eq("string") return "string" end
+    const base: string = t.base
+    if TC_is_enumerated(tc, base) return "int" end
+    if TC_ty_is_result(tc, t) return "result" end
+    if Ty_is_fn_phantom(base) return "function" end
+    // A declared aggregate — struct, union, machine, resource — or a generic
+    // struct instance (`Vec<i64>` resolves to its base `Vec`). Read off the
+    // declaration registries, so every such kind answers the same way.
+    if StringSet_contains(tc.structs, base) or StringSet_contains(tc.machines, base) return "aggregate" end
+    if GenericTemplateRegistry_struct(tc.generics, base) >= 0 return "aggregate" end
+    // An opaque runtime type (`Arena`) is a C struct too — its type is known,
+    // so it is judged, not reported as unresolved.
+    if TC_is_seeded_type(tc, base) return "aggregate" end
+    return "unknown"
+end
+
+@doc(
+    purpose: "Is the binary operator `op` defined on operands of kinds `lk` and `rk`?"
+    why: "The C semantics each operator lowers to, stated once. Arithmetic (`+ - * /`) takes two numbers, or a pointer and an integer (`p + n`, `n + p`, `p - n`), which yields a pointer. Remainder (`%`), bitwise operators and shifts take integers only — C's `%` is not defined on floats and a float has no bits to mask. Ordering takes two numbers. Equality takes two numbers, two bools, or two pointers (`null` counts as one). `and`/`or` take two bools: Blitz spells a null test `!= null`, never a pointer's truthiness. Nothing is defined on a string, a Result or an aggregate — each of those has a named operation instead, which the diagnostic names."
+    why: "A program never observes an address, so no operator answers with one: a pointer meets `==`/`!=` (identity) and moves by an integer, and that is all. An ordering of two pointers (`p < q`) or their difference (`q - p`) is a number read off where the allocator put them — it differs between runs and between builds, and across two arenas it means nothing at all — so both are undefined here and T044 names the index that says the same thing."
+)
+fn TC_op_admits(op: string, lk: string, rk: string) -> bool
+    const lnum: bool = lk.eq("int") or lk.eq("float")
+    const rnum: bool = rk.eq("int") or rk.eq("float")
+    const lptr: bool = lk.eq("pointer") or lk.eq("null")
+    const rptr: bool = rk.eq("pointer") or rk.eq("null")
+    if op.eq("+") or op.eq("-") or op.eq("*") or op.eq("/")
+        if lnum and rnum return true end
+        if op.eq("+") or op.eq("-")
+            if lk.eq("pointer") and rk.eq("int") return true end
+        end
+        if op.eq("+") and lk.eq("int") and rk.eq("pointer") return true end
+        return false
+    end
+    if op.eq("%") or op.eq("&") or op.eq("|") or op.eq("^") or op.eq("<<") or op.eq(">>")
+        return lk.eq("int") and rk.eq("int")
+    end
+    if op.eq("<") or op.eq(">") or op.eq("<=") or op.eq(">=")
+        return lnum and rnum
+    end
+    if op.eq("==") or op.eq("!=")
+        if lnum and rnum return true end
+        if lk.eq("bool") and rk.eq("bool") return true end
+        return lptr and rptr
+    end
+    if op.eq("and") or op.eq("or")
+        return lk.eq("bool") and rk.eq("bool")
+    end
+    return true
+end
+
+@doc(
+    purpose: "The ways to consume a Result of type @field(t), worded for a hint: propagate with `?` or bind it and test `.ok` for a `Result<void>`; also `??` and a `match` on `Ok(v)` for a Result that carries a value."
+    why: "A `Result<void>` has no value: `??` on it is E_COALESCE_VOID and `case Ok(v)` binds nothing, so a hint that lists them sends the author into a second error (R67 run 4: T044's `??` was applied and met E_COALESCE_VOID). The forms are chosen by the payload of the type the diagnostic already has, so every hint that names them agrees."
+)
+fn TC_result_consumers(tc: *TypeChecker, t: *Ty) -> string
+    return ForeignPrior_result_consumers(TC_is_result_void(t))
+end
+
+// A `Result<void>` (Ty_names_result_void), or a pointer to one.
+fn TC_is_result_void(t: *Ty) -> bool
+    return t != null and t.ptrs <= 1 and Ty_names_result_void(t)
+end
+
+@doc(
+    purpose: "Is the binary operator @field(op) defined on operands of types @field(lt) and @field(rt), of kinds @field(lk) and @field(rk)?"
+    why: "The kind table (TC_op_admits), and what a kind does not say: a pointer moves by an integer counted in the elements it points at, so `+` and `-` take a pointer to a type that has values, the question `*` asks of its operand (TC_unary_admits). A `ptr` names no element and a `*void` has none. The sum was admitted and had no type, and a value with no type filled a slot of any type: `p + 0` was a cast of a `ptr` to a `*Num` (#1752). C counts such a pointer in bytes, a GNU extension; a pointer that moves by bytes is a `*u8`."
+)
+fn TC_binary_admits(op: string, lt: *Ty, lk: string, rt: *Ty, rk: string) -> bool
+    if TC_op_admits(op, lk, rk) == false return false end
+    if op.eq("+") or op.eq("-")
+        if lk.eq("pointer") return Ty_points_at_value(lt) end
+        if rk.eq("pointer") return Ty_points_at_value(rt) end
+    end
+    return true
+end
+
+// The operation an author reaches for INSTEAD of an operator a kind does not
+// define — the fix the diagnostic names. "" when the kind has none to offer.
+fn TC_op_fix_for(tc: *TypeChecker, op: string, kind: string, t: *Ty) -> string
+    const base: string = Ty_base_name(t)
+    if kind.eq("string")
+        if op.eq("==") return "compare strings with `a.eq(b)` (`std/string.blz`)" end
+        if op.eq("!=") return "compare strings with `a.eq(b) == false`" end
+        if op.eq("<") or op.eq(">") or op.eq("<=") or op.eq(">=") return "order strings with `a.cmp(b)` (negative / 0 / positive)" end
+        if op.eq("+") return "concatenate with `a.concat(arena, b)` or an f-string `f\"{a}{b}\"`" end
+        return ""
+    end
+    if kind.eq("result")
+        // A boolean operator on a Result asks "did it succeed?", which is the
+        // field `.ok`. Every other operator wants the value inside, and what
+        // there is to unwrap depends on the payload.
+        if op.eq("not") or op.eq("and") or op.eq("or")
+            mut b: string = "a `Result` is not a bool — whether it succeeded is its field `.ok`: bind it (`const r = <call>`) and test `r.ok` / `not r.ok`"
+            if TC_is_result_void(t)
+                return b.concat(tc.arena, ", or propagate the failure with `?`")
+            end
+            return b.concat(tc.arena, ", or unwrap its value with `?` (propagate) or `??` (default)")
+        end
+        return "a `Result` is inspected, not operated on: ".concat(tc.arena, TC_result_consumers(tc, t))
+    end
+    if kind.eq("aggregate")
+        if (op.eq("==") or op.eq("!=")) and TC_is_seeded_type(tc, base)
+            mut o: string = "an `".concat(tc.arena, base)
+            o = o.concat(tc.arena, "` is an opaque runtime handle with no value equality — compare its address: `&a`")
+            return o
+        end
+        if op.eq("==") or op.eq("!=")
+            const arena: *Arena = tc.arena
+            const declared: string = TC_type_decl_kind(tc, base)
+            mut unlike: string = ""
+            if op.eq("!=") unlike = " == false" end
+            if declared.eq("struct") return f"compare a struct by value with `@derive(Equal)` on `{base}` and `a.equal(&b){unlike}`" end
+            if declared.eq("union") return "a union is inspected with `match`, or by its `.tag`" end
+            if declared.eq("machine") return f"compare the states: `a.state {op} b.state`" end
+            return "it has no equality of its own: compare the fields or the elements that decide it"
+        end
+        return "an aggregate has no operators — apply the operator to one of its fields"
+    end
+    if kind.eq("bool") and (op.eq("+") or op.eq("-") or op.eq("*") or op.eq("/") or op.eq("%"))
+        return "a bool is not a number — branch on it with `if`"
+    end
+    if kind.eq("float") and op.eq("%")
+        return "`%` is integer remainder only — for a floating-point remainder use `a.fmod(b)` (`std/math.blz`), or convert with `x.toInt()?`"
+    end
+    if kind.eq("float") and (op.eq("&") or op.eq("|") or op.eq("^") or op.eq("<<") or op.eq(">>"))
+        return "a float has no bits to operate on — convert it first with `x.toInt()?`"
+    end
+    if (op.eq("and") or op.eq("or")) and kind.eq("pointer")
+        return "test a pointer explicitly: `p != null`"
+    end
+    if (kind.eq("pointer") or kind.eq("null")) and op.eq("==") == false and op.eq("!=") == false
+        // Every other operator a pointer does not meet reads it as a number.
+        return "a program never observes an address, so a pointer is not a number: it meets `==`/`!=` (identity, `null` included) and moves by an integer (`p + n`, `p - n`), nothing else — order or measure positions by an index instead (a `Vec` position `v[i]`, or an `i64` offset)"
+    end
+    if (op.eq("and") or op.eq("or")) and (kind.eq("int") or kind.eq("float"))
+        return "compare the number explicitly: `n != 0`"
+    end
+    if kind.eq("function")
+        return "call the closure — an operator applies to its result, not to it"
+    end
+    return ""
+end
+
+fn TC_report_operator(tc: *TypeChecker, op: string, lt: string, rt: string, fix: string, line: i64)
+    mut msg: string = "T044: operator '".concat(tc.arena, op)
+    msg = msg.concat(tc.arena, "' is not defined on ")
+    if rt.length > 0
+        msg = msg.concat(tc.arena, "'")
+        msg = msg.concat(tc.arena, lt)
+        msg = msg.concat(tc.arena, "' and '")
+        msg = msg.concat(tc.arena, rt)
+        msg = msg.concat(tc.arena, "'")
+    else
+        msg = msg.concat(tc.arena, "a '")
+        msg = msg.concat(tc.arena, lt)
+        msg = msg.concat(tc.arena, "' operand")
+    end
+    if op.eq("*") and rt.length == 0
+        msg = msg.concat(tc.arena, " — it reads or writes what a pointer to a type points at.")
+    else
+        msg = msg.concat(tc.arena, " — Blitz lowers it to the C operator, which C defines on scalars only.")
+    end
+    mut expl: string = fix
+    if expl.length == 0
+        expl = "Arithmetic (`+ - * /`) takes numbers (and `+`/`-` a pointer with an integer); `%`, bitwise operators and shifts take integers; ordering takes numbers; `==`/`!=` take numbers, bools or pointers; `and`/`or`/`not` take bools."
+    end
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_hint(), line, "", "", expl)
+end
+
+// The operators the table answers for — every binary operator that lowers to
+// the C operator of its own spelling. `.`, `[]`, `??` and `..=` are not
+// arithmetic and have their own checks.
+fn TC_is_table_op(op: string) -> bool
+    if op.eq("+") or op.eq("-") or op.eq("*") or op.eq("/") or op.eq("%") return true end
+    if op.eq("&") or op.eq("|") or op.eq("^") or op.eq("<<") or op.eq(">>") return true end
+    if op.eq("<") or op.eq(">") or op.eq("<=") or op.eq(">=") or op.eq("==") or op.eq("!=") return true end
+    return op.eq("and") or op.eq("or")
+end
+
+@doc(
+    purpose: "T044 for a binary operator whose operands' kinds it is not defined on."
+    why: "Both sides are resolved by the one resolver, so `s + 1` on a struct and `r() + 0` on a Result are judged exactly as `n + \"x\"` always was. A type `param` is left to the per-instantiation check. An operand whose type does not resolve is NOT silence here: whether the operator applies depends on exactly that type, so it is E_TYPE_UNRESOLVED — measured before switching it on, zero operator sites in the repo's compiling code (1,223 files incl. the compiler itself, 327 doc snippets) had an unresolved operand."
+)
+fn TC_check_operator(tc: *TypeChecker, node: *ASTNode)
+    const op: string = node.lexeme
+    if TC_is_table_op(op) == false return end
+    const lty: *Ty = TC_resolve_expr_type(tc, node.left)
+    const rty: *Ty = TC_resolve_expr_type(tc, node.right)
+    const lk: string = TC_operand_kind_ty(tc, lty)
+    const rk: string = TC_operand_kind_ty(tc, rty)
+    if lk.eq("param") or rk.eq("param") return end
+    if lk.eq("unknown")
+        if TC_mentions_unknown_name(tc, node.left) == false
+            TC_report_unresolved(tc, "the left operand of `".concat(tc.arena, op).concat(tc.arena, "`"), node.line)
+        end
+        return
+    end
+    if rk.eq("unknown")
+        if TC_mentions_unknown_name(tc, node.right) == false
+            TC_report_unresolved(tc, "the right operand of `".concat(tc.arena, op).concat(tc.arena, "`"), node.line)
+        end
+        return
+    end
+    if TC_binary_admits(op, lty, lk, rty, rk)
+        if (op.eq("==") or op.eq("!=")) and TC_comparable(tc, lty, rty) == false
+            TC_report_comparison(tc, op, lty, rty, node.line)
+        end
+        return
+    end
+    // Named as the author writes them (`*Node`, not the canonical `Node*`).
+    const lt: string = Ty_source(tc.arena, lty)
+    const rt: string = Ty_source(tc.arena, rty)
+    // Name the fix for whichever side is the offender — the left one first.
+    mut fix: string = TC_op_fix_for(tc, op, lk, lty)
+    if fix.length == 0 fix = TC_op_fix_for(tc, op, rk, rty) end
+    if op.eq("==") or op.eq("!=")
+        mut ask: string = TC_ask_kind_fix(tc, node.left, node.right)
+        if ask.length == 0 ask = TC_ask_kind_fix(tc, node.right, node.left) end
+        if ask.length > 0 fix = ask end
+    end
+    // A pointer and an integer the kind table admits: the pointer names no element.
+    if TC_op_admits(op, lk, rk) fix = "a pointer moves by an integer counted in the elements it points at, and this one names none: declare it with the type it points at — `*u8` to count bytes" end
+    TC_report_operator(tc, op, lt, rt, fix, node.line)
+end
+
+@doc(
+    purpose: "T044 for the `sum()` that ends the chain at @field(node), where `+` isn't defined on its elements."
+    why: "`sum` is `+` over the elements, from 0, so it is defined where that is and gives what that gives: a number of the elements' type, and an i64 for the members of an enum (TC_iter_terminal_type). `+` takes no bool, and a sum of them was `true` where any is: that is `any`, and how many are is a `count`."
+)
+fn TC_check_summed(tc: *TypeChecker, node: *ASTNode)
+    if Iter_link_role(node.lexeme) != ITER_L_SUM return end
+    const t: *Ty = TC_iter_terminal_type(tc, node)
+    if t == null return end
+    const k: string = TC_operand_kind_ty(tc, t)
+    if k.eq("param") or k.eq("unknown") or k.eq("int") or k.eq("float") return end
+    mut fix: string = TC_op_fix_for(tc, "+", k, t)
+    if k.eq("bool") fix = "`sum()` adds the elements, and a bool is no number. Whether one holds is `.any(fn(b) -> bool return b end)`, and how many do `.filter(fn(b) -> bool return b end).count()`." end
+    const of: string = Ty_source(tc.arena, t)
+    TC_report_operator(tc, "+", of, of, fix, node.line)
+end
+
+// Is @field(e) a binary expression TC_check_operator reports: its operator is
+// not defined on its operands (T044), or an operand has no type? As
+// TC_unary_rejected of a unary one, it says whether an expression built on
+// @field(e) already has its error.
+fn TC_binary_rejected(tc: *TypeChecker, e: *ASTNode) -> bool
+    if e == null or e.type != NodeType.BinaryOp or TC_is_table_op(e.lexeme) == false return false end
+    const lt: *Ty = TC_resolve_expr_type(tc, e.left)
+    const rt: *Ty = TC_resolve_expr_type(tc, e.right)
+    const lk: string = TC_operand_kind_ty(tc, lt)
+    const rk: string = TC_operand_kind_ty(tc, rt)
+    if lk.eq("param") or rk.eq("param") return false end
+    if lk.eq("unknown") or rk.eq("unknown") return true end
+    return TC_binary_admits(e.lexeme, lt, lk, rt, rk) == false
+end
+
+@doc(
+    purpose: "May a value of type @field(l) be compared with `==`/`!=` to one of type @field(r) — are they values of ONE type, either assignable to the other?"
+    why: "Equality asks whether two values are the same, so its operands are of one type: the question a slot asks of a value (TC_types_assignable), asked in both directions because neither operand is the slot. The kind table (TC_op_admits) only says `==` is defined on two pointers or two integers; a `*A` against a `*B` and an `E1` against an `E2` passed it, although no binding of one to the other is legal. Numbers stay width-blind (the integer conversion rules judge widths), an enum still meets an integer, `null` meets any pointer, and `ptr` — the untyped pointer — meets any pointer without being a conversion of one."
+)
+fn TC_comparable(tc: *TypeChecker, l: *Ty, r: *Ty) -> bool
+    if l == null or r == null return true end
+    if Ty_is_named(l, "ptr") or Ty_is_named(r, "ptr") return true end
+    return TC_types_assignable(tc, l, r) or TC_types_assignable(tc, r, l)
+end
+
+// T044 for an equality whose operands are of two different types (TC_comparable).
+fn TC_report_comparison(tc: *TypeChecker, op: string, l: *Ty, r: *Ty, line: i64)
+    const lt: string = Ty_source(tc.arena, l)
+    const rt: string = Ty_source(tc.arena, r)
+    mut msg: string = "T044: operator '".concat(tc.arena, op)
+    msg = msg.concat(tc.arena, "' compares a '").concat(tc.arena, lt)
+    msg = msg.concat(tc.arena, "' with a '").concat(tc.arena, rt)
+    msg = msg.concat(tc.arena, "' — two values of different types are never the same value, so the comparison has no meaning.")
+    const expl: string = "`==`/`!=` compare two values of ONE type: two pointers to the same type, two values of the same enum, two numbers or two bools. Compare the values the two have in common (a field, an index), or convert one explicitly."
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_hint(), line, "", "", expl)
+end
+
+@doc(
+    purpose: "Is the unary operator @field(op) defined on an operand of type @field(ty), of kind @field(k)?"
+    why: "`-` negates a number, `not` a bool, and `*` follows a pointer to a type that has values: `ptr` names no type to read or write there, and `void` has no value."
+)
+fn TC_unary_admits(op: string, ty: *Ty, k: string) -> bool
+    if op.eq("*") return Ty_points_at_value(ty) end
+    if op.eq("-") return k.eq("int") or k.eq("float") end
+    return k.eq("bool")
+end
+
+// The unary operators TC_unary_admits answers for. `&` and `?` have their own
+// checks.
+fn TC_is_table_unary(op: string) -> bool
+    return op.eq("-") or op.eq("not") or op.eq("!") or op.eq("*")
+end
+
+@doc(
+    purpose: "Is @field(e) a unary expression TC_check_unary_operator reports — its operator is not defined on its operand's kind (T044), or the operand has no type to say (E_TYPE_UNRESOLVED)?"
+    why: "One predicate for the two questions asked of such an expression: whether to report it (TC_check_unary_operator) and whether an expression built on it already has its error (TC_mentions_unknown_name). A type parameter, a dependent type included, is judged by the instantiation that binds it. An operand with no type has its report too: the operator's own, or that of the name the operand mentions."
+)
+fn TC_unary_rejected(tc: *TypeChecker, e: *ASTNode) -> bool
+    if e == null or e.type != NodeType.UnaryOp or TC_is_table_unary(e.lexeme) == false return false end
+    const ty: *Ty = TC_resolve_expr_type(tc, e.right)
+    const k: string = TC_operand_kind_ty(tc, ty)
+    if k.eq("param") return false end
+    if k.eq("unknown") return true end
+    return TC_unary_admits(e.lexeme, ty, k) == false
+end
+
+// What to write instead of a `*` whose operand, the expression @field(e) of
+// type @field(ty) and kind @field(k), it is not defined on.
+fn TC_deref_fix(tc: *TypeChecker, e: *ASTNode, ty: *Ty, k: string) -> string
+    if k.eq("null") return "`null` points at nothing: there is no value there to read or write" end
+    if k.eq("pointer")
+        return "nothing says what type is there: declare the pointer with the type it points at, `*T`"
+    end
+    if k.eq("result") return TC_op_fix_for(tc, "*", k, ty) end
+    const src: string = ContractVerifier_expr_str(tc.arena, e)
+    mut m: string = "`".concat(tc.arena, src)
+    m = m.concat(tc.arena, "` is the value itself, not a pointer to it: write it with no `*`")
+    if e.type == NodeType.BinaryOp and (e.lexeme.eq(".") or e.lexeme.eq("[]"))
+        m = m.concat(tc.arena, ". `*` applies to the whole of `").concat(tc.arena, src)
+        m = m.concat(tc.arena, "`, and a field is read through a pointer by `.` alone")
+    end
+    return m
+end
+
+@doc(
+    purpose: "T044 for a unary `-` on a non-number, `not` on a non-bool, or `*` on anything but a pointer to a type."
+    why: "The unary half of the same table, asked wherever the expression pass meets the operator: as a value, as an assignment's target, or inside either. `*` was in neither half, so `*p.x` (`*(p.x)`, an integer) reached GCC in both positions (#1012)."
+)
+fn TC_check_unary_operator(tc: *TypeChecker, node: *ASTNode)
+    const op: string = node.lexeme
+    if TC_is_table_unary(op) == false return end
+    const ty: *Ty = TC_resolve_expr_type(tc, node.right)
+    const k: string = TC_operand_kind_ty(tc, ty)
+    if k.eq("param") return end
+    if k.eq("unknown")
+        if TC_mentions_unknown_name(tc, node.right) == false
+            TC_report_unresolved(tc, "the operand of `".concat(tc.arena, op).concat(tc.arena, "`"), node.line)
+        end
+        return
+    end
+    if TC_unary_admits(op, ty, k) return end
+    const t: string = Ty_source(tc.arena, ty)
+    mut fix: string = ""
+    if op.eq("*") fix = TC_deref_fix(tc, node.right, ty, k) end
+    if op.eq("not") or op.eq("!")
+        if k.eq("pointer") fix = "test a pointer explicitly: `p == null`" end
+        if k.eq("int") or k.eq("float") fix = "compare the number explicitly: `n == 0`" end
+    end
+    if fix.length == 0 fix = TC_op_fix_for(tc, op, k, ty) end
+    TC_report_operator(tc, op, t, "", fix, node.line)
+end
+
+@doc(
+    purpose: "Does this expression name something that does not exist — an undeclared value or callee?"
+    why: "Such a name is ALREADY reported where it is written, and it is why the expression's type does not resolve. E_TYPE_UNRESOLVED on top of it would be the same mistake reported twice, so it defers to the name's own diagnostic. A closure literal's body is its own scope and is not searched. @field(e)"
+)
+fn TC_mentions_unknown_name(tc: *TypeChecker, e: *ASTNode) -> bool
+    if e == null return false end
+    if e.type == NodeType.FunctionLiteral return false end
+    if e.type == NodeType.Identifier
+        const n: string = e.lexeme
+        if n.eq("true") or n.eq("false") or n.eq("null") or n.eq("_") or n.eq("ambient") return false end
+        mut sym: *Symbol = Scope_lookup(tc.current_scope, n)
+        if sym != null
+            // A binding whose initializer was already rejected carries that
+            // error; reporting its use again would be a follow-on.
+            if sym.poisoned return true end
+            // A binding declared with a type NAME nothing declares: that name is
+            // reported where it is written (E_UNKNOWN_TYPE), and it is why every
+            // expression built on the binding has no type.
+            if sym.kind == SymbolKind.Variable or sym.kind == SymbolKind.Constant
+                if TC_ty_name_resolves(tc, sym.ty) == false return true end
+            end
+            // A function's name, or a closure parameter's: E_FN_VALUE where it
+            // is read, and the reason the expression has no type.
+            return TC_names_fn_value(tc, sym, n)
+        end
+        if TC_type_name_resolves(tc, n) return false end
+        return true
+    end
+    if e.type == NodeType.FunctionCall
+        // A chain head ending no chain is E_ITER where it is written (the same
+        // test, TypeChecker_check_expr's), and it is why the operand has no type.
+        if Iter_is_prefix_head(e) and e != tc.iter_head return true end
+        if TC_call_is_struct_literal(e) == false
+            if Scope_lookup(tc.current_scope, e.lexeme) == null and TC_is_synthesized_callee(tc, e.lexeme) == false return true end
+        end
+        // A generic call nothing binds was reported where it is written
+        // (E_TARG_CTX), and it is why the expression has no type.
+        if TC_generic_call_unbound(tc, e, e.lexeme) return true end
+        for i in 0 .. e.children.length
+            if TC_mentions_unknown_name(tc, e.children[i]) return true end
+        end
+        return false
+    end
+    // A chain that ends in a terminal is asked with its own head known: only a head that ends no chain is
+    // the error that the two tests below read (E_ITER).
+    if e.type == NodeType.MethodCall
+        const head: *ASTNode = TC_iter_chain_head(tc, e)
+        // A chain with a link that is at fault as a call was reported there.
+        if head != null and TC_chain_is_faulty(tc, e) return true end
+        if head != null and head != tc.iter_head
+            const prev: *ASTNode = tc.iter_head
+            tc.iter_head = head
+            const unknown: bool = TC_mentions_unknown_name(tc, e)
+            tc.iter_head = prev
+            return unknown
+        end
+    end
+    // A subscript of a value with no elements was reported where it is
+    // written (E_INDEX_TYPE), so an expression built on it has its error.
+    if TC_index_type_rejected(tc, e) return true end
+    // So was an operator on an operand it is not defined on (T044), or on one
+    // with no type (E_TYPE_UNRESOLVED).
+    if TC_unary_rejected(tc, e) or TC_binary_rejected(tc, e) return true end
+    // A method nothing declares was reported where it is called
+    // (TypeChecker_check_ufcs_known), so an expression built on it has its error.
+    if e.type == NodeType.MethodCall
+        if TC_ufcs_unknown_symbol(tc, e).length > 0 return true end
+        // `v.iter()` ending no chain is E_ITER where it is written
+        // (TypeChecker_check_ufcs_known's test).
+        if Iter_is_receiver_head(e) and e != tc.iter_head and TC_is_vec_receiver(tc, e) return true end
+        // A dot-form generic call with no binding was reported where it is
+        // written (TC_check_receiver_binds, or the namespace spelling's
+        // E_TARG_CTX), and it is why the expression has no type.
+        if TC_dot_binding_failure(tc, e).length > 0 return true end
+        const ns: string = TC_namespace_call_name(tc, e)
+        if ns.length > 0 and TC_generic_call_unbound(tc, e, ns) return true end
+    end
+    if e.type == NodeType.BinaryOp and (e.lexeme.eq(".") or e.lexeme.eq("?."))
+        // `Door.Amber`: a member its type does not declare (E_UNKNOWN_MEMBER).
+        if TC_member_is_unknown(tc, e) return true end
+        if TC_mentions_unknown_name(tc, e.left) return true end
+        // `d.a` on a struct with no field `a` was reported where it is read
+        // (T049), and it is why the expression has no type.
+        if e.right != null and e.right.type == NodeType.Identifier
+            const recv_t: *Ty = TC_resolve_expr_type(tc, e.left)
+            if recv_t != null
+                if recv_t.ptrs > 1 return true end
+                if TC_type_lacks_field(tc, Ty_canonical(tc.ty_print, tc.arena, Ty_pointee(tc.arena, recv_t)), e.right.lexeme) return true end
+            end
+        end
+        return false
+    end
+    // `old(e)` holds its operand in `condition`.
+    if e.type == NodeType.OldExpr return TC_mentions_unknown_name(tc, e.condition) end
+    if TC_mentions_unknown_name(tc, e.left) return true end
+    if TC_mentions_unknown_name(tc, e.right) return true end
+    for i in 0 .. e.children.length
+        if TC_mentions_unknown_name(tc, e.children[i]) return true end
+    end
+    return false
+end
+
+@doc(
+    purpose: "Is there a diagnostic that says why @field(e), an expression with no type, has none: one in the statement being walked, or one for a name it mentions (TC_mentions_unknown_name)?"
+    why: "A mention says where that diagnostic is and not that it is there: the operand may be walked after its slot is recorded, and `Box_i64.alloc(a)` was a mention nothing reported. So the expression is held until the declaration's walk ends, and reported there if the program has no diagnostic by then (TC_untyped_flush): silence is never what an expression with no type gets."
+)
+fn TC_untyped_has_reason(tc: *TypeChecker, e: *ASTNode) -> bool
+    if tc.reported != tc.reported_before return true end
+    if TC_mentions_unknown_name(tc, e) or TC_is_miscounted_form(e) or TC_names_refused_decl(tc, e)
+        tc.untyped_held.push(e)
+        return true
+    end
+    return false
+end
+
+// May @field(e), an expression with no type, name a declaration a diagnostic refused — a
+// const no value was folded for (a cycle), a function no signature was registered for? Asked
+// only in a program with a diagnostic: it reads what the refusal left behind, not the refusal.
+fn TC_names_refused_decl(tc: *TypeChecker, e: *ASTNode) -> bool
+    if tc.reported == 0 or (e.type != NodeType.Identifier and e.type != NodeType.FunctionCall) return false end
+    const sym: *Symbol = Scope_lookup(tc.current_scope, e.lexeme)
+    if sym == null or sym.line == 0 return false end
+    if e.type == NodeType.Identifier return sym.kind == SymbolKind.Constant and sym.ty == null end
+    return sym.kind == SymbolKind.Function and FnSigRegistry_has(tc.fn_sigs, e.lexeme) == false
+end
+
+// Is @field(e) a `checked`/`wrapping` form, or a `?` or `??` on one, with other than
+// one expression inside? It is queued, and E_OVF_ARITY when the declaration's walk ends.
+fn TC_is_miscounted_form(e: *ASTNode) -> bool
+    mut form: *ASTNode = e
+    if form.type == NodeType.UnaryOp and form.lexeme.eq("?") form = form.right end
+    if form.type == NodeType.BinaryOp and form.lexeme.eq("??") form = form.left end
+    return form != null and form.type == NodeType.OverflowForm and form.children.length != 1
+end
+
+// Report every held expression with no type (TC_untyped_has_reason) in a program that
+// has no diagnostic, and hold none.
+fn TC_untyped_flush(tc: *TypeChecker)
+    for i in 0 .. tc.untyped_held.length
+        const e: *ASTNode = tc.untyped_held[i]
+        if tc.reported == 0 TC_report_unresolved(tc, "`".concat(tc.arena, ContractVerifier_expr_str(tc.arena, e)).concat(tc.arena, "`"), e.line) end
+    end
+    tc.untyped_held.clear()
+end
+
+@doc(
+    purpose: "E_TYPE_UNRESOLVED: a value whose type the checker cannot determine, in a position whose validity depends on that type."
+    why: "The checker's resolver answers \"\" for a shape it does not model, and \"\" used to mean \"assume it is fine\" everywhere. That is the right default where the type only NARROWS what is legal (a declaration's T047 can stay silent and nothing worse happens than before), and the wrong one where the type IS the question: whether `==`, `+` or `not` exists for an operand, what a `??` default must be, what a constructor's payload must be. There, silence meant GCC decided. The fix the message names — an annotation — is what makes the type visible. @field(what)"
+)
+fn TC_report_unresolved(tc: *TypeChecker, what: string, line: i64)
+    mut msg: string = "E_TYPE_UNRESOLVED: the type of ".concat(tc.arena, what)
+    msg = msg.concat(tc.arena, " cannot be determined, and whether this is valid depends on it.")
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_hint(), line, "", "",
+        "Bind the value with a type annotation first (`const x: T = ...`), so the type is written down where the checker — and the reader — can see it.")
+end

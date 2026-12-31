@@ -1,0 +1,247 @@
+// Repair set 16 — planted defect: memory that grows only under load.
+// `intern_key` takes the long-lived `keys` arena FIRST and the per-batch
+// `scratch` arena second, and builds the event's key with an f-string. An
+// f-string allocates into the first `*Arena` parameter of its function, so
+// every event's key text lands in `keys`, which is never reset: one batch is
+// fine, the stream of 400,000 events crosses the 4 MB budget main sets. The
+// source never names `keys` on that line; `blz run` stops with the budget
+// report, naming the arena made in main and the f-string's line in
+// `intern_key`.
+
+const EVENTS: i64 = 400000
+const BATCH: i64 = 1000
+const BUCKETS: i64 = 8
+const RECENT_KEEP: i64 = 4
+
+// What a line of the wire can have wrong.
+enum WireError
+    Malformed
+end
+
+struct Event
+    seq: i64
+    source: string
+    kind: string
+    latency_us: i64
+    bytes: i64
+end
+
+struct Stats
+    count: i64
+    total_latency: i64
+    max_latency: i64
+    total_bytes: i64
+end
+
+struct Service
+    index: HashMap<string, Stats>
+    names: Vec<string>
+    histogram: Vec<i64>
+    recent_rejects: Vec<string>
+    processed: i64
+    rejected: i64
+end
+
+// ---------------------------------------------------------------------------
+// The wire: a deterministic stream of event lines, as a client would send them.
+// ---------------------------------------------------------------------------
+
+fn mix(x: u64) -> u64
+    return wrapping(x * 6364136223846793005 + 1442695040888963407)
+end
+
+fn source_name(n: i64) -> string
+    match n % 6
+        case 0 => return "api"
+        case 1 => return "auth"
+        case 2 => return "billing"
+        case 3 => return "search"
+        case 4 => return "ingest"
+        case _ => return "admin"
+    end
+end
+
+fn kind_name(n: i64) -> string
+    match n % 5
+        case 0 => return "GET"
+        case 1 => return "PUT"
+        case 2 => return "POST"
+        case 3 => return "DELETE"
+        case _ => return "HEAD"
+    end
+end
+
+fn wire_line(scratch: *Arena, seq: i64) -> string
+    const seed: u64 = wrapping(seq)
+    const h: u64 = mix(mix(seed + 17))
+    const r: i64 = wrapping(h >> 16)
+    const src: i64 = r % 6
+    const kind: i64 = (r / 6) % 5
+    const lat: i64 = (r / 30) % 20000
+    const size: i64 = (r / 600000) % 4096
+    if seq % 997 == 0
+        return f"seq={seq} src={source_name(src)} kind={kind_name(kind)} lat=? bytes={size}"
+    end
+    return f"seq={seq} src={source_name(src)} kind={kind_name(kind)} lat={lat} bytes={size}"
+end
+
+// ---------------------------------------------------------------------------
+// Parsing: everything here lives in the batch's scratch arena.
+// ---------------------------------------------------------------------------
+
+fn field_value(scratch: *Arena, part: string, name: string) -> Result<string>
+    const kv: Vec<string> = part.split(scratch, "=")
+    if kv.length != 2 return Error(WireError.Malformed, f"malformed field '{part}'") end
+    if not kv[0].eq(name) return Error(WireError.Malformed, f"expected '{name}', got '{kv[0]}'") end
+    return Ok(kv[1])
+end
+
+fn parse_event(scratch: *Arena, line: string) -> Result<Event>
+    const parts: Vec<string> = line.split(scratch, " ")
+    if parts.length != 5 return Error(WireError.Malformed, f"expected 5 fields, got {parts.length}") end
+    const seq_text: string = field_value(scratch, parts[0], "seq")?
+    const src: string = field_value(scratch, parts[1], "src")?
+    const kind: string = field_value(scratch, parts[2], "kind")?
+    const lat_text: string = field_value(scratch, parts[3], "lat")?
+    const size_text: string = field_value(scratch, parts[4], "bytes")?
+    const seq: i64 = seq_text.toInt()?
+    const lat: i64 = lat_text.toInt()?
+    const size: i64 = size_text.toInt()?
+    return Ok(Event { seq: seq, source: src, kind: kind, latency_us: lat, bytes: size })
+end
+
+// ---------------------------------------------------------------------------
+// The service's long-lived state: one Stats per distinct key, kept in `keys`.
+// ---------------------------------------------------------------------------
+
+fn new_service(keys: *Arena) -> Service
+    return Service {
+        index: HashMap.new(keys, 64),
+        names: Vec.new(keys, 64),
+        histogram: Vec.filled(keys, BUCKETS, 0),
+        recent_rejects: Vec.new(keys, RECENT_KEEP),
+        processed: 0,
+        rejected: 0,
+    }
+end
+
+fn bucket_of(latency_us: i64) -> i64
+    mut b: i64 = 0
+    mut limit: i64 = 250
+    loop
+        if latency_us < limit or b == BUCKETS - 1 break end
+        limit = limit * 2
+        b = b + 1
+    end
+    return b
+end
+
+// The key of an event's source and kind. A key seen for the first time is
+// copied into `keys`, where the index keeps it; a known key is used as built.
+fn intern_key(keys: *Arena, scratch: *Arena, svc: *Service, ev: *Event) -> Result<string>
+    const key: string = f"{ev.source}/{ev.kind}"
+    if svc.index.has(key) return Ok(key) end
+    const kept: string = key.clone(keys)
+    svc.index.insert(kept, Stats { count: 0, total_latency: 0, max_latency: 0, total_bytes: 0 })?
+    svc.names.push(kept)
+    return Ok(kept)
+end
+
+fn record(svc: *Service, key: string, ev: *Event) -> Result<void>
+    mut s: Stats = svc.index.get(key)?
+    s.count = s.count + 1
+    s.total_latency = s.total_latency + ev.latency_us
+    if ev.latency_us > s.max_latency s.max_latency = ev.latency_us end
+    s.total_bytes = s.total_bytes + ev.bytes
+    svc.index.set(key, s)?
+    const b: i64 = bucket_of(ev.latency_us)
+    svc.histogram[b] = svc.histogram[b] + 1
+    return Ok()
+end
+
+// The last RECENT_KEEP reject reasons, oldest first; a reason is copied into
+// `keys` because the list outlives the batch that produced it.
+fn note_reject(keys: *Arena, svc: *Service, reason: string)
+    svc.rejected = svc.rejected + 1
+    if svc.recent_rejects.length == RECENT_KEEP
+        svc.recent_rejects.removeAt(0)
+    end
+    svc.recent_rejects.push(reason.clone(keys))
+end
+
+fn handle(keys: *Arena, scratch: *Arena, svc: *Service, line: string) -> Result<void>
+    const parsed: Result<Event> = parse_event(scratch, line)
+    match parsed
+        case Ok(ev) =>
+            mut e: Event = ev
+            const key: string = intern_key(keys, scratch, svc, &e)?
+            record(svc, key, &e)?
+            svc.processed = svc.processed + 1
+        case Error(msg) =>
+            note_reject(keys, svc, msg)
+    end
+    return Ok()
+end
+
+fn run_batch(keys: *Arena, scratch: *Arena, svc: *Service, first: i64, n: i64) -> Result<void>
+    for i in 0 .. n
+        const line: string = wire_line(scratch, first + i)
+        handle(keys, scratch, svc, line)?
+    end
+    return Ok()
+end
+
+// ---------------------------------------------------------------------------
+// The report.
+// ---------------------------------------------------------------------------
+
+fn busiest(svc: *Service) -> Result<string>
+    mut best: string = ""
+    mut best_count: i64 = -1
+    for i in 0 .. svc.names.length
+        const s: Stats = svc.index.get(svc.names[i])?
+        if s.count > best_count or (s.count == best_count and svc.names[i].cmp(best) < 0)
+            best = svc.names[i]
+            best_count = s.count
+        end
+    end
+    return Ok(best)
+end
+
+fn report(scratch: *Arena, svc: *Service) -> Result<void>
+    println(f"processed {svc.processed} rejected {svc.rejected} keys {svc.index.length}")
+    const top: string = busiest(svc)?
+    const s: Stats = svc.index.get(top)?
+    println(f"busiest {top} count {s.count} max {s.max_latency} bytes {s.total_bytes}")
+    mut sb = StringBuilder.new(scratch, 64)
+    sb.append("histogram")
+    for b in 0 .. BUCKETS
+        sb.append(f" {svc.histogram[b]}")
+    end
+    println(sb.build())
+    for i in 0 .. svc.recent_rejects.length
+        println(f"reject {svc.recent_rejects[i]}")
+    end
+    return Ok()
+end
+
+fn main()
+    mut keys = Arena.new(64 * 1024)
+    defer keys.destroy()
+    keys.setGrowthCap(4 * 1024 * 1024)       // the service's long-lived memory budget
+    mut scratch = Arena.new(256 * 1024)
+    defer scratch.destroy()
+    mut svc: Service = new_service(&keys)
+    run_all(&keys, &scratch, &svc)?
+    report(&scratch, &svc)?
+end
+
+fn run_all(keys: *Arena, scratch: *Arena, svc: *Service) -> Result<void>
+    mut first: i64 = 0
+    for b in 0 .. EVENTS / BATCH
+        run_batch(keys, scratch, svc, first, BATCH)?
+        first = first + BATCH
+        scratch.reset()
+    end
+    return Ok()
+end

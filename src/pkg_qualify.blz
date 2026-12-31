@@ -1,0 +1,884 @@
+// =========================================================================
+// pkg_qualify.blz — a module's PRIVATE declarations get module-qualified names
+// =========================================================================
+// THE PROBLEM. Blitz's namespace is flat and a declaration's name is its C
+// symbol, so two modules that each declare a same-named PRIVATE helper could
+// not coexist in one program: both reached the single translation unit and
+// E_DUP_FN fired against a name privacy had already made the other module's
+// own business. The typechecker already KNEW both were private and
+// non-interfering; knowing it is not the same as emitting two symbols.
+//
+// THE RULE. Every private top-level declaration of a module other than the
+// program's ROOT module (the entry file's directory) is renamed, with every
+// reference to it inside that module, to a name qualified by the module's
+// IDENTITY (PkgQ_qualifies decides, off the declaration: its module and its
+// `pub`). Three kinds of module, three identities:
+//
+//   a PACKAGE module  — a file that belongs to a package other than the
+//       program's own: the package's name and locked version (read from
+//       blitz.lock for a registry package, from the package's own blitz.toml
+//       for a path dependency) and the module's directory inside the package;
+//   a STDLIB module   — a file under the std/ directory the prelude resolves
+//       in: its directory inside std/;
+//   a PROGRAM module  — any other file: its directory's path from the root
+//       module's directory.
+//
+// Public names keep their clean spellings — they are the API surface, and the
+// auditable C of that surface is the point — and so does the root module: with
+// every other module qualified injectively, one unqualified module collides
+// with nothing, and it is the one whose C a reader opens first (the compiler's
+// own src/ is a root module). A name whose C symbol is bound OUTSIDE the
+// program keeps it too (PkgQ_keeps_c_name). A basename is NOT an identity:
+// `.blitz/pkg/a-1.0/util/` and `.blitz/pkg/b-2.0/util/` both end in `util`.
+//
+// A private MEMBER (`fn Vec_total(v: *Vec<i64>)`) is qualified like any other
+// private. A call through a receiver builds `<type>_<method>` from the
+// receiver's type, not from a name the walk could rename, so the resolvers
+// take the CALLING module's member of that name when it declares one
+// (TC_module_member, and CodeGen_module_member for a receiver typed by a
+// template's parameter); each FileBoundary carries its module's qualifier in
+// `scope` for them.
+//
+// THE SPELLING. `<p|P>kg_<name>_v<version>_m<subdir>__<original>`,
+// `<s|S>td_m<subdir>__<original>` and `<m|M>od_<path>__<original>`, each part
+// escaped so the whole is injective ([a-z0-9] kept; `-` `.` `/` `_` become
+// `_d` `_p` `_s` `_u`, anything else `_x<hh>`). The escapes never produce `__`,
+// `_v` or `_m`, so the first `__` ends the qualifier and the original name
+// follows it unchanged (PkgQ_original). No author can write a qualified
+// spelling — an identifier containing `__` is E_RESERVED_NAME outside std/ —
+// so a qualified name never meets the root module's names either. The leading
+// letter keeps the CASE of the original's first character, because the
+// compiler reads an uppercase-initial name as a type namespace (`Acc.new`,
+// `Color.Red`); and the qualifier is a PREFIX, so the `Type_method` convention
+// composes — a private method `Acc_add` and a private type `Acc` qualify to
+// `<q>Acc_add` and `<q>Acc`, which is exactly what `a.add(…)` resolves to on a
+// `<q>Acc` receiver.
+//
+// Diagnostics read the original: PkgQ_demangle rewrites a qualified name back
+// before any message is printed, the C-name checks judge the source spelling
+// (TypeChecker_check_c_name), and a reference to a private name from outside
+// its module is still E_PRIVATE (TC_report_pkg_private).
+//
+// Defines: PkgQ_qualify_program, PkgQ_qualifies, PkgQ_keeps_c_name,
+//          PkgQ_original, PkgQ_source_name, PkgQ_demangle, PkgQ_escape,
+//          PkgQ_file_qualifier, PkgQ_qualifier_of, PkgQ_relpath,
+//          PkgQ_unescape, PkgQ_module_display, PkgQ_display_name
+
+import "src/chars.blz"
+import "src/ffi_registry.blz"
+import "src/lexer.blz"
+import "src/parser.blz"
+import "src/parser_expr.blz"
+import "src/parser_func.blz"
+import "src/pkg.blz"
+import "std/hashset.blz"
+import "src/ty.blz"
+
+struct PkgQModule
+    // The qualifier shared by every renamed name of this module ("pkg_…__",
+    // "std_m…__" or "mod_…__"), spelled lowercase; PkgQ_apply sets the case
+    // of its first letter.
+    qual: string
+    // The private top-level names the module declares.
+    names: HashSet<string>
+    // The private TYPE and generic-template names: a name spelled
+    // `<P>_<rest>` (a variant constructor, a method, a machine state, a derived
+    // helper, a mangled instance) is qualified by its `<P>` prefix.
+    prefixes: Vec<string>
+    // The bits (PkgQ_start_bit) of every name in @field(names): most names a
+    // module's code reads start as no private of it does, and are turned away
+    // by theirs before they are hashed.
+    starts: u64
+    // Is the walk in the `ensure` chain of a function or a closure, which binds
+    // `result` (FnLiteral_part_binds)?
+    in_ensure: bool
+    // A fixed renaming in place of the qualification, used by
+    // tparam_fresh.blz: each key is renamed to its value — exactly, never by
+    // prefix — through the same walk, so the two passes agree on what a
+    // reference is.
+    fresh: HashMap<string, string>
+    has_fresh: bool
+end
+
+@doc(
+    purpose: "Escape one part of a package identity into [a-z0-9_], injectively."
+    why: "The escaped parts are joined by `_v`, `_m` and terminated by `__`, which the escapes never produce, so the qualifier can be read back and two identities can never spell the same qualifier. @field(s)"
+)
+fn PkgQ_escape(arena: *Arena, s: string) -> string
+    mut out: string = ""
+    for i in 0 .. s.length
+        const c: i64 = s[i]
+        if (c >= 97 and c <= 122) or (c >= 48 and c <= 57)
+            out = out.concat(arena, s.slice(arena, i, i + 1))
+        elif c == 45
+            out = out.concat(arena, "_d")
+        elif c == 46
+            out = out.concat(arena, "_p")
+        elif c == 47
+            out = out.concat(arena, "_s")
+        elif c == 95
+            out = out.concat(arena, "_u")
+        else
+            const hex: string = "0123456789abcdef"
+            mut b: i64 = c
+            if b < 0 b = b + 256 end
+            out = out.concat(arena, "_x")
+            out = out.concat(arena, hex.slice(arena, b / 16, b / 16 + 1))
+            out = out.concat(arena, hex.slice(arena, b % 16, b % 16 + 1))
+        end
+    end
+    return out
+end
+
+// The qualified spelling of `name` under qualifier `qual`.
+fn PkgQ_apply(arena: *Arena, qual: string, name: string) -> string
+    if name.length == 0 or qual.length == 0 return name end
+    const c0: i64 = name[0]
+    if c0 >= 65 and c0 <= 90
+        const up: string = qual.slice(arena, 0, 1).toUpper(arena)
+        return up.concat(arena, qual.slice(arena, 1, qual.length)).concat(arena, name)
+    end
+    return qual.concat(arena, name)
+end
+
+@doc(
+    purpose: "The original name inside a module-qualified spelling, or \"\" when @field(s) is not one."
+    why: "Read structurally — a kind (`pkg_`, `std_m`, `mod_`, either case of its first letter), escaped parts (a package's carrying the `_v` and `_m` separators), then the first `__` — so no table is needed to demangle a diagnostic, and a name that merely starts with `pkg_` or `mod_` is not mistaken for one."
+)
+fn PkgQ_original(arena: *Arena, s: string) -> string
+    if s.length < 7 or s[3] != 95 return "" end
+    const c0: i64 = s[0]
+    const c1: i64 = s[1]
+    const c2: i64 = s[2]
+    mut kind: i64 = 0
+    if (c0 == 112 or c0 == 80) and c1 == 107 and c2 == 103 kind = 1 end
+    if (c0 == 115 or c0 == 83) and c1 == 116 and c2 == 100 and s[4] == 109 kind = 2 end
+    if (c0 == 109 or c0 == 77) and c1 == 111 and c2 == 100 kind = 3 end
+    if kind == 0 return "" end
+    mut i: i64 = 4
+    if kind == 2 i = 5 end
+    const body_at: i64 = i
+    mut saw_v: bool = false
+    mut saw_m: bool = false
+    loop
+        if i + 1 >= s.length return "" end
+        const c: i64 = s[i]
+        if c == 95
+            const d: i64 = s[i + 1]
+            if d == 95
+                if i + 2 >= s.length return "" end
+                if kind == 1 and (saw_v == false or saw_m == false) return "" end
+                if kind == 3 and i == body_at return "" end
+                return s.slice(arena, i + 2, s.length)
+            end
+            if d == 118 saw_v = true end
+            if d == 109 and saw_v saw_m = true end
+            i = i + 2
+            continue
+        end
+        const ok: bool = (c >= 97 and c <= 122) or (c >= 48 and c <= 57)
+        if ok == false return "" end
+        i = i + 1
+    end
+end
+
+// The name as its author wrote it: the original inside a package-qualified
+// spelling, the written one of a closure parameter (AST_own_closure_params), or
+// @field(s) itself.
+fn PkgQ_source_name(arena: *Arena, s: string) -> string
+    const o: string = PkgQ_original(arena, s)
+    if o.length > 0 return o end
+    return AST_written_name(arena, s)
+end
+
+@doc(
+    purpose: "Undo PkgQ_escape on @field(s): `_d` `_p` `_s` `_u` back to `-` `.` `/` `_`, `_x<hh>` back to its byte."
+    why: "The escape is injective, so a qualifier reads back to the path it was made from — which is how a tool names the module a qualified declaration belongs to without a table."
+)
+fn PkgQ_unescape(arena: *Arena, s: string) -> string
+    mut sb: StringBuilder = StringBuilder.new(arena, s.length + 1)
+    mut i: i64 = 0
+    loop
+        if i >= s.length break end
+        const c: i64 = s[i]
+        if c == 95 and i + 1 < s.length
+            const d: i64 = s[i + 1]
+            if d == 100
+                sb.append("-")
+            elif d == 112
+                sb.append(".")
+            elif d == 115
+                sb.append("/")
+            elif d == 117
+                sb.append("_")
+            elif d == 120 and i + 3 < s.length
+                const hex: string = "0123456789abcdef"
+                const hi: i64 = hex.indexOf(s.slice(arena, i + 2, i + 3))
+                const lo: i64 = hex.indexOf(s.slice(arena, i + 3, i + 4))
+                const byte: u8 = wrapping(hi * 16 + lo)
+                sb.append(String.fromChar(arena, byte))
+                i = i + 4
+                continue
+            end
+            i = i + 2
+            continue
+        end
+        sb.append(s.slice(arena, i, i + 1))
+        i = i + 1
+    end
+    return sb.build()
+end
+
+@doc(
+    purpose: "The module a module-qualified spelling @field(s) belongs to, as a path a reader can find — `net/http` for a program module, `std` or `std/<dir>` for the stdlib, `<package>/<dir>` for a package — or \"\" when @field(s) is not qualified."
+    why: "Two modules may each declare a private `helper`; where a tool must name one of them apart from the other (a certificate's effect row, keyed by name), the source name alone is ambiguous and the C name is not the author's. The module path read back from the qualifier is both."
+)
+fn PkgQ_module_display(arena: *Arena, s: string) -> string
+    const orig: string = PkgQ_original(arena, s)
+    if orig.length == 0 return "" end
+    const q: string = s.slice(arena, 4, s.length - orig.length - 2)
+    const c0: i64 = s[0]
+    if c0 == 109 or c0 == 77 return PkgQ_unescape(arena, q) end
+    if c0 == 115 or c0 == 83
+        const sub: string = PkgQ_unescape(arena, q.slice(arena, 1, q.length))
+        if sub.length == 0 return "std" end
+        return "std/".concat(arena, sub)
+    end
+    // A package: `<name>_v<version>_m<subdir>`; the separators are the first
+    // `_v` and the `_m` after it, which the escapes never produce.
+    const v: i64 = q.indexOf("_v")
+    if v < 0 return q end
+    const rest: string = q.slice(arena, v + 2, q.length)
+    const mm: i64 = rest.indexOf("_m")
+    const name: string = PkgQ_unescape(arena, q.slice(arena, 0, v))
+    if mm < 0 return name end
+    const sub2: string = PkgQ_unescape(arena, rest.slice(arena, mm + 2, rest.length))
+    if sub2.length == 0 return name end
+    return name.concat(arena, "/").concat(arena, sub2)
+end
+
+@doc(
+    purpose: "A name as a tool prints it when it must identify one declaration of the program: the name itself, or for a module-qualified spelling `<module>/<original>` (PkgQ_module_display)."
+    why: "The author's spelling, never the C one — and unambiguous where two modules' privates share a name, which the source name alone is not. @field(s)"
+)
+fn PkgQ_display_name(arena: *Arena, s: string) -> string
+    const m: string = PkgQ_module_display(arena, s)
+    if m.length == 0 return s end
+    return m.concat(arena, "/").concat(arena, PkgQ_original(arena, s))
+end
+
+@doc(
+    purpose: "Rewrite every module-qualified name in a diagnostic back to the name its author wrote."
+    why: "The qualification is a fact about the emitted C, not about the source; a message naming `pkg_alpha_v1_p0_p0_m__helper` or `mod_util__helper` names nothing the reader can find. A message with no qualified name comes back unchanged — every qualified spelling contains `__`, so one without it is returned at once. @field(text)"
+    why: "A closure parameter's internal name (AST_own_closure_params) goes back to the written one here too: this is the function every text passes as it leaves the compiler."
+)
+fn PkgQ_demangle(arena: *Arena, text: string) -> string
+    const msg: string = AST_written_name(arena, text)
+    if msg.indexOf("__") < 0 return msg end
+    mut out: string = ""
+    mut i: i64 = 0
+    loop
+        if i >= msg.length break end
+        const c: i64 = msg[i]
+        const kind_lead: bool = c == 112 or c == 80 or c == 115 or c == 83 or c == 109 or c == 77
+        // A qualified name starts an identifier: the run is read only from
+        // an identifier's first character.
+        mut starts: bool = true
+        if i > 0 and Chars_isCIdentContinue(msg[i - 1]) starts = false end
+        if kind_lead and starts and i + 6 < msg.length
+            // The identifier run from here.
+            mut j: i64 = i
+            loop
+                if j >= msg.length break end
+                if Chars_isCIdentContinue(msg[j]) == false break end
+                j = j + 1
+            end
+            const orig: string = PkgQ_original(arena, msg.slice(arena, i, j))
+            if orig.length > 0
+                out = out.concat(arena, orig)
+                i = j
+                continue
+            end
+        end
+        out = out.concat(arena, msg.slice(arena, i, i + 1))
+        i = i + 1
+    end
+    return out
+end
+
+// Does the `"` at @field(at) of @field(text) open an f-string? (A clause is known by `f "…"` too: ContractVerifier_render.)
+fn PkgQ_fstring_opens(text: string, at: i64) -> bool
+    mut i: i64 = at - 1
+    if i >= 0 and text[i] == 32 i = i - 1 end
+    if i < 0 or (text[i] != 102 and text[i] != 70) return false end
+    return i == 0 or Chars_isCIdentContinue(text[i - 1]) == false
+end
+
+@doc(
+    purpose: "PkgQ_demangle for @field(text) that is Blitz source, such as a clause's: each name back to the one its author wrote, and each string literal as it is."
+    why: "A literal may hold what looks like a qualified name. `s.eq(\"mod_a__x\")` was written `s.eq(\"x\")`, as `s.eq(\"mod_b__x\")` was, and `cert diff` took one for the other. What an f-string interpolates is source again."
+)
+fn PkgQ_demangle_source(arena: *Arena, text: string) -> string
+    if text.indexOf("__") < 0 or text.indexOf("\"") < 0 return PkgQ_demangle(arena, text) end
+    mut sb: StringBuilder = StringBuilder.new(arena, text.length)
+    // Of each f-string that is open, the innermost last: the braces open in the interpolation that is read, 0 in its text.
+    mut open: Vec<i64> = Vec.new(arena, 4)
+    mut from: i64 = 0
+    mut i: i64 = 0
+    loop
+        if i >= text.length break end
+        const c: u8 = text[i]
+        const in_text: bool = open.length > 0 and open[open.length - 1] == 0
+        if in_text
+            mut n: i64 = 1
+            if c == 92 n = Lexer_escapeLength(text, i, text.length) end
+            if n == 0 n = 1 end
+            if c == 123 and i + 1 < text.length and text[i + 1] == 123 n = 2 end
+            i = i + n
+            if n == 1 and (c == 34 or c == 123)
+                sb.append(text.view(from, i - from))
+                from = i
+                if c == 34 open.truncate(open.length - 1) else open[open.length - 1] = 1 end
+            end
+            continue
+        end
+        if c == 34
+            sb.append(PkgQ_demangle(arena, text.view(from, i - from)))
+            from = i
+            if PkgQ_fstring_opens(text, i)
+                open.push(0)
+                i = i + 1
+            else
+                i = Parser_fstring_skip_literal(text, i, text.length)
+                sb.append(text.view(from, i - from))
+                from = i
+            end
+            continue
+        end
+        if open.length > 0 and (c == 123 or c == 125)
+            if c == 123 open[open.length - 1] = open[open.length - 1] + 1 else open[open.length - 1] = open[open.length - 1] - 1 end
+            if open[open.length - 1] == 0
+                sb.append(PkgQ_demangle(arena, text.view(from, i - from)))
+                from = i
+            end
+        end
+        i = i + 1
+    end
+    sb.append(PkgQ_demangle(arena, text.view(from, text.length - from)))
+    return sb.build()
+end
+
+@doc(
+    purpose: "The qualifier of the package module file @field(path) belongs to, or \"\" when it belongs to no package other than the program's own (@field(own_dir), the directory of the manifest nearest the entry file) — the program's files, the stdlib, and any build without a blitz.toml."
+    why: "A registry package lives at `<root>/.blitz/pkg/<name>-<version>/`, and its identity is the blitz.lock entry that directory was installed for — read from the lock, never guessed from the directory name. Any other file whose nearest blitz.toml is not the program's own belongs to that manifest's package — a path dependency, wherever it sits; its identity is that manifest's [package]. The module part is the file's directory inside the package, so two directories of one package do not share a qualifier either."
+    why: "A lock or a manifest that is there and cannot be read or parsed is an Error (N001 where it is reported): with no qualifier, two packages' private names would be one."
+)
+@path(path)
+fn PkgQ_qualifier_of(arena: *Arena, path: string, own_dir: string) -> Result<string> performs fs
+    if path.length == 0 return Ok("") end
+    const canon: string = Path_canonical(arena, path) ?? path
+    if canon.length == 0 return Ok("") end
+    const dir: string = Pkg_dirname(arena, canon)
+    mut pname: string = ""
+    mut pver: string = ""
+    mut pkgdir: string = ""
+    const marker: string = "/.blitz/pkg/"
+    const at: i64 = dir.concat(arena, "/").indexOf(marker)
+    if at >= 0
+        const root: string = dir.slice(arena, 0, at)
+        const after: string = dir.concat(arena, "/").slice(arena, at + marker.length, dir.length + 1)
+        const slash: i64 = after.indexOf("/")
+        if slash <= 0 return Ok("") end
+        const vdir: string = after.slice(arena, 0, slash)
+        pkgdir = Pkg_path_join(arena, Pkg_path_join(arena, root, ".blitz/pkg"), vdir)
+        const lock_path: string = Pkg_path_join(arena, root, "blitz.lock")
+        const lock_src = File.read(arena, lock_path)
+        if const Error(FsError.NotFound) = lock_src return Ok("") end
+        if const Error(e) = lock_src return Error(e, f"cannot read {lock_path}: {e}") end
+        const lk = Pkg_parse_lock(arena, lock_path, lock_src.value)
+        if const Error(e) = lk return Error(e) end
+        mut lock: PkgLock = lk.value
+        for li in 0 .. lock.entries.length
+            const e: PkgLockEntry = lock.entries[li]
+            const ver: string = e.version.toString(arena)
+            if vdir.eq(e.name.concat(arena, "-").concat(arena, ver))
+                pname = e.name
+                pver = ver
+            end
+        end
+        if pname.length == 0 return Ok("") end
+        if pkgdir.eq(own_dir) return Ok("") end
+    else
+        const probe: PkgProbe = Pkg_probe_roots(arena, dir)
+        if probe.has_nearest == false return Ok("") end
+        // The program's own package is not qualified; any other manifest's
+        // directory is a package — a path dependency need not sit inside the
+        // project's tree at all.
+        if probe.nearest_dir.eq(own_dir) return Ok("") end
+        pkgdir = probe.nearest_dir
+        const man_path: string = Pkg_path_join(arena, pkgdir, "blitz.toml")
+        const man_src = File.read(arena, man_path)
+        if const Error(e) = man_src return Error(e, f"cannot read {man_path}: {e}") end
+        const man = Pkg_parse_manifest(arena, man_path, man_src.value)
+        if const Error(e) = man return Error(e) end
+        pname = man.value.name
+        pver = man.value.version.toString(arena)
+    end
+    mut sub: string = ""
+    if dir.length > pkgdir.length + 1 sub = dir.slice(arena, pkgdir.length + 1, dir.length) end
+    mut q: string = "pkg_".concat(arena, PkgQ_escape(arena, pname))
+    q = q.concat(arena, "_v").concat(arena, PkgQ_escape(arena, pver))
+    q = q.concat(arena, "_m").concat(arena, PkgQ_escape(arena, sub))
+    return Ok(q.concat(arena, "__"))
+end
+
+// The name a top-level declaration introduces, and whether it names a TYPE or a
+// generic template (the prefix rule). "" for a node that declares no name.
+fn PkgQ_decl_name(d: *ASTNode) -> string
+    if d == null return "" end
+    const t: NodeType = d.type
+    if t == NodeType.GenericDef return PkgQ_decl_name(d.body) end
+    if t == NodeType.FunctionDef or t == NodeType.StructDef or t == NodeType.ResourceDef return d.lexeme end
+    if t == NodeType.UnionDef or t == NodeType.EnumDef or t == NodeType.MachineDef return d.lexeme end
+    if t == NodeType.ComposeDef or t == NodeType.VariableDecl or t == NodeType.ProtocolDef return d.lexeme end
+    return ""
+end
+
+fn PkgQ_decl_is_prefix(d: *ASTNode) -> bool
+    if d == null return false end
+    const t: NodeType = d.type
+    if t == NodeType.GenericDef return true end
+    return t == NodeType.StructDef or t == NodeType.ResourceDef or t == NodeType.UnionDef or t == NodeType.EnumDef or t == NodeType.MachineDef
+end
+
+@doc(
+    purpose: "The relative path from directory @field(from) to directory @field(to), both canonical: `a/b` below it, `../c` beside it, \"\" for the same directory."
+    why: "A program module's identity is where it sits relative to the root module — the same answer on every machine the project is checked out on, where an absolute path would put the checkout's location into the emitted C."
+)
+fn PkgQ_relpath(arena: *Arena, from: string, to: string) -> string
+    if from.eq(to) return "" end
+    const fs: Vec<string> = from.split(arena, "/")
+    const ts: Vec<string> = to.split(arena, "/")
+    mut common: i64 = 0
+    loop
+        if common >= fs.length or common >= ts.length break end
+        if fs[common].eq(ts[common]) == false break end
+        common = common + 1
+    end
+    mut out: string = ""
+    for i in common .. fs.length
+        if fs[i].length == 0 continue end
+        if out.length > 0 out = out.concat(arena, "/") end
+        out = out.concat(arena, "..")
+    end
+    for i in common .. ts.length
+        if ts[i].length == 0 continue end
+        if out.length > 0 out = out.concat(arena, "/") end
+        out = out.concat(arena, ts[i])
+    end
+    return out
+end
+
+@doc(
+    purpose: "The qualifier of the module file @field(path) belongs to — its package's (PkgQ_qualifier_of), `std_m<subdir>__` for a file of the stdlib (@field(std_dir)), \"\" for the root module (@field(root_dir)), else `mod_<path from the root module>__` — all directories canonical."
+    why: "A module's identity is its directory, named where the build is reproducible: a package by its locked identity, the stdlib by its place inside std/ (wherever BLITZ_HOME is installed), the program's own modules by their place relative to the root module. None depends on the order the files were imported in, and each reads as where it comes from (`mod_net_shttp__helper` for `net/http/`). The stdlib is asked first: it is the language's, whatever manifest happens to sit above the directory it is installed in."
+)
+@path(path)
+fn PkgQ_file_qualifier(arena: *Arena, path: string, own_dir: string, root_dir: string, std_dir: string) -> Result<string> performs fs
+    if path.length == 0 or root_dir.length == 0 return Ok("") end
+    const canon: string = Path_canonical(arena, path) ?? path
+    const dir: string = Pkg_dirname(arena, canon)
+    if std_dir.length > 0 and (dir.eq(std_dir) or dir.startsWith(std_dir.concat(arena, "/")))
+        mut sub: string = ""
+        if dir.length > std_dir.length + 1 sub = dir.slice(arena, std_dir.length + 1, dir.length) end
+        return Ok("std_m".concat(arena, PkgQ_escape(arena, sub)).concat(arena, "__"))
+    end
+    const pkg: string = PkgQ_qualifier_of(arena, path, own_dir)?
+    if pkg.length > 0 return Ok(pkg) end
+    if dir.eq(root_dir) return Ok("") end
+    const rel: string = PkgQ_relpath(arena, root_dir, dir)
+    if rel.length == 0 return Ok("") end
+    return Ok("mod_".concat(arena, PkgQ_escape(arena, rel)).concat(arena, "__"))
+end
+
+@doc(
+    purpose: "Does @field(d) declare a name whose C symbol is bound outside the program — the entry point `main`, which the C runtime calls, or a function the runtime implements (CodeGen_is_ffi_builtin)?"
+    why: "Such a name is the C symbol by definition: renaming the declaration would point every call at a function nothing defines. It is ONE symbol program-wide, so it never needed a module's qualifier. An `@extern` binding is not one of these — its C symbol travels on the declaration (`extern_symbol`, else the original name), and codegen wraps a qualified one (CodeGen_emit_externs)."
+)
+fn PkgQ_keeps_c_name(d: *ASTNode) -> bool
+    if d == null or d.type != NodeType.FunctionDef return false end
+    if d.lexeme.eq("main") return true end
+    return CodeGen_is_ffi_builtin(d.lexeme)
+end
+
+@doc(
+    purpose: "Is top-level declaration @field(d), in a module whose qualifier is @field(qual), renamed to its module-qualified C name?"
+    why: "THE one decision, read off the declaration: it names something, it is private, its module is qualified (any module but the program's root), and its C symbol is the program's to choose (PkgQ_keeps_c_name). Every reader of a C name — the typechecker's registries, the analyses, codegen — sees the renamed declaration, so none of them asks again."
+    why: "A MEMBER is no exception (`fn Vec_total(v: *Vec<i64>)`, `fn String_shout(s: string)`, `fn double_i64(n: i64)`, std's `File_opened`): a call through a receiver builds `<type>_<method>` from the receiver's type, and the resolvers then take the CALLING module's private member of that name when it declares one (TC_module_member, CodeGen_module_member) — so two modules may each add a private member of one name to one shared type, and each calls its own."
+)
+fn PkgQ_qualifies(arena: *Arena, d: *ASTNode, qual: string) -> bool
+    if qual.length == 0 or d == null return false end
+    if d.is_pub return false end
+    if PkgQ_decl_name(d).length == 0 return false end
+    return PkgQ_keeps_c_name(d) == false
+end
+
+@doc(
+    purpose: "Rename every PRIVATE top-level declaration of every module but the program's root in @field(program), with every reference to it inside that module, to its module-qualified name."
+    why: "Run once on the whole program, after every import is spliced in and before anything reads a name: the typechecker, the analyses and codegen all see one flat namespace in which no two modules' privates can collide, and none of them needs to know modules are qualified. @field(std_dir) is the canonical std/ directory the prelude resolves in."
+)
+fn PkgQ_qualify_program(arena: *Arena, program: *ASTNode, std_dir: string, unread: *UnreadBodies) -> Result<void> performs fs
+    if program == null return Ok() end
+    // Pass 1: the qualifier of every top-level child's file, and each
+    // qualified module's private names.
+    mut quals: Vec<string> = Vec.new(arena, program.children.length + 1)
+    mut file_q: HashMap<string, string> = HashMap.new(arena, 16)
+    mut mods: HashMap<string, *PkgQModule> = HashMap.new(arena, 8)
+    mut cur: string = ""
+    mut any: bool = false
+    // The program's own package — the manifest nearest its entry file, which
+    // is the first FileBoundary the root parse emits — and its root module,
+    // the entry file's directory.
+    mut own_dir: string = ""
+    mut root_dir: string = ""
+    if program.children.length > 0 and program.children[0].type == NodeType.FileBoundary
+        const entry: string = Path_canonical(arena, program.children[0].lexeme) ?? program.children[0].lexeme
+        if entry.length > 0
+            root_dir = Pkg_dirname(arena, entry)
+            const own: PkgProbe = Pkg_probe_roots(arena, root_dir)
+            if own.has_nearest own_dir = own.nearest_dir end
+        end
+    end
+    for i in 0 .. program.children.length
+        mut c: *ASTNode = program.children[i]
+        if c != null and c.type == NodeType.FileBoundary
+            const known: Result<string> = file_q.get(c.lexeme)
+            if known.ok
+                cur = known.value
+            else
+                cur = PkgQ_file_qualifier(arena, c.lexeme, own_dir, root_dir, std_dir)?
+                file_q.insert(c.lexeme, cur)
+            end
+            // The boundary carries its module's qualifier, which is how a
+            // later stage resolves a member call to the calling module's own
+            // private member (TC_module_member).
+            c.scope = cur
+            quals.push("")
+            continue
+        end
+        quals.push(cur)
+        if PkgQ_qualifies(arena, c, cur) == false continue end
+        const name: string = PkgQ_decl_name(c)
+        mut m: *PkgQModule = null
+        const got: Result<*PkgQModule> = mods.get(cur)
+        if got.ok
+            m = got.value
+        else
+            m = PkgQModule.alloc(arena)
+            m.qual = cur
+            m.names = HashSet_new<string>(arena, 16)
+            m.prefixes = Vec_new<string>(arena, 8)
+            m.starts = 0
+            mods.insert(cur, m)
+        end
+        m.names.insert(name)
+        m.starts = m.starts | PkgQ_start_bit(name, name.length)
+        if PkgQ_decl_is_prefix(c) m.prefixes.push(name) end
+        any = true
+    end
+    if any == false return Ok() end
+    // Pass 2: rename inside each qualified module's declarations.
+    for i in 0 .. program.children.length
+        const q: string = quals[i]
+        if q.length == 0 continue end
+        mut got2: Result<*PkgQModule> = mods.get(q)
+        if got2.ok == false continue end
+        PkgQ_walk(arena, got2.value, program.children[i], null)
+        const left: i64 = AST_unread_at(program.children[i])
+        if left >= 0
+            mut u: UnreadBody = unread.all[left]
+            u.module = got2.value
+            unread.all[left] = u
+        end
+    end
+    return Ok()
+end
+
+// The bit, of 64, that the first two of the @field(n) bytes of @field(name)
+// give it: names that begin differently mostly have different bits, and names
+// that begin the same always the same one.
+fn PkgQ_start_bit(name: string, n: i64) -> u64
+    if n == 0 return 0 end
+    mut h: i64 = name[0]
+    if n > 1 h = h * 31 + name[1] end
+    const one: u64 = 1
+    return one << (h & 63)
+end
+
+// The qualified spelling of `name` if it names one of this module's privates —
+// exactly, or by a private type/template prefix — else `name` unchanged.
+// Pointer stars (`Acc*`, as a type node spells them) are kept.
+fn PkgQ_rename(arena: *Arena, m: *PkgQModule, name: string) -> string
+    mut n: i64 = name.length
+    loop
+        if n == 0 return name end
+        if name[n - 1] != CH_STAR break end
+        n = n - 1
+    end
+    // `S_push` is renamed with the private `S` too, so a name is asked about
+    // by its first byte alone when its second is the `_` that ends such a `S`.
+    if m.has_fresh == false and m.starts & PkgQ_start_bit(name, n) == 0
+        if n < 2 or name[1] != 95 or m.starts & PkgQ_start_bit(name, 1) == 0 return name end
+    end
+    const base: string = name.view(0, n)
+    const stars: string = name.view(n, name.length - n)
+    if m.has_fresh
+        const fr: Result<string> = m.fresh.get(base)
+        if fr.ok return fr.value.concat(arena, stars) end
+        return name
+    end
+    if m.names.contains(base) return PkgQ_apply(arena, m.qual, base).concat(arena, stars) end
+    mut best: string = ""
+    for pi in 0 .. m.prefixes.length
+        const pre: string = m.prefixes[pi]
+        if pre.length <= best.length continue end
+        if base.length > pre.length + 1 and base[pre.length] == 95 and base.startsWith(pre) best = pre end
+    end
+    if best.length == 0 return name end
+    const rest: string = base.slice(arena, best.length, base.length)
+    return PkgQ_apply(arena, m.qual, best).concat(arena, rest).concat(arena, stars)
+end
+
+fn PkgQ_rename_node(arena: *Arena, m: *PkgQModule, n: *ASTNode, skip: *HashSet<string>)
+    if n == null return end
+    if skip != null and skip.contains(n.lexeme) return end
+    // What the clause binds is that, and not the module's declaration of the
+    // name. (A call with type arguments, which no binding takes, isn't asked
+    // here: PkgQ_remangle.)
+    if m.in_ensure and FnLiteral_part_binds(FN_LITERAL_ENSURES, n.lexeme) return end
+    // A pattern `A.b`, joined by the parser, has the name of what stands left of its dot: a type, or a const.
+    const written: string = ASTNode_member(n)
+    const dot: i64 = written.indexOf(".")
+    if dot > 0 and n.type == NodeType.Identifier and m.names.contains(written.slice(arena, 0, dot))
+        n.lexeme = PkgQ_rename(arena, m, written.slice(arena, 0, dot)).concat(arena, n.lexeme.slice(arena, dot, n.lexeme.length))
+        return
+    end
+    n.lexeme = PkgQ_rename(arena, m, n.lexeme)
+end
+
+// A generic call or generic struct literal written with type arguments: its
+// lexeme was mangled by the parser from the template's spelling and the
+// arguments'. Both may be renamed, so the lexeme is rebuilt from its parts —
+// the name before `targ_at`, the arguments' block (Mangle_targ_block), the
+// rest — which the parser recorded rather than leaving them to be found in the
+// string. A generic struct's member keeps the struct-first shape only while
+// its struct is renamed with it.
+fn PkgQ_remangle(arena: *Arena, m: *PkgQModule, call: *ASTNode, callee: *ASTNode, skip: *HashSet<string>)
+    const oldl: string = callee.lexeme
+    const at: i64 = ASTNode_targ_at(callee)
+    const old_block: string = Mangle_targ_block(arena, callee.left)
+    // Rename the type arguments (a chain linked by `right`).
+    PkgQ_walk(arena, m, callee.left, skip)
+    if at <= 0 or at + old_block.length > oldl.length return end
+    // The lexeme's own parts are segments of the C name (Ty_segment): renamed
+    // as the names they spell, and written back as segments.
+    const before: string = Ty_unsegment(arena, oldl.slice(arena, 0, at))
+    mut tmpl: string = PkgQ_rename(arena, m, before)
+    mut rest: string = Ty_unsegment(arena, oldl.slice(arena, at + old_block.length, oldl.length))
+    // A member of a generic struct is mangled with its arguments after the
+    // STRUCT's name (`Vec_copyRun<T>` is `Vec` + `_T` + `_copyRun`). When the
+    // struct is not this module's but the member is, the template the call
+    // names is the member's whole name renamed, which no longer begins with a
+    // generic struct, so it takes the arguments after it, as any template does.
+    if tmpl.eq(before) and rest.length > 0
+        const whole: string = before.concat(arena, rest)
+        const renamed: string = PkgQ_rename(arena, m, whole)
+        if renamed.eq(whole) == false
+            tmpl = renamed
+            rest = ""
+        end
+    end
+    mut tail: string = ""
+    if rest.length > 1 tail = rest.slice(arena, 1, rest.length) end
+    const nl: string = Ty_instance_name(arena, tmpl, Mangle_targ_block(arena, callee.left), tail)
+    callee.lexeme = nl
+    mut ann: *ASTAnnex = ASTNode_annex(arena, callee)
+    ann.targ_at = Ty_segment_length(tmpl, 0, tmpl.length)
+    call.lexeme = nl
+end
+
+// The names a struct's invariants or a machine's contracts read BARE — its
+// fields or states — which are never renamed there.
+fn PkgQ_member_names(arena: *Arena, d: *ASTNode) -> HashSet<string>
+    mut out: HashSet<string> = HashSet.new(arena, 8)
+    for i in 0 .. d.children.length
+        mut c: *ASTNode = d.children[i]
+        if c != null and c.type == NodeType.Identifier out.insert(c.lexeme) end
+    end
+    return out
+end
+
+@doc(
+    purpose: "Rename, inside one package-module declaration, every name that denotes one of the module's privates — and nothing that denotes something else."
+    why: "What is NOT a reference is spelled out by position: a field name (a struct field, a `.field` read, a struct-literal or pattern field), a method name (resolved through its receiver's type, which IS renamed), an enum member, a union variant's bare name, a machine state or event, and a string. Everything else that carries a name — an identifier, a callee, a type, a declaration, a local — is renamed when, and only when, it spells a private of this module. A local that shares a private's name is renamed with every use of it, which is an alpha-renaming and changes nothing."
+)
+fn PkgQ_walk(arena: *Arena, m: *PkgQModule, n: *ASTNode, skip: *HashSet<string>)
+    if n == null return end
+    const t: NodeType = n.type
+    if t == NodeType.StringLiteral or t == NodeType.NumberLiteral or t == NodeType.FileBoundary return end
+    // A trace target names a declaration, so it denotes a private like any
+    // other reference to one; its mode is a word, not a name.
+    if t == NodeType.TraceDecl
+        if n.scope.length > 0 n.scope = PkgQ_rename(arena, m, n.scope) end
+        return
+    end
+    if t == NodeType.AllowDecl or t == NodeType.LifetimeDef or t == NodeType.Import return end
+    if t == NodeType.InterpolatedString or t == NodeType.FormatSpec
+        PkgQ_walk(arena, m, n.left, skip)
+        for i in 0 .. n.children.length
+            PkgQ_walk(arena, m, n.children[i], skip)
+        end
+        return
+    end
+    if t == NodeType.BinaryOp and (n.lexeme.eq(".") or n.lexeme.eq("?.") or n.lexeme.eq("->"))
+        PkgQ_walk(arena, m, n.left, skip)
+        if n.right != null and n.right.type != NodeType.Identifier PkgQ_walk(arena, m, n.right, skip) end
+        return
+    end
+    if t == NodeType.MethodCall
+        PkgQ_walk(arena, m, n.left, skip)
+        for i in 0 .. n.children.length
+            PkgQ_walk(arena, m, n.children[i], skip)
+        end
+        return
+    end
+    if t == NodeType.FieldInit or t == NodeType.SpreadField
+        PkgQ_walk(arena, m, n.left, skip)
+        PkgQ_walk(arena, m, n.right, skip)
+        for i in 0 .. n.children.length
+            PkgQ_walk(arena, m, n.children[i], skip)
+        end
+        return
+    end
+    if t == NodeType.FunctionCall
+        mut callee: *ASTNode = n.left
+        if callee != null and callee.type == NodeType.Identifier and callee.left != null
+            PkgQ_remangle(arena, m, n, callee, skip)
+        else
+            PkgQ_rename_node(arena, m, n, skip)
+            PkgQ_walk(arena, m, callee, skip)
+        end
+        PkgQ_walk(arena, m, n.condition, skip)
+        for i in 0 .. n.children.length
+            PkgQ_walk(arena, m, n.children[i], skip)
+        end
+        return
+    end
+    if t == NodeType.StructDef or t == NodeType.ResourceDef
+        PkgQ_rename_node(arena, m, n, null)
+        for i in 0 .. n.children.length
+            mut f: *ASTNode = n.children[i]
+            if f == null continue end
+            PkgQ_walk(arena, m, f.condition, null)
+            PkgQ_walk(arena, m, f.right, null)
+        end
+        mut fields: HashSet<string> = PkgQ_member_names(arena, n)
+        PkgQ_walk(arena, m, n.alt_body, &fields)
+        return
+    end
+    if t == NodeType.UnionDef
+        PkgQ_rename_node(arena, m, n, null)
+        for i in 0 .. n.children.length
+            mut v: *ASTNode = n.children[i]
+            if v != null PkgQ_walk(arena, m, v.condition, null) end
+        end
+        return
+    end
+    if t == NodeType.EnumDef
+        PkgQ_rename_node(arena, m, n, null)
+        return
+    end
+    if t == NodeType.MachineDef
+        PkgQ_rename_node(arena, m, n, null)
+        mut members: HashSet<string> = PkgQ_member_names(arena, n)
+        for i in 0 .. n.children.length
+            mut tr: *ASTNode = n.children[i]
+            if tr == null or tr.type != NodeType.TransitionDef continue end
+            for pi in 0 .. tr.children.length
+                PkgQ_walk(arena, m, tr.children[pi], &members)
+            end
+            PkgQ_walk(arena, m, tr.left, &members)
+            PkgQ_walk(arena, m, tr.alt_body, &members)
+            PkgQ_walk(arena, m, tr.body, &members)
+        end
+        return
+    end
+    if t == NodeType.ComposeDef
+        PkgQ_rename_node(arena, m, n, null)
+        for i in 0 .. n.children.length
+            mut cp: *ASTNode = n.children[i]
+            if cp == null continue end
+            PkgQ_rename_node(arena, m, cp, null)
+            PkgQ_walk(arena, m, cp.condition, null)
+        end
+        mut g: *ASTNode = n.body
+        loop
+            if g == null break end
+            PkgQ_walk(arena, m, g.body, null)
+            g = g.left
+        end
+        PkgQ_walk(arena, m, n.alt_body, null)
+        return
+    end
+    if t == NodeType.GenericDef
+        PkgQ_walk(arena, m, n.body, skip)
+        return
+    end
+    if t == NodeType.MatchStmt
+        PkgQ_walk(arena, m, n.condition, skip)
+        for i in 0 .. n.children.length
+            mut cn: *ASTNode = n.children[i]
+            if cn == null continue end
+            PkgQ_walk(arena, m, cn.condition, skip)
+            PkgQ_walk(arena, m, cn.left, skip)
+            PkgQ_walk(arena, m, cn.right, skip)
+            PkgQ_walk(arena, m, cn.body, skip)
+            for ai in 0 .. cn.children.length
+                PkgQ_walk(arena, m, cn.children[ai], skip)
+            end
+        end
+        return
+    end
+    // Everything else carries at most one name of its own — an identifier, a
+    // declaration, a local, a type — renamed when it spells a private. An
+    // `implement P for T` names T, and its methods are spelled `T_<method>`
+    // (members of T, qualified with it); a protocol declares its own name. The
+    // other kinds' lexemes are keywords or operators ("body", "if", "=") and
+    // are left alone even when a private shares their spelling.
+    if t == NodeType.Identifier or t == NodeType.VariableDecl or t == NodeType.FunctionDef or t == NodeType.ForStmt or t == NodeType.ProtocolDef or t == NodeType.ImplementDef
+        PkgQ_rename_node(arena, m, n, skip)
+    end
+    if t == NodeType.FunctionDef and n.annex != null
+        mut e: *ASTNode = n.annex.error_set
+        loop
+            if e == null break end
+            PkgQ_rename_node(arena, m, e, skip)
+            e = e.right
+        end
+    end
+    if n.left != null PkgQ_walk(arena, m, n.left, skip) end
+    if n.right != null PkgQ_walk(arena, m, n.right, skip) end
+    if n.condition != null PkgQ_walk(arena, m, n.condition, skip) end
+    if n.body != null PkgQ_walk(arena, m, n.body, skip) end
+    if n.alt_body != null
+        // A function's and a closure's is its `ensure` chain. (An event returns no
+        // value of its own, and its `ensure` binds none.)
+        const outer: bool = m.in_ensure
+        if t == NodeType.FunctionDef or t == NodeType.FunctionLiteral m.in_ensure = true end
+        PkgQ_walk(arena, m, n.alt_body, skip)
+        m.in_ensure = outer
+    end
+    for i in 0 .. n.children.length
+        PkgQ_walk(arena, m, n.children[i], skip)
+    end
+end

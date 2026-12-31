@@ -1,0 +1,1179 @@
+import "std/concurrency.blz"
+import "std/math.blz"
+import "modules/scope/interact.blz"
+
+// FEATURE-INTERACTION tests — pairs of features exercised TOGETHER.
+// Methodology + coverage matrix: docs/ai/INTERACTIONS.md.
+//
+// Why this file exists: this codebase's real bug profile is interaction gaps
+// between features that are each correct alone (e.g. guards × or-patterns
+// emitted `t0 || t1 && guard`, binding the guard to the LAST alternative only;
+// f-strings × field-access fell through to a raw-double emission). Per-feature
+// tests cannot catch these by construction. Every test below crosses TWO OR
+// MORE features in one construct.
+
+fn bump(p: *i64)
+    raw(p[0]) = raw(p[0]) + 1
+end
+
+// --- defer (block-scoped) x match arms --------------------------------------
+test "defer inside a match arm fires at arm end"
+    mut n: i64 = 0
+    const v = 1
+    match v
+        case 1 =>
+            defer bump(&n)
+            assertEq(n, 0)?       // not yet fired inside the arm
+        case _ =>
+            bump(&n)
+    end
+    assertEq(n, 1)?               // fired when the arm's block ended
+end
+
+// --- defer x return-expression evaluation order ------------------------------
+fn ret_order(p: *i64) -> i64
+    defer bump(p)
+    return raw(p[0])        // Zig/Go order: the value is computed BEFORE defers fire
+end
+
+test "return expression evaluates before defers fire"
+    mut n: i64 = 0
+    const r = ret_order(&n)
+    assertEq(r, 0)?               // pre-defer value (pre-fix this returned 1)
+    assertEq(n, 1)?               // the defer did fire
+end
+
+enum Failure
+    Any
+end
+
+// --- defer x `?` propagation across a nested block --------------------------
+fn may(ok: bool) -> Result<i64>
+    if ok return Ok(1) end
+    return Error(Failure.Any, "no")
+end
+
+fn run_q(p: *i64) -> Result<i64>
+    if true
+        defer bump(p)
+        const v = may(false)?      // error path: nested-block defer fires, then propagates
+        return Ok(v)
+    end
+    return Ok(0)
+end
+
+test "? propagation fires defers registered in enclosing nested blocks"
+    mut n: i64 = 0
+    const r = run_q(&n)
+    assertFalse(r.ok)?
+    assertEq(n, 1)?
+end
+
+// --- field defaults x destructuring -----------------------------------------
+struct IConf
+    port: i64 = 8080
+    host: string = "localhost"
+    cap: i64
+end
+
+test "field defaults flow through destructuring"
+    const { port, host, cap } = IConf {}
+    assertEq(port, 8080)?
+    assertEq(host, "localhost")?
+    assertEq(cap, 0)?
+end
+
+// --- field defaults x struct match patterns ----------------------------------
+test "a defaulted field is matchable by its default value"
+    const c = IConf { cap: 1 }
+    mut hit: bool = false
+    match c
+        case IConf { port: 8080, host: "localhost" } => hit = true
+        case _ => hit = false
+    end
+    assertTrue(hit)?
+end
+
+// --- f-string format specs x match payload bindings -------------------------
+// NOTE (found writing this file): a variant literally named `Tag` collides
+// with the generated `<Union>_Tag` tag-enum typedef — cryptic GCC error.
+// Logged in docs/ai/INTERACTIONS.md frontier (needs a typechecker diagnostic).
+union IEv
+    Code(i64)
+    Label(string)
+end
+
+test "format specs apply to match payload bindings"
+    const e = IEv.Code(255)
+    mut s: string
+    match e
+        case IEv.Code(n)   => s = f"{n:#x}"
+        case IEv.Label(t)  => s = t
+    end
+    assertEq(s, "0xff")?
+end
+
+// --- f-strings x nested struct-pattern bindings ------------------------------
+struct IPt
+    x: i64
+    y: i64
+end
+
+struct IBox
+    inner: IPt
+end
+
+test "nested-pattern bindings type-dispatch in f-strings"
+    const b = IBox { inner: IPt { x: 1, y: 7 } }
+    mut s: string
+    match b
+        case IBox { inner: IPt { y } } => s = f"y={y}"
+        case _ => s = ""
+    end
+    assertEq(s, "y=7")?
+end
+
+// --- Channel x container-carrying user struct x sender-arena death -----------
+// A user struct WITH container fields survives the sender dying; the other
+// shapes the channel copies (a union, a container at the root, a generic
+// struct) are in test_channel_transit_copy.blz.
+struct IBatch
+    items: Vec<string>
+    count: i64
+end
+
+test "channel deep-clones container FIELDS of a struct payload" performs sync
+    mut arena = Arena.new(65536)
+    defer arena.destroy()
+    mut ch: Channel<IBatch> = Channel.new(&arena, 2)
+    with arena(65536) as sa
+        mut v: Vec<string> = Vec.new(&sa, 4)
+        v.push("alpha")
+        v.push("beta")
+        const s = ch.send(IBatch { items: v, count: 2 })
+        assertTrue(s.ok)?
+    end                                  // sender arena DIES here
+    mut r: Result<IBatch> = ch.recv(&arena)
+    assertTrue(r.ok)?
+    mut got: IBatch = r.value
+    assertEq(got.count, 2)?
+    assertEq(got.items[1], "beta")?    // deep-cloned, not aliased
+end
+
+// --- @derive(Clone) x @derive(Destroy) on one struct -------------------------
+@derive(Clone, Destroy)
+struct IRes
+    id: i64
+    log: *i64
+end
+
+fn IRes_destroy(self: *IRes)
+    raw(self.log[0]) = raw(self.log[0]) + 1
+end
+
+test "a Clone of a tracked struct is untracked — destroy fires exactly once"
+    mut n: i64 = 0
+    mut arena = Arena.new(4096)
+    defer arena.destroy()
+    mut a: *IRes = IRes_allocTracked(&arena)
+    a.id = 1
+    a.log = &n
+    const b: IRes = IRes_clone(a, &arena)    // value copy — never registered
+    assertEq(b.id, 1)?
+    arena.reset()
+    assertEq(n, 1)?                          // only the tracked original fired
+end
+
+// --- @derive(Destroy) recursion x Vec growth ---------------------------------
+@derive(Destroy)
+struct IConn2
+    id: i64
+    log: *i64
+end
+
+fn IConn2_destroy(self: *IConn2)
+    raw(self.log[0]) = raw(self.log[0]) * 10 + self.id
+end
+
+@derive(Destroy)
+struct IFleet2
+    conns: Vec<IConn2>
+    log: *i64
+end
+
+fn IFleet2_destroy(self: *IFleet2)
+    raw(self.log[0]) = raw(self.log[0]) * 10 + 9
+end
+
+test "Vec growth keeps Destroy element coverage — realloc'd backing is walked"
+    mut n: i64 = 0
+    mut arena = Arena.new(16384)
+    defer arena.destroy()
+    mut f: *IFleet2 = IFleet2_allocTracked(&arena)
+    f.log = &n
+    mut v: Vec<IConn2> = Vec.new(&arena, 2)          // cap 2...
+    v.push(IConn2 { id: 1, log: &n })
+    v.push(IConn2 { id: 2, log: &n })
+    v.push(IConn2 { id: 3, log: &n })     // ...forces a grow
+    f.conns = v
+    arena.reset()
+    assertEq(n, 9123)?            // fleet (9), then elements 1, 2, 3 in order
+end
+
+// --- HashMap<K, V> x container VALUES (Vec<i64>) x @derive(Clone) -----------
+// Crosses three features: a generic 2-param map whose VALUE type is itself a
+// generic container, held in a Clone-deriving struct. The map's deep-clone must
+// recurse INTO each occupied value (re-allocating the Vec backing array), not
+// just bit-copy the Vec headers.
+
+@derive(Clone)
+struct IRoutes
+    table: HashMap<string, Vec<i64>>
+    id: i64
+end
+
+test "HashMap value = Vec<i64> — insert, get, and deep-clone recurse"
+    mut src = Arena.new(64 * 1024)
+    defer src.destroy()
+    mut dst = Arena.new(64 * 1024)
+    defer dst.destroy()
+
+    mut hops: Vec<i64> = Vec.new(&src, 4)
+    hops.push(10)
+    hops.push(20)
+    mut table: HashMap<string, Vec<i64>> = HashMap.new(&src, 8)
+    table.insert("route-a", hops)?
+
+    // Plain runtime crossing: the nested value round-trips through the map.
+    const got: Result<Vec<i64>> = table.get("route-a")
+    assertOk<Vec<i64>>(got)?
+    assertEq(got.value.length, 2)?
+    assertEq(got.value[1], 20)?
+
+    // Clone crossing: deep-clone into dst, scribble src, read through the clone.
+    const original = IRoutes { table: table, id: 3 }
+    const cloned = IRoutes_clone(&original, &dst)
+    src.reset()
+    for j in 0 .. 64
+        const junk = "XXXXXXXXXXXXXXXX".concat(&src, "YYYYYYYYYYYYYYYY")
+    end
+    const cg: Result<Vec<i64>> = cloned.table.get("route-a")
+    assertOk<Vec<i64>>(cg)?
+    assertEq(cg.value.length, 2)?
+    assertEq(cg.value[0], 10)?
+    assertEq(cg.value[1], 20)?
+    assertEq(cloned.id, 3)?
+end
+
+// --- assert intrinsics x call-expression operands ---------------------------
+// The assert string-vs-scalar dispatch resolves the operand type via
+// CodeGen_resolve_expr_type. When both operands are CALL expressions, the
+// per-operand literal short-circuit can't rescue type resolution — the fix
+// consults FnReturnRegistry for FunctionCall / MethodCall operands (populated
+// for user, impl, AND FFI builtins).
+fn norm(s: string) -> string allocs
+    return s.concat(ambient, "")
+end
+
+test "assertEq on two user-fn string calls dispatches to string equality"
+    assertEq(norm("blitz"), norm("blitz"))?      // both FunctionCall → string path
+    assertNe(norm("a"), norm("b"))?
+end
+
+test "assertEq on two std/FFI string calls (String_concat) dispatches to string equality"
+    // String_concat is an FFI builtin — emit_function never registers it, so
+    // only the pre-pass makes its `string` return type visible here.
+    assertEq("x".concat(ambient, "y"), "x".concat(ambient, "y"))?
+    assertNe("x".concat(ambient, "y"), "y".concat(ambient, "x"))?
+end
+
+test "assertEq mixing a call and a UFCS method call, both returning string"
+    const s: string = "ab"
+    assertEq(norm("abc"), s.concat(ambient, "c"))?   // FunctionCall vs MethodCall
+end
+
+// --- radix literals x every context that RE-PARSES the lexeme ---------------
+// The lexer normalizes 0x/0b/0o to decimal text, so const folding, match
+// patterns, field defaults and contract symbolics keep reading a plain decimal
+// lexeme. Each of those readers hand-parses digits; a passed-through prefix
+// would have reached them intact, and tc_const additionally treats a bare 'E'
+// as a float exponent, so `0xE1` would have folded as f64.
+const IMASK_ALL: i64 = 0xFF_FF
+const IMASK_LOW: i64 = 0x00FF
+const IEXP_HEX: i64 = 0xE1          // 'E' must NOT read as a float exponent
+
+test "radix literals fold in top-level const initializers"
+    assertEq(IMASK_ALL, 65535)?
+    assertEq(IMASK_LOW, 255)?
+    assertEq(IEXP_HEX, 225)?
+    assertEq(IMASK_ALL & IMASK_LOW, 255)?
+end
+
+test "radix literals compose with bitwise and shift operators"
+    assertEq(0xF0 | 0x0F, 0xFF)?
+    assertEq(0xFF & 0x0F, 0x0F)?
+    assertEq(0xFF ^ 0xFF, 0)?
+    assertEq(0b1010 ^ 0b0101, 0b1111)?
+    assertEq(1 << 8, 0x100)?
+    assertEq(0xFF00 >> 8, 0xFF)?
+    assertEq(0o777 & 0o007, 0o007)?
+end
+
+test "radix literals round-trip through f-string radix specs"
+    // The A11 specs could already FORMAT to hex/binary/octal; until the lexer
+    // could read them back, the language could print 0xff but not parse it.
+    assertEq(f"{0xFF:#x}", "0xff")?
+    assertEq(f"{0b1010:#b}", "0b1010")?
+    assertEq(f"{0o17:#o}", "0o17")?
+    assertEq(f"{0xFF_FF:#x}", "0xffff")?
+    assertEq(f"{1_000_000}", "1000000")?
+end
+
+fn iclassify(code: i64) -> string
+    match code
+        case 0xFF          => return "mask"
+        case 0b1010        => return "ten"
+        case 0x10 ..= 0x20 => return "range"
+        case IMASK_LOW     => return "const-ref"
+        case _             => return "other"
+    end
+end
+
+test "radix literals work as match literal and range patterns"
+    assertEq(iclassify(255), "mask")?
+    assertEq(iclassify(10), "ten")?
+    assertEq(iclassify(0x18), "range")?
+    assertEq(iclassify(0x10), "range")?
+    assertEq(iclassify(0x20), "range")?
+    assertEq(iclassify(7), "other")?
+end
+
+struct IFlags
+    bits: i64 = 0xFF
+    wide: i64 = 1_000_000
+    plain: i64
+end
+
+test "radix literals and separators serve as struct field defaults"
+    const f = IFlags { plain: 1 }
+    assertEq(f.bits, 255)?
+    assertEq(f.wide, 1000000)?
+    assertEq(f.plain, 1)?
+    const o = IFlags { bits: 0b1111, plain: 2 }
+    assertEq(o.bits, 15)?
+end
+
+fn imask_to(n: i64) -> Result<i64>
+    require n <= 0xFF
+    ensure result >= 0
+    return Ok(n & 0xF0)
+end
+
+test "radix literals work inside contract predicates"
+    const ok = imask_to(0x3F)
+    assertOk(ok)?
+    assertEq(ok.value, 0x30)?
+end
+
+// The report renders the predicate and the call through the one renderer, which
+// holds a radix literal as the value the lexer read.
+test "radix literals × a violated contract's report" stops "precondition: n <= 255 (256 <= 255) — imask_to(256) at "
+    println(imask_to(0x100).ok)
+end
+
+// --- `?` unwrap x `?.` optional chain x `??` default -------------------------
+// All three `?` glyphs in one expression chain. `?` yields a struct VALUE, so
+// the hop after it is `.`; `?.` only reappears where a FIELD is a pointer. The
+// string leaf is the case that used to die at GCC ("conversion to non-scalar
+// type requested") in the retired `f()? .field` spelling, because the `?.`
+// codegen took its scalar-cast branch on an unresolved receiver.
+
+struct IxAddress
+    zip: string
+    code: i64
+end
+
+struct IxUser
+    name: string
+    address: *IxAddress
+end
+
+fn ix_get_user(arena: *Arena, present: bool) -> Result<IxUser>
+    if present == false
+        return Ok(IxUser { name: "bob", address: null })
+    end
+    mut a: *IxAddress = IxAddress_alloc(arena)
+    a.zip = "97000"
+    a.code = 52
+    return Ok(IxUser { name: "ada", address: a })
+end
+
+fn ix_zip(arena: *Arena, present: bool) -> Result<string>
+    const u: IxUser = ix_get_user(arena, present)?
+    return Ok(u.address?.zip ?? "unknown")
+end
+
+fn ix_code(arena: *Arena, present: bool) -> Result<i64>
+    const u: IxUser = ix_get_user(arena, present)?
+    return Ok(u.address?.code ?? 0 - 1)
+end
+
+fn ix_missing(arena: *Arena) -> Result<string>
+    const u: IxUser = ix_get_user_missing(arena)?
+    return Ok(u.address?.zip ?? "unknown")
+end
+
+fn ix_get_user_missing(arena: *Arena) -> Result<IxUser>
+    return Error(LookupError.NoMatch, "no user")
+end
+
+test "? unwrap then ?. chain then ?? default — string leaf"
+    const got: Result<string> = ix_zip(ambient, true)
+    assertOk(got)?
+    assertEq(got.value, "97000")?
+end
+
+test "?. short-circuits on the null field without exiting the fn"
+    // The `?` did NOT fire (the Result was Ok); only `?.` short-circuited, so
+    // the function returned normally with the default. This is the pair that
+    // makes the two glyphs distinguishable at runtime.
+    const got: Result<string> = ix_zip(ambient, false)
+    assertOk(got)?
+    assertEq(got.value, "unknown")?
+end
+
+test "? exits the fn before ?. is ever reached"
+    const got: Result<string> = ix_missing(ambient)
+    assertErr(got)?
+    assertEq(got.error, "no user")?
+end
+
+test "? unwrap then ?. chain then ?? default — scalar leaf"
+    const hit: Result<i64> = ix_code(ambient, true)
+    assertOk(hit)?
+    assertEq(hit.value, 52)?
+    const miss: Result<i64> = ix_code(ambient, false)
+    assertOk(miss)?
+    assertEq(miss.value, 0 - 1)?
+end
+
+// --- Type-argument inference × its composable neighbours -------------------
+// A call that writes NO type arguments has only the template name, which is what
+// makes it a fresh crossing for everything that keys off a call's resolved
+// signature: the value-`Arena` auto-ref (needs the callee's parameter types),
+// `@derive` (the deduced argument may BE a derived struct), f-strings (render an
+// instantiation the annotation never spelled), and `?` propagation.
+
+@derive(Equal, Show)
+struct IxPoint
+    x: i64
+    y: i64
+end
+
+fn ix_make_point(x: i64) -> Result<IxPoint>
+    if x < 0 return Error(NumberError.OutOfRange, "negative") end
+    return Ok(IxPoint { x: x, y: x * 2 })
+end
+
+test "inferred type args × value-Arena auto-ref in one call"
+    // Both spellings, both needing the `&` injected, neither naming its type.
+    mut arena = Arena.new(64 * 1024)
+    defer arena.destroy()
+    mut v: Vec<i64> = Vec.new(arena, 4)
+    mut h: HashMap<string, i64> = HashMap.new(arena, 8)
+    v.push(4)
+    h.insert("n", v[0])?
+    assertEq(h.get("n")?, 4)?
+end
+
+test "deduced type argument is a @derive'd user struct"
+    const p: Result<IxPoint> = ix_make_point(3)
+    assertOk(p)?                       // T = IxPoint, deduced from `p`
+    assertErr(ix_make_point(0 - 1))?   // …and from the callee's return type
+    const got: IxPoint = p.value
+    assertTrue(IxPoint_equal(&got, &IxPoint { x: 3, y: 6 }))?
+end
+
+test "an f-string renders a payload whose assert deduced the same type"
+    const p: Result<IxPoint> = ix_make_point(5)
+    assertOk(p)?                       // deduces assert_ok_IxPoint
+    // Both readings of the same payload: interpolated straight off the Result,
+    // and through an annotated binding. `Result<T>` is a preamble type, so the
+    // first one is answered by the field rule rather than by any struct
+    // registry — it used to fall through to __blitz_fmt_auto and reach GCC.
+    assertEq(f"{p.value}", "IxPoint { x: 5, y: 10 }")?
+    const got: IxPoint = p.value
+    assertEq(f"{got}", "IxPoint { x: 5, y: 10 }")?
+end
+
+test "deduction inside an allocs body, where ambient is the arena"
+    mut v: Vec<IxPoint> = Vec.new(ambient, 4)
+    v.push(ix_make_point(1)?)
+    assertEq(v.length, 1)?
+    assertEq(v[0].y, 2)?
+end
+
+// ── Round 41: the string receiver form × everything that reads a call's shape ──
+// The receiver form moves a value from the ARGUMENT LIST into the receiver slot,
+// so every construct that itself decides what fills a slot is a real crossing.
+
+const HEX_DIGITS: string = "0123456789abcdef"
+
+test "the receiver form crosses f-strings, ? and ?? in one expression"
+    mut a = Arena.new(16 * 1024)
+    defer a.destroy()
+    const s: string = "8080"
+
+    // f-string over a FIELD receiver and over a METHOD receiver
+    assertEq(f"{s.length}", "4")?
+    assertEq(f"{s[0]}", "56")?
+
+    // `?` and `??` on a Result returned through the receiver form
+    assertEq(s.toInt()?, 8080)?
+    assertEq("nope".toInt() ?? -1, -1)?
+end
+
+test "an arena-first method resolves ambient inside an allocs body"
+    mut a = Arena.new(16 * 1024)
+    defer a.destroy()
+    with arena(16 * 1024) as blk
+        const raw: string = "  padded  "
+        assertEq(raw.trim(ambient), "padded")?
+        assertEq(raw.trim(ambient).length, 6)?
+    end
+end
+
+test "the receiver form is available in a match guard"
+    const name: string = "queb"
+    mut bucket: string
+    match name
+        case _ if name.cmp("a") >= 0 and name.cmp("n") < 0 => bucket = "a-m"
+        case _ if name.cmp("n") >= 0                       => bucket = "n-z"
+        case _                                             => bucket = "other"
+    end
+    assertEq(bucket, "n-z")?
+end
+
+test "an UPPERCASE receiver is the namespace form, not a receiver"
+    mut a = Arena.new(16 * 1024)
+    defer a.destroy()
+    // `HEX_DIGITS.slice(...)` would lower to `HEX_DIGITS_slice` — the
+    // `Recv.method` -> `Recv_method` rule fires on any uppercase-initial
+    // receiver, so a SCREAMING_SNAKE const can only take the namespace form.
+    assertEq(String.slice(&a, HEX_DIGITS, 10, 11), "a")?
+    assertEq(HEX_DIGITS[0], 48)?
+end
+
+test "a pipeline RHS keeps the namespace form — the pipe fills the receiver slot"
+    mut a = Arena.new(16 * 1024)
+    defer a.destroy()
+    const first: string = "ada"
+
+    // `x |> String.concat(a, y)` is String.concat(a, x, y) — the piped value
+    // lands in the RECEIVER slot. Written as a receiver call the same two
+    // strings swap places, which is why the migration must not touch a pipeline
+    // RHS: it is silently different, not a compile error.
+    const piped: string = first |> String.concat(&a, "!")
+    const direct: string = first.concat(&a, "!")
+    assertEq(piped, "ada!")?
+    assertEq(piped, direct)?
+
+    const swapped: string = "!".concat(&a, first)
+    assertNe(piped, swapped)?
+end
+
+// ── Round 47: bare-`T` type-argument inference × the constructs that also decide
+//    what a call's slots and types are ────────────────────────────────────────
+
+test "bare-T inference × f-string interpolation of the deduced result"
+    mut a = Arena.new(16 * 1024)
+    defer a.destroy()
+    // The f-string renders by the DEDUCED type: i64 through one instantiation,
+    // f64 through another, from the same template name.
+    const n: i64 = abs(-7)
+    const d: f64 = abs(0.0 - 2.5)
+    assertEq(f"{n}", "7")?
+    assertEq(f"{d}", "2.5")?
+end
+
+test "bare-T inference × ?? on a Result whose payload feeds a deduced call"
+    // `??` yields a plain i64, so the annotation — not the Result — is what
+    // supplies the type argument on the line below.
+    const r: Result<i64> = Ok<i64>(0 - 4)
+    const raw: i64 = r ?? 0
+    const m: i64 = abs(raw)
+    assertEq(m, 4)?
+end
+
+test "bare-T inference × a match guard and a match arm body"
+    const code: i64 = 0 - 3
+    mut label: string = ""
+    // A guard is checked like any other expression, so the deduction rules hold
+    // inside it unchanged: an IDENTIFIER argument is not a deduction source, and
+    // the explicit type argument is the documented fix. This arm used to read
+    // `abs(code)`, which deduced nothing, fell through to the bare name, and
+    // linked against C's `int abs(int)` — so the test passed on libc's answer,
+    // and would have TRUNCATED for any |code| past INT_MAX.
+    match code
+        case _ if abs<i64>(code) > 2 => label = "big"
+        case _                       => label = "small"
+    end
+    assertEq(label, "big")?
+    // A LITERAL argument IS a deduction source, in a guard like anywhere else.
+    mut lit: string = ""
+    match code
+        case _ if min(9, 2) == 2 => lit = "deduced"
+        case _                   => lit = "no"
+    end
+    assertEq(lit, "deduced")?
+    // and inside an arm body, in statement position, from a literal
+    match 1
+        case 1 => assertEq(min(9, 2), 2)?
+        case _ => assertTrue(false)?
+    end
+end
+
+test "bare-T inference × a nested call in an argument does NOT inherit the annotation"
+    // The annotation governs ONE expression. The inner call deduces from its own
+    // literal; if the annotation leaked inward, a Config-typed outer would name
+    // an instantiation the collect pass never registered.
+    const m: i64 = min(abs(-2), 5)
+    assertEq(m, 2)?
+end
+
+test "bare-T inference × a for-loop body and an ambient allocs context"
+    mut total: i64 = 0
+    for i in 0 .. 4
+        const step: i64 = clamp(i, 0, 2)
+        total = total + step
+    end
+    assertEq(total, 5)?
+end
+
+test "bare-T inference × two instantiations of one template in one expression"
+    // Two different type arguments for `min` in a single statement: each
+    // deduction is independent, and both bodies must exist.
+    const i: i64 = min(3, 8)
+    const f: f64 = min(1.5, 0.5)
+    assertEq(i, 3)?
+    assertTrue(f < 0.6)?
+end
+
+// ── Round 41: declaration visibility (`pub`) ──────────────────────────────
+// These live in module `test`, so every declaration below is same-module and
+// visibility never fires on them. That is the point: what is crossed here is
+// `pub` against the constructs that also decide how a declaration is READ, and
+// the invariant is that adding the marker changes NOTHING about behaviour.
+
+pub struct VisPoint
+    x: i64
+    y: i64
+end
+
+pub generic fn vis_first<T>(v: *Vec<T>) -> T
+    return v[0]
+end
+
+@doc(purpose: "A pub decl carrying both annotations, to pin the stacking order.")
+@derive(Show, Equal)
+pub struct VisTagged
+    tag: i64
+end
+
+pub fn vis_guarded(n: i64) -> Result<i64>
+    require n >= 0
+    ensure result >= 0
+    return Ok(n * 2)
+end
+
+test "pub × @doc and @derive stacking — the marker sits after both"
+    const a: VisTagged = VisTagged { tag: 7 }
+    const b: VisTagged = VisTagged { tag: 7 }
+    assertTrue(VisTagged_equal(&a, &b))?
+end
+
+test "pub × @derive(Show) inside an f-string"
+    mut arena = Arena.new(64 * 1024)
+    defer arena.destroy()
+    const t: VisTagged = VisTagged { tag: 3 }
+    const s: string = f"{t}"
+    assertTrue(s.length > 0)?
+end
+
+test "pub × a generic template — the marker is on the wrapper, the name on the body"
+    mut arena = Arena.new(64 * 1024)
+    defer arena.destroy()
+    mut v: Vec<i64> = Vec.new(arena, 2)
+    v.push(41)
+    assertEq(vis_first<i64>(&v), 41)?
+end
+
+test "pub × contracts — a require/ensure pair on a pub fn still runs"
+    assertOk(vis_guarded(4))?
+end
+
+test "pub × contracts — ...and its violated require stops" stops "precondition: n >= 0 (-1 >= 0) — vis_guarded(0 - 1) at "
+    println(vis_guarded(0 - 1).ok)
+end
+
+test "pub × a struct literal and field access"
+    const p: VisPoint = VisPoint { x: 2, y: 5 }
+    assertEq(p.x + p.y, 7)?
+end
+
+// --- the dot on a POINTER receiver (Round 43) × its composable neighbours -----
+// Field access is the highest-frequency construct in the language, so a
+// regression here surfaces as broken C almost anywhere. These cross it with the
+// features that read or rewrite a field access on a DIFFERENT code path than
+// plain emission: f-strings resolve the receiver themselves, contracts SYNTHESIZE
+// arrow nodes, `?.` is a separate emitter, and a match arm binds a new receiver.
+
+@derive(Show)
+struct DotInner
+    n: i64
+    label: string
+end
+
+@derive(Show)
+struct DotOuter
+    inner: DotInner
+    link: *DotInner
+end
+
+fn dot_guarded(p: *DotInner) -> Result<i64>
+    require p.n > 0
+    ensure result > 0
+    return Ok(p.n * 2)
+end
+
+test "dot-on-pointer × f-string interpolation"
+    mut arena = Arena.new(64 * 1024)
+    defer arena.destroy()
+    mut i: DotInner = DotInner { n: 7, label: "fs" }
+    mut ip: *DotInner = &i
+    const s: string = f"{ip.n} {ip.label}"
+    assertEq(s, "7 fs")?
+end
+
+test "dot-on-pointer × contracts — a predicate names a pointer parameter's field"
+    assertOk(dot_guarded_call(3))?
+end
+
+// The site is the call written in dot_guarded_call's body, where the pointer is
+// passed — the caller that broke the precondition.
+test "dot-on-pointer × contracts — ...and a violation names the caller" stops "precondition: p.n > 0 (0 > 0) — dot_guarded(&i) at "
+    println(dot_guarded_call(0).ok)
+end
+
+fn dot_guarded_call(n: i64) -> Result<i64>
+    mut i: DotInner = DotInner { n: n, label: "c" }
+    return dot_guarded(&i)
+end
+
+test "dot-on-pointer × `?.` — the null-guarded operator is still its own thing"
+    mut i: DotInner = DotInner { n: 4, label: "q" }
+    mut live: *DotInner = &i
+    mut dead: *DotInner = null
+    assertEq(live?.n ?? -1, 4)?
+    assertEq(dead?.n ?? -1, 0 - 1)?
+end
+
+test "dot-on-pointer × @derive(Show) through a pointer owner"
+    mut arena = Arena.new(64 * 1024)
+    defer arena.destroy()
+    mut i: DotInner = DotInner { n: 1, label: "d" }
+    mut o: DotOuter = DotOuter { inner: DotInner { n: 2, label: "e" }, link: &i }
+    mut op: *DotOuter = &o
+    const s: string = f"{op.inner.n}"
+    assertEq(s, "2")?
+end
+
+fn dot_set(p: *DotInner, v: i64)
+    p.n = v
+end
+
+test "dot-on-pointer × defer — a deferred write through a pointer still lands"
+    mut i: DotInner = DotInner { n: 0, label: "z" }
+    mut ip: *DotInner = &i
+    if true
+        defer dot_set(ip, 5)
+        assertEq(ip.n, 0)?
+    end
+    assertEq(i.n, 5)?
+end
+
+// --- `ensure` × the checks the expression pass owns ---------------------------
+// `require` was checked and `ensure` was not, so these cross a postcondition
+// with the two things that make the omission observable rather than cosmetic:
+// a generic whose type argument must be deduced, and a binding (`result`) that
+// exists in no other scope.
+
+fn ens_deduced(n: i64) -> Result<i64>
+    require abs<i64>(n) < 1000
+    ensure abs<i64>(result) < 1000
+    return Ok(n)
+end
+
+fn ens_result_field(n: i64) -> Result<DotInner>
+    ensure result.n >= 0
+    return Ok(DotInner { n: n, label: "e" })
+end
+
+test "ensure × an explicit type argument on a generic"
+    assertOk(ens_deduced(5))?
+    assertEq(ens_deduced(5)?, 5)?
+end
+
+test "ensure × `result` as a struct whose field the predicate reads"
+    const got = ens_result_field(7)?
+    assertEq(got.n, 7)?
+end
+
+// --- `checked` / `wrapping` × their neighbours -------------------------------
+// The forms govern the operators and conversions WRITTEN inside their
+// parentheses. Each test crosses one with a feature that either carries a type
+// the form reads (generics), emits the form's expression somewhere else
+// (f-strings, contracts, defers, closures), or consumes its Result (?/??, match).
+
+generic fn ovf_add<T>(a: T, b: T) -> Result<T>
+    return checked(a + b)
+end
+
+generic fn ovf_wmul<T>(a: T, b: T) -> T
+    return wrapping(a * b)
+end
+
+test "checked/wrapping × generics: the width is the instantiation's"
+    const x: u8 = 250
+    const y: u8 = 10
+    const r8: Result<u8> = ovf_add<u8>(x, y)
+    assertFalse(r8.ok)?                              // u8: 260 does not fit
+    assertEq(ovf_add<i64>(250, 10)?, 260)?           // i64: it does
+    assertEq(ovf_wmul<u8>(x, y), 196)?               // 2500 mod 256
+    assertEq(ovf_wmul<i64>(250, 10), 2500)?
+end
+
+fn ovf_apply(x: i64, body: fn(i64) -> i64) -> i64
+    return body(x)
+end
+
+test "checked/wrapping × closures: a form inside a closure body governs it"
+    const m: i64 = 9223372036854775807
+    const r = ovf_apply(m, fn(n: i64) -> i64
+        return checked(n + 1) ?? -1
+    end)
+    assertEq(r, -1)?
+end
+
+test "checked/wrapping × closures: a closure body is not governed by a form around the call"
+    // The closure's own `n + 1` is a callee body, not an operator written
+    // inside the form's parentheses: at MAX it stops the program (exact-or-abort,
+    // api_test_overflow_abort.sh), never an Error from this form. Below MAX it fits.
+    const m: i64 = 9223372036854775806
+    const r: Result<i64> = checked(ovf_apply(m, fn(n: i64) -> i64
+        return n + 1
+    end) + 0)
+    assertEq(r ?? 0, 9223372036854775807)?
+end
+
+test "checked/wrapping × f-strings: an interpolated form renders its value"
+    const a: u8 = 200
+    const b: u8 = 100
+    const s: string = f"w={wrapping(a + b)} c={checked(a + b) ?? 0}"
+    assertEq(s, "w=44 c=0")?
+end
+
+test "checked/wrapping × f-strings: a failing site inside an interpolation names its own line"
+    const a: u8 = 200
+    const b: u8 = 100
+    const s: string = f"{checked(a + b).error}"
+    assertTrue(s.startsWith("overflow: a + b at "))?
+    assertTrue(s.endsWith(":889"))?
+end
+
+union OvfShape
+    Side(i64)
+    Label(string)
+end
+
+fn ovf_classify(s: OvfShape) -> string
+    match s
+        case OvfShape.Side(n) if (checked(n * n) ?? -1) < 0 => return "overflow"
+        case OvfShape.Side(n) if wrapping(n * 2) < 0         => return "wraps"
+        case OvfShape.Side(n)                                => return "fits"
+        case OvfShape.Label(t)                               => return t
+    end
+end
+
+test "checked/wrapping × match guards"
+    assertEq(ovf_classify(OvfShape.Side(3037000500)), "overflow")?
+    assertEq(ovf_classify(OvfShape.Side(4611686018427387904)), "overflow")?
+    assertEq(ovf_classify(OvfShape.Side(5)), "fits")?
+    assertEq(ovf_classify(OvfShape.Label("x")), "x")?
+end
+
+fn ovf_scale(a: i64, b: i64) -> Result<i64>
+    require (checked(a * b) ?? -1) >= 0
+    ensure result == wrapping(a * b)
+    return Ok(a * b)
+end
+
+test "checked/wrapping × contracts: the forms work inside require/ensure"
+    assertEq(ovf_scale(3, 4)?, 12)?
+end
+
+// The `checked` inside the predicate turns the overflow into its default, so
+// the predicate is false and the CONTRACT stops — not the multiplication.
+test "checked/wrapping × contracts: a violation is the contract's stop" stops "precondition: (checked(a * b) ?? -1) >= 0 (-1 >= 0) — ovf_scale(9223372036854775807, 2) at "
+    const r: Result<i64> = ovf_scale(9223372036854775807, 2)
+    println(r.ok)
+end
+
+fn ovf_prop(a: u8, b: u8) -> Result<u8>
+    const s: u8 = checked(a + b)?
+    return Ok(s)
+end
+
+test "checked/wrapping × ? and ??: propagate, default, and a Result binding"
+    assertEq(ovf_prop(1, 2)?, 3)?
+    assertErr(ovf_prop(255, 1))?
+    const a: u8 = 255
+    const one: u8 = 1
+    assertEq(checked(a + one) ?? 9, 9)?
+    const r = checked(a + one)
+    match r
+        case Ok(v)      => assertEq(v, 0)?
+        case Error(msg) => assertTrue(msg.startsWith("overflow: a + one at "))?
+    end
+end
+
+fn ovf_store(p: *i64, v: i64)
+    raw(p[0]) = v
+end
+
+test "checked/wrapping × defer: a deferred expression is governed where it is written"
+    mut out: i64 = 0
+    const a: u8 = 16
+    const b: u8 = 17
+    if true
+        defer ovf_store(&out, wrapping(a * b))
+        assertEq(out, 0)?
+    end
+    assertEq(out, 16)?                               // 272 mod 256
+end
+
+// --- integer conversions (R63 D4) × their neighbours ---------------
+// One walk judges every value that meets a declared type; these cross it with
+// the constructs that move a value into a slot in an unusual way.
+
+fn d4_apply(x: i64, body: fn(i64) -> u8) -> u8
+    return body(x)
+end
+
+test "D4 × closures: a conversion in a closure body is governed by a form IN the body"
+    const r: u8 = d4_apply(300, fn(n: i64) -> u8
+        return wrapping(n)          // the closure's own return slot, said
+    end)
+    assertEq(r, 44)?
+end
+
+generic fn d4_first<T>(a: T, b: T) -> T
+    return a
+end
+
+test "D4 × generics: an instantiation's argument slots are its concrete types"
+    const b: u8 = 200
+    const small: u8 = d4_first<u8>(b, 7)      // 7 adapts to u8
+    assertEq(small, 200)?
+    const n: i64 = 300
+    assertEq(d4_first<u8>(wrapping(n), b), 44)?
+end
+
+test "D4 × match guards and f-strings: a u8 meets an i64 exactly"
+    const b: u8 = 250
+    const limit: i64 = 100
+    mut label: string = ""
+    match limit
+        case _ if b > limit => label = "over"
+        case _              => label = "under"
+    end
+    assertEq(label, "over")?
+    assertEq(f"{b + 5}", "255")?             // 5 adapts to u8; 255 fits
+end
+
+fn d4_ok(n: i64) -> Result<u8>
+    return Ok(checked(n)?)                    // the Ok payload slot, through `?`
+end
+
+test "D4 × Ok payloads and `?`"
+    assertEq(d4_ok(65)?, 65)?
+    assertErr(d4_ok(300))?
+end
+
+// --- L015 (local-arena escape) × pipeline, `??`, match arm, per-iteration defer
+// Every value below is computed in a scratch arena that dies before the
+// function returns, and leaves only through `clone` — the checker must follow
+// provenance through the pipeline RHS, the `??` default, the match payload and
+// the loop-body merge without flagging the copy, and the assertions read the
+// copies after every scratch is gone.
+fn l015_pick(out: *Arena, raws: Vec<string>) -> string
+    mut best: string = ""
+    for i in 0 .. raws.length
+        mut scratch = Arena.new(1024)
+        defer scratch.destroy()                        // dies each iteration
+        const t: string = raws[i] |> String.trim(&scratch)
+        const r: Result<string> = Ok<string>(t.toUpper(&scratch))
+        match r
+            case Ok(u) =>
+                if u.length > best.length best = u.clone(out) end
+            case Error(e) =>
+                best = best
+        end
+    end
+    return best
+end
+
+fn l015_first_or(out: *Arena, raw: string) -> string
+    mut scratch = Arena.new(1024)
+    defer scratch.destroy()
+    const parts: Vec<string> = raw.split(&scratch, ",")
+    const first: string = parts.at(0) ?? "none"
+    return first.clone(out)
+end
+
+test "L015 x pipeline / ?? / match arm / per-iteration defer"
+    mut v: Vec<string> = Vec.new(ambient, 4)
+    v.push(" ab ")
+    v.push("  abcd")
+    v.push("c ")
+    assertEq(l015_pick(ambient, v), "ABCD")?
+    assertEq(l015_first_or(ambient, "x,y"), "x")?
+end
+
+// --- per-file import scope × generics, UFCS, f-strings, @derive(Show), closures,
+// spawn and `pub` ------------------------------------------------------------
+// interact.blz lives in another directory and imports std/math.blz for itself.
+// Every name below is reached through THIS file's own import of it; what it
+// imports stays its own.
+test "per-file scope × a generic, a method, a Show struct and a closure from another module"
+    assertEq(scope_pick(3, 4, true), 3)?          // generic, deduced from literals
+    mut m: Meter = Meter { n: 16 }
+    assertEq(m.double(), 32)?                      // UFCS on the module's type
+    assertTrue(m.root() > 3.9 and m.root() < 4.1)? // the method's own std/math use
+    assertEq(f"{m}", "Meter { n: 16 }")?           // @derive(Show) through an f-string
+    assertEq(scope_apply(2, fn(n: i64) -> i64
+        return n + scope_pick(10, 20, false)        // the module's generic inside a closure
+    end), 22)?
+    assertEq(scope_uses_private(), 7)?             // `pub` reaches a private helper, not us
+end
+
+test "per-file scope × spawn: the worker is the module's, the channel this file's" performs sync
+    mut ch: Channel<i64> = Channel.new(ambient, 2)
+    spawn(ambient) scope_send(ch, 41)
+    assertEq(ch.recv(ambient) ?? 0, 41)?
+end
+
+// --- `Type.Member` (R65) × generics, f-strings, @derive(Show), spawn,
+// Channel, `??`, compose, a member reached through another module ----------
+// The typechecker rewrites `Pick.Yes` / `Pick.Some(n)` into the flat shape at
+// its FIRST walk, and a generic body is walked again per instantiation: the
+// second walk meets nodes already rewritten, which must not read as the
+// retired flat spelling (E_MEMBER_SPELLING keys on the recorded `member`).
+union Pick
+    Some(i64)
+    Yes
+    No
+end
+
+enum Level
+    Low
+    High
+end
+
+@derive(Show)
+struct Reading
+    level: Level
+    n: i64
+end
+
+machine Valve
+    state Shut
+    state Open
+    state Gone terminal
+    on open: Shut -> Open
+    on retire: Shut | Open -> Gone
+end
+
+machine Pump
+    state Idle
+    state Running
+    state Gone terminal
+    on run: Idle -> Running
+    on retire: Idle | Running -> Gone
+end
+
+compose Plant(valve: Valve, pump: Pump)
+    invariant not (pump.Running and valve.Shut)
+    on run: pump.Idle -> pump.Running when valve.Open
+end
+
+generic fn pick_tagged<T>(x: T, yes: bool) -> Pick
+    if yes return Pick.Yes end
+    const p = Pick.Some(1)
+    if p.tag == Pick.Some return Pick.No end
+    return p
+end
+
+fn pick_sender(ch: Channel<Pick>, n: i64) -> Result<void> performs sync
+    ch.send(Pick.Some(n))?
+    return Ok()
+end
+
+fn pick_or_no(ok: bool) -> Result<Pick>
+    if ok return Ok(Pick.Yes) end
+    return Error(LookupError.NoMatch, "none")
+end
+
+test "Type.Member × a generic body walked once per instantiation"
+    assertTrue(pick_tagged<i64>(1, true).tag == Pick.Yes)?
+    assertTrue(pick_tagged<string>("s", false).tag == Pick.No)?
+    assertTrue(pick_tagged<f64>(1.5, false).tag != Pick.Yes)?
+end
+
+test "Type.Member × f-strings and @derive(Show): an enum member renders its name"
+    const r = Reading { level: Level.High, n: 3 }
+    assertEq(f"{r}", "Reading { level: High, n: 3 }")?
+    assertEq(f"{Level.Low}", "Low")?
+    const p = Pick.Some(9)
+    assertEq(f"{p.tag == Pick.Some}", "true")?
+end
+
+test "Type.Member × ?? defaults and a Result payload"
+    const a = pick_or_no(false) ?? Pick.No
+    assertTrue(a.tag == Pick.No)?
+    match pick_or_no(true)
+        case Ok(v)      => assertTrue(v.tag == Pick.Yes)?
+        case Error(msg) => assertTrue(false)?
+    end
+end
+
+test "Type.Member × spawn and a Channel<union>" performs sync
+    mut ch: Channel<Pick> = Channel.new(ambient, 2)
+    spawn(ambient) pick_sender(ch, 5)
+    const got = ch.recv(ambient) ?? Pick.No
+    match got
+        case Pick.Some(n) => assertEq(n, 5)?
+        case _            => assertTrue(false)?
+    end
+end
+
+test "Type.Member × machine states under a compose invariant"
+    mut plant = Plant { valve: Valve { state: Valve.Shut }, pump: Pump { state: Pump.Idle } }
+    plant.valve.open()?
+    assertTrue(plant.valve.state == Valve.Open)?
+    plant.pump.run()?
+    match plant.pump.state
+        case Pump.Running        => assertTrue(true)?
+        case Pump.Idle | Pump.Gone => assertTrue(false)?
+    end
+end

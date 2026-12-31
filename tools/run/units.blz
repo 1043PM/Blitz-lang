@@ -1,0 +1,965 @@
+import "std/crypto.blz"
+import "std/os.blz"
+import "std/path.blz"
+import "std/process.blz"
+import "tools/run/files.blz"
+import "tools/run/jobs.blz"
+
+// A program built from C units, reusing the objects of the units whose input is the same.
+//
+// The rule is tools/units.sh's, which says why at its head; until `blz test` is built here too, both are
+// there. A build is the one unit's build or it is not this one's: whatever this cannot do is an Error, the
+// caller compiles the one unit, which is always there, and the author is told nothing. BLITZ_UNITS_LOG gets
+// a line.
+//
+// What is reused is the object of a unit whose whole input is the same, compared byte for byte: its text,
+// the command line clang resolves its flags and its environment to, every file that the compiler read, and
+// every folder where it looks for one. The C headers that a program binds are in one unit alone, which is
+// compiled each time, so nothing is asked of a text that somebody else wrote. SHA-256 finds an entry; the object is linked
+// only when its own SHA-256 is the recorded one. The cache can only cost time: what cannot be read is a miss,
+// and what cannot be written is not kept.
+//
+// Up to two C compilers are started while blitzc works, and read a unit's text from a pipe when there is one
+// (`ahead`): to start is most of what one does for a small unit. What they make is what a compile of the unit's file
+// makes, byte for byte, and one that fails in any way is followed by that compile. This is blz_run's alone.
+//
+// The layout is the shell's (tools/units.sh, WHERE), and the first line of every key says who made it, so
+// neither takes what the other compiled. An entry was used when its `.sum`, `sums` or `list` was last written.
+
+const MADE_BY: string = "blz_run 3"
+// The unit of the `@extern` bindings, by the manifest: the one that includes their headers. It is always the second.
+const BINDINGS: string = "(extern)"
+const LAST_C: string = "c"               // how the last build of a program ended (Units_remember)
+pub const LAST_ONE: string = "one"
+const NOWHERE: string = "/blitz-units-out"
+const OBJECTS: string = "/dev/null"      // and a file that is there, where its objects go
+
+// Why there is no build from units. The C compiler, or what the environment gives it, has
+// none, and that is no failure; without a cache, whoever runs this can give it a place;
+// what is not kept is compiled; and for any other reason this one program is compiled as
+// one unit.
+pub enum UnitsError
+    Unfit
+    NoCache
+    NotKept
+    Unusable
+end
+
+pub struct Units
+    jobs: Jobs
+    root: string            // the cache
+    folder: string          // this build's own, in the cache: whoever began the build removes it
+    tag: string             // what no other build puts in a name
+    lib: string
+    cc: string
+    flags: Vec<string>
+    vars: Vec<string>       // what the C compiler is given of the environment: names and values in turn
+    began: i64              // by the clock that dates a file
+    early: string           // the list of the last build's runtime, looked at while clang is asked
+    seen: Seen              // what it named then
+    folders: string         // where headers are looked for, by a list made before clang read any,
+    before: string          // and what was there then
+    asked: string           // what clang says of its command line
+    prefix: string          // what every unit begins with: the runtime, and the macros before it
+    small: string           // the key of that runtime but for its files
+    at: string              // where the cache has it as this command line includes it
+    entry: string           // the runtime those files make, or "" when it has none
+    link: string            // its linker's command line
+    pch: string             // the runtime's two objects, in the cache or in the folder
+    runtime: string
+    grown: i64              // the bytes this build adds to the cache
+    waiting: Vec<Waiting>   // the C compilers that wait for a unit's text
+    program: string         // the path of its source
+end
+
+// A C compiler started while blitzc works, which has read nothing but its command line and its own files. It is given
+// the text of a unit when there is one.
+pub struct Waiting
+    object: string
+    binds: bool
+    pch: string             // the runtime it will read
+end
+
+// One unit of the program.
+struct Unit
+    name: string
+    source: string          // the file blitzc wrote
+    text: string
+    sum: string             // the text's: what it includes is the runtime's
+    object: string          // "" until it is found or its compile began
+    made: bool
+    waited: bool            // by a compiler that waited for its text
+    binds: bool             // it is the bindings' unit: compiled in every build, and never kept
+end
+
+// Where the C compiler finds programs, and nothing else of the environment: what it is not given needs no
+// place in a key.
+fn variables() -> Vec<string> performs env allocs
+    mut vars: Vec<string> = Vec.new(ambient, 20)
+    vars.push("LC_ALL")
+    vars.push("C")
+    const names: Vec<string> = "PATH HOME TMPDIR".split(ambient, " ")
+    for i in 0 .. names.length
+        const value: string = OS.getenv(ambient, names[i])
+        if value.length > 0
+            vars.push(names[i])
+            vars.push(value)
+        end
+    end
+    return vars
+end
+
+// What is kept is kept for a toolchain as it comes: the C compiler is itself what compiles, and names no file
+// of flags (@Units_ready). And this is what else of the environment changes what the C
+// compiler, the linker and their loader read or make: the folders it adds to a search, and by their own `getenv`s,
+// less those that only change what they say or where they log it. A build that has one keeps nothing, and is
+// compiled whole. tools/pch.sh has the same rule and the same list.
+const ASKED_BESIDES: string = "CPATH C_INCLUDE_PATH LIBRARY_PATH SOURCE_DATE_EPOCH CCC_OVERRIDE_OPTIONS CLANG_NO_DEFAULT_CONFIG COMPILER_PATH LLVM_OVERRIDE_PRODUCER GNUTARGET LDEMULATION LD_RUN_PATH SDKROOT GCC_EXEC_PREFIX LD_LIBRARY_PATH LD_PRELOAD LD_AUDIT"
+
+// Why the environment allows no build from units, or "".
+fn besides() -> string performs env allocs
+    const others: Vec<string> = ASKED_BESIDES.split(ambient, " ")
+    for i in 0 .. others.length
+        if OS.getenv(ambient, others[i]).length > 0 return f"{others[i]} is set" end
+    end
+    return ""
+end
+
+@doc(
+    purpose: "The absolute path of the program called @field(name), a name to look up or a path."
+)
+@path(name)
+pub fn Units_program(name: string) -> Result<string, FsError | ProcessError> performs env, fs allocs
+    if not name.contains("/") return Command.find(ambient, name) end
+    if Path.isAbs(name) return Ok(name) end
+    return Path.canonical(ambient, f"/proc/self/cwd/{name}")
+end
+
+@doc(
+    purpose: "Nothing begun: what a build of one unit needs of this, the programs it starts."
+)
+pub fn Units_none() -> Units allocs
+    return Units {
+        jobs: Jobs.new(), root: "", folder: "", tag: "", lib: "", cc: "", flags: Vec.new(ambient, 1), vars: Vec.new(ambient, 1), began: 0,
+        early: "", seen: Seen { text: "", newest: 0, sure: false }, folders: "", before: "", asked: "", prefix: "", small: "", at: "", entry: "", link: "", pch: "", runtime: "", grown: 0, waiting: Vec.new(ambient, 2), program: ""
+    }
+end
+
+// Where the cache is: $BLITZ_UNIT_CACHE, else $XDG_CACHE_HOME/blitz/units, else ~/.cache/blitz/units.
+fn place() -> Result<string> performs env, fs allocs
+    mut root: string = OS.getenv(ambient, "BLITZ_UNIT_CACHE")
+    if root.length == 0
+        mut above: string = OS.getenv(ambient, "XDG_CACHE_HOME")
+        const home: string = OS.getenv(ambient, "HOME")
+        if above.length == 0 and home.length > 0 above = f"{home}/.cache" end
+        if above.length == 0 return Error(UnitsError.NoCache, "no HOME, and no BLITZ_UNIT_CACHE: the cache has no place") end
+        root = f"{above}/blitz/units"
+    end
+    if Path.isAbs(root) return Ok(root) end
+    const here: string = Path.canonical(ambient, "/proc/self/cwd")?
+    return Ok(f"{here}/{root}")
+end
+
+@doc(
+    purpose: "Begin a build with the C compiler @field(cc), the runtime of @field(lib) and the flags @field(flags): its folder in the cache. An Error is why there is none to be had here."
+    why: "The folder is owner-only by its own mkdir, and a @Files_tag: a build that was killed leaves it, and the next one removes each whose process is gone."
+)
+@path(cc, lib)
+pub fn Units_begin(self: *Units, cc: string, lib: string, flags: string) -> Result<void, FsError | SystemError.Refused | UnitsError.NoCache | UnitsError.Unfit> performs proc, env, fs, time, unsafe allocs
+    const other: string = besides()
+    if other.length > 0 return Error(UnitsError.Unfit, other) end
+    self.root = place()?
+    self.cc = cc
+    self.lib = lib
+    self.vars = variables()
+    // First, where Units_ask leaves it out: no file appears and goes while a unit compiles.
+    self.flags.push("--no-default-config")
+    const all: Vec<string> = flags.split(ambient, " ")
+    for i in 0 .. all.length
+        if all[i].length > 0 and not all[i].startsWith("-Wl,") self.flags.push(all[i]) end
+    end
+    // DWARF 4: 5 names a header by the MD5 of its bytes, comments and all, so two objects of one input would
+    // differ.
+    const more: Vec<string> = "-gdwarf-4 -fdebug-compilation-dir=. -fcoverage-compilation-dir=. -w -I".split(ambient, " ")
+    self.flags.extend(&more)
+    self.flags.push(lib)
+    const above: Result<void> = Dir.create(Path.dirname(ambient, self.root))
+    const mine: Result<void> = Dir.createOwnerOnly(ambient, self.root)
+    const builds: string = f"{self.root}/build"
+    const st: Result<FileStat> = File.stat(ambient, self.root)
+    if not above.ok or not st.ok return Error(UnitsError.NoCache, f"the cache cannot be written at {self.root}") end
+    if not mine.ok and (st.value.mode & 18) != 0 return Error(UnitsError.NoCache, f"others may write {self.root}") end
+    _ = Dir.createOwnerOnly(ambient, builds)
+    self.tag = Files.tag()?
+    const folder: string = f"{builds}/{self.tag}"
+    if not Dir.createOwnerOnly(ambient, folder).ok return Error(UnitsError.NoCache, f"the cache cannot be written at {self.root}") end
+    self.folder = folder
+    // Whose the cache is: this user's, who has just made a folder.
+    if (File.stat(ambient, folder)?).owner != st.value.owner return Error(UnitsError.NoCache, f"another user owns {self.root}") end
+    Dir.createOwnerOnly(ambient, f"{folder}/e")?
+    Dir.createOwnerOnly(ambient, f"{folder}/c")?
+    // Dates the build's beginning, by the clock that dates a file.
+    File.write(f"{folder}/began", "")?
+    self.began = (File.stat(ambient, f"{folder}/began")?).ctimeNs
+    Files.sweep(builds, "")
+    return Ok()
+end
+
+@doc(
+    purpose: "Nothing of the build is left, running or on disk."
+)
+pub fn Units_end(self: *Units) performs proc, env, fs, unsafe allocs
+    Jobs.end(&self.jobs)
+    if self.folder.length > 0 Files.removeAll(self.folder) end
+end
+
+fn sha(self: *Units, text: string) -> string allocs
+    return Crypto.sha256Hex(ambient, text)
+end
+
+// `program`, in a folder that holds nothing (a quoted include looks there first), with those variables alone.
+@exec(program)
+fn alone(self: *Units, program: string) -> Command allocs
+    mut c: Command = Command.new(ambient, program)
+    c.clearEnv()
+    for i in 0 .. self.vars.length / 2
+        c.env(self.vars[2 * i], self.vars[2 * i + 1])
+    end
+    c.dir(f"{self.folder}/e")
+    c.stdinNull()
+    return c
+end
+
+fn give(c: *Command, words: string) allocs
+    const all: Vec<string> = words.split(ambient, " ")
+    for i in 0 .. all.length
+        if all[i].length > 0 c.arg(all[i]) end
+    end
+end
+
+fn clang(self: *Units, words: string) -> Command allocs
+    mut c: Command = alone(self, self.cc)
+    for i in 0 .. self.flags.length
+        c.arg(self.flags[i])
+    end
+    give(&c, words)
+    return c
+end
+
+@doc(
+    purpose: "Ask clang for the command lines it makes of the build's flags, its own and the linker's, beside whatever else runs."
+)
+pub fn Units_ask(self: *Units) -> Result<void, FsError | JobError.Stopped | ProcessError> performs proc, env, fs, unsafe allocs
+    mut c: Command = clang(self, "-DBLITZ_UNIT_PROGRAM -### -x c -c /dev/null -o /dev/null")
+    Jobs.capture(&self.jobs, &c, f"{self.folder}/cc1")?
+    // The linker's depends on more than the runtime's key: on which files gcc's folders have. And only
+    // here clang would say that it has a file of flags.
+    mut l: Command = alone(self, self.cc)
+    for i in 1 .. self.flags.length
+        l.arg(self.flags[i])
+    end
+    give(&l, linker())
+    give(&l, f"-### {OBJECTS} -o {NOWHERE} -lm")
+    Jobs.capture(&self.jobs, &l, f"{self.folder}/ld")?
+    // Most builds ask for the runtime that the last one had: its files are looked at while clang starts.
+    const last: string = File.read(ambient, f"{self.root}/last") ?? "none"
+    self.early = File.read(ambient, f"{self.root}/{last}/list") ?? ""
+    self.seen = Files.look(self.early)
+    return Ok()
+end
+
+@doc(
+    purpose: "Look for the runtime that a unit beginning with @field(prefix) includes; `entry` is \"\" when the cache does not have it whole."
+    why: "It needs nothing of the program, so it runs while blitzc does."
+)
+pub fn Units_ready(self: *Units, prefix: string) -> Result<void, FsError | JobError.Failed | LookupError.NoSuchIndex | ProcessError.Lost | UnitsError.Unfit> performs proc, env, fs, unsafe allocs
+    if self.asked.length == 0
+        const said: Result<string> = Jobs.finish(&self.jobs, f"{self.folder}/cc1")
+        if const Error(e) = said return Error(e, f"{self.cc} says nothing of itself, or there is no room for it") end
+        self.asked = File.read(ambient, said.value)?
+        // `-cc1` is what no other compiler says. gcc renames only what is declared
+        // (lib/preamble_unit_names.h), so it has no units.
+        if not self.asked.contains("\" \"-cc1\" \"") return unfit(self, "is not clang") end
+        if not one_file(Files.words(cc1_line(self)).at(0)?, self.cc) return unfit(self, "starts another program, which compiles") end
+        const links: Result<string> = Jobs.finish(&self.jobs, f"{self.folder}/ld")
+        if const Error(e) = links return Error(e, f"{self.cc} does not say how it links") end
+        const line: string = File.read(ambient, links.value)?
+        if f"\n{line}".contains("\nConfiguration file: ") return unfit(self, "has a configuration file") end
+        self.asked = f"{self.asked}{line}"
+        self.link = link_line(line) ?? ""
+    end
+    self.prefix = prefix
+    const flags: string = String.join(ambient, self.flags, "\n")
+    self.small = f"{MADE_BY}\n{self.cc}\n{flags}\n{self.asked}{prefix}"
+    self.at = f"{self.root}/at-{sha(self, self.small)}"
+    self.entry = ""
+    const list: Result<string> = File.read(ambient, f"{self.at}/list")
+    if not list.ok return Ok() end
+    if not list.value.eq(self.early)
+        self.early = list.value
+        self.seen = Files.look(self.early)
+        _ = Files.put(f"{self.root}/last", Path.basename(ambient, self.at), self.tag)
+    end
+    const seen: Seen = self.seen
+    if not seen.sure return Ok() end
+    const key: string = f"{self.small}{seen.text}"
+    const entry: string = f"{self.root}/rt-{sha(self, key)}"
+    if holds(self, entry, key) ?? false self.entry = entry end
+    return Ok()
+end
+
+// Whether the runtime at `entry` is that of `key` and whole. An Error is a file of it that is not there.
+fn holds(self: *Units, entry: string, key: string) -> Result<bool> performs fs allocs
+    const kept: string = File.read(ambient, f"{entry}/sums")?
+    if not (File.read(ambient, f"{entry}/key")?).eq(key) return Ok(false) end
+    const link: string = File.read(ambient, f"{entry}/link")?
+    self.pch = f"{entry}/pch"
+    self.runtime = f"{entry}/rt.o"
+    if not link.eq(self.link) or not kept.eq(sums(self, link)?) return Ok(false) end
+    // Used now (its text is as it was).
+    _ = Files.put(f"{entry}/sums", kept, self.tag)
+    return Ok(true)
+end
+
+// The SHA-256 of each file of a runtime, one to a line.
+fn sums(self: *Units, link: string) -> Result<string> performs fs allocs
+    const prefix: string = sha(self, File.read(ambient, f"{self.at}/prefix.h")?)
+    const pch: string = sha(self, File.read(ambient, self.pch)?)
+    const runtime: string = sha(self, File.read(ambient, self.runtime)?)
+    return Ok(f"{prefix}\n{pch}\n{runtime}\n{sha(self, link)}\n")
+end
+
+// Whether what `seen` dates was as it is before the build began, so that what was compiled since read it as
+// it is. What changed in the same tick of the clock as the beginning was not, and where nothing is dated
+// nobody looked.
+fn settled(self: *Units, seen: Seen) -> bool
+    return seen.sure and seen.newest > 0 and seen.newest < self.began
+end
+
+// The folders where clang looks for a header, by its command line.
+fn folders(self: *Units) -> Vec<string> allocs
+    const takes: string = " -I -iquote -isystem -idirafter -c-isystem -internal-isystem -internal-externc-isystem "
+    mut found: Vec<string> = Vec.new(ambient, 16)
+    const words: Vec<string> = Files.words(cc1_line(self))
+    for i in 0 .. words.length
+        if i > 0 and takes.contains(f" {words[i - 1]} ")
+            found.push(words[i])
+        elif words[i].startsWith("-I/")
+            found.push(words[i].view(2, words[i].length - 2))
+        end
+    end
+    return found
+end
+
+// This C compiler has no units, and that is no failure.
+fn unfit(self: *Units, why: string) -> Result<void> allocs
+    return Error(UnitsError.Unfit, f"{self.cc} {why}")
+end
+
+// Whether two paths, their links followed, lead to one file.
+fn one_file(a: string, b: string) -> bool performs fs allocs
+    const x: Result<FileStat> = File.stat(ambient, a)
+    const y: Result<FileStat> = File.stat(ambient, b)
+    return x.ok and y.ok and x.value.dev == y.value.dev and x.value.ino == y.value.ino
+end
+
+fn cc1_line(self: *Units) -> string allocs
+    const lines: Vec<string> = self.asked.split(ambient, "\n")
+    for i in 0 .. lines.length
+        if lines[i].contains("\" \"-cc1\" \"") return lines[i] end
+    end
+    return ""
+end
+
+// The files that the C compiler is made of: what the loader would load for each, as `ldd` asks it.
+fn tools(self: *Units) -> Result<string> performs proc, fs allocs
+    const words: Vec<string> = Files.words(cc1_line(self))
+    mut own: Vec<string> = Vec.new(ambient, 4)
+    own.push(words.at(0)?)
+    own.push(self.cc)
+    own.push(Path.canonical(ambient, self.cc)?)
+    mut sb: StringBuilder = StringBuilder.new(ambient, 4096)
+    for i in 0 .. own.length
+        sb.append(f"{own[i]}\n")
+        mut c: Command = alone(self, own[i])
+        c.env("LD_TRACE_LOADED_OBJECTS", "1")
+        const lines: Vec<string> = (c.run(ambient)?).stdout.split(ambient, "\n")
+        for n in 0 .. lines.length
+            // `<name> => <path> (0x…)`, or the path alone.
+            const from: i64 = lines[n].indexOf("/")
+            const to: i64 = lines[n].indexOf(" (0x")
+            if from >= 0 and to > from sb.append(f"{lines[n].view(from, to - from)}\n") end
+        end
+    end
+    return Ok(sb.build())
+end
+
+fn runtime_begin(self: *Units) -> Result<void> performs proc, env, fs, unsafe allocs
+    // Each unit includes it after the runtime, and `-MD` says nothing of what it would ask for: so it is the
+    // text that lib/ was released with (tools/unit_names.py writes its SHA-256), which asks for nothing. From
+    // here on its state is in the runtime's key.
+    const own: string = sha(self, File.read(ambient, f"{self.lib}/preamble_user_ffi.h")?)
+    if not (File.read(ambient, f"{self.lib}/preamble_unit_names.h")?).contains(f"\n// preamble_user_ffi.h {own}\n")
+        return Error(UnitsError.Unusable, "lib/preamble_user_ffi.h was edited")
+    end
+    // Before clang starts: runtime_keep asks again.
+    self.folders = Files.folders(folders(self))?
+    self.before = Files.look(self.folders).text
+    _ = Dir.createOwnerOnly(ambient, self.at)
+    // clang writes in the precompiled form the name of the file it was made from, so that is where it stays.
+    const prefix: string = f"{self.at}/prefix.h"
+    if not (File.read(ambient, prefix) ?? "").eq(self.prefix) Files.put(prefix, self.prefix, self.tag)? end
+    self.pch = f"{self.folder}/pch"
+    self.runtime = f"{self.folder}/rt.o"
+    mut whole: Command = clang(self, "-DBLITZ_UNIT_RUNTIME -MD -MF")
+    whole.arg(f"{self.folder}/own.d")
+    give(&whole, "-x c -c - -o")
+    whole.arg(self.runtime)
+    whole.stdinPath(prefix)
+    whole.stderrNull()
+    Jobs.start(&self.jobs, &whole, self.runtime)?
+    mut pch: Command = clang(self, "-DBLITZ_UNIT_PROGRAM -MD -MF")
+    pch.arg(f"{self.folder}/pch.d")
+    give(&pch, "-Xclang -fno-pch-timestamp -x c-header")
+    pch.arg(prefix)
+    pch.arg("-o")
+    pch.arg(self.pch)
+    pch.stderrNull()
+    return Jobs.start(&self.jobs, &pch, self.pch)
+end
+
+// The runtime that was compiled, kept. An Error when a file it read changed under it: then no unit that was
+// compiled with it is this program's either.
+fn runtime_keep(self: *Units) -> Result<void> performs proc, env, fs allocs
+    mut made: Vec<string> = Vec.new(ambient, 2)
+    made.push(File.read(ambient, f"{self.folder}/pch.d")?)
+    made.push(File.read(ambient, f"{self.folder}/own.d")?)
+    const read: string = Files.list(made, f"{self.at}/prefix.h")?
+    const list: string = f"{tools(self)?}{self.lib}/preamble_user_ffi.h\n{read}{self.folders}"
+    const seen: Seen = Files.look(list)
+    if not settled(self, seen) return Error(UnitsError.Unusable, "a header changed during the build") end
+    // A date tells of what is there. A folder that is gone has none, and one that a link leads to since may
+    // be old: those are told by what was there before. Asked last, so that it speaks for `seen` too.
+    if not (Files.folders(folders(self))?).eq(self.folders) or not Files.look(self.folders).text.eq(self.before)
+        return Error(UnitsError.Unusable, "a folder of headers changed during the build")
+    end
+    const key: string = f"{self.small}{seen.text}"
+    const entry: string = f"{self.root}/rt-{sha(self, key)}"
+    const all: string = sums(self, self.link)?
+    self.entry = entry
+    self.grown = self.grown + File.size(ambient, self.pch)? + File.size(ambient, self.runtime)? + key.length + list.length
+    // From here on nothing that fails is this program's: what is not whole is not found.
+    _ = keep_entry(self, key, list, all)
+    return Ok()
+end
+
+fn keep_entry(self: *Units, key: string, list: string, all: string) -> Result<void> performs fs allocs
+    _ = Dir.createOwnerOnly(ambient, self.entry)
+    _ = Dir.createOwnerOnly(ambient, f"{self.entry}/u")
+    Jobs.clear(f"{self.entry}/sums")?
+    Files.also(self.pch, f"{self.entry}/pch", self.tag)?
+    Files.also(self.runtime, f"{self.entry}/rt.o", self.tag)?
+    Files.put(f"{self.entry}/link", self.link, self.tag)?
+    Files.put(f"{self.entry}/key", key, self.tag)?
+    Files.put(f"{self.entry}/sums", all, self.tag)?
+    return Files.put(f"{self.at}/list", list, self.tag)
+end
+
+// lld where it is installed: 42 ms for a program of 17 units, and GNU ld 56.
+fn linker() -> string performs env, fs allocs
+    if Command.find(ambient, "ld.lld").ok return "-Wl,--gc-sections -fuse-ld=lld" end
+    return "-Wl,--gc-sections"
+end
+
+// The linker's own command line, a word to a line, with a mark where a program's objects and its name go:
+// from what clang's driver said. An Error where it has more to do than one link.
+fn link_line(said: string) -> Result<string> allocs
+    const lines: Vec<string> = said.split(ambient, "\n")
+    mut line: string = ""
+    for i in 0 .. lines.length
+        if not lines[i].startsWith(" \"") continue end
+        if line.length > 0 return Error(UnitsError.Unusable, "clang runs more than the linker") end
+        line = lines[i]
+    end
+    if line.length == 0 return Error(UnitsError.Unusable, "clang runs no linker") end
+    mut words: Vec<string> = Files.words(line)
+    for i in 0 .. words.length
+        if words[i].eq(OBJECTS) words[i] = "@objects" end
+        if words[i].eq(NOWHERE) words[i] = "@out" end
+    end
+    return Ok(String.join(ambient, words, "\n"))
+end
+
+// The units that blitzc wrote in `folder`: those its manifest names, and no other's.
+@path(folder)
+fn cut(self: *Units, folder: string) -> Result<Vec<Unit>> performs fs allocs
+    mut units: Vec<Unit> = Vec.new(ambient, 16)
+    const lines: Vec<string> = (File.read(ambient, f"{folder}/manifest")?).split(ambient, "\n")
+    for i in 0 .. lines.length
+        const words: Vec<string> = lines[i].split(ambient, " ")
+        if words.length < 3 or not words[0].eq("unit") continue end
+        if words[1].toInt()? != units.length return Error(UnitsError.Unusable, "the manifest is not in order") end
+        const skip: i64 = words[0].length + words[1].length + 2
+        const source: string = f"{folder}/u{units.length}.c"
+        const text: string = File.read(ambient, source)?
+        const name: string = lines[i].view(skip, lines[i].length - skip)
+        const binds: bool = units.length == 1 and name.eq(BINDINGS)
+        only(text, "<preamble_user_ffi.h>", binds)?
+        mut sum: string = ""
+        if not binds sum = sha(self, text) end
+        units.push(Unit { name: name, source: source, text: text, sum: sum, object: "", made: false, waited: false, binds: binds })
+    end
+    mut there: i64 = 0
+    const names: Vec<string> = Files.names(folder)
+    for i in 0 .. names.length
+        if names[i].startsWith("u") and names[i].endsWith(".c") there = there + 1 end
+    end
+    if there != units.length or there == 0 return Error(UnitsError.Unusable, "there are other units than the manifest names") end
+    return Ok(units)
+end
+
+// An Error unless `text` includes `header` once, and nothing else unless it `binds`. blitzc wrote each line of it:
+// another name there is that of a C header the program binds (`@extern`), whose text is not this compiler's. What
+// such a text reads is not known, so what is compiled from it is not kept, and one unit alone may have it.
+fn only(text: string, header: string, binds: bool) -> Result<void> allocs
+    const lines: Vec<string> = text.split(ambient, "\n")
+    mut own: i64 = 0
+    for i in 0 .. lines.length
+        const line: string = lines[i].trimView()
+        if not line.startsWith("#") continue end
+        const asks: string = line.view(1, line.length - 1).trimView()
+        if not (asks.startsWith("include") or asks.startsWith("embed") or asks.startsWith("import")) continue end
+        if asks.eq(f"include {header}")
+            own = own + 1
+        elif not binds
+            return Error(UnitsError.Unusable, f"the program includes {asks.view(7, asks.length - 7).trimView()}")
+        end
+    end
+    // A text nobody looked into would be kept as if it read nothing.
+    if own != 1 return Error(UnitsError.Unusable, "a unit does not include what each one does") end
+    return Ok()
+end
+
+// The object of unit `u`, when the cache has it: under a second name in the build's folder, so nothing is
+// taken from under the linker.
+fn find(self: *Units, u: *Unit) -> Result<string> performs fs allocs
+    if self.entry.length == 0 return Error(UnitsError.NotKept, "not kept") end
+    const kept: string = f"{self.entry}/u/{u.sum}"
+    const sum: string = File.read(ambient, f"{kept}.sum")?
+    if not (File.read(ambient, f"{kept}.key")?).eq(u.text) return Error(UnitsError.NotKept, "another's") end
+    const mine: string = f"{self.folder}/hit-{u.sum}.o"
+    Files.also(f"{kept}.o", mine, self.tag)?
+    if not sum.eq(sha(self, File.read(ambient, mine)?)) return Error(UnitsError.NotKept, "damaged") end
+    _ = Files.put(f"{kept}.sum", sum, self.tag)
+    return Ok(mine)
+end
+
+// The C compiler as a unit is compiled, its text by its input: to `object`.
+fn unit_compiler(self: *Units, binds: bool, object: string) -> Command performs env allocs
+    mut c: Command = clang(self, "")
+    // A C header is read as the one unit's is: with the caller's environment, and in the caller's folder, where the
+    // assembler looks for a file.
+    if binds
+        c = Command.new(ambient, self.cc)
+        c.env("TMPDIR", self.folder)
+        each(&c, self.flags)
+    end
+    give(&c, "-DBLITZ_UNIT_PROGRAM -include-pch")
+    c.arg(self.pch)
+    give(&c, "-x c -c - -o")
+    c.arg(object)
+    c.stderrNull()
+    return c
+end
+
+@doc(
+    purpose: "Start the C compilers of an edit of @field(program) ahead, while blitzc works: they wait for their text. One, and one more where the last build of that program had a unit of C headers; none where it was one unit."
+    why: "Most of what a C compiler does for a small unit is to start: 34 M of the 38 M instructions of an empty one. What each is given is the text of this build, and it reads the runtime and any header after that. That there is no last build to know of, or one that says wrong, costs a start and nothing else."
+)
+@path(program)
+pub fn Units_ahead(self: *Units, program: string) performs proc, env, fs, unsafe allocs
+    self.program = program
+    // Without a runtime there is nothing yet that they could read.
+    if self.entry.length == 0 return end
+    const only: bool = asked(self) == 1
+    const how: string = File.read(ambient, last(self)) ?? ""
+    if how.eq(LAST_ONE) return end
+    const both: bool = how.eq(LAST_C)
+    if both one_ahead(self, true) end
+    if not both or not only one_ahead(self, false) end
+end
+
+// The file that says how the program's last build ended: beside the units, and let go of like one.
+fn last(self: *Units) -> string allocs
+    return f"{self.entry}/u/{sha(self, self.program)}.last"
+end
+
+// How many C compilers may run at once by the caller's word, or 0.
+fn asked(self: *Units) -> i64 performs env allocs
+    const said: i64 = OS.getenv(ambient, "BLZ_UNITS_JOBS").toInt() ?? 0
+    if said < 0 return 0 end
+    return said
+end
+
+fn one_ahead(self: *Units, binds: bool) performs proc, env, fs, unsafe allocs
+    const object: string = f"{self.folder}/ahead{self.waiting.length}.o"
+    mut c: Command = unit_compiler(self, binds, object)
+    if Jobs.await(&self.jobs, &c, object).ok self.waiting.push(Waiting { object: object, binds: binds, pch: self.pch }) end
+end
+
+// The place of the C compiler that waits for a unit like `u`, or -1.
+fn waits_for(self: *Units, u: *Unit) -> i64
+    if u.waited return -1 end
+    for i in 0 .. self.waiting.length
+        if self.waiting[i].binds == u.binds and self.waiting[i].pch.eq(self.pch) return i end
+    end
+    return -1
+end
+
+// The object of `u` by a C compiler that waited, given the text; "" where there is none, or it took not all of it.
+// What is kept is kept under the sum of this same text.
+fn by_waiting(self: *Units, u: *Unit) -> string performs proc, env, unsafe allocs
+    const at: i64 = waits_for(self, u)
+    u.waited = true
+    if at < 0 return "" end
+    const w: Waiting = self.waiting.removeAt(at)
+    if Jobs.feed(&self.jobs, w.object, u.text).ok return w.object end
+    return ""
+end
+
+// End one that waits, for which there is no unit: its object.
+fn dismiss(self: *Units) -> string performs proc allocs
+    const w: Waiting = self.waiting.removeAt(self.waiting.length - 1)
+    Jobs.dismiss(&self.jobs, w.object)
+    return w.object
+end
+
+fn compile(self: *Units, u: *Unit, k: i64) -> Result<void> performs proc, env, fs, unsafe allocs
+    u.made = true
+    u.object = by_waiting(self, u)
+    if u.object.length > 0 return Ok() end
+    u.object = f"{self.folder}/{k}.o"
+    mut c: Command = unit_compiler(self, u.binds, u.object)
+    c.stdinPath(u.source)
+    return Jobs.start(&self.jobs, &c, u.object)
+end
+
+// How many C compilers may run at once: what the machine has processors and memory for (tools/fanout.sh).
+// One compile of a unit holds 160 MB at the most.
+fn width(self: *Units) -> i64 performs proc, env, fs allocs
+    const bash: Result<string> = Command.find(ambient, "bash")
+    if not bash.ok return 1 end
+    mut c: Command = Command.new(ambient, bash.value)
+    c.arg(f"{Path.dirname(ambient, self.lib)}/tools/fanout.sh")
+    c.arg("jobs")
+    c.arg("160")
+    const said: Result<ProcessOutput> = c.run(ambient)
+    if not said.ok return 1 end
+    const n: i64 = said.value.stdout.trimView().toInt() ?? 1
+    if n < 1 return 1 end
+    return n
+end
+
+@doc(
+    purpose: "Build the program @field(out) from the units that blitzc wrote in @field(cut_in): what was compiled for it, as the log says it."
+    why: "An Error is why there is no build from units, and then nothing stands at @field(out)."
+)
+@path(cut_in, out) @writes(out)
+pub fn Units_build(self: *Units, cut_in: string, out: string, libs: Vec<string>) -> Result<string, FsError | HeadersError.Unknown | JobError | LookupError.NoSuchIndex | NumberError | ProcessError | UnitsError.Unfit | UnitsError.Unusable> performs proc, env, fs, stdio, unsafe allocs
+    if not File.exists(ambient, f"{cut_in}/manifest")? return Error(UnitsError.Unusable, "the program was not cut") end
+    const prefix: string = File.read(ambient, f"{cut_in}/prefix.h")?
+    only(prefix, "<preamble.h>", false)?
+    if not prefix.eq(self.prefix) Units_ready(self, prefix)? end
+    mut units: Vec<Unit> = cut(self, cut_in)?
+    const fresh: bool = self.entry.length == 0
+    if fresh runtime_begin(self)? end
+    for k in 0 .. units.length
+        if units[k].binds continue end
+        const found: Result<string> = find(self, units.ref(k)?)
+        if found.ok units[k].object = found.value end
+    end
+    if fresh and not Jobs.finish(&self.jobs, self.pch).ok return Error(UnitsError.Unusable, "the runtime does not compile") end
+    compile_all(self, &units, fresh)?
+    if fresh
+        runtime_keep(self)?
+    elif some_to_keep(units) and not settled(self, Files.look(f"{self.lib}/preamble_user_ffi.h"))
+        return Error(UnitsError.Unusable, "a header changed during the build")
+    end
+    // C's own libraries and headers are linked as the one unit is: of two archives, of one beside a `common` variable
+    // and of what a header says to a linker, lld makes something else.
+    const foreign: bool = binds_c(units)
+    mut linked: Result<void> = Ok()
+    if foreign linked = link_by_clang(self, out, units, libs, "-Wl,--gc-sections") else linked = link_begin(self, out, units) end
+    for k in 0 .. units.length
+        if units[k].made and not units[k].binds _ = keep(self, units.ref(k)?) end
+    end
+    if foreign Units_remember(self, LAST_C) else Units_remember(self, "") end
+    if self.grown > 0 _ = room(self) end
+    mut whole: bool = linked.ok and Jobs.finish(&self.jobs, out).ok
+    if not whole and not foreign
+        link_by_clang(self, out, units, libs, linker())?
+        whole = Jobs.finish(&self.jobs, out).ok
+    end
+    if not whole
+        _ = Jobs.clear(out)
+        return Error(UnitsError.Unusable, "the units do not link")
+    end
+    // A C header's function that the linker warns of (`tmpnam`): the one unit's author reads it too.
+    if foreign eprint(File.read(ambient, f"{self.folder}/linker")?) end
+    return Ok(said(units, fresh))
+end
+
+fn binds_c(units: Vec<Unit>) -> bool
+    for k in 0 .. units.length
+        if units[k].binds return true end
+    end
+    return false
+end
+
+@doc(
+    purpose: "Note for the program's next build how this one ended: @field(how) is LAST_C where it has a unit of C headers, LAST_ONE where it was one unit, and \"\" for any other."
+    why: "It says which C compilers are started ahead (@Units_ahead). A wrong note costs one that starts for nothing, or one that starts later."
+)
+pub fn Units_remember(self: *Units, how: string) performs fs allocs
+    if self.entry.length == 0 or self.program.length == 0 return end
+    const path: string = last(self)
+    if how.eq(File.read(ambient, path) ?? "") return end
+    if how.length > 0 _ = File.write(path, how) else _ = File.remove(path) end
+end
+
+fn some_to_keep(units: Vec<Unit>) -> bool
+    for k in 0 .. units.length
+        if units[k].made and not units[k].binds return true end
+    end
+    return false
+end
+
+fn compile_all(self: *Units, units: *Vec<Unit>, fresh: bool) -> Result<void> performs proc, env, fs, unsafe allocs
+    mut going: Vec<i64> = Vec.new(ambient, units.length)
+    // The bindings' unit is the first: every build waits for it.
+    for k in 0 .. units.length
+        if units[k].binds going.push(k) end
+    end
+    for k in 0 .. units.length
+        if units[k].object.length == 0 and not units[k].binds going.push(k) end
+    end
+    const said: i64 = asked(self)
+    mut most: i64 = said
+    if said == 0 most = 2 end
+    mut done: i64 = 0
+    for i in 0 .. going.length
+        // Two start before the machine is asked how many it has room for: an edit has no third, and to ask is 23
+        // processes.
+        if said == 0 and i == 2 most = width(self) end
+        const u: *Unit = units.ref(going[i])?
+        // One that waits counts as one that runs, and goes first when there is no room for both.
+        if waits_for(self, u) < 0 and i - done + self.waiting.length >= most
+            if self.waiting.length > 0
+                // (It fails: it was ended.)
+                _ = Jobs.finish(&self.jobs, dismiss(self))
+            else
+                finish(self, units.ref(going[done])?, going[done], fresh)?
+                done = done + 1
+            end
+        end
+        compile(self, u, going[i])?
+    end
+    loop
+        if self.waiting.length == 0 break end
+        dismiss(self)
+    end
+    for i in done .. going.length
+        finish(self, units.ref(going[i])?, going[i], fresh)?
+    end
+    if fresh and not Jobs.finish(&self.jobs, self.runtime).ok return Error(UnitsError.Unusable, "the runtime does not compile") end
+    return Ok()
+end
+
+// Wait for the object of `u`. Without it the program is compiled as one unit, which says what is wrong with it.
+fn finish(self: *Units, u: *Unit, k: i64, fresh: bool) -> Result<void> performs proc, env, fs, unsafe allocs
+    if Jobs.finish(&self.jobs, u.object).ok return Ok() end
+    // A C compiler that had waited may have ended for a reason of its own. One that starts now says what is so.
+    if Path.basename(ambient, u.object).startsWith("ahead") and not Jobs.stopped(&self.jobs)
+        compile(self, u, k)?
+        if Jobs.finish(&self.jobs, u.object).ok return Ok() end
+    end
+    if not u.binds
+        // A precompiled runtime that clang will not take is not to be found again.
+        if not fresh _ = File.remove(f"{self.entry}/sums") end
+        return Error(UnitsError.Unusable, "a unit does not compile")
+    end
+    // An error in a C header is not the runtime's, which the next build is to find.
+    if fresh
+        if Jobs.finish(&self.jobs, self.runtime).ok and runtime_keep(self).ok _ = room(self) end
+    elif not Jobs.stopped(&self.jobs) and not taken(self)
+        _ = File.remove(f"{self.entry}/sums")
+    end
+    return Error(UnitsError.Unusable, "the unit of the C headers does not compile")
+end
+
+// Whether clang takes the precompiled runtime, in a program that holds nothing.
+fn taken(self: *Units) -> bool performs proc, env, fs, unsafe allocs
+    const object: string = f"{self.folder}/nothing.o"
+    mut c: Command = clang(self, "-DBLITZ_UNIT_PROGRAM -include-pch")
+    c.arg(self.pch)
+    give(&c, "-x c -c /dev/null -o")
+    c.arg(object)
+    c.stderrNull()
+    return Jobs.start(&self.jobs, &c, object).ok and Jobs.finish(&self.jobs, object).ok
+end
+
+// Start the linker by the line the runtime's entry has, this program's objects and libraries in their places. What does
+// not link so goes through clang's driver.
+@path(out) @writes(out)
+fn link_begin(self: *Units, out: string, units: Vec<Unit>) -> Result<void> performs proc, env, fs, unsafe allocs
+    if self.link.length == 0 return Error(UnitsError.Unusable, "no line to link by") end
+    const words: Vec<string> = self.link.split(ambient, "\n")
+    mut c: Command = alone(self, words[0])
+    for i in 1 .. words.length
+        if words[i].eq("@objects")
+            objects(self, &c, units)
+        elif words[i].eq("@out")
+            c.arg(out)
+        else
+            c.arg(words[i])
+        end
+    end
+    c.stderrNull()
+    c.stdoutNull()
+    return Jobs.start(&self.jobs, &c, out)
+end
+
+// The runtime's is the first, as its text is in the one unit: its constructors run before those of a C header.
+fn objects(self: *Units, c: *Command, units: Vec<Unit>)
+    c.arg(self.runtime)
+    for k in 0 .. units.length
+        c.arg(units[k].object)
+    end
+end
+
+fn each(c: *Command, words: Vec<string>)
+    for i in 0 .. words.length
+        c.arg(words[i])
+    end
+end
+
+@path(out) @writes(out)
+fn link_by_clang(self: *Units, out: string, units: Vec<Unit>, libs: Vec<string>, how: string) -> Result<void> performs proc, env, fs, unsafe allocs
+    mut c: Command = clang(self, how)
+    objects(self, &c, units)
+    c.arg("-o")
+    c.arg(out)
+    c.arg("-lm")
+    each(&c, libs)
+    const said: File = File.createOwnerOnly(ambient, f"{self.folder}/linker")?
+    defer _ = said.close()
+    c.stderrTo(said)
+    c.stdoutNull()
+    return Jobs.start(&self.jobs, &c, out)
+end
+
+// Keep what was compiled of unit `u`. Its `.sum` is last: without it there is no entry.
+fn keep(self: *Units, u: *Unit) -> Result<void> performs fs allocs
+    const kept: string = f"{self.entry}/u/{u.sum}"
+    const object: string = File.read(ambient, u.object)?
+    Files.also(u.object, f"{kept}.o", self.tag)?
+    Files.put(f"{kept}.key", u.text, self.tag)?
+    self.grown = self.grown + object.length + u.text.length
+    return Files.put(f"{kept}.sum", sha(self, object), self.tag)
+end
+
+fn said(units: Vec<Unit>, fresh: bool) -> string allocs
+    mut names: Vec<string> = Vec.new(ambient, units.length)
+    for k in 0 .. units.length
+        if units[k].made names.push(units[k].name) end
+    end
+    mut what: string = "nothing"
+    if names.length > 0 what = String.join(ambient, names, ", ") end
+    mut runtime: string = ""
+    if fresh runtime = "; the runtime" end
+    return f"{units.length} units, compiled: {what}{runtime}"
+end
+
+@doc(
+    purpose: "Compile the runtime and keep it for the first program that asks: false when the cache had it."
+)
+pub fn Units_warm(self: *Units) -> Result<bool, FsError | HeadersError.Unknown | JobError.Stopped | LookupError.NoSuchIndex | ProcessError | UnitsError.NoCache | UnitsError.Unusable> performs proc, env, fs, unsafe allocs
+    if self.entry.length > 0 return Ok(false) end
+    runtime_begin(self)?
+    if not Jobs.finish(&self.jobs, self.pch).ok or not Jobs.finish(&self.jobs, self.runtime).ok return Error(UnitsError.Unusable, "the runtime does not compile") end
+    runtime_keep(self)?
+    if not File.exists(ambient, f"{self.entry}/sums")? return Error(UnitsError.NoCache, "the runtime cannot be kept") end
+    room(self)?
+    return Ok(true)
+end
+
+// What is let go of together: a runtime, or one unit of it.
+struct Held
+    path: string
+    files: Vec<string>
+    size: i64
+    used: i64
+end
+
+// Let go of what was used longest ago when the cache has grown past BLITZ_UNIT_CACHE_MB. `grown` holds a byte
+// for each 64 KB written since it was last measured, so measuring it is paid once in a sixteenth of its size.
+fn room(self: *Units) -> Result<void> performs env, fs allocs
+    mut mb: i64 = OS.getenv(ambient, "BLITZ_UNIT_CACHE_MB").toInt() ?? 1024
+    if mb < 0 mb = 1024 end
+    const counter: string = f"{self.root}/grown"
+    const f: File = File.openAppend(ambient, counter)?
+    const more: Result<void> = f.writeStr(ambient, " ".repeat(ambient, self.grown / 65536 + 1))
+    f.close()?
+    more?
+    if File.size(ambient, counter)? < mb return Ok() end
+    File.write(counter, "")?
+    mut all: Vec<Held> = Vec.new(ambient, 256)
+    const names: Vec<string> = Files.names(self.root)
+    for i in 0 .. names.length
+        if names[i].startsWith("at-") or names[i].startsWith("rt-")
+            hold(&all, f"{self.root}/{names[i]}", false)
+            hold(&all, f"{self.root}/{names[i]}/u", true)
+        end
+    end
+    // The newest that fit in three quarters of the room stay.
+    mut left: i64 = mb * 786432
+    loop
+        mut last: i64 = -1
+        for i in 0 .. all.length
+            if last < 0 or all[i].used > all[last].used last = i end
+        end
+        if last < 0 return Ok() end
+        const h: Held = all.removeAt(last)
+        left = left - h.size
+        if left >= 0 continue end
+        for n in 0 .. h.files.length
+            _ = File.remove(h.files[n])
+        end
+        // (A folder that still holds something stays.)
+        _ = File.remove(f"{h.path}/u")
+        _ = File.remove(h.path)
+    end
+end
+
+// To `all`, what the folder `path` holds: one thing, or `apart` one for each name before its ending.
+@path(path)
+fn hold(all: *Vec<Held>, path: string, apart: bool) performs fs allocs
+    const names: Vec<string> = Files.names(path)
+    mut by_name: HashMap<string, i64> = HashMap.new(ambient, 64)
+    for i in 0 .. names.length
+        const st: Result<FileStat> = File.stat(ambient, f"{path}/{names[i]}")
+        if not st.ok or st.value.isDir continue end
+        mut name: string = ""
+        if apart name = names[i].split(ambient, ".")[0] end
+        if not by_name.has(name)
+            by_name.insert(name, all.length)
+            mut whose: string = path
+            if apart whose = f"{path}/{name}" end
+            all.push(Held { path: whose, files: Vec.new(ambient, 4), size: 0, used: 0 })
+        end
+        const at: i64 = by_name.get(name) ?? 0
+        all[at].files.push(f"{path}/{names[i]}")
+        all[at].size = all[at].size + st.value.size
+        if st.value.mtimeNs > all[at].used all[at].used = st.value.mtimeNs end
+    end
+end

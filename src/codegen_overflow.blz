@@ -1,0 +1,839 @@
+// Integer-overflow form emission — `checked(e)` and `wrapping(e)`.
+//
+// Defines:
+//   CodeGen_emit_ovf_form      — lower one OverflowForm node
+//   CodeGen_ovf_governed_type  — the exact integer type a governed operator is
+//                                performed in, or "" when it is not governed
+//   CodeGen_emit_ovf_binop     — a governed `+ - * / % << >>` under the region
+//   CodeGen_emit_ovf_call      — the default mode's form: a call of the runtime's
+//                                helper for the operator and type
+//   CodeGen_expr_writes_nothing — does evaluating an expression write nothing?
+//   CodeGen_emit_ovf_neg       — a governed unary `-` under the region
+//   CodeGen_ovf_conversion     — is this value node a governed conversion?
+//   CodeGen_emit_ovf_conversion
+//
+// THE MODE. Every integer operator is governed (R63 D1): outside any
+// form the mode is "exact" — the operation produces its exact result or the
+// program stops at that site (D2). A form sets `cg.site.ovf_mode` to "checked"
+// or "wrapping" for the emission of its argument and restores it after, so the
+// innermost form governs its own parentheses and nothing outside them. Every
+// governed operator reads the mode at the moment it is emitted — there is no
+// second walk that decides which nodes are "inside". A closure body is emitted
+// by its own pass, in the default mode: a form governs what is written between
+// its parentheses, never a callee's body.
+//
+// THE TYPES are the typechecker's (ASTNode.value_ty via CodeGen_recorded_ty,
+// generic substitution applied) and are EXACT: a u8 addition is performed and
+// checked in 8 bits.
+//
+
+import "src/codegen.blz"
+import "src/codegen_order.blz"
+import "src/codegen_typeresolve.blz"
+import "src/contract_verifier.blz"
+import "src/lexer.blz"
+import "src/parser.blz"
+import "src/pkg_qualify.blz"
+import "src/tc_const.blz"
+import "src/tc_intconv.blz"
+import "src/tc_overflow.blz"
+import "src/tc_typeresolve.blz"
+import "src/ty.blz"
+
+// A suffix for one emitted temporary that no other of its C function has.
+fn CodeGen_ovf_fresh(cg: *CodeGen) -> string
+    cg.site.names.ovf = cg.site.names.ovf + 1
+    return String.fromInt(cg.arena, cg.site.names.ovf)
+end
+
+@doc(
+    purpose: "The C string-literal body `overflow: <expr> at <file>:<line>` for a governed site."
+    why: "The message R63 D2 fixes, with the expression rendered by the ONE renderer contracts, `blz doc` and `graph query` already print, so a site is never described two ways. Built at compile time: a failing site stores a pointer to this literal, so neither the success path nor the failure path allocates. @field(node)"
+)
+fn CodeGen_ovf_site_msg(cg: *CodeGen, node: *ASTNode) -> string
+    mut m: string = "overflow: ".concat(cg.arena, ContractVerifier_expr_str(cg.arena, node))
+    m = m.concat(cg.arena, " at ").concat(cg.arena, CodeGen_site_text(cg, node.line))
+    return CodeGen_c_str_body(cg, m)
+end
+
+// The statement a failing site runs: under `checked`, record the site and jump
+// to the form's failure label. Otherwise the program stops and names the site —
+// in the default mode because an operation without its exact result is a defect
+// of the program (D2), and under `wrapping` because the operation has no modular
+// answer at all (a zero divisor, a negative shift count).
+//
+// `kind` is the member of std/error.blz's NumberError that says which of
+// the two it is, a result that does not fit or a divisor of zero: `checked`'s
+// Error carries it.
+fn CodeGen_ovf_fail_stmt(cg: *CodeGen, node: *ASTNode, kind: string) -> string
+    return CodeGen_ovf_fail_says(cg, CodeGen_ovf_site_msg(cg, node), kind)
+end
+
+// The same, with the message @field(msg).
+fn CodeGen_ovf_fail_says(cg: *CodeGen, msg: string, kind: string) -> string
+    const id: string = String.fromInt(cg.arena, cg.site.ovf_id)
+    if cg.site.ovf_mode.eq("checked")
+        mut s: string = "{ __blz_ovf_s".concat(cg.arena, id)
+        s = s.concat(cg.arena, " = \"")
+        s = s.concat(cg.arena, msg)
+        s = s.concat(cg.arena, "\"; __blz_ovf_k").concat(cg.arena, id)
+        s = s.concat(cg.arena, " = __BLZ_KIND_NumberError_").concat(cg.arena, kind)
+        s = s.concat(cg.arena, "; goto __blz_ovf_f")
+        s = s.concat(cg.arena, id)
+        return s.concat(cg.arena, "; }")
+    end
+    mut w: string = "__blitz_overflow_abort(\"".concat(cg.arena, msg)
+    return w.concat(cg.arena, "\");")
+end
+
+@doc(
+    purpose: "The exact integer type a governed operator is performed in, or \"\" when @field(node) is not governed here."
+    why: "Governed means: an integer `+ - * / % << >>` or unary `-` whose type the typechecker recorded, and not a compile-time constant (folded before the program runs — an overflow in one is a compile error, not a runtime event). Outside every form that is the default mode, exact-or-abort; inside one it is the form's. The same predicate the typechecker's E_OVF_NOOP walk asks, over the same recorded types, so the two never disagree about what a form governs."
+)
+fn CodeGen_ovf_governed_type(cg: *CodeGen, node: *ASTNode) -> string
+    if cg.site.ovf_mode.length == 0 return "" end
+    if node == null or TC_is_untyped_const(node) return "" end
+    if node.type == NodeType.BinaryOp and TC_ovf_is_governed_op(node.lexeme) == false return "" end
+    if node.type == NodeType.UnaryOp and node.lexeme.eq("-") == false return "" end
+    if node.type != NodeType.BinaryOp and node.type != NodeType.UnaryOp return "" end
+    const t: string = Ty_int_name(CodeGen_recorded_ty(cg, node))
+    if t.length == 0 return "" end
+    // A range proof (ovf_range.blz) showed the exact result fits `t` in every
+    // execution: the check could never fire, in the default mode or under
+    // `checked`. `wrapping` computes the same value for it either way.
+    if node.ovf_proven and (cg.site.ovf_mode.eq("exact") or cg.site.ovf_mode.eq("checked")) return "" end
+    // Inside a versioned loop's check-free copy, a check its precheck showed
+    // cannot fire (loop_version.blz) is left out the same way.
+    if node.lv_ok and cg.site.lv_fast and (cg.site.ovf_mode.eq("exact") or cg.site.ovf_mode.eq("checked")) return "" end
+    return t
+end
+
+// Emit an operand of a governed operation. The `__builtin_*_overflow` family
+// rejects `bool` and enumerated operands, so those are read as the i64 Blitz
+// already treats them as at the value level; every other operand is passed in
+// its own C type, which the builtins widen to infinite precision.
+fn CodeGen_emit_ovf_operand(cg: *CodeGen, n: *ASTNode)
+    const t: *Ty = CodeGen_recorded_ty(cg, n)
+    if t != null and t.ptrs == 0 and t.args.length == 0 and (t.base.eq("bool") or TC_is_enumerated(cg.tc, t.base))
+        CodeGen_emit(cg, "(i64)(")
+        CodeGen_visit_expr(cg, n)
+        CodeGen_emit(cg, ")")
+        return
+    end
+    CodeGen_emit(cg, "(")
+    CodeGen_visit_expr(cg, n)
+    CodeGen_emit(cg, ")")
+end
+
+// The most negative value of a signed integer type, as a C constant expression.
+fn CodeGen_ovf_min_lit(t: string) -> string
+    if t.eq("i8") or t.eq("char") return "(-127-1)" end
+    if t.eq("i16") return "(-32767-1)" end
+    if t.eq("i32") return "(-2147483647-1)" end
+    return "(-9223372036854775807LL-1)"
+end
+
+@doc(
+    purpose: "Emit the governed operation @field(node) of type @field(t), in the default mode, as a call of the runtime's helper for its operator and type (lib/preamble.h, `__blitz_ovf_<op>_<T>`): the operands, then — for `/ % << >>` — the tests the range pass decided (ASTNode_ovf_decided), then the site's message."
+    why: "A stop's failure path does not have to sit at every site: the helper holds the test and the stop, and the site passes its message — the report is the one the inline form printed, byte for byte. Inline, each operation was a statement expression with its own temporary, branch and call, which is what the C compiler spent its register allocation on (#391 rule 3: 55 000 lines of Blitz were 13 MB of C). The `checked` mode keeps its inline form — its failure is a jump to the form's own label, which no other function can take — and so does `wrapping`, whose `+ - *` have no failure path at all. A shift's count is passed as a u64 (and for `>>` whether its type is signed), so a u64 count past 2^63 is the huge count it is. @field(op) is the helper's operator name."
+)
+fn CodeGen_emit_ovf_call(cg: *CodeGen, node: *ASTNode, t: string, op: string)
+    const msg: string = CodeGen_ovf_site_msg(cg, node)
+    // C evaluates a call's arguments in no fixed order (gcc: right to left on
+    // x86-64), Blitz left to right. Where the order can be observed — the one
+    // criterion every construct's operands are judged by (codegen_order.blz,
+    // CodeGen_order_conflict) — the left one is evaluated first, into a
+    // temporary.
+    mut left_tmp: string = ""
+    if op.eq("neg") == false and CodeGen_order_conflict(CodeGen_order_class(cg, node.left), CodeGen_order_class(cg, node.right))
+        left_tmp = "__blz_l".concat(cg.arena, CodeGen_ovf_fresh(cg))
+        CodeGen_emit4(cg, "({ ", t, " ", left_tmp)
+        CodeGen_emit(cg, " = ")
+        CodeGen_emit_ovf_operand(cg, node.left)
+        CodeGen_emit(cg, "; ")
+    end
+    CodeGen_emit4(cg, "__blitz_ovf_", op, "_", t)
+    CodeGen_emit(cg, "(")
+    if op.eq("neg")
+        CodeGen_emit_ovf_operand(cg, node.right)
+    else
+        if left_tmp.length > 0
+            CodeGen_emit(cg, left_tmp)
+        else
+            CodeGen_emit_ovf_operand(cg, node.left)
+        end
+        CodeGen_emit(cg, ", ")
+        CodeGen_emit_ovf_operand(cg, node.right)
+        if op.eq("shr")
+            mut s: string = "1"
+            if Ty_is_unsigned(Ty_int_name(CodeGen_recorded_ty(cg, node.right))) s = "0" end
+            CodeGen_emit2(cg, ", ", s)
+        end
+        if op.eq("add") == false and op.eq("sub") == false and op.eq("mul") == false
+            CodeGen_emit2(cg, ", ", String.fromInt(cg.arena, ASTNode_ovf_decided(node)))
+        end
+    end
+    CodeGen_emit3(cg, ", \"", msg, "\")")
+    if left_tmp.length > 0 CodeGen_emit(cg, "; })") end
+end
+
+// Does evaluating @field(n) only read — a literal, a name, or a field of one —
+// so that it can neither write anything nor stop the program?
+fn CodeGen_ovf_reads_only(n: *ASTNode) -> bool
+    if n == null return false end
+    if n.type == NodeType.NumberLiteral or n.type == NodeType.Identifier return true end
+    if n.type == NodeType.BinaryOp and n.lexeme.eq(".") return CodeGen_ovf_reads_only(n.left) end
+    return false
+end
+
+@doc(
+    purpose: "Does evaluating @field(n) write nothing — no store, no call, no early return — so that the reads around it see the same values whichever order C evaluates them in?"
+    why: "It answers for the expression kinds that only compute — a literal, a name, a unary or binary operator over such operands (a field read and an element access among them) — and for nothing else: a call, a method call, a pipeline, an assignment, a `?` (which returns), an `await`, a closure, an overflow form. An unanticipated kind answers false, which costs a temporary and is always correct. An operation in it may still stop the program; that stop is reported first, because it is evaluated before the check it feeds."
+)
+fn CodeGen_expr_writes_nothing(n: *ASTNode) -> bool
+    if n == null return true end
+    if n.type == NodeType.NumberLiteral or n.type == NodeType.Identifier return true end
+    if n.type == NodeType.UnaryOp
+        if n.lexeme.eq("?") or n.lexeme.eq("await") return false end
+        return CodeGen_expr_writes_nothing(n.right)
+    end
+    if n.type == NodeType.BinaryOp
+        return CodeGen_expr_writes_nothing(n.left) and CodeGen_expr_writes_nothing(n.right)
+    end
+    return false
+end
+
+@doc(
+    purpose: "Lower a governed binary operator of type @field(t) under the current region."
+    why: "Two families. EXACT — the default mode and `checked` — `+ - *` use `__builtin_*_overflow`, which computes the exact result of its operands and reports whether it fits the destination — so the check is at the operation's exact width, never at C's promoted `int`, and needs no per-width constants; they differ only in the failure statement (abort vs. the form's Error). MODULAR — `wrapping` — computes in uint64_t and converts to the type: every width divides 2^64, so reducing modulo 2^64 and then 2^width IS reduction modulo 2^width, and unsigned arithmetic can neither trap nor be undefined."
+    why: "`/` and `%` fail on a zero divisor in every mode (no modular answer exists). `MIN / -1` fails when exact and wraps to MIN under `wrapping`; `MIN % -1` is 0 in all modes, which is its exact value — only C's idiv traps on it. `<<` fails on a negative count, a count of at least the width, or a shifted-out bit when exact; under `wrapping` a count of at least the width yields 0, the exact product reduced modulo 2^width. `>>` is exact at every non-negative count (0 or -1 once the count reaches the width), so only a negative count fails."
+)
+fn CodeGen_emit_ovf_binop(cg: *CodeGen, node: *ASTNode, t: string)
+    const op: string = node.lexeme
+    if cg.site.ovf_mode.eq("exact")
+        mut name: string = "shr"
+        if op.eq("+") name = "add" end
+        if op.eq("-") name = "sub" end
+        if op.eq("*") name = "mul" end
+        if op.eq("/") name = "div" end
+        if op.eq("%") name = "mod" end
+        if op.eq("<<") name = "shl" end
+        CodeGen_emit_ovf_call(cg, node, t, name)
+        return
+    end
+    const is_exact: bool = cg.site.ovf_mode.eq("wrapping") == false
+    // Modular `+ - *` is one expression with no temporaries, so it takes no
+    // fresh number: numbering only what needs a name keeps every other form's
+    // labels stable when a `wrapping` is added elsewhere in the program.
+    if is_exact == false and (op.eq("+") or op.eq("-") or op.eq("*"))
+        CodeGen_emit3(cg, "((", t, ")((uint64_t)")
+        CodeGen_emit_ovf_operand(cg, node.left)
+        CodeGen_emit3(cg, " ", op, " (uint64_t)")
+        CodeGen_emit_ovf_operand(cg, node.right)
+        CodeGen_emit(cg, "))")
+        return
+    end
+    const k: string = CodeGen_ovf_fresh(cg)
+    const w: string = String.fromInt(cg.arena, Ty_int_width(t))
+    const is_signed: bool = Ty_is_unsigned(t) == false
+    const fail: string = CodeGen_ovf_fail_stmt(cg, node, "OutOfRange")
+    // The tests the range pass decided can never fire (ASTNode_ovf_decided),
+    // honoured where an operand's value is its exact one: under `wrapping` an
+    // operand computed inside the region may have wrapped past its interval.
+    mut decided: i64 = 0
+    if is_exact decided = ASTNode_ovf_decided(node) end
+    const nonzero: bool = (decided & OVF_DECIDED_NONZERO) != 0
+    const not_minus1: bool = (decided & OVF_DECIDED_NOT_MINUS1) != 0
+    if op.eq("+") or op.eq("-") or op.eq("*")
+        // Exact (the modular form returned above).
+        mut b: string = "add"
+        if op.eq("-") b = "sub" end
+        if op.eq("*") b = "mul" end
+        CodeGen_emit4(cg, "({ ", t, " __blz_o", k)
+        CodeGen_emit3(cg, "; if (__builtin_", b, "_overflow(")
+        CodeGen_emit_ovf_operand(cg, node.left)
+        CodeGen_emit(cg, ", ")
+        CodeGen_emit_ovf_operand(cg, node.right)
+        CodeGen_emit3(cg, ", &__blz_o", k, ")) ")
+        CodeGen_emit4(cg, fail, " __blz_o", k, "; })")
+        return
+    end
+    if op.eq("/") or op.eq("%")
+        CodeGen_emit4(cg, "({ ", t, " __blz_a", k)
+        CodeGen_emit(cg, " = (")
+        CodeGen_emit2(cg, t, ")")
+        CodeGen_emit_ovf_operand(cg, node.left)
+        CodeGen_emit4(cg, "; ", t, " __blz_b", k)
+        CodeGen_emit(cg, " = (")
+        CodeGen_emit2(cg, t, ")")
+        CodeGen_emit_ovf_operand(cg, node.right)
+        CodeGen_emit(cg, "; ")
+        if nonzero == false
+            CodeGen_emit3(cg, "if (__blz_b", k, " == 0) ")
+            CodeGen_emit2(cg, CodeGen_ovf_fail_stmt(cg, node, "DivisionByZero"), " ")
+        end
+        if is_signed and op.eq("/")
+            if is_exact
+                if not_minus1 == false
+                    CodeGen_emit3(cg, "if (__blz_b", k, " == -1 && __blz_a")
+                    CodeGen_emit4(cg, k, " == ", CodeGen_ovf_min_lit(t), ") ")
+                    CodeGen_emit2(cg, fail, " ")
+                end
+                CodeGen_emit4(cg, "(", t, ")(__blz_a", k)
+                CodeGen_emit3(cg, " / __blz_b", k, "); })")
+                return
+            end
+            CodeGen_emit3(cg, "(__blz_b", k, " == -1) ? (")
+            CodeGen_emit3(cg, t, ")(0 - (uint64_t)__blz_a", k)
+            CodeGen_emit4(cg, ") : (", t, ")(__blz_a", k)
+            CodeGen_emit3(cg, " / __blz_b", k, "); })")
+            return
+        end
+        if is_signed and not_minus1 == false
+            CodeGen_emit3(cg, "(__blz_b", k, " == -1) ? (")
+            CodeGen_emit3(cg, t, ")0 : (", t)
+            CodeGen_emit3(cg, ")(__blz_a", k, " % __blz_b")
+            CodeGen_emit2(cg, k, "); })")
+            return
+        end
+        CodeGen_emit4(cg, "(", t, ")(__blz_a", k)
+        CodeGen_emit4(cg, " ", op, " __blz_b", k)
+        CodeGen_emit(cg, "); })")
+        return
+    end
+    // `<<` / `>>`. The count keeps its own RECORDED type, so a u64 count past
+    // 2^63 is compared as the huge count it is, never as a negative one — and
+    // the type comes from the checker, not from C's reading of the count
+    // expression (a literal count would otherwise be a C `int`).
+    const ct: string = CodeGen_node_binding_c_type(cg, node.right, "shift count", node.line, "a shift count")
+    CodeGen_emit4(cg, "({ ", t, " __blz_a", k)
+    CodeGen_emit(cg, " = (")
+    CodeGen_emit2(cg, t, ")")
+    CodeGen_emit_ovf_operand(cg, node.left)
+    CodeGen_emit4(cg, "; ", ct, " __blz_c", k)
+    CodeGen_emit(cg, " = ")
+    CodeGen_emit_ovf_operand(cg, node.right)
+    CodeGen_emit4(cg, "; ", t, " __blz_r", k)
+    CodeGen_emit(cg, "; ")
+    // A count the range pass placed in [0, width): neither the negative-count
+    // test nor the at-least-the-width arm can be taken.
+    if (decided & OVF_DECIDED_COUNT) != 0
+        CodeGen_emit4(cg, "__blz_r", k, " = (", t)
+        if op.eq("<<")
+            CodeGen_emit4(cg, ")((uint64_t)__blz_a", k, " << __blz_c", k)
+            CodeGen_emit(cg, "); ")
+            CodeGen_emit4(cg, "if ((", t, ")(__blz_r", k)
+            CodeGen_emit4(cg, " >> __blz_c", k, ") != __blz_a", k)
+            CodeGen_emit3(cg, ") ", fail, " ")
+        else
+            CodeGen_emit4(cg, ")(__blz_a", k, " >> __blz_c", k)
+            CodeGen_emit(cg, "); ")
+        end
+        CodeGen_emit3(cg, "__blz_r", k, "; })")
+        return
+    end
+    CodeGen_emit3(cg, "if (__blz_c", k, " < 0) ")
+    CodeGen_emit2(cg, fail, " ")
+    CodeGen_emit4(cg, "if (__blz_c", k, " >= ", w)
+    CodeGen_emit(cg, ") { ")
+    if op.eq("<<")
+        if is_exact
+            CodeGen_emit2(cg, fail, " ")
+        end
+        CodeGen_emit3(cg, "__blz_r", k, " = 0; } else { ")
+        CodeGen_emit4(cg, "__blz_r", k, " = (", t)
+        CodeGen_emit4(cg, ")((uint64_t)__blz_a", k, " << __blz_c", k)
+        CodeGen_emit(cg, "); ")
+        if is_exact
+            CodeGen_emit4(cg, "if ((", t, ")(__blz_r", k)
+            CodeGen_emit4(cg, " >> __blz_c", k, ") != __blz_a", k)
+            CodeGen_emit2(cg, ") ", fail)
+        end
+        CodeGen_emit3(cg, " } __blz_r", k, "; })")
+        return
+    end
+    if is_signed
+        CodeGen_emit4(cg, "__blz_r", k, " = (__blz_a", k)
+        CodeGen_emit3(cg, " < 0) ? (", t, ")-1 : (")
+        CodeGen_emit2(cg, t, ")0; } else { ")
+    else
+        CodeGen_emit4(cg, "__blz_r", k, " = (", t)
+        CodeGen_emit(cg, ")0; } else { ")
+    end
+    CodeGen_emit4(cg, "__blz_r", k, " = (", t)
+    CodeGen_emit4(cg, ")(__blz_a", k, " >> __blz_c", k)
+    CodeGen_emit3(cg, "); } __blz_r", k, "; })")
+end
+
+// A governed unary `-`: the exact negation, which fails for MIN of a signed
+// type and for any non-zero unsigned value when exact, and is `0 - x` modulo
+// 2^width under `wrapping`.
+fn CodeGen_emit_ovf_neg(cg: *CodeGen, node: *ASTNode, t: string)
+    if cg.site.ovf_mode.eq("exact")
+        CodeGen_emit_ovf_call(cg, node, t, "neg")
+        return
+    end
+    if cg.site.ovf_mode.eq("wrapping") == false
+        const k: string = CodeGen_ovf_fresh(cg)
+        CodeGen_emit4(cg, "({ ", t, " __blz_o", k)
+        CodeGen_emit(cg, "; if (__builtin_sub_overflow(0, ")
+        CodeGen_emit_ovf_operand(cg, node.right)
+        CodeGen_emit3(cg, ", &__blz_o", k, ")) ")
+        CodeGen_emit4(cg, CodeGen_ovf_fail_stmt(cg, node, "OutOfRange"), " __blz_o", k, "; })")
+        return
+    end
+    CodeGen_emit3(cg, "((", t, ")(0 - (uint64_t)")
+    CodeGen_emit_ovf_operand(cg, node.right)
+    CodeGen_emit(cg, "))")
+end
+
+@doc(
+    purpose: "Is @field(node) an implicit integer conversion the current mode governs — a value whose recorded type is an integer or an enum, and its slot's an integer, and the conversion can change it?"
+    why: "The typechecker records every implicit conversion on the VALUE node (value_ty → slot_ty), whichever position the slot is — argument, return, field, index, the form's own target. Reading the pair here is what makes \"conversions written inside the parentheses\" one rule instead of one hook per position. A value-preserving conversion (a widening) cannot fail and is left to C."
+)
+fn CodeGen_ovf_conversion(cg: *CodeGen, node: *ASTNode) -> bool
+    if cg.site.ovf_mode.length == 0 return false end
+    if node == null or node == cg.site.ovf_skip return false end
+    if node.slot_ty == null or node.value_ty == null return false end
+    if TC_is_untyped_const(node) return false end
+    const own: *Ty = CodeGen_recorded_ty(cg, node)
+    const slot: *Ty = CodeGen_slot_ty(cg, node)
+    // Only `checked` asks the members. `wrapping` leaves what C does with an integer that goes into an enum.
+    if CodeGen_ovf_enum(cg, slot) != null return cg.site.ovf_mode.eq("checked") and Ty_int_name(own).length > 0 end
+    const from: string = Ty_int_name(TC_enum_as_int_tree(cg.tc, own))
+    const to: string = Ty_int_name(slot)
+    if from.length == 0 or to.length == 0 return false end
+    return TC_int_conv_preserves(from, to) == false
+end
+
+// The declaration of the enum that the slot type @field(slot) is, or null.
+fn CodeGen_ovf_enum(cg: *CodeGen, slot: *Ty) -> *ASTNode
+    if slot == null or slot.ptrs > 0 or slot.args.length > 0 return null end
+    return CodeGen_decls(cg).enums.get(slot.base) ?? null
+end
+
+// Lower a governed conversion of @field(node) to its slot type: when exact the
+// value must fit the target exactly (`__builtin_add_overflow(v, 0, &u)` is that
+// test at any pair of widths and signedness); under `wrapping` it is the C
+// conversion, which GCC defines as reduction modulo 2^width for both signedness.
+// Outside a form the typechecker already rejects such a conversion
+// (E_INT_CONVERT), so in the default mode this is reached only where D4 does
+// not look — a generic body, instantiated at a width that makes it narrow.
+fn CodeGen_emit_ovf_conversion(cg: *CodeGen, node: *ASTNode)
+    const to: string = Ty_c(cg.ty_print, cg.arena, CodeGen_slot_ty(cg, node))
+    const prev_skip: *ASTNode = cg.site.ovf_skip
+    cg.site.ovf_skip = node
+    const def: *ASTNode = CodeGen_ovf_enum(cg, CodeGen_slot_ty(cg, node))
+    if def != null
+        // Asked of each member, so nothing here says how they are numbered.
+        const k: string = CodeGen_ovf_fresh(cg)
+        CodeGen_emit3(cg, "({ i64 __blz_o", k, "; if (__builtin_add_overflow(")
+        CodeGen_emit_ovf_operand(cg, node)
+        CodeGen_emit3(cg, ", 0, &__blz_o", k, ") || !(")
+        for i in 0 .. def.children.length
+            if i > 0 CodeGen_emit(cg, " || ") end
+            CodeGen_emit4(cg, "__blz_o", k, " == ", def.lexeme)
+            CodeGen_emit2(cg, "_", def.children[i].lexeme)
+        end
+        if def.children.length == 0 CodeGen_emit(cg, "0") end
+        mut msg: string = "enum: ".concat(cg.arena, ContractVerifier_expr_str(cg.arena, node)).concat(cg.arena, " is no member of ").concat(cg.arena, PkgQ_source_name(cg.arena, def.lexeme))
+        msg = CodeGen_c_str_body(cg, msg.concat(cg.arena, " at ").concat(cg.arena, CodeGen_site_text(cg, node.line)))
+        CodeGen_emit3(cg, ")) ", CodeGen_ovf_fail_says(cg, msg, "OutOfRange"), " (")
+        CodeGen_emit4(cg, to, ")__blz_o", k, "; })")
+    elif cg.site.ovf_mode.eq("wrapping") == false
+        const k: string = CodeGen_ovf_fresh(cg)
+        CodeGen_emit4(cg, "({ ", to, " __blz_o", k)
+        CodeGen_emit(cg, "; if (__builtin_add_overflow(")
+        CodeGen_emit_ovf_operand(cg, node)
+        CodeGen_emit3(cg, ", 0, &__blz_o", k, ")) ")
+        CodeGen_emit4(cg, CodeGen_ovf_fail_stmt(cg, node, "OutOfRange"), " __blz_o", k, "; })")
+    else
+        CodeGen_emit3(cg, "((", to, ")(")
+        CodeGen_visit_expr(cg, node)
+        CodeGen_emit(cg, "))")
+    end
+    cg.site.ovf_skip = prev_skip
+end
+
+// Is @field(n) an integer constant made of literals and operators only — the
+// shape the const folder evaluates without consulting a name? A named const is
+// left out on purpose: a local of the same name can shadow it, and codegen does
+// not re-derive what the typechecker already decided about shadowing.
+fn CodeGen_is_literal_int_const(n: *ASTNode) -> bool
+    if n == null return false end
+    if n.type == NodeType.NumberLiteral return Lexer_lexemeIsFloat(n.lexeme) == false end
+    if n.type == NodeType.UnaryOp and n.lexeme.eq("-") return CodeGen_is_literal_int_const(n.right) end
+    if n.type == NodeType.BinaryOp and TC_d4_const_op(n.lexeme)
+        return CodeGen_is_literal_int_const(n.left) and CodeGen_is_literal_int_const(n.right)
+    end
+    return false
+end
+
+@doc(
+    purpose: "A C integer literal of Blitz type @field(t) for the decimal @field(value) — `INT64_C`/`UINT64_C` for the 64-bit types, the bare decimal otherwise."
+    why: "C types an unsuffixed decimal by its magnitude (`int` for anything small), so a literal carrying an i64 value must say so or C performs its arithmetic, and dispatches its `_Generic`, as an `int`. INT64_MIN has no literal of its own in C (its magnitude does not fit), so it is spelled as the expression C programs use for it."
+)
+fn CodeGen_int_literal(cg: *CodeGen, value: string, t: string) -> string
+    const neg: bool = value.startsWith("-")
+    mut mag: string = value
+    if neg mag = value.slice(cg.arena, 1, value.length) end
+    if t.eq("u64")
+        mut u: string = "UINT64_C(".concat(cg.arena, mag)
+        return u.concat(cg.arena, ")")
+    end
+    if Ty_int_width(t) != 64 and t.length > 0
+        if neg return "(-".concat(cg.arena, mag).concat(cg.arena, ")") end
+        return mag
+    end
+    if neg and mag.eq("9223372036854775808") return "(-INT64_C(9223372036854775807)-1)" end
+    // A magnitude past INT64_MAX is a u64 value whatever the slot said; the
+    // wide-literal rule already knows how to spell it.
+    const wide: string = CodeGen_suffix_wide_literal(cg, mag)
+    if wide.length != mag.length return wide end
+    mut s: string = "INT64_C(".concat(cg.arena, mag)
+    s = s.concat(cg.arena, ")")
+    if neg
+        mut n: string = "(-".concat(cg.arena, s)
+        return n.concat(cg.arena, ")")
+    end
+    return s
+end
+
+@doc(
+    purpose: "Emit a literal-only integer expression (@field(node)) as the one literal its value folds to, in its Blitz type; false when it is not one."
+    why: "The typechecker folds such an expression exactly and range-checks the result (E_CONST_RANGE), so it has one value before the program runs — and emitting the OPERATORS instead let C redo the arithmetic in `int`: `5 * 1000000000` overflowed at 32 bits on its way into an i64 slot, and `match 5 * 1000000000` took the wrong arm. Folding here means no Blitz constant is ever computed by C, and an operation that cannot fail generates no runtime check. The fold's signedness is the slot's when the constant flows into an integer slot (that is the type the checker folded it in), else its own recorded type."
+)
+fn CodeGen_emit_folded_int_const(cg: *CodeGen, node: *ASTNode) -> bool
+    if node.type != NodeType.BinaryOp and node.type != NodeType.UnaryOp return false end
+    if CodeGen_is_literal_int_const(node) == false return false end
+    // A lone negated literal is already a literal: `-5` needs no folding.
+    if node.type == NodeType.UnaryOp and node.right.type == NodeType.NumberLiteral return false end
+    mut t: string = Ty_int_name(CodeGen_slot_ty(cg, node))
+    if t.length == 0 t = Ty_int_name(CodeGen_recorded_ty(cg, node)) end
+    if t.length == 0 t = "i64" end
+    mut names: Vec<string> = Vec.new(cg.arena, 1)
+    mut states: Vec<i64> = Vec.new(cg.arena, 1)
+    mut kind_slot: string = ""
+    mut kind: *string = &kind_slot
+    mut value_slot: string = ""
+    mut value: *string = &value_slot
+    raw(kind[0]) = ""
+    raw(value[0]) = ""
+    TypeChecker_const_eval_node(cg.tc, node, cg.tc.program, &names, &states, 0, kind, value, node.line, Ty_is_unsigned(t) == false)
+    if raw(kind[0]).eq("i64") == false return false end
+    // The typechecker judged this constant against its slot — except in a
+    // generic body, which it never checks: the instantiation is where the
+    // slot's type first exists, so the same rule is applied here.
+    if TypeChecker_const_fits(cg.tc, raw(value[0]), t) == false
+        mut m: string = "E_CONST_RANGE: the constant `".concat(cg.arena, ContractVerifier_expr_str(cg.arena, node))
+        m = m.concat(cg.arena, "` is ")
+        m = m.concat(cg.arena, raw(value[0]))
+        m = m.concat(cg.arena, ", which does not fit ")
+        m = m.concat(cg.arena, t)
+        m = m.concat(cg.arena, " in this instantiation.")
+        CodeGen_error(cg, node.line, m, "")
+    end
+    CodeGen_emit(cg, CodeGen_int_literal(cg, raw(value[0]), t))
+    return true
+end
+
+// The integer type, or the enum, a form's value has — the typechecker's decision
+// (TC_ovf_payload's recorded half: an integer, which no substitution changes),
+// else its argument's recorded type under the current substitution, where a
+// sum of an enum's members is the i64 that `+` of two is; "" when that is not
+// an integer, which a form cannot govern.
+fn CodeGen_ovf_payload(cg: *CodeGen, node: *ASTNode) -> string
+    if node.children.length != 1 return "" end
+    const own: string = Ty_int_name(TC_enum_as_int_tree(cg.tc, CodeGen_recorded_ty(cg, node.children[0])))
+    const target: *Ty = ASTNode_ovf_target(node)
+    if target == null or own.length == 0 return own end
+    const bound: *Ty = Ty_subst(cg.arena, target, &cg.substitution.bound)
+    if CodeGen_ovf_enum(cg, bound) != null return bound.base end
+    const to: string = Ty_int_name(bound)
+    if to.length > 0 return to end
+    return own
+end
+
+// Is the argument of form @field(node) a float under the current substitution
+// — the instantiation a form cannot lower (E_OVF_FLOAT)?
+fn CodeGen_ovf_arg_is_float(cg: *CodeGen, node: *ASTNode) -> bool
+    if node.children.length != 1 return false end
+    return Ty_is_float(Ty_plain_name(CodeGen_recorded_ty(cg, node.children[0])))
+end
+
+@doc(
+    purpose: "Lower one `checked(e)` / `wrapping(e)` form."
+    why: "`wrapping(e)` is `e` emitted with the region set: every governed operation inside lowers modularly. `checked(e)` is a statement expression holding its own failure label: `e` is emitted with the region set, a failing site stores its kind and its message and jumps to the label, and the value is `Ok(e)` or `Error(NumberError.OutOfRange, \"overflow: … at file:line\")`, the kind being DivisionByZero for a divisor of zero. GCC permits a jump OUT of a statement expression, so the first failing site stops the evaluation — nothing after it runs on a wrong value. The message is a string literal, so no path allocates."
+    why: "An instantiation whose payload is not an integer (a generic body instantiated at f64) cannot be lowered — E_OVF_FLOAT / E_OVF_NOOP at codegen, never a guess."
+)
+fn CodeGen_emit_ovf_form(cg: *CodeGen, node: *ASTNode)
+    if node.children.length != 1
+        CodeGen_error(cg, node.line, "E_OVF_ARITY: `checked`/`wrapping` takes exactly one expression.", "")
+        CodeGen_emit(cg, "__blitz_ovf_bad_arity")
+        return
+    end
+    mut inner: *ASTNode = node.children[0]
+    const p: string = CodeGen_ovf_payload(cg, node)
+    if p.length == 0
+        if CodeGen_ovf_arg_is_float(cg, node)
+            CodeGen_error(cg, node.line, "E_OVF_FLOAT: `checked`/`wrapping` governs integer operations only, and this instantiation's expression is a float.", "  hint: a generic body using the form must be instantiated at an integer type.")
+        else
+            CodeGen_error(cg, node.line, "E_OVF_NOOP: `checked`/`wrapping` has no integer expression to govern here.", "")
+        end
+        CodeGen_emit(cg, "__blitz_ovf_not_integer")
+        return
+    end
+    const prev_mode: string = cg.site.ovf_mode
+    const prev_id: i64 = cg.site.ovf_id
+    const prev_skip: *ASTNode = cg.site.ovf_skip
+    cg.site.ovf_skip = null
+    if node.lexeme.eq("wrapping")
+        cg.site.ovf_mode = "wrapping"
+        CodeGen_emit(cg, "(")
+        CodeGen_visit_expr(cg, inner)
+        CodeGen_emit(cg, ")")
+    else
+        cg.site.names.ovf = cg.site.names.ovf + 1
+        const id: string = String.fromInt(cg.arena, cg.site.names.ovf)
+        const rt: string = Ty_c(cg.ty_print, cg.arena, Ty_applied(cg.arena, "Result", Ty_named(cg.arena, p)))
+        CodeGen_emit4(cg, "({ __label__ __blz_ovf_f", id, ", __blz_ovf_d", id)
+        CodeGen_emit3(cg, "; const char* __blz_ovf_s", id, " = 0; ")
+        CodeGen_emit3(cg, "uint16_t __blz_ovf_k", id, " = 0; ")
+        CodeGen_emit3(cg, rt, " __blz_ovf_r", id)
+        CodeGen_emit4(cg, "; ", p, " __blz_ovf_v", id)
+        CodeGen_emit(cg, " = (")
+        cg.site.ovf_mode = "checked"
+        cg.site.ovf_id = cg.site.names.ovf
+        CodeGen_visit_expr(cg, inner)
+        CodeGen_emit3(cg, "); __blz_ovf_r", id, " = (")
+        CodeGen_emit3(cg, rt, "){ .ok = true, .value = __blz_ovf_v", id)
+        CodeGen_emit3(cg, " }; goto __blz_ovf_d", id, "; ")
+        CodeGen_emit4(cg, "__blz_ovf_f", id, ": __blz_ovf_r", id)
+        CodeGen_emit4(cg, " = (", rt, "){ .ok = false, .kind = __blz_ovf_k", id)
+        CodeGen_emit(cg, ", .error = String_from(")
+        CodeGen_emit3(cg, "__blz_ovf_s", id, ") }; ")
+        CodeGen_emit4(cg, "__blz_ovf_d", id, ": ; __blz_ovf_r", id)
+        CodeGen_emit(cg, "; })")
+    end
+    cg.site.ovf_mode = prev_mode
+    cg.site.ovf_id = prev_id
+    cg.site.ovf_skip = prev_skip
+end
+
+// ── Contract predicates, evaluated exactly (R63 D5) ────────────────
+
+// A predicate is emitted by CodeGen_emit_contract_check (codegen_contract.blz),
+// in the "contract" mode the helpers below implement.
+
+// Is @field(n) an integer operation the contract mode evaluates in 128 bits
+// when a comparison reads it? A literal-only constant is not: it is folded to a
+// value of its own type, which a comparison widens like any other operand.
+fn CodeGen_contract_wide_op(cg: *CodeGen, n: *ASTNode) -> bool
+    if n == null return false end
+    if n.type != NodeType.BinaryOp and n.type != NodeType.UnaryOp return false end
+    if n.type == NodeType.BinaryOp and TC_ovf_is_governed_op(n.lexeme) == false return false end
+    if n.type == NodeType.UnaryOp and n.lexeme.eq("-") == false return false end
+    if CodeGen_is_literal_int_const(n) return false end
+    return Ty_int_bits(CodeGen_recorded_ty(cg, n)) > 0
+end
+
+// Is @field(node) a comparison the contract mode evaluates exactly — integer
+// operands, at least one of them arithmetic?
+fn CodeGen_contract_wide_compare(cg: *CodeGen, node: *ASTNode) -> bool
+    if cg.site.ovf_mode.eq("contract") == false return false end
+    if node.type != NodeType.BinaryOp or TC_is_comparison_op(node.lexeme) == false return false end
+    if Ty_int_bits(CodeGen_recorded_ty(cg, node.left)) == 0 return false end
+    if Ty_int_bits(CodeGen_recorded_ty(cg, node.right)) == 0 return false end
+    return CodeGen_contract_wide_op(cg, node.left) or CodeGen_contract_wide_op(cg, node.right)
+end
+
+// ── A contract's comparison, at 64 bits where that is exact (#1234) ─────
+
+// The least m with |v| <= 2^m for every value v of @field(n), a side of a contract's comparison
+// that is `+`, `-`, `*` or a negation over values of integer types; -1 where some operation in it is
+// another one. (A sum is within 2^(m + 1) of two within 2^m, a product within 2^(a + b).)
+fn CodeGen_wide_bits(cg: *CodeGen, n: *ASTNode) -> i64
+    if CodeGen_contract_wide_op(cg, n) == false
+        if CodeGen_wide_unsigned(cg, n) return 64 end
+        return 63
+    end
+    const r: i64 = CodeGen_wide_bits(cg, n.right)
+    if r < 0 or n.type == NodeType.UnaryOp return r end
+    const l: i64 = CodeGen_wide_bits(cg, n.left)
+    if l < 0 return l end
+    if n.lexeme.eq("*") return l + r end
+    if n.lexeme.eq("+") == false and n.lexeme.eq("-") == false return 0 - 1 end
+    if l > r return l + 1 end
+    return r + 1
+end
+
+// Is the value of @field(n), no integer operation of the contract's own, one that only a u64 holds?
+fn CodeGen_wide_unsigned(cg: *CodeGen, n: *ASTNode) -> bool
+    mut wt: string = Ty_int_name(CodeGen_recorded_ty(cg, n))
+    if wt.length == 0 wt = Ty_int_name(CodeGen_slot_ty(cg, n)) end
+    if n.type == NodeType.NumberLiteral and CodeGen_suffix_wide_literal(cg, n.lexeme).length != n.lexeme.length return true end
+    return wt.eq("u64")
+end
+
+@doc(
+    purpose: "Can the comparison of @field(l) and @field(r) in a contract be decided at 64 bits first (CodeGen_emit_wide_leaves, CodeGen_emit_wide_fails)? Where no operation of either side can stop: each is `+`, `-`, `*` or a negation, and no value of a side is past 128 bits (CodeGen_wide_bits)."
+    why: "Its leaves are then evaluated first, in the order they are written, and its operations after them. An operation that cannot stop and writes nothing is not seen to move. One that can stop (`/`, `%`, a shift, a product of three 64-bit values) would be reported after a stop of a leaf written later, so such a comparison is evaluated as it is written, in 128 bits."
+)
+fn CodeGen_wide_narrows(cg: *CodeGen, l: *ASTNode, r: *ASTNode) -> bool
+    const a: i64 = CodeGen_wide_bits(cg, l)
+    const b: i64 = CodeGen_wide_bits(cg, r)
+    return a >= 0 and b >= 0 and a <= 126 and b <= 126
+end
+
+// Hold each leaf of @field(n), a side of a contract's comparison, in a temporary, in the order written:
+// a u64 in a u64, any other in an i64, which holds every value of its type.
+fn CodeGen_emit_wide_leaves(cg: *CodeGen, n: *ASTNode)
+    if CodeGen_contract_wide_op(cg, n)
+        if n.type == NodeType.BinaryOp CodeGen_emit_wide_leaves(cg, n.left) end
+        CodeGen_emit_wide_leaves(cg, n.right)
+        return
+    end
+    const nm: string = "__blz_e".concat(cg.arena, CodeGen_ovf_fresh(cg))
+    if CodeGen_wide_unsigned(cg, n) CodeGen_emit(cg, "u64 ") else CodeGen_emit(cg, "i64 ") end
+    CodeGen_emit2(cg, nm, " = ")
+    CodeGen_visit_expr(cg, n)
+    CodeGen_emit(cg, "; ")
+    cg.site.wide_leaf.push(n)
+    cg.site.wide_name.push(nm)
+end
+
+// The temporary that holds @field(n), or "" where it is no leaf held in one.
+fn CodeGen_wide_leaf(cg: *CodeGen, n: *ASTNode) -> string
+    for i in 0 .. cg.site.wide_leaf.length
+        if cg.site.wide_leaf[i] == n return cg.site.wide_name[i] end
+    end
+    return ""
+end
+
+// Emit the operations of @field(n) at 64 bits, each into a temporary, with every overflow told in
+// @field(o); the C name of the value. The builtins compute what they are handed exactly, a u64 beside an i64 too, and
+// say whether the i64 holds it.
+fn CodeGen_emit_wide_steps(cg: *CodeGen, n: *ASTNode, o: string) -> string
+    if CodeGen_contract_wide_op(cg, n) == false return CodeGen_wide_leaf(cg, n) end
+    mut a: string = "(i64)0"
+    if n.type == NodeType.BinaryOp a = CodeGen_emit_wide_steps(cg, n.left, o) end
+    const b: string = CodeGen_emit_wide_steps(cg, n.right, o)
+    const t: string = "__blz_t".concat(cg.arena, CodeGen_ovf_fresh(cg))
+    mut op: string = "sub"
+    if n.lexeme.eq("+") op = "add" end
+    if n.lexeme.eq("*") op = "mul" end
+    CodeGen_emit4(cg, "i64 ", t, "; ", o)
+    CodeGen_emit4(cg, " |= __builtin_", op, "_overflow(", a)
+    CodeGen_emit4(cg, ", ", b, ", &", t)
+    CodeGen_emit(cg, "); ")
+    return t
+end
+
+@doc(
+    purpose: "Emit, after its leaves (CodeGen_emit_wide_leaves), the 64-bit evaluation of the comparison `@field(l) @field(op) @field(r)`; the C condition that it does NOT show the comparison true: a step overflowed, or the comparison of the two values is false."
+    why: "The one thing a caller may take from it is a condition that is false: then every step gave its exact value and the comparison holds of them, so it holds. Where the condition is true nothing is decided, and the comparison is evaluated in 128 bits, by the same temporaries. So a verdict of false, and the values a report prints, are the exact evaluation's alone."
+    why: "Two u64 leaves are compared as they are. A u64 beside anything else is put in an i64 first, and one that has no such value is an overflow like any other: C would compare the i64 as a u64."
+)
+fn CodeGen_emit_wide_fails(cg: *CodeGen, l: *ASTNode, op: string, r: *ASTNode) -> string
+    const lu: bool = CodeGen_contract_wide_op(cg, l) == false and CodeGen_wide_unsigned(cg, l)
+    const ru: bool = CodeGen_contract_wide_op(cg, r) == false and CodeGen_wide_unsigned(cg, r)
+    const steps: bool = CodeGen_contract_wide_op(cg, l) or CodeGen_contract_wide_op(cg, r) or lu != ru
+    const o: string = "__blz_o".concat(cg.arena, CodeGen_ovf_fresh(cg))
+    if steps CodeGen_emit3(cg, "bool ", o, " = false; ") end
+    mut a: string = CodeGen_emit_wide_steps(cg, l, o)
+    if lu and ru == false a = CodeGen_emit_wide_signed(cg, a, o) end
+    mut b: string = CodeGen_emit_wide_steps(cg, r, o)
+    if ru and lu == false b = CodeGen_emit_wide_signed(cg, b, o) end
+    const holds: string = "!(".concat(cg.arena, a).concat(cg.arena, " ").concat(cg.arena, op).concat(cg.arena, " ").concat(cg.arena, b).concat(cg.arena, ")")
+    if steps return o.concat(cg.arena, " || ").concat(cg.arena, holds) end
+    return holds
+end
+
+// The u64 @field(a) as an i64 in a temporary, an overflow told in @field(o) where it has no such value.
+fn CodeGen_emit_wide_signed(cg: *CodeGen, a: string, o: string) -> string
+    const t: string = "__blz_t".concat(cg.arena, CodeGen_ovf_fresh(cg))
+    CodeGen_emit4(cg, "i64 ", t, "; ", o)
+    CodeGen_emit4(cg, " |= __builtin_add_overflow(", a, ", 0, &", t)
+    CodeGen_emit(cg, "); ")
+    return t
+end
+
+// Each side is the comparison's operand, written by CodeGen_emit_wide, which
+// notes its text for the plan that orders the two (codegen_order.blz).
+fn CodeGen_emit_contract_compare(cg: *CodeGen, node: *ASTNode)
+    // (Where the two sides are ordered, one is a call, and the plan rewrites each side's text: it stays whole.)
+    if CodeGen_order_find(cg, node.left) < 0 and CodeGen_order_find(cg, node.right) < 0 and CodeGen_wide_narrows(cg, node.left, node.right)
+        const n: i64 = cg.site.wide_leaf.length
+        CodeGen_emit(cg, "({ ")
+        CodeGen_emit_wide_leaves(cg, node.left)
+        CodeGen_emit_wide_leaves(cg, node.right)
+        const bad: string = CodeGen_emit_wide_fails(cg, node.left, node.lexeme, node.right)
+        CodeGen_emit3(cg, "__BLZ_CONTRACT_SURE(", bad, ") || __BLZ_CONTRACT_EXACT(__blitz_i128_cmp(")
+        CodeGen_emit_wide(cg, node.left)
+        CodeGen_emit(cg, ", ")
+        CodeGen_emit_wide(cg, node.right)
+        CodeGen_emit3(cg, ") ", node.lexeme, " 0); })")
+        cg.site.wide_leaf.truncate(n)
+        cg.site.wide_name.truncate(n)
+        return
+    end
+    CodeGen_emit(cg, "(__blitz_i128_cmp(")
+    CodeGen_emit_wide(cg, node.left)
+    CodeGen_emit(cg, ", ")
+    CodeGen_emit_wide(cg, node.right)
+    CodeGen_emit3(cg, ") ", node.lexeme, " 0)")
+end
+
+@doc(
+    purpose: "Emit @field(n) as an exact __blitz_i128 value: an integer operation is performed in 128 bits (checked there), anything else is its own value widened."
+    why: "The `__blitz_i128_*` helpers in lib/preamble.h report only a result past 128 bits, which is the one case the exact value cannot be held. `/` and `%` by zero have no value at any width and stop, as they do everywhere."
+    why: "An operand's text is noted for the order plan (codegen_order.blz) once, by whichever writer writes it whole: CodeGen_visit_expr notes what it writes, so this notes only an integer operation, which it writes itself rather than visiting. The comparison that calls it used to note both sides as well, so a side written through CodeGen_visit_expr (a call, `f(x) == old(f(x)) + n`) was noted twice. A plan reports a second note as a compiler defect, and a comparison under `or`/`and` is the one that has a plan."
+)
+fn CodeGen_emit_wide(cg: *CodeGen, n: *ASTNode)
+    if CodeGen_contract_wide_op(cg, n)
+        const key: i64 = CodeGen_order_from(cg, n)
+        CodeGen_emit_wide_op(cg, n)
+        CodeGen_order_to(cg, key)
+        return
+    end
+    mut wt: string = Ty_int_name(CodeGen_recorded_ty(cg, n))
+    if wt.length == 0 wt = Ty_int_name(CodeGen_slot_ty(cg, n)) end
+    const is_u: bool = Ty_is_unsigned(wt) or (n.type == NodeType.NumberLiteral and CodeGen_suffix_wide_literal(cg, n.lexeme).length != n.lexeme.length)
+    if is_u
+        CodeGen_emit(cg, "__blitz_i128_u(")
+    else
+        CodeGen_emit(cg, "__blitz_i128_s(")
+    end
+    const held: string = CodeGen_wide_leaf(cg, n)
+    if held.length > 0 CodeGen_emit(cg, held) else CodeGen_visit_expr(cg, n) end
+    CodeGen_emit(cg, ")")
+end
+
+// CodeGen_emit_wide of the integer operation @field(n), performed in 128 bits.
+fn CodeGen_emit_wide_op(cg: *CodeGen, n: *ASTNode)
+    const k: string = CodeGen_ovf_fresh(cg)
+    const fail: string = CodeGen_ovf_fail_stmt(cg, n, "OutOfRange")
+    if n.type == NodeType.UnaryOp
+        CodeGen_emit3(cg, "({ __blitz_i128 __blz_w", k, "; if (__blitz_i128_neg(")
+        CodeGen_emit_wide(cg, n.right)
+        CodeGen_emit3(cg, ", &__blz_w", k, ")) ")
+        CodeGen_emit4(cg, fail, " __blz_w", k, "; })")
+        return
+    end
+    const op: string = n.lexeme
+    mut b: string = "shr"
+    if op.eq("+") b = "add" end
+    if op.eq("-") b = "sub" end
+    if op.eq("*") b = "mul" end
+    if op.eq("/") b = "div" end
+    if op.eq("%") b = "mod" end
+    if op.eq("<<") b = "shl" end
+    CodeGen_emit3(cg, "({ __blitz_i128 __blz_a", k, " = ")
+    CodeGen_emit_wide(cg, n.left)
+    CodeGen_emit3(cg, "; __blitz_i128 __blz_b", k, " = ")
+    CodeGen_emit_wide(cg, n.right)
+    CodeGen_emit4(cg, "; __blitz_i128 __blz_w", k, "; if (__blitz_i128_", b)
+    CodeGen_emit4(cg, "(__blz_a", k, ", __blz_b", k)
+    CodeGen_emit3(cg, ", &__blz_w", k, ")) ")
+    CodeGen_emit4(cg, fail, " __blz_w", k, "; })")
+end

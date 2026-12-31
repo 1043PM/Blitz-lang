@@ -1,0 +1,1440 @@
+// grant.blz — what an entry point may touch, read off the certificate
+// (R73 §3.1; step C.1 of #165).
+//
+// The grant of an entry point (`main`, any function, or a `test` block) is:
+//   effects    the effects it reaches — an un-annotated function's inferred
+//              row; a declared row is only checked against them (E001);
+//   files      the paths it may name: none when nothing it reaches takes a
+//              `@path` parameter, the whole filesystem when a reached call
+//              that takes one carries no `path(...)` grant, else the subtree
+//              of each covering grant, rooted where the binary is launched —
+//              each `read`, or `read+write` when a leaf marked `@writes` is
+//              passed a value that can match it (R73 D1);
+//   network    the hosts it may name, the same way for `@host` and `host(...)`,
+//              when it performs `net`;
+//   processes  the programs it may start, the same way for `@exec` and
+//              `exec(...)` (R73 D5): none without an `@exec` leaf on
+//              its paths — std/ marks every leaf that starts a program — the
+//              programs each covering grant names, or any program when a
+//              reached call that takes a command carries no `exec(...)` grant;
+//   kernel     the kernel layer that holds it (R73 D2): on Linux the
+//              binary installs it at startup — `landlock+seccomp`, less what
+//              the running kernel lacks; the programs it starts, when its
+//              `exec(...)` grants name any, are started by a spawner forked
+//              before the allowlist and run under
+//              `landlock+seccomp-denylist`; `none` for a wasm32-wasip1 module,
+//              which its host holds to the directories it preopens — the
+//              grant's, projected (Grant_host_dirs).
+//
+// `blz doc`, `blz graph query <f> grant <entry>`, the `cert` document and the
+// `api` certificate print the same lines (Grant_lines), in the vocabulary the
+// kernel enforces — a SUBTREE rooted at the launch directory, never "a
+// directory" (R73 §3.1). Codegen writes the same grant into the binary
+// as the table the runtime installs (src/codegen_contain.blz, C.2): the leaves
+// each bound reaches are kept for that, since what a leaf needs from the kernel
+// is declared beside its C body.
+//
+// It is also where R73 D1 and D5 are checked (Grant_check_entries,
+// E_GRANT_REQUIRED): an entry point that reaches a leaf that writes a file with
+// no `path(...)` grant covering the call — or one that reads a file so while it
+// performs `net` — or a leaf that starts a program with no `exec(...)` grant
+// covering the call, is refused at compile time.
+//
+// Defines: GrantBound, Grant, GrantGraph, GrantEntry, Grant_compute, Grant_lines,
+//          Grant_boundary, Grant_access, Grant_emit_json, Grant_emit_doc,
+//          Grant_check_entries, Grant_host_dirs
+
+import "src/error_kinds.blz"
+import "std/hashset.blz"
+import "src/tc_arena_cleanups.blz"
+import "src/parser.blz"
+import "src/typechecker.blz"
+import "src/tc_effects.blz"
+import "src/tc_inst_effects.blz"
+import "src/tc_marks.blz"
+import "src/tc_emitted.blz"
+import "src/effect_kinds.blz"
+import "src/json_emit.blz"
+import "src/ffi_registry.blz"
+import "src/decl_index.blz"
+import "src/tc_hints.blz"
+import "src/tc_registries.blz"
+
+@doc(
+    purpose: "The kernel layer a binary built for the target of @field(tc) installs for its own process (R73 D2): `landlock+seccomp`, or `none`."
+    why: "A name, not a flag — the field the running binary reports names what it installed, less what its kernel lacks (lib/preamble.h, `Containment`), and this is the most it can install. A wasm32-wasip1 module has no kernel layer of its own: the host's preopens hold it (§3.8, W.2)."
+    why: "A program that starts others holds the allowlist too: the programs its `exec(...)` grants name are started by a spawner it forks before installing it, and only they run under the denylist a seccomp filter inherited across execve forces on them (R73 §3.7; Grant_kernel_note says so). One that performs `proc` and reaches no `@exec` leaf starts no program — std/ marks every leaf that does — so it has no spawner, and a leaf that started one unmarked would fail closed."
+)
+fn Grant_kernel(tc: *TypeChecker) -> string
+    if tc.target.length > 0 return "none" end
+    return "landlock+seccomp"
+end
+
+@doc(
+    purpose: "What one resource kind (@field(kind): `path`, `host` or `exec`) of a grant admits: whether anything the entry reaches takes a parameter of that kind (@field(reached)), and whether a reached leaf writes it (@field(writes)); whether one such call carries no grant of the kind (@field(open), the first callee in @field(open_at), its call path in @field(open_chain)) and whether such an uncovered call writes (@field(open_writes), @field(open_write_at), @field(open_write_chain)); and the grants that cover the rest — @field(patterns), each declared in the file at the same index of @field(files), with @field(pattern_writes) saying whether a leaf whose value can match it writes. The leaves themselves, for the table the binary installs: those no grant covers (@field(open_leaves)), those whose value can match each pattern (@field(pattern_leaves), comma-joined, by pattern — Grant_pattern_admits), and every FFI leaf the entry reaches at all (@field(leaves))."
+    why: "A grant travels with the call: the value a marked parameter receives must satisfy every grant of its kind on the call path, so the boundary a call needs is the grant of the OUTERMOST file on its path that declares one. The union of those over every reached call is what the kernel must admit; one call with none on its path admits everything."
+    why: "The access kind is read off the leaf the call reaches — `@writes` on its declaration — and kept per covering pattern — the patterns a call's value can match, traced back to where the value is named — so a program that reads its input from one subtree and writes to another prints `read` for the first and `read+write` for the second, even when one file grants both (R73 D1). The call path of the first uncovered call is kept because E_GRANT_REQUIRED names it."
+)
+struct GrantBound
+    kind: string
+    reached: bool
+    writes: bool
+    open: bool
+    open_at: string
+    open_chain: string
+    open_writes: bool
+    open_write_at: string
+    open_write_chain: string
+    patterns: Vec<string>
+    files: Vec<string>
+    pattern_writes: Vec<bool>
+    open_leaves: Vec<string>
+    pattern_leaves: Vec<string>
+    leaves: Vec<string>
+end
+
+// An empty bound of kind @kind: nothing reached yet.
+fn GrantBound_empty(arena: *Arena, kind: string) -> GrantBound
+    return GrantBound {
+        kind: kind,
+        reached: false,
+        writes: false,
+        open: false,
+        open_at: "",
+        open_chain: "",
+        open_writes: false,
+        open_write_at: "",
+        open_write_chain: "",
+        patterns: Vec.new(arena, 4),
+        files: Vec.new(arena, 4),
+        pattern_writes: Vec.new(arena, 4),
+        open_leaves: Vec.new(arena, 4),
+        pattern_leaves: Vec.new(arena, 4),
+        leaves: Vec.new(arena, 8)
+    }
+end
+
+@doc(
+    purpose: "The call graph a grant is read off, built once per program: the bodies by name (@field(body_of)) and their names in the order they were indexed (@field(order)), what each one is (@field(kind_of): `fn`, `generic fn`, `implement method`, `machine event` or `generated fn`), the file that declares each (@field(file_of)), the calls a generated body makes (@field(edges_of)), the `test` blocks by name (@field(tests)), and the callees already collected per body (@field(callees))."
+    why: "Every entry point of a program walks the same graph — `main` and each `test` block when E_GRANT_REQUIRED is checked — so the index and each body's callee list are made once and read by every walk: a test file whose blocks each reach the whole compiler would otherwise walk the compiler's bodies once per block."
+)
+struct GrantGraph
+    body_of: HashMap<string, *ASTNode>
+    order: Vec<string>
+    kind_of: HashMap<string, string>
+    file_of: HashMap<string, string>
+    edges_of: HashMap<string, string>
+    tests: HashMap<string, *ASTNode>
+    callees: HashMap<string, Vec<string>>
+    // What the graph was built from (Grant_graph).
+    tree: *ASTNode
+    root_file: string
+    // Each bound walked over the graph (GrantGraph_bound): of the kind @field(bound_kind)
+    // at the same index, for the entry body @field(bound_body) declared in
+    // @field(bound_file).
+    bound_kind: Vec<string>
+    bound_body: Vec<*ASTNode>
+    bound_file: Vec<string>
+    bounds: Vec<GrantBound>
+end
+
+@doc(
+    purpose: "The call graph of the program @field(tree) read from @field(root_file) (GrantGraph_build), made the first time it is asked for and kept on @field(tc) for every later asker."
+    why: "The program and the facts the graph is read off — every body's recorded callees, the effect rows, the `allow` grants — are final once the typechecker has walked every body, and nothing after it changes them: the E_GRANT_REQUIRED check, the binary's containment table and `blz doc` ask for the same graph of the same program. Built per asker, the compiler's own self-compile indexed itself twice and walked the bound of `main` twice per kind (Grant_bound)."
+)
+fn Grant_graph(tc: *TypeChecker, tree: *ASTNode, root_file: string) -> *GrantGraph
+    for i in 0 .. tc.grant_graphs.length
+        const have: *GrantGraph = tc.grant_graphs[i]
+        if have.tree == tree and have.root_file.eq(root_file) return have end
+    end
+    const g: *GrantGraph = GrantGraph_build(tc, tree, root_file)
+    tc.grant_graphs.push(g)
+    return g
+end
+
+// The call graph of the program @tree (Grant_index), with an empty callee cache.
+fn GrantGraph_build(tc: *TypeChecker, tree: *ASTNode, root_file: string) -> *GrantGraph
+    const arena: *Arena = tc.arena
+    mut g: *GrantGraph = GrantGraph.alloc(arena)
+    g.body_of = HashMap.new(arena, 512)
+    g.order = Vec.new(arena, 512)
+    g.kind_of = HashMap.new(arena, 512)
+    g.file_of = HashMap.new(arena, 512)
+    g.edges_of = HashMap.new(arena, 64)
+    g.tests = HashMap.new(arena, 16)
+    g.callees = HashMap.new(arena, 512)
+    g.tree = tree
+    g.root_file = root_file
+    g.bound_kind = Vec.new(arena, 4)
+    g.bound_body = Vec.new(arena, 4)
+    g.bound_file = Vec.new(arena, 4)
+    g.bounds = Vec.new(arena, 4)
+    Grant_index(tc, tree, root_file, g)
+    return g
+end
+
+@doc(
+    purpose: "The callees of the body @field(body) — the unit named @field(name), \"\" for an entry point's own body — with the calls its generated body makes (@field(edges)), as one Vec."
+    why: "TC_unit_callees is the one list of call edges, and effect inference has already read it for every inference unit (EffectRegistry.unit_edges): a body that IS that unit — any one but a function that declares its own row, which inference never reads, and whose name no other body shares — takes its list from there instead of being walked again. Every other body is walked once. Either list is kept in @field(g) and handed back as kept, so a later visit — a walk reaches a body once per cover, and the next entry point's walk reaches it again — allocates nothing: rebuilding it per visit cost the compiler's own self-compile 4 MB (#408). The list is shared, so a caller reads it and never pushes to it."
+)
+fn GrantGraph_callees(tc: *TypeChecker, g: *GrantGraph, name: string, body: *ASTNode, edges: string) -> Vec<string>
+    const arena: *Arena = tc.arena
+    if name.length > 0
+        const kept: Result<Vec<string>> = g.callees.get(name)
+        if kept.ok return kept.value end
+    end
+    // Where instances have effects of their own, what each one calls.
+    mut inst: Vec<string> = Vec.new(arena, 8)
+    if TC_graph_callees(tc, name, body, edges, &inst)
+        if name.length > 0 g.callees.insert(name, inst) end
+        return inst
+    end
+    if name.length > 0
+        const reg: *EffectRegistry = tc.effects_reg
+        const unit: Result<i64> = reg.unit_index.get(name)
+        const declared_row: bool = body != null and body.type == NodeType.FunctionDef and body.is_store
+        if unit.ok and declared_row == false and unit.value + 1 < reg.unit_starts.length
+            mut out: Vec<string> = Vec.new(arena, 8)
+            for k in reg.unit_starts[unit.value] .. reg.unit_starts[unit.value + 1]
+                out.push(reg.unit_edges[k])
+            end
+            g.callees.insert(name, out)
+            return out
+        end
+    end
+    mut idx: CalleeIndex = CalleeIndex { names: Vec.new(arena, 16), starts: Vec.filled(arena, 2, 0), takes: true }
+    TC_unit_callees(tc, name, body, edges, &idx)
+    if name.length > 0 g.callees.insert(name, idx.names) end
+    return idx.names
+end
+
+@doc(
+    purpose: "The grant of the entry point @field(entry), declared in @field(file) (@field(found) false when no function or `test` of that name exists): its @field(effects) (sorted, \"\" for none), its @field(paths), @field(hosts) and @field(programs), the `path(...)` grants the programs it starts may touch beneath (@field(child_patterns), each declared in the file at the same index of @field(child_files)), and the @field(kernel) layer that holds it, with what the printed line says of it (@field(kernel_note))."
+)
+struct Grant
+    entry: string
+    file: string
+    found: bool
+    effects: string
+    paths: GrantBound
+    hosts: GrantBound
+    programs: GrantBound
+    child_patterns: Vec<string>
+    child_files: Vec<string>
+    kernel: string
+    kernel_note: string
+end
+
+@doc(
+    purpose: "Fill @field(g) with the bodies of the program @field(tree) by the name its calls are recorded under: every function, generic body and `implement` method, every machine event, every function the compiler generates (its calls in `edges_of`), each with what it is (`kind_of`) and the file that declares it (`file_of`, \"\" for a generated one); and the `test` blocks by their name (`tests`). @field(root_file) is the file the program was read from."
+    why: "The same units the effect checks read (TC_effect_units, TC_event_units, TC_generated_units), plus every function that declares its own row: inference never widens one of those, but its calls are still on the path from the entry to a leaf, and a grant has to follow them. The first declaration of a name wins, as DeclIndex's does."
+)
+fn Grant_index(tc: *TypeChecker, tree: *ASTNode, root_file: string, g: *GrantGraph)
+    const arena: *Arena = tc.arena
+    mut cur: string = root_file
+    mut declared: HashMap<string, i64> = HashMap.new(arena, 256)
+    for i in 0 .. tree.children.length
+        mut n: *ASTNode = tree.children[i]
+        if n == null continue end
+        if n.type == NodeType.FileBoundary
+            cur = n.lexeme
+            continue
+        end
+        if n.type == NodeType.FunctionDef
+            declared.insert(n.lexeme, i)
+            Grant_add(g, n.lexeme, "fn", n, cur)
+        elif n.type == NodeType.GenericDef and n.body != null and n.body.type == NodeType.FunctionDef
+            Grant_add(g, n.body.lexeme, "generic fn", n.body, cur)
+        elif n.type == NodeType.ImplementDef
+            for k in 0 .. n.children.length
+                mut m: *ASTNode = n.children[k]
+                if m != null and m.type == NodeType.FunctionDef Grant_add(g, m.lexeme, "implement method", m, cur) end
+            end
+        elif n.type == NodeType.TestDef
+            const tname: string = TestDef_id(arena, n.lexeme)
+            if g.tests.has(tname) == false g.tests.insert(tname, n) end
+            if g.file_of.has(n.lexeme) == false g.file_of.insert(n.lexeme, cur) end
+        elif n.type == NodeType.MachineDef
+            mut enames: Vec<string> = Vec.new(arena, 4)
+            mut eroots: Vec<*ASTNode> = Vec.new(arena, 4)
+            TC_event_units(tc, n, &enames, &eroots)
+            for k in 0 .. enames.length
+                Grant_add(g, enames[k], "machine event", eroots[k], cur)
+            end
+        end
+    end
+    mut gnames: Vec<string> = Vec.new(arena, 32)
+    mut groots: Vec<*ASTNode> = Vec.new(arena, 32)
+    mut gedges: Vec<string> = Vec.new(arena, 32)
+    TC_generated_units(tc, tree, &declared, &gnames, &groots, &gedges)
+    for k in 0 .. gnames.length
+        Grant_add(g, gnames[k], "generated fn", groots[k], "")
+        if g.edges_of.has(gnames[k]) == false g.edges_of.insert(gnames[k], gedges[k]) end
+    end
+end
+
+// Record in @g body @root of @name, a @kind declared in @file, unless a
+// declaration of that name came first.
+fn Grant_add(g: *GrantGraph, name: string, kind: string, root: *ASTNode, file: string)
+    if name.length == 0 or g.body_of.has(name) return end
+    g.body_of.insert(name, root)
+    g.order.push(name)
+    g.kind_of.insert(name, kind)
+    g.file_of.insert(name, file)
+end
+
+@doc(
+    purpose: "Whether the function @field(name) takes a parameter its declaration marks with the grant kind @field(kind)."
+    why: "Read off the declaration (TC_register_grants), the same record the grant check judges every call by — so what the printed grant says a program may touch is what the compiler holds it to, and a std/ function added tomorrow is covered by its own mark."
+)
+fn Grant_takes(tc: *TypeChecker, name: string, kind: string) -> bool
+    const row: Result<string> = tc.capabilities.grants.get(name)
+    if row.ok == false return false end
+    const kinds: Vec<string> = row.value.split(tc.arena, ",")
+    for i in 0 .. kinds.length
+        if kinds[i].eq(kind) return true end
+    end
+    return false
+end
+
+@doc(
+    purpose: "Whether the function @field(name) declares that it writes the file a `@path` parameter of its names (`@writes(...)`)."
+    why: "Read off the declaration (TC_register_grants), as Grant_takes is: the access kind a grant prints and E_GRANT_REQUIRED judges is what the leaf's own declaration says, so a leaf added tomorrow is covered by its own mark."
+)
+fn Grant_writes(tc: *TypeChecker, name: string) -> bool
+    return tc.capabilities.writes.has(name)
+end
+
+@doc(
+    purpose: "Walk every call the entry @field(entry_body) can reach and say what the grant kind @field(kind) admits for it (GrantBound)."
+    why: "A state is a function and the file whose grant covers the calls made on its behalf (\"\" when none does yet): a call written in a file that declares a grant of the kind is covered by that file unless an outer one already covers it, and the cover then holds for everything below. Each (function, cover) pair is visited once, so recursion ends and the work is bounded by the functions times the files that declare a grant. Every call between two states is kept (GrantFlow), not only the first that reached one, because the value a covered leaf receives is traced back along all of them (Grant_pattern_admits)."
+    why: "A resource is touched where the runtime touches it — at an FFI declaration (CodeGen_is_ffi_decl) that takes a parameter of the kind — so that is where a call is judged covered or open, and where it is judged to write (`@writes` on that declaration). A Blitz function that takes a marked parameter only passes it on: `main` calling a `@path` helper whose own file grants `path(\"out/*\")` is covered by that grant when the helper reaches the leaf, because the grant travels with the call. An open call is reported by the first marked function on its path (@field(kind) `path`: the call the author wrote, not the private leaf under it), and its whole call path is kept, from the first call the entry makes down to the leaf."
+    why: "A covering pattern holds the leaves whose value can match it, and its access is theirs: `allow fs path(\"in/*\")` beside `allow fs path(\"out/*\")`, with `in/` only read and `out/` written, prints `read` for the first and `read+write` for the second, and the binary gives `in/` only the read rights (src/codegen_contain.blz). Over the patterns of one file, never under: a value no trace can name admits every pattern of its cover."
+)
+fn Grant_bound(tc: *TypeChecker, kind: string, entry_body: *ASTNode, entry_file: string, g: *GrantGraph) -> GrantBound
+    // The walk's keys, sets and indices live in scratch and go with it: the
+    // per-edge `callee\tcover` key alone is ~90k strings on the compiler's
+    // own source. What holds the graph's own nodes beside scratch memory is
+    // allocated in the checker's arena instead (GrantFlow's index, a pattern
+    // trace's call sites), so no holder mixes the two and the destroy frees
+    // nothing the bound or the graph keeps.
+    mut scratch = Arena.new(1048576)
+    defer scratch.destroy()
+    return Grant_bound_in(tc, kind, entry_body, entry_file, g, &scratch)
+end
+
+@doc(
+    purpose: "The bound of the grant kind @field(kind) for the entry body @field(entry_body), declared in @field(entry_file), over the graph @field(g): Grant_bound's walk, made by the first asker and kept in @field(g) for every later one."
+    why: "A bound is a fact of the graph, the entry, its file and the kind, and the graph is one per program (Grant_graph): the E_GRANT_REQUIRED check and the binary's containment table ask for the same bounds of `main`, and walked per asker the compiler's own self-compile made four walks where two answer both. Keyed by the body node itself, not its name, so two entries that share a name are two bounds. The bound is shared and read only."
+)
+fn GrantGraph_bound(tc: *TypeChecker, g: *GrantGraph, kind: string, entry_body: *ASTNode, entry_file: string) -> GrantBound
+    for i in 0 .. g.bounds.length
+        if g.bound_body[i] == entry_body and g.bound_kind[i].eq(kind) and g.bound_file[i].eq(entry_file) return g.bounds[i] end
+    end
+    const b: GrantBound = Grant_bound(tc, kind, entry_body, entry_file, g)
+    g.bound_kind.push(kind)
+    g.bound_body.push(entry_body)
+    g.bound_file.push(entry_file)
+    g.bounds.push(b)
+    return b
+end
+
+// The walk of Grant_bound, its keys, sets and indices in @field(scratch), an
+// arena its caller owns: they hold the graph's names. The vectors of names
+// stay in the checker's arena: what the bound keeps is read out of them, and
+// L015 holds an element read out of a vector to the vector's arena.
+fn Grant_bound_in(tc: *TypeChecker, kind: string, entry_body: *ASTNode, entry_file: string, g: *GrantGraph, scratch: *Arena) -> GrantBound
+    const arena: *Arena = tc.arena
+    mut b: GrantBound = GrantBound_empty(arena, kind)
+    mut seen: HashMap<string, i64> = HashMap.new(scratch, 256)
+    mut covered_by: HashSet<string> = HashSet.new(scratch, 8)
+    mut leaf_seen: HashSet<string> = HashSet.new(scratch, 32)
+    mut open_seen: HashSet<string> = HashSet.new(scratch, 8)
+    mut flow: GrantFlow = GrantFlow_new(arena)
+    // Every call between two states (GrantFlow): numbers nothing outlives the
+    // walk with, so they grow in its scratch.
+    mut edge_from: Vec<i64> = Vec.new(scratch, 64)
+    mut edge_to: Vec<i64> = Vec.new(scratch, 64)
+    mut q_parent: Vec<i64> = Vec.new(scratch, 64)
+    mut q_file: Vec<string> = Vec.new(arena, 64)
+    mut q_cover: Vec<string> = Vec.new(arena, 64)
+    mut q_via: Vec<string> = Vec.new(arena, 64)
+    // Each covered leaf call once: the state that makes it, the leaf, its cover.
+    mut call_seen: HashSet<string> = HashSet.new(scratch, 32)
+    mut c_state: Vec<i64> = Vec.new(scratch, 16)
+    mut c_leaf: Vec<string> = Vec.new(arena, 16)
+    mut c_cover: Vec<string> = Vec.new(arena, 16)
+    mut c_writes: Vec<bool> = Vec.new(scratch, 16)
+    flow.bodies.push(entry_body)
+    flow.names.push("")
+    q_parent.push(0 - 1)
+    q_file.push(entry_file)
+    q_cover.push("")
+    q_via.push("")
+    mut head: i64 = 0
+    loop
+        if head >= flow.bodies.length break end
+        const at: i64 = head
+        const body: *ASTNode = flow.bodies[at]
+        const name: string = flow.names[at]
+        const file: string = q_file[at]
+        mut cover: string = q_cover[at]
+        const via: string = q_via[at]
+        head = head + 1
+        if cover.length == 0 and file.length > 0 and TC_file_has_grant(tc, file, kind) cover = file end
+        const callees: Vec<string> = GrantGraph_callees(tc, g, name, body, g.edges_of.get(TC_unit_name(tc, name)) ?? "")
+        for k in 0 .. callees.length
+            // The unit called, which a state of the walk is of, and its function.
+            const unit: string = callees[k]
+            const callee: string = TC_unit_name(tc, unit)
+            const next: *ASTNode = g.body_of.get(callee) ?? null
+            mut next_via: string = via
+            if leaf_seen.contains(callee) == false and (next == null or (Grant_empty_body(next) and CodeGen_is_ffi_decl(next)))
+                leaf_seen.insert(callee)
+                b.leaves.push(callee)
+            end
+            if Grant_takes(tc, callee, kind)
+                if next_via.length == 0 next_via = callee end
+                if next == null or CodeGen_is_ffi_decl(next)
+                    const writes: bool = kind.eq("path") and Grant_writes(tc, callee)
+                    b.reached = true
+                    if writes b.writes = true end
+                    if cover.length == 0
+                        if open_seen.contains(callee) == false
+                            open_seen.insert(callee)
+                            b.open_leaves.push(callee)
+                        end
+                        if b.open == false
+                            b.open = true
+                            b.open_at = next_via
+                            b.open_chain = Grant_chain(tc, &flow.names, &q_parent, at, callee)
+                        end
+                        if writes and b.open_writes == false
+                            b.open_writes = true
+                            b.open_write_at = next_via
+                            b.open_write_chain = Grant_chain(tc, &flow.names, &q_parent, at, callee)
+                        end
+                    else
+                        const call_key: string = String.fromInt(scratch, at).concat(scratch, "\t").concat(scratch, callee)
+                        if call_seen.contains(call_key) == false
+                            call_seen.insert(call_key)
+                            c_state.push(at)
+                            c_leaf.push(callee)
+                            c_cover.push(cover)
+                            c_writes.push(writes)
+                        end
+                        if covered_by.contains(cover) == false
+                            covered_by.insert(cover)
+                            for ci in 0 .. tc.capabilities.files.length
+                                if tc.capabilities.files[ci].eq(cover) and tc.capabilities.grant_kinds[ci].eq(kind)
+                                    b.patterns.push(tc.capabilities.patterns[ci])
+                                    b.files.push(cover)
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            const key: string = unit.concat(scratch, "\t").concat(scratch, cover)
+            const prior: Result<i64> = seen.get(key)
+            if prior.ok
+                if prior.value >= 0
+                    edge_from.push(at)
+                    edge_to.push(prior.value)
+                end
+                continue
+            end
+            const next_edges: string = g.edges_of.get(callee) ?? ""
+            if next == null and next_edges.length == 0
+                seen.insert(key, 0 - 1)
+                continue
+            end
+            seen.insert(key, flow.bodies.length)
+            edge_from.push(at)
+            edge_to.push(flow.bodies.length)
+            flow.bodies.push(next)
+            flow.names.push(unit)
+            q_parent.push(at)
+            q_file.push(g.file_of.get(callee) ?? "")
+            q_cover.push(cover)
+            q_via.push(next_via)
+        end
+    end
+    // Each covering pattern: the leaves whose value can match it, and whether
+    // one of them writes.
+    mut held: HashSet<string> = HashSet.new(scratch, 32)
+    for i in 0 .. b.files.length
+        b.pattern_writes.push(false)
+        b.pattern_leaves.push("")
+    end
+    // The index joins GrantFlow, which holds the graph's bodies: in the
+    // checker's arena, not in scratch.
+    if c_state.length > 0 GrantFlow_index(arena, &flow, &edge_from, &edge_to) end
+    for c in 0 .. c_state.length
+        const admits: Vec<bool> = Grant_pattern_admits(tc, scratch, &flow, &b, c_state[c], c_leaf[c], c_cover[c])
+        for i in 0 .. admits.length
+            if admits[i] == false continue end
+            if c_writes[c] b.pattern_writes[i] = true end
+            const pair: string = String.fromInt(scratch, i).concat(scratch, "\t").concat(scratch, c_leaf[c])
+            if held.contains(pair) continue end
+            held.insert(pair)
+            if b.pattern_leaves[i].length == 0
+                b.pattern_leaves[i] = c_leaf[c]
+            else
+                b.pattern_leaves[i] = b.pattern_leaves[i].concat(arena, ",").concat(arena, c_leaf[c])
+            end
+        end
+    end
+    return b
+end
+
+@doc(
+    purpose: "The states one walk of Grant_bound visited — the body of each (@field(bodies)) and the name it was called by (@field(names), \"\" for the entry) — indexed by the state called (GrantFlow_index): the callers of state s are @field(callers) from @field(caller_starts)[s] to @field(caller_starts)[s + 1]."
+    why: "A state is visited once, but the value its marked parameter holds comes from every call that reaches it under the same cover, so the walk keeps them all and the trace (Grant_pattern_admits) reads them backwards."
+)
+struct GrantFlow
+    bodies: Vec<*ASTNode>
+    names: Vec<string>
+    caller_starts: Vec<i64>
+    callers: Vec<i64>
+end
+
+// An empty flow: no state, no call.
+fn GrantFlow_new(arena: *Arena) -> GrantFlow
+    return GrantFlow {
+        bodies: Vec.new(arena, 64),
+        names: Vec.new(arena, 64),
+        caller_starts: Vec.new(arena, 2),
+        callers: Vec.new(arena, 2)
+    }
+end
+
+// Index the calls of @f — state @field(from)[e] calls state @field(to)[e] —
+// by the state they call (GrantFlow.callers).
+fn GrantFlow_index(arena: *Arena, f: *GrantFlow, from: *Vec<i64>, to: *Vec<i64>)
+    const n: i64 = f.bodies.length
+    mut starts: Vec<i64> = Vec.filled(arena, n + 1, 0)
+    for e in 0 .. to.length
+        starts[to[e] + 1] = starts[to[e] + 1] + 1
+    end
+    for s in 0 .. n
+        starts[s + 1] = starts[s + 1] + starts[s]
+    end
+    mut fill: Vec<i64> = Vec.filled(arena, n, 0)
+    mut callers: Vec<i64> = Vec.filled(arena, to.length + 1, 0)
+    for e in 0 .. to.length
+        const t: i64 = to[e]
+        callers[starts[t] + fill[t]] = from[e]
+        fill[t] = fill[t] + 1
+    end
+    f.caller_starts = starts
+    f.callers = callers
+end
+
+@doc(
+    purpose: "Which patterns of the bound @field(b) the value the leaf @field(leaf), called from the state @field(state) under the cover @field(cover), receives for its marked parameters can match: true at index i when it can match the pattern i, a pattern of @field(cover). The answer and the trace's own state are in @field(arena)."
+    why: "The rule of R73 D1 made per pattern: a value passed to a marked parameter is traced back along the call path to the call that names it. At each call of the traced function the slot holds a value known at compile time — matched against each pattern by the leaf's own matcher (TC_pattern_refusal) — or the enclosing function's own marked parameter passed on as it came in (a MarkEdge), whose values are those of every call that reaches that function under this cover. Anything else — a value computed at run time, a parameter the body assigns, an entry point's own parameter, a call the trace cannot find in the body — admits every pattern of the cover, so the answer only ever narrows what the file grants where the program says so. A cover with one pattern is that pattern, with no trace."
+    why: "The trace is a reachability over (state, callee, slot): each is visited once, and the answer is the union of what every reached origin admits — the least fixpoint, so recursion ends and adds nothing a non-recursive path does not supply. @field(tc) @field(flow)"
+)
+fn Grant_pattern_admits(tc: *TypeChecker, arena: *Arena, flow: *GrantFlow, b: *GrantBound, state: i64, leaf: string, cover: string) -> Vec<bool>
+    const n: i64 = b.patterns.length
+    mut out: Vec<bool> = Vec.filled(arena, n, false)
+    mut mine: Vec<i64> = Vec.new(arena, 4)
+    for i in 0 .. n
+        if b.files[i].eq(cover) mine.push(i) end
+    end
+    if mine.length <= 1
+        for k in 0 .. mine.length
+            out[mine[k]] = true
+        end
+        return out
+    end
+    const kind: string = b.kind
+    mut w_state: Vec<i64> = Vec.new(arena, 8)
+    mut w_callee: Vec<string> = Vec.new(arena, 8)
+    mut w_slot: Vec<i64> = Vec.new(arena, 8)
+    mut visited: HashSet<string> = HashSet.new(arena, 16)
+    const row: string = tc.capabilities.grants.get(leaf) ?? ""
+    const slots: Vec<string> = row.split(arena, ",")
+    for s in 0 .. slots.length
+        if slots[s].eq(kind)
+            w_state.push(state)
+            w_callee.push(leaf)
+            w_slot.push(s)
+        end
+    end
+    mut all: bool = w_state.length == 0
+    mut head: i64 = 0
+    loop
+        if all or head >= w_state.length break end
+        const at: i64 = w_state[head]
+        const callee: string = w_callee[head]
+        const slot: i64 = w_slot[head]
+        head = head + 1
+        const key: string = f"{at}\t{callee}\t{slot}"
+        if visited.contains(key) continue end
+        visited.insert(key)
+        const body: *ASTNode = flow.bodies[at]
+        // The call sites are the graph's nodes: in the checker's arena, not in
+        // the walk's scratch @field(arena).
+        mut sites: Vec<*ASTNode> = Vec.new(tc.arena, 4)
+        Grant_call_sites(tc, body, callee, &sites)
+        if sites.length == 0
+            all = true
+            break
+        end
+        for si in 0 .. sites.length
+            if all break end
+            const site: *ASTNode = sites[si]
+            const known: Result<string> = Grant_known_value(tc, site, slot, kind)
+            if known.ok
+                for k in 0 .. mine.length
+                    if TC_pattern_refusal(arena, kind, b.patterns[mine[k]], known.value).length == 0 out[mine[k]] = true end
+                end
+                continue
+            end
+            const from: i64 = Grant_passed_param(tc, site, slot, body)
+            if from < 0 or flow.names[at].length == 0
+                all = true
+                break
+            end
+            for c in flow.caller_starts[at] .. flow.caller_starts[at + 1]
+                w_state.push(flow.callers[c])
+                w_callee.push(TC_unit_name(tc, flow.names[at]))
+                w_slot.push(from)
+            end
+        end
+    end
+    if all
+        for k in 0 .. mine.length
+            out[mine[k]] = true
+        end
+    end
+    return out
+end
+
+// The value known at compile time that the call @site passes for the slot
+// @slot marked @kind, as the grant check judged it (TypeChecker.grant_calls),
+// or an Error when it passed one known only at run time.
+fn Grant_known_value(tc: *TypeChecker, site: *ASTNode, slot: i64, kind: string) -> Result<string>
+    for i in 0 .. tc.grant_calls.length
+        if tc.grant_calls[i] == site and tc.grant_call_slots[i] == slot and tc.grant_call_kinds[i].eq(kind)
+            return Ok(tc.grant_call_values[i])
+        end
+    end
+    return Error(ConstError.NotKnown, "computed at run time")
+end
+
+// The index of the parameter of @fn_body that the call @site passes on, as it
+// came in, for the slot @slot (a MarkEdge the grant check recorded), or -1.
+fn Grant_passed_param(tc: *TypeChecker, site: *ASTNode, slot: i64, fn_body: *ASTNode) -> i64
+    for e in 0 .. tc.mark_edges.length
+        const edge: MarkEdge = tc.mark_edges[e]
+        if edge.call == site and edge.slot == slot and edge.fn_def == fn_body return edge.param_at end
+    end
+    return 0 - 1
+end
+
+
+// Whether @node is a function whose body is empty — what every FFI
+// declaration is — asked before the name is looked up in the FFI registry.
+fn Grant_empty_body(node: *ASTNode) -> bool
+    return node.type == NodeType.FunctionDef and (node.body == null or node.body.children.length == 0)
+end
+
+// The call path from the entry's first call down to @leaf, called from queue
+// item @at: the names of the items on its parent chain, outermost first.
+fn Grant_chain(tc: *TypeChecker, names: *Vec<string>, parents: *Vec<i64>, at: i64, leaf: string) -> string
+    const arena: *Arena = tc.arena
+    mut rev: Vec<string> = Vec.new(arena, 8)
+    rev.push(leaf)
+    mut i: i64 = at
+    loop
+        if i < 0 break end
+        // (A unit that is all of a generic's instances calls each: one name.)
+        const name: string = TC_unit_name(tc, names[i])
+        if name.length > 0 and name.eq(rev[rev.length - 1]) == false rev.push(name) end
+        i = parents[i]
+    end
+    mut sb = StringBuilder.new(arena, 64)
+    mut k: i64 = rev.length - 1
+    loop
+        if k < 0 break end
+        sb.append(rev[k])
+        if k > 0 sb.append(" → ") end
+        k = k - 1
+    end
+    return sb.build()
+end
+
+@doc(
+    purpose: "The grant of the entry point @field(entry) — a function, or a `test` block by its name — of the typechecked program @field(tree) read from @field(root_file)."
+    why: "Computed from what the certificate already holds — the inferred effect rows, the `allow` grants per file, the parameters each declaration marks — so the grant states nothing the compiler did not establish (R73 §3.1). A `test` block is an entry point of its own (§3.6): its effects are those of the calls it makes."
+)
+fn Grant_compute(tc: *TypeChecker, tree: *ASTNode, root_file: string, entry: string) -> Grant
+    mut g: Grant = Grant_unfound(tc.arena, entry)
+    if tree == null return g end
+    const graph: *GrantGraph = Grant_graph(tc, tree, root_file)
+    mut e: GrantEntry = GrantGraph_callable(graph, entry)
+    if GrantEntry_is_entry_point(&e) == false e = GrantGraph_test(graph, entry) end
+    if GrantEntry_is_entry_point(&e) == false return g end
+    return Grant_of_body(tc, graph, e.body, e.file, entry)
+end
+
+@doc(
+    purpose: "What a name is in the program a GrantGraph indexes: its @field(kind) — `fn`, `generic fn`, `implement method`, `machine event`, `generated fn` or `test`, \"\" when nothing of that name is indexed — the body a grant and the effect check read for it (@field(body): a function, a `test` block, an event's transition, null for an event arm with nothing to call), and the file that declares it (@field(file), \"\" for a generated function)."
+)
+struct GrantEntry
+    kind: string
+    body: *ASTNode
+    file: string
+end
+
+// The callable @g indexes under @name — a function, generic body, `implement`
+// method, machine event or generated function — or an entry of kind "".
+fn GrantGraph_callable(g: *GrantGraph, name: string) -> GrantEntry
+    if g.body_of.has(name) == false return GrantEntry { kind: "", body: null, file: "" } end
+    return GrantEntry { kind: g.kind_of.get(name) ?? "", body: g.body_of.get(name) ?? null, file: g.file_of.get(name) ?? "" }
+end
+
+// The `test` block @g indexes under @name (its id, TestDef_id), or an entry of
+// kind "".
+fn GrantGraph_test(g: *GrantGraph, name: string) -> GrantEntry
+    const t: *ASTNode = g.tests.get(name) ?? null
+    if t == null return GrantEntry { kind: "", body: null, file: "" } end
+    return GrantEntry { kind: "test", body: t, file: g.file_of.get(t.lexeme) ?? "" }
+end
+
+// Whether a grant is computed for @e: an entry point is a function body or a
+// `test` block.
+fn GrantEntry_is_entry_point(e: *GrantEntry) -> bool
+    if e.body == null return false end
+    return e.body.type == NodeType.FunctionDef or e.body.type == NodeType.TestDef
+end
+
+// The grant of an entry point nothing declares: no effects, nothing reached.
+fn Grant_unfound(arena: *Arena, entry: string) -> Grant
+    return Grant {
+        entry: entry,
+        file: "",
+        found: false,
+        effects: "",
+        paths: GrantBound_empty(arena, "path"),
+        hosts: GrantBound_empty(arena, "host"),
+        programs: GrantBound_empty(arena, "exec"),
+        child_patterns: Vec.new(arena, 2),
+        child_files: Vec.new(arena, 2),
+        kernel: "none",
+        kernel_note: ""
+    }
+end
+
+@doc(
+    purpose: "The grant of the entry point whose body is @field(body) — a function or a `test` block, declared in @field(file), called @field(entry) — walked over the program's call graph @field(graph)."
+    why: "The graph is built once per program and every entry walks it: `blz doc` asks for one entry, codegen for `main` or for every `test` block of a test file (src/codegen_contain.blz), and a test file whose blocks each reach the whole compiler would otherwise index the compiler once per block."
+)
+fn Grant_of_body(tc: *TypeChecker, graph: *GrantGraph, body: *ASTNode, file: string, entry: string) -> Grant
+    mut g: Grant = Grant_unfound(tc.arena, entry)
+    g.found = true
+    g.file = file
+    g.effects = Grant_entry_effects(tc, body)
+    g.paths = GrantGraph_bound(tc, graph, "path", body, g.file)
+    g.hosts = GrantGraph_bound(tc, graph, "host", body, g.file)
+    g.programs = Grant_programs(tc, body, g.file, graph, g.effects)
+    Grant_child_paths(tc, &g)
+    g.kernel = Grant_kernel(tc)
+    g.kernel_note = Grant_kernel_note(tc, g.effects, &g.programs)
+    return g
+end
+
+@doc(
+    purpose: "The part of the grant of @field(body) the binary installs (src/codegen_contain.blz): its effects, its `path` bound and its `exec` bound — Grant_of_body without the `host` walk, whose patterns the kernel cannot hold (Landlock admits TCP ports, never host names; §3.5's leaf check is what judges a host)."
+    why: "Codegen computes this for `main` and for every `test` block, and the compiler compiling itself walks its whole call graph once per walk, so a walk whose result no table reads is not made."
+)
+fn Grant_for_binary(tc: *TypeChecker, graph: *GrantGraph, body: *ASTNode, file: string, entry: string) -> Grant
+    mut g: Grant = Grant_unfound(tc.arena, entry)
+    g.found = true
+    g.file = file
+    g.effects = Grant_entry_effects(tc, body)
+    g.paths = GrantGraph_bound(tc, graph, "path", body, g.file)
+    g.programs = Grant_programs(tc, body, g.file, graph, g.effects)
+    Grant_child_paths(tc, &g)
+    g.kernel = Grant_kernel(tc)
+    return g
+end
+
+// What the printed grant says of its kernel layer (Grant_kernel), after the
+// layer's name: where it holds, or why there is none.
+fn Grant_kernel_note(tc: *TypeChecker, effects: string, programs: *GrantBound) -> string
+    if tc.target.length > 0 return " — a wasm32-wasip1 module is held by its host's preopens, not by a kernel layer of its own" end
+    if TypeChecker_has_effect(effects, "proc") and programs.patterns.length > 0
+        return ", installed at startup on Linux, less a layer the running kernel lacks (the binary reports which); none on macOS and Windows. The programs it starts are started by a spawner forked before the allowlist and run under landlock+seccomp-denylist: a seccomp filter is inherited across execve, so theirs refuses what the grant rules out for every process — io_uring, another architecture's calls, `socket` without `net` — rather than allowing only what this program's own leaves call"
+    end
+    return ", installed at startup on Linux, less a layer the running kernel lacks (the binary reports which); none on macOS and Windows"
+end
+
+@doc(
+    purpose: "Record in @field(g) the `path(...)` grants of every file whose `exec(...)` grant covers a program the entry starts: what those programs may touch, beyond what this program's own leaves do."
+    why: "A program the entry starts runs in its kernel domain (R73 §3.7) and is not Blitz, so no leaf of it declares what it reads or writes: `python3 input/counterpart.py` reads its script, `git` writes its repository. The file that names the program says where it works — `allow proc exec(\"/usr/bin/git\")` beside `allow fs path(\"repo/**\")` — and the program may do beneath those patterns everything a file grant can admit but execute (lib/preamble.h, __BLZ_LL_CHILD_RIGHTS), printed so (Grant_processes_line)."
+)
+fn Grant_child_paths(tc: *TypeChecker, g: *Grant)
+    const caps: *CapabilityRegistry = tc.capabilities
+    for i in 0 .. g.programs.files.length
+        const f: string = g.programs.files[i]
+        mut seen: bool = false
+        for j in 0 .. i
+            if g.programs.files[j].eq(f) seen = true end
+        end
+        if seen continue end
+        for ci in 0 .. caps.files.length
+            if caps.files[ci].eq(f) and caps.grant_kinds[ci].eq("path")
+                g.child_patterns.push(caps.patterns[ci])
+                g.child_files.push(f)
+            end
+        end
+    end
+end
+
+@doc(
+    purpose: "The `exec` bound of the entry point @field(body), declared in @field(file), whose effects are @field(effects): Grant_bound of kind `exec`, or an empty bound for an entry that performs no `proc`."
+    why: "Every leaf that starts a program performs `proc`, and a declared row hides nothing (E001), so an entry without it reaches none and is not walked — the compiler compiling itself pays for no walk its grant cannot use."
+)
+fn Grant_programs(tc: *TypeChecker, body: *ASTNode, file: string, graph: *GrantGraph, effects: string) -> GrantBound
+    if TypeChecker_has_effect(effects, "proc") == false return GrantBound_empty(tc.arena, "exec") end
+    return GrantGraph_bound(tc, graph, "exec", body, file)
+end
+
+@doc(
+    purpose: "The effects the entry point @field(body) reaches, sorted: an un-annotated function's inferred row, or for a function with a declared row and for a `test` block the union of what its calls perform."
+    why: "The grant is what the entry reaches, never a declaration alone (R73 §3.1, issue #295). An inferred row is exactly that set. A declared row is a claim E001 checks against it, call by call — so it can only be wider, and printing it as the grant would state an effect nothing reaches; reading it unchecked is how `fn main() performs sync` printed `processes: none` for a program that ran `git`. A test block has no row of its own — it is no inference unit — so it performs what its calls do. One function for every entry, so the printed grant and E_GRANT_REQUIRED's `net` rule read the same set."
+)
+fn Grant_entry_effects(tc: *TypeChecker, body: *ASTNode) -> string
+    const arena: *Arena = tc.arena
+    if body.type == NodeType.FunctionDef and body.is_store == false
+        return Effect_set_sorted(arena, TypeChecker_get_effects(tc, body.lexeme))
+    end
+    return Effect_set_sorted(arena, TC_reach_row(tc, body))
+end
+
+@doc(
+    purpose: "R73 D1 and D5 at compile time: E_GRANT_REQUIRED for each entry point of @field(tree) — `main`, and each `test` block — that reaches a leaf which WRITES a file with no `path(...)` grant on the call's path, or, when the entry performs `net`, any leaf that takes a path with none; or a leaf that STARTS a program (`@exec`) with no `exec(...)` grant on the call's path."
+    why: "A program that writes must say where, so containment by default is not an empty claim: a writing grant of \"everything\" left implicit is the case that makes it one (R73 §7, D1 as the owner decided it). Reading everything while holding `net` is the pair that exfiltrates, so under `net` a read says where too. A read-only program without `net` is untouched: it keeps the whole filesystem, and its printed grant says so."
+    why: "Judged by the grant's own walk (Grant_bound) and the grant's own travel rule — the outermost file on the call path that declares a `path(...)` grant covers the call — so what the check refuses is exactly what the printed grant would call the whole filesystem. Reported once per entry point, at the call in its body that starts the path, naming the leaf, the path and the `allow` line that covers it: one grant in the entry's file covers every call the entry makes."
+    why: "A program that starts another names it (R73 D5, the owner's option (c)): the kernel can admit a program to be executed only by its file, and a child inherits everything the program holds, so `proc` with no `exec(...)` is a grant of every program on the machine. Judged by the same walk and travel rule, with `@exec` marking the leaf."
+    why: "An entry whose row has no `fs` reaches no leaf that takes a path — every such leaf performs `fs`, and a declared row hides nothing (E001) — and one without `proc` none that starts a program, so it is not walked for that kind at all."
+)
+fn Grant_check_entries(tc: *TypeChecker, tree: *ASTNode)
+    if tree == null return end
+    if tc.capabilities.grants.length == 0 return end
+    const arena: *Arena = tc.arena
+    const main_fn: *ASTNode = DeclIndex_for(tc).fns.get("main") ?? null
+    const prev_file: string = tc.current_file
+    const prev_module: string = tc.current_module
+    // The entry points that perform `fs`, each with its file and its effects.
+    mut roots: Vec<*ASTNode> = Vec.new(arena, 8)
+    mut labels: Vec<string> = Vec.new(arena, 8)
+    mut files: Vec<string> = Vec.new(arena, 8)
+    mut rows: Vec<string> = Vec.new(arena, 8)
+    for i in 0 .. tree.children.length
+        mut child: *ASTNode = tree.children[i]
+        if TC_enter_file(tc, child) continue end
+        if child == null continue end
+        mut entry: string = ""
+        if main_fn != null and child == main_fn
+            entry = "main"
+        elif child.type == NodeType.TestDef
+            entry = TestDef_label(arena, child.lexeme)
+        end
+        if entry.length == 0 continue end
+        const effects: string = Grant_entry_effects(tc, child)
+        if TypeChecker_has_effect(effects, "fs") == false and TypeChecker_has_effect(effects, "proc") == false continue end
+        roots.push(child)
+        labels.push(entry)
+        files.push(tc.current_file)
+        rows.push(effects)
+    end
+    if roots.length > 0
+        const graph: *GrantGraph = Grant_graph(tc, tree, "")
+        for k in 0 .. roots.length
+            tc.current_file = files[k]
+            tc.current_module = TC_module_of(arena, files[k])
+            if TypeChecker_has_effect(rows[k], "fs")
+                const b: GrantBound = GrantGraph_bound(tc, graph, "path", roots[k], files[k])
+                if b.open_writes
+                    Grant_required(tc, roots[k], labels[k], b.open_write_at, b.open_write_chain, true, graph)
+                elif b.open and TypeChecker_has_effect(rows[k], "net")
+                    Grant_required(tc, roots[k], labels[k], b.open_at, b.open_chain, false, graph)
+                end
+            end
+            if TypeChecker_has_effect(rows[k], "proc")
+                const pb: GrantBound = GrantGraph_bound(tc, graph, "exec", roots[k], files[k])
+                if pb.open Grant_required_exec(tc, roots[k], labels[k], pb.open_at, pb.open_chain, graph) end
+            end
+        end
+    end
+    tc.current_file = prev_file
+    tc.current_module = prev_module
+end
+
+// One E_GRANT_REQUIRED: entry point @entry (declared at @root) reaches, through
+// the call path @chain, a leaf that @writes (or reads, under `net`) a path no
+// grant covers; @via is the first marked function on that path. The fix names
+// the grant for the path the call to @via passes (Grant_fix_lines).
+fn Grant_required(tc: *TypeChecker, root: *ASTNode, entry: string, via: string, chain: string, writes: bool, g: *GrantGraph)
+    const arena: *Arena = tc.arena
+    const first: string = Grant_first_hop(arena, chain)
+    const at: *ASTNode = Grant_body_site(tc, root, first)
+    mut line: i64 = root.line
+    if at != null line = at.line end
+    const file: string = Grant_basename(arena, tc.current_file)
+    // What the leaf does, why that needs a grant, and the verb the fix uses.
+    mut does: string = f"writes a file through {via}"
+    mut why: string = "A program that writes says where (R73 D1)"
+    mut verb: string = "writes"
+    if writes == false
+        does = f"reads a file through {via} while it performs `net`"
+        why = "A program that holds `net` says which files it reads (R73 D1)"
+        verb = "reads"
+    end
+    const msg: string = f"E_GRANT_REQUIRED: {entry} {does}, and no `path(...)` grant covers the call: {entry} → {chain}. {why}"
+    mut runtime: bool = false
+    const fix: string = Grant_fix_lines(tc, "path", root, via, chain, g, &runtime)
+    mut expl: string = f"Add `allow fs path(\"<directory>/*\")` to {file}, naming the directory the path it {verb} is in, or `allow fs path(\"<path>\")` for that one path — a directory the call creates is the path itself, not an entry under it (a pattern is matched against the path as it resolves, `.` and `..` taken): a grant in the file that declares {entry} covers every call it makes."
+    if runtime
+        expl = f"The path {via} is passed here is known only at run time — the invoker names it (argv, input, the environment) — so no directory can be read off the call. Add `allow fs path(\"**\")` to {file}, the grant for a path the invoker gives: it admits any path, and says so in the printed grant. If every path it {verb} is under one directory, name that directory instead (`path(\"<directory>/**\")`). A grant in the file that declares {entry} covers every call it makes."
+    end
+    if fix.length > 0
+        expl = f"Add {fix} to {file}: it admits the path {via} is passed here (a pattern is matched against the path as it resolves, `.` and `..` taken), and a grant in the file that declares {entry} covers every call it makes."
+    end
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_hint(), line, "", "", expl)
+end
+
+// One E_GRANT_REQUIRED of R73 D5: entry point @entry (declared at
+// @root) reaches, through the call path @chain, a leaf that starts a program no
+// `exec(...)` grant covers; @via is the first `@exec`-marked function on it.
+fn Grant_required_exec(tc: *TypeChecker, root: *ASTNode, entry: string, via: string, chain: string, g: *GrantGraph)
+    const arena: *Arena = tc.arena
+    const at: *ASTNode = Grant_body_site(tc, root, Grant_first_hop(arena, chain))
+    mut line: i64 = root.line
+    if at != null line = at.line end
+    const file: string = Grant_basename(arena, tc.current_file)
+    const msg: string = f"E_GRANT_REQUIRED: {entry} starts a program through {via}, and no `exec(...)` grant covers the call: {entry} → {chain}. A program that starts another names it (R73 D5): the program it starts inherits everything this one may touch"
+    mut runtime: bool = false
+    mut fix: string = Grant_fix_lines(tc, "exec", root, via, chain, g, &runtime)
+    if fix.length == 0 fix = Grant_named_on_path(tc, "exec", root, chain, g) end
+    mut expl: string = f"Add `allow proc exec(\"/usr/bin/<program>\")` to {file}, one per program it starts, each by its absolute path (`command -v <program>` prints it) — a pattern names a subtree (`exec(\"/usr/lib/gcc/**\")`) for programs installed under a versioned directory. A grant in the file that declares {entry} covers every call it makes."
+    if fix.length > 0
+        expl = f"Add {fix} to {file}: it names the program started here, by its absolute path (`command -v` prints where it is on the machine it will run on). A grant in the file that declares {entry} covers every call it makes."
+    end
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_hint(), line, "", "", expl)
+end
+
+@doc(
+    purpose: "The `allow` lines that grant what the call to @field(via) on the call path @field(chain) from the entry @field(root) passes for its @field(kind) parameters — one line per distinct pattern, joined by ` and ` — or \"\" when the call passes a value known only at run time (then @field(runtime) is set), or one no pattern admits."
+    why: "A fix that names a pattern names one the grant matcher admits for the argument the call passes (TC_grant_pattern): `Dir.create(\"out\")` is granted by `path(\"out\")`, and proposing `path(\"out/*\")` for it sent an author to E003. The call is the one to @field(via) in the body of the function before it on the path — the entry's own for the first hop — and its values are the ones the grant check judged there (TypeChecker.grant_calls), so a top-level const no local shadows answers like a literal. A value known only at run time has no pattern to test: the caller then names the grant for a path the invoker gives, `path(\"**\")`, never a guessed directory. @field(g)"
+)
+fn Grant_fix_lines(tc: *TypeChecker, kind: string, root: *ASTNode, via: string, chain: string, g: *GrantGraph, runtime: *bool) -> string
+    const arena: *Arena = tc.arena
+    raw(runtime[0]) = false
+    const hops: Vec<string> = chain.split(arena, " → ")
+    mut at: i64 = 0 - 1
+    for i in 0 .. hops.length
+        if at < 0 and hops[i].eq(via) at = i end
+    end
+    if at < 0 return "" end
+    mut body: *ASTNode = root
+    if at > 0 body = g.body_of.get(hops[at - 1]) ?? null end
+    const call: *ASTNode = Grant_body_site(tc, body, via)
+    if call == null return "" end
+    const row: Result<string> = tc.capabilities.grants.get(via)
+    if row.ok == false return "" end
+    const slots: Vec<string> = row.value.split(arena, ",")
+    mut seen: Vec<string> = Vec.new(arena, 2)
+    mut out: string = ""
+    for slot in 0 .. slots.length
+        if slots[slot].eq(kind) == false continue end
+        // The value the grant check judged for this slot of this call; a slot
+        // with none was passed a value known only at run time.
+        mut known: bool = false
+        mut value: string = ""
+        for i in 0 .. tc.grant_calls.length
+            if tc.grant_calls[i] == call and tc.grant_call_slots[i] == slot and tc.grant_call_kinds[i].eq(kind)
+                known = true
+                value = tc.grant_call_values[i]
+            end
+        end
+        if known == false
+            raw(runtime[0]) = true
+            return ""
+        end
+        const pattern: string = TC_grant_pattern(arena, kind, value, kind.eq("path"))
+        if pattern.length == 0 return "" end
+        mut dup: bool = false
+        for k in 0 .. seen.length
+            if seen[k].eq(pattern) dup = true end
+        end
+        if dup continue end
+        seen.push(pattern)
+        if out.length > 0 out = out.concat(arena, " and ") end
+        out = out.concat(arena, f"`allow {Cap_effect(kind)} {kind}(\"{pattern}\")`")
+    end
+    return out
+end
+
+@doc(
+    purpose: "The `allow` lines that grant the compile-time values the functions on the call path @field(chain) from the entry @field(root) pass for a @field(kind) parameter, wherever in their bodies: one line per distinct pattern, joined by ` and `; \"\" when they pass none."
+    why: "The call that reaches the leaf need not carry the value: `Command.new` is given the program and `c.run(arena)` starts it, so what the author wrote stands beside the call and not in it. @field(g)"
+)
+fn Grant_named_on_path(tc: *TypeChecker, kind: string, root: *ASTNode, chain: string, g: *GrantGraph) -> string
+    const arena: *Arena = tc.arena
+    mut seen: Vec<string> = Vec.new(arena, 2)
+    Grant_named_under(tc, kind, root, &seen)
+    const hops: Vec<string> = chain.split(arena, " → ")
+    for i in 0 .. hops.length
+        Grant_named_under(tc, kind, g.body_of.get(hops[i]) ?? null, &seen)
+    end
+    mut out: string = ""
+    for i in 0 .. seen.length
+        if i > 0 out = out.concat(arena, " and ") end
+        out = out.concat(arena, f"`allow {Cap_effect(kind)} {kind}(\"{seen[i]}\")`")
+    end
+    return out
+end
+
+// Push the pattern that grants each compile-time value judged for a @kind
+// parameter at a call under @node into @seen, once each.
+fn Grant_named_under(tc: *TypeChecker, kind: string, node: *ASTNode, seen: *Vec<string>)
+    if node == null return end
+    for i in 0 .. tc.grant_calls.length
+        if tc.grant_calls[i] != node or tc.grant_call_kinds[i].eq(kind) == false continue end
+        const pattern: string = TC_grant_pattern(tc.arena, kind, tc.grant_call_values[i], kind.eq("path"))
+        mut dup: bool = pattern.length == 0
+        for k in 0 .. seen.length
+            if seen[k].eq(pattern) dup = true end
+        end
+        if dup == false seen.push(pattern) end
+    end
+    Grant_named_under(tc, kind, node.left, seen)
+    Grant_named_under(tc, kind, node.right, seen)
+    Grant_named_under(tc, kind, node.condition, seen)
+    Grant_named_under(tc, kind, node.body, seen)
+    Grant_named_under(tc, kind, node.alt_body, seen)
+    for i in 0 .. node.children.length
+        Grant_named_under(tc, kind, node.children[i], seen)
+    end
+end
+
+// The first name of a call path `a → b → c`.
+fn Grant_first_hop(arena: *Arena, chain: string) -> string
+    const cut: i64 = chain.indexOf(" → ")
+    if cut < 0 return chain end
+    return chain.slice(arena, 0, cut)
+end
+
+// The last component of the path @p.
+fn Grant_basename(arena: *Arena, p: string) -> string
+    mut cut: i64 = 0 - 1
+    for i in 0 .. p.length
+        if p[i] == 47 cut = i end
+    end
+    if cut < 0 return p end
+    return p.slice(arena, cut + 1, p.length)
+end
+
+// Where the body @root calls @callee: a node under it, or a free that runs the
+// cleanup @callee.
+fn Grant_body_site(tc: *TypeChecker, root: *ASTNode, callee: string) -> *ASTNode
+    const at: *ASTNode = Grant_call_site(tc, root, callee)
+    if at != null return at end
+    return TC_run_site(tc, root, callee)
+end
+
+// The first node under @node whose recorded callee — or a call the emitted
+// program makes there — is @callee (by its effect key), or null.
+fn Grant_call_site(tc: *TypeChecker, node: *ASTNode, callee: string) -> *ASTNode
+    if node == null return null end
+    for c in 0 .. ASTNode_callees_n(node)
+        if ASTNode_callees_at(node, c).eq(callee) return node end
+    end
+    for e in 0 .. ASTNode_emitted_n(node)
+        if TC_effect_key(tc, ASTNode_emitted_at(tc.arena, node, e)).eq(callee) return node end
+    end
+    mut hit: *ASTNode = Grant_call_site(tc, node.left, callee)
+    if hit == null hit = Grant_call_site(tc, node.right, callee) end
+    if hit == null hit = Grant_call_site(tc, node.condition, callee) end
+    if hit == null hit = Grant_call_site(tc, node.body, callee) end
+    if hit == null hit = Grant_call_site(tc, node.alt_body, callee) end
+    for i in 0 .. node.children.length
+        if hit != null return hit end
+        hit = Grant_call_site(tc, node.children[i], callee)
+    end
+    return hit
+end
+
+// Every node under @node whose recorded callee — or a call the emitted program
+// makes there — is @callee (by its effect key), into @out (Grant_call_site's
+// question, asked for all of them).
+fn Grant_call_sites(tc: *TypeChecker, node: *ASTNode, callee: string, out: *Vec<*ASTNode>)
+    if node == null return end
+    mut hit: bool = false
+    for c in 0 .. ASTNode_callees_n(node)
+        if ASTNode_callees_at(node, c).eq(callee) hit = true end
+    end
+    for e in 0 .. ASTNode_emitted_n(node)
+        if hit == false and TC_effect_key(tc, ASTNode_emitted_at(tc.arena, node, e)).eq(callee) hit = true end
+    end
+    if hit out.push(node) end
+    Grant_call_sites(tc, node.left, callee, out)
+    Grant_call_sites(tc, node.right, callee, out)
+    Grant_call_sites(tc, node.condition, callee, out)
+    Grant_call_sites(tc, node.body, callee, out)
+    Grant_call_sites(tc, node.alt_body, callee, out)
+    for i in 0 .. node.children.length
+        Grant_call_sites(tc, node.children[i], callee, out)
+    end
+end
+
+@doc(
+    purpose: "The boundary the kernel would draw for the `path(...)` grant @field(pattern): `the whole filesystem` for a pattern that starts with `**` (it admits every path, absolute or not), `subtree <dir>` for any other pattern with a `*`, where <dir> is its text up to the last `/` before the first `*`, and `path <p>` for a pattern with none; a relative one is spelled `./…` and said to be rooted at the launch directory."
+    why: "Landlock grants a subtree, rooted where the binary was launched, so `path(\"data/*\")` is the subtree `./data` — every file below it, at any depth, before the leaf check narrows it to the glob. A relative pattern with no directory before its first `*` would be the whole launch directory, which is why the parser refuses one (E_GRANT_ROOT, Cap_path_unrooted). Printing \"directory\" claimed a granularity the kernel does not have (R73 §0, item 3)."
+)
+fn Grant_boundary(arena: *Arena, pattern: string) -> string
+    if Cap_path_everywhere(pattern) return "the whole filesystem" end
+    mut kind: string = "subtree"
+    if Grant_names_one(pattern) kind = "path" end
+    mut path: string = Grant_kernel_dir(arena, pattern)
+    const absolute: bool = pattern.length > 0 and pattern[0] == 47
+    if absolute return kind.concat(arena, " ").concat(arena, path) end
+    return kind.concat(arena, " ").concat(arena, Grant_dot_relative(arena, path)).concat(arena, " (rooted at the launch directory)")
+end
+
+// A relative path spelled from the launch directory: `./data`, `.`, `../x`.
+fn Grant_dot_relative(arena: *Arena, path: string) -> string
+    if path.eq(".") or path.startsWith("./") or path.startsWith("../") return path end
+    return "./".concat(arena, path)
+end
+
+@doc(
+    purpose: "The boundary of the `path(...)` pattern @field(pattern) as the kernel holds it when the leaves it covers @field(writes): Grant_boundary, and for a pattern naming one path, the subtree of the directory that path is in — where the binary attaches its rule."
+    why: "Landlock attaches a rule to what exists. A file the program creates after startup has no rule of its own, so a grant on one path that its leaves write — and therefore may create — is held at its directory (lib/preamble.h, __blitz_ll_install); printing `path ./journal.txt` alone would claim a precision the kernel does not have, the error R73 §0 item 3 made with \"directory\". The leaf check narrows it to the path."
+)
+fn Grant_held_boundary(arena: *Arena, pattern: string, writes: bool) -> string
+    const printed: string = Grant_boundary(arena, pattern)
+    if writes == false or Cap_path_everywhere(pattern) or Grant_names_one(pattern) == false return printed end
+    mut dir: string = Grant_parent(arena, pattern)
+    if pattern[0] != 47 dir = Grant_dot_relative(arena, dir) end
+    return printed.concat(arena, ", held by the kernel at the subtree ").concat(arena, dir).concat(arena, " it is created in")
+end
+
+// The directory the path @path is in, as it spells it: its text up to the last
+// `/`, `/` when that is the first character, `.` when it has none.
+fn Grant_parent(arena: *Arena, path: string) -> string
+    mut cut: i64 = 0 - 1
+    for i in 0 .. path.length
+        if path[i] == 47 cut = i end
+    end
+    if cut == 0 return "/" end
+    if cut > 0 return path.slice(arena, 0, cut) end
+    return "."
+end
+
+@doc(
+    purpose: "The directories a host that hands a program its files by directory — a WASI host's preopens — gives the entry whose grant is @field(g), one line each: `create <dir>` when a leaf the grant covers there writes, so the host makes the directory first, else `keep <dir>`; the directory as the grant spells it, relative to the launch directory or absolute, and `/` for the whole filesystem."
+    why: "The same grant, projected onto the host (R73 §3.8), from the reading the binary's own table is written from (CodeGen_emit_contain_table): a call no grant covers holds the whole filesystem, a subtree pattern its directory (Grant_kernel_dir). A preopen is a directory, so a pattern naming one path is held at the directory that path is in — where the kernel already holds a path its leaves create (Grant_held_boundary) — and the leaf check, which the module runs as a native binary does, narrows it to the path. A write grant's directory is made before the module starts, as the native enforcer makes it (R73 §3.2), because a module cannot make a directory outside what it was handed. What a started program may touch (Grant_child_paths) is not projected: a WASI host starts no program, and a target that lacks `proc` rejects an entry that would (E_TARGET_EFFECT)."
+)
+fn Grant_host_dirs(arena: *Arena, g: *Grant) -> Vec<string>
+    mut out: Vec<string> = Vec.new(arena, g.paths.patterns.length + 1)
+    if g.paths.open_leaves.length > 0 out.push("keep /") end
+    for i in 0 .. g.paths.patterns.length
+        const pat: string = g.paths.patterns[i]
+        mut dir: string = Grant_kernel_dir(arena, pat)
+        if Cap_path_everywhere(pat) == false and Grant_names_one(pat) dir = Grant_parent(arena, pat) end
+        mut how: string = "keep "
+        if g.paths.pattern_writes[i] how = "create " end
+        out.push(how.concat(arena, dir))
+    end
+    return out
+end
+
+@doc(
+    purpose: "Where the kernel's rule for the `path(...)` pattern @field(pattern) goes, as the pattern spells it: `/` for one that admits every path (Cap_path_everywhere), the pattern itself for one that names one path (Grant_names_one), else its text up to the last `/` before its first `*` (`.` when there is none, `/` when that is the first character)."
+    why: "One rule for the printed boundary (Grant_boundary) and the table the binary installs (src/codegen_contain.blz), so what the grant says the kernel holds is where the runtime attaches its rule."
+)
+fn Grant_kernel_dir(arena: *Arena, pattern: string) -> string
+    if Cap_path_everywhere(pattern) return "/" end
+    const star: i64 = pattern.indexOf("*")
+    if star < 0 return pattern end
+    mut slash: i64 = -1
+    for i in 0 .. star
+        if pattern[i] == 47 slash = i end
+    end
+    if slash < 0 return "." end
+    if slash == 0 return "/" end
+    return pattern.slice(arena, 0, slash)
+end
+
+// Whether the `path(...)` pattern @pattern names one path: it has no `*`.
+fn Grant_names_one(pattern: string) -> bool
+    return pattern.indexOf("*") < 0
+end
+
+@doc(
+    purpose: "The access a grant admits, as printed: `read+write` when @field(writes) — a leaf it reaches is marked `@writes` — else `read`."
+    why: "Read off the leaves the grant covers, never assumed: R73 D1 makes the difference matter (a program that writes must say where, a read-only one keeps the whole filesystem), and `@writes(<param>)` on a std/ leaf's declaration is where the difference is stated."
+)
+fn Grant_access(writes: bool) -> string
+    if writes return "read+write" end
+    return "read"
+end
+
+// The access of the bound @b as a whole: none when it reaches nothing, else
+// what its leaves do.
+fn Grant_access_of(b: *GrantBound) -> string
+    if b.reached == false return "none" end
+    return Grant_access(b.writes)
+end
+
+@doc(
+    purpose: "The grant @field(g) as the lines every printer shows: effects, files, network, processes, kernel containment."
+    why: "One renderer for `blz doc`, `graph query … grant`, the `cert` document and the `api` certificate, so the four cannot say different things about one program. The words are the kernel's: a subtree rooted at the launch directory, the whole filesystem when a call that takes a path carries no `path(...)` grant — each with the access its leaves need, `read` or `read+write`."
+)
+fn Grant_lines(arena: *Arena, g: *Grant) -> Vec<string>
+    mut out: Vec<string> = Vec.new(arena, 6)
+    if g.effects.length == 0
+        out.push("effects: none")
+    else
+        out.push("effects: ".concat(arena, g.effects.replace(arena, ",", ", ")))
+    end
+    if g.paths.reached == false
+        out.push("files: none")
+    else
+        mut sb = StringBuilder.new(arena, 64)
+        sb.append("files:")
+        mut parts: i64 = 0
+        if g.paths.open
+            sb.append(" ")
+            sb.append(Grant_access(g.paths.open_writes))
+            sb.append(", the whole filesystem — ")
+            sb.append(g.paths.open_at)
+            sb.append(" takes a path that no `path(...)` grant covers")
+            parts = parts + 1
+        end
+        for i in 0 .. g.paths.patterns.length
+            if parts > 0 sb.append(";") end
+            parts = parts + 1
+            sb.append(" ")
+            sb.append(Grant_access(g.paths.pattern_writes[i]))
+            sb.append(" ")
+            sb.append(Grant_held_boundary(arena, g.paths.patterns[i], g.paths.pattern_writes[i]))
+            sb.append(", from path(\"")
+            sb.append(g.paths.patterns[i])
+            sb.append("\")")
+            if g.paths.files[i].eq(g.file) == false
+                sb.append(" in ")
+                sb.append(g.paths.files[i])
+            end
+        end
+        out.push(sb.build())
+    end
+    if TypeChecker_has_effect(g.effects, "net") == false
+        out.push("network: none")
+    elif g.hosts.reached and g.hosts.open == false
+        mut hb = StringBuilder.new(arena, 64)
+        hb.append("network: hosts matching")
+        for i in 0 .. g.hosts.patterns.length
+            if i > 0 hb.append(",") end
+            hb.append(" ")
+            hb.append(g.hosts.patterns[i])
+            hb.append(", from host(\"")
+            hb.append(g.hosts.patterns[i])
+            hb.append("\")")
+            if g.hosts.files[i].eq(g.file) == false
+                hb.append(" in ")
+                hb.append(g.hosts.files[i])
+            end
+        end
+        out.push(hb.build())
+    elif g.hosts.open
+        out.push(f"network: any host — {g.hosts.open_at} takes a host that no `host(...)` grant covers")
+    else
+        out.push("network: any host")
+    end
+    out.push(Grant_processes_line(arena, g))
+    out.push("kernel containment: ".concat(arena, g.kernel).concat(arena, g.kernel_note))
+    return out
+end
+
+@doc(
+    purpose: "The `processes:` line of the grant @field(g): `none` without `proc`; the programs each covering `exec(...)` grant admits, with what each is run with; or `any program`, naming the call no grant covers. An entry that performs `proc` and reaches no `@exec` declaration starts none: std/ marks every leaf that starts a program."
+    why: "Printed in the kernel's words, as the files line is: a pattern with no `*` is that one program, any other the programs of a subtree before the leaf check narrows it to the glob, `/**` every program. What every program the grant admits is run with is part of what the grant admits, so it is said once: the loader its file names and read access to the directories the loader searches (R73 §3.7). @field(arena)"
+)
+fn Grant_processes_line(arena: *Arena, g: *Grant) -> string
+    if TypeChecker_has_effect(g.effects, "proc") == false return "processes: none" end
+    const b: *GrantBound = &g.programs
+    if b.open return f"processes: any program — {b.open_at} starts a program that no `exec(...)` grant covers" end
+    if b.reached == false return "processes: none — nothing it reaches starts one (`@exec`)" end
+    mut sb = StringBuilder.new(arena, 128)
+    sb.append("processes:")
+    for i in 0 .. b.patterns.length
+        if i > 0 sb.append(";") end
+        sb.append(" ")
+        sb.append(Grant_exec_boundary(arena, b.patterns[i]))
+        sb.append(", from exec(\"")
+        sb.append(b.patterns[i])
+        sb.append("\")")
+        if b.files[i].eq(g.file) == false
+            sb.append(" in ")
+            sb.append(b.files[i])
+        end
+    end
+    sb.append(" — each run with the loader it names, read access to the system libraries (/lib, /lib64, /usr/lib, /usr/lib64) and the null device, the loader, like a program, as a file under every name it has")
+    if g.child_patterns.length == 0
+        sb.append("; they may touch only what this program may")
+    else
+        sb.append("; they may also read and write")
+        for i in 0 .. g.child_patterns.length
+            if i > 0 sb.append(",") end
+            sb.append(" ")
+            sb.append(Grant_boundary(arena, g.child_patterns[i]))
+            sb.append(", from path(\"")
+            sb.append(g.child_patterns[i])
+            sb.append("\")")
+            if g.child_files[i].eq(g.file) == false
+                sb.append(" in ")
+                sb.append(g.child_files[i])
+            end
+        end
+    end
+    return sb.build()
+end
+
+@doc(
+    purpose: "What the `exec(...)` pattern @field(pattern) admits, as the kernel holds it: `any program` for one that admits every path (`/**`), `the program <p> — the file that path names when the program starts, under every name that file has` for one with no `*`, and `the programs of subtree <dir>` for any other, <dir> being where its rule attaches (Grant_kernel_dir)."
+    why: "Landlock admits executing a file or every file below a directory, so a glob is held at its directory and narrowed to the glob by the leaf (R73 D5, first open point): `/usr/lib/gcc/**` is the subtree that holds gcc's own programs under a directory named for its version. A rule on a file is a rule on the file the kernel opens, identified by its inode, not on the name written: a symlink is followed, and every other name of the file — a hardlink, such as every name of one multicall coreutils binary — is admitted with it (the program loader, held as a file the same way, is said so once in Grant_processes_line). Which file that is, and how many names it has, only the machine the program runs on knows, so the text states the rule and the containment report states the facts (lib/preamble.h, __blitz_ll_install). @field(arena)"
+)
+fn Grant_exec_boundary(arena: *Arena, pattern: string) -> string
+    if pattern.eq("/**") return "any program" end
+    if Grant_names_one(pattern) return "the program ".concat(arena, pattern).concat(arena, " — the file that path names when the program starts, under every name that file has") end
+    return "the programs of subtree ".concat(arena, Grant_kernel_dir(arena, pattern))
+end
+
+// The scope word of a bound: none, whole (every value), or listed.
+fn Grant_scope(b: *GrantBound, whole: string) -> string
+    if b.reached == false return "none" end
+    if b.open return whole end
+    return "listed"
+end
+
+@doc(
+    purpose: "Print the grant @field(g) as the JSON value of a `grant` key — the fields a tool reads (`files.scope`, `kernel`, …) and the lines a reader reads (`printed`)."
+    why: "The structured fields are what a probe counts and what C.2's enforcer will be generated from; `printed` is Grant_lines verbatim, so the JSON and the document cannot disagree."
+)
+fn Grant_emit_json(arena: *Arena, g: *Grant)
+    print("{")
+    JSON_emitKeyStr("entry", g.entry)
+    print(",")
+    JSON_emitKeyStr("file", g.file)
+    print(",")
+    if g.effects.length == 0
+        JSON_emitKeyStr("effects", "pure")
+    else
+        JSON_emitKeyStr("effects", g.effects)
+    end
+    print(",\"files\":{")
+    JSON_emitKeyStr("scope", Grant_scope(&g.paths, "whole_filesystem"))
+    print(",")
+    JSON_emitKeyStr("access", Grant_access_of(&g.paths))
+    print(",")
+    JSON_emitKeyStr("open_at", g.paths.open_at)
+    print(",")
+    mut open_access: string = ""
+    if g.paths.open open_access = Grant_access(g.paths.open_writes) end
+    JSON_emitKeyStr("open_access", open_access)
+    print(",\"bounds\":[")
+    for i in 0 .. g.paths.patterns.length
+        if i > 0 print(",") end
+        print("{")
+        JSON_emitKeyStr("pattern", g.paths.patterns[i])
+        print(",")
+        JSON_emitKeyStr("file", g.paths.files[i])
+        print(",")
+        JSON_emitKeyStr("access", Grant_access(g.paths.pattern_writes[i]))
+        print(",")
+        JSON_emitKeyStr("boundary", Grant_boundary(arena, g.paths.patterns[i]))
+        print("}")
+    end
+    print("]},\"network\":{")
+    mut net_scope: string = "none"
+    if TypeChecker_has_effect(g.effects, "net")
+        net_scope = Grant_scope(&g.hosts, "any_host")
+        if net_scope.eq("none") net_scope = "any_host" end
+    end
+    JSON_emitKeyStr("scope", net_scope)
+    print(",")
+    JSON_emitKeyStr("open_at", g.hosts.open_at)
+    print(",\"bounds\":[")
+    for i in 0 .. g.hosts.patterns.length
+        if i > 0 print(",") end
+        print("{")
+        JSON_emitKeyStr("pattern", g.hosts.patterns[i])
+        print(",")
+        JSON_emitKeyStr("file", g.hosts.files[i])
+        print("}")
+    end
+    print("]},")
+    mut proc_scope: string = "none"
+    if TypeChecker_has_effect(g.effects, "proc")
+        if g.programs.open
+            proc_scope = "any_program"
+        elif g.programs.reached
+            proc_scope = "listed"
+        end
+    end
+    JSON_emitKeyStr("processes", proc_scope)
+    print(",\"programs\":{")
+    JSON_emitKeyStr("open_at", g.programs.open_at)
+    print(",\"bounds\":[")
+    for i in 0 .. g.programs.patterns.length
+        if i > 0 print(",") end
+        print("{")
+        JSON_emitKeyStr("pattern", g.programs.patterns[i])
+        print(",")
+        JSON_emitKeyStr("file", g.programs.files[i])
+        print(",")
+        JSON_emitKeyStr("boundary", Grant_exec_boundary(arena, g.programs.patterns[i]))
+        print("}")
+    end
+    print("]},")
+    JSON_emitKeyStr("kernel", g.kernel)
+    print(",\"printed\":[")
+    const lines: Vec<string> = Grant_lines(arena, g)
+    for i in 0 .. lines.length
+        if i > 0 print(",") end
+        print("\"")
+        JSON_printEscaped(lines[i])
+        print("\"")
+    end
+    print("]}")
+end
+
+@doc(
+    purpose: "Print the grant @field(g) as a section of the behavioral document: a heading, what the section is, and Grant_lines as a list."
+    why: "The document is what a person reads, and the grant is the one thing in it that says what the binary may do to the machine it runs on — and what holds it there."
+)
+fn Grant_emit_doc(arena: *Arena, g: *Grant)
+    print("## Grant of `")
+    print(g.entry)
+    println("`")
+    println("")
+    println("What the program may touch, read off this certificate (R73 §3.1). A relative")
+    println("path is a subtree rooted at the directory the binary is launched from. The binary installs")
+    println("the grant before `main` runs: a path outside it is an Error naming the grant, and a call whose")
+    println("effect it lacks stops the program.")
+    println("")
+    const lines: Vec<string> = Grant_lines(arena, g)
+    for i in 0 .. lines.length
+        print("- ")
+        println(lines[i])
+    end
+    println("")
+end

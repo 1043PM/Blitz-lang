@@ -1,0 +1,913 @@
+// =========================================================================
+// parser_decl.blz — Type & state DEFINITION parsing
+// =========================================================================
+// The parser mirror of codegen_types.blz.
+//
+// Defines: Parser_parseFields, Parser_parseStructBody, Parser_parseStructDef,
+//          Parser_parseResourceDef, Parser_parseUnionDef, Parser_parseEnumDef,
+//          Parser_parseMachineDef, Parser_parseCompose
+// =========================================================================
+
+import "src/construct.blz"
+import "src/foreign_prior.blz"
+import "src/lexer.blz"
+import "src/parser.blz"
+import "src/parser_expr.blz"
+
+// Shared field parsing loop for struct and resource definitions
+// When check_invariant is true, also parses invariant declarations (structs only)
+//
+// Field types are parsed via Parser_parseTypeExpr so generics (Vec<i64>),
+// pointer-to-generic (*Vec<i64>), and nested generics (Vec<Result<i64>>) all
+// produce the same type-expr AST shape used by locals/params/returns. The
+// emit-struct codegen already dispatches on condition->left for mangling.
+fn Parser_parseFields(p: *Parser, node: *ASTNode, check_invariant: bool)
+    mut last_inv: *ASTNode = null
+
+    loop
+        if Parser_check(p, TokenType.EOF) or (Parser_check(p, TokenType.Keyword) and p.current.lexeme.eq("end"))
+            break
+        end
+
+        if check_invariant and Parser_check(p, TokenType.Keyword) and p.current.lexeme.eq("invariant")
+            const inv_line: i64 = p.current.line
+            Parser_advance(p)
+            mut inv_expr: *ASTNode = Parser_parseClause(p)
+            mut inv_node: *ASTNode = ASTNode.new(p.arena, NodeType.InvariantDecl, "invariant", inv_line)
+            inv_node.condition = inv_expr
+            if last_inv == null
+                node.alt_body = inv_node
+            else
+                last_inv.right = inv_node
+            end
+            last_inv = inv_node
+            continue
+        end
+
+        if Parser_check(p, TokenType.Identifier) == false
+            Parser_expectedName(p, PriorSite.StructBody, "a field name")
+            return
+        end
+        const field_name: string = p.current.lexeme
+        const field_line: i64 = p.current.line
+        Parser_advance(p)
+
+        if Parser_expect(p, ":") == false return end
+
+        mut field_node: *ASTNode = ASTNode.new(p.arena, NodeType.Identifier, field_name, field_line)
+        field_node.condition = Parser_parseTypeExpr(p)
+        // Optional declared field default — `name: T = <literal>`. Stored in
+        // ->right; TypeChecker_check_field_defaults enforces literal-only (v1),
+        // and codegen fills it into any struct literal that OMITS the field
+        // (explicit values and spread sources always win).
+        if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq("=")
+            Parser_advance(p)
+            field_node.right = Parser_parseExpression(p)
+        end
+        ASTNode_addChild(node, field_node)
+    end
+end
+
+// --- Struct body helper (used by parseStructDef and parseGenericDef) ---
+fn Parser_parseStructBody(p: *Parser, name: string, line: i64) -> *ASTNode
+    const outer_construct: Construct = Parser_enter(p, Construct.StructDecl)
+    defer Parser_leave(p, outer_construct)
+    mut struct_node: *ASTNode = ASTNode.new(p.arena, NodeType.StructDef, name, line)
+    const field_errors: i64 = p.error_count
+    Parser_parseFields(p, struct_node, true)
+    // Abandoned only when ITS fields failed: `p.has_error` is set by any
+    // earlier error, including one in an imported file, and asking it made
+    // every struct after the first error in a file fail to find its `end`.
+    if p.error_count > field_errors return null end
+    Parser_expect(p, "end")
+    return struct_node
+end
+
+// Consolidated single definition (parser.blz historically carried two; the
+// codegen kept the first by name). Delegates to parseStructBody.
+fn Parser_parseStructDef(p: *Parser) -> *ASTNode
+    const outer_construct: Construct = Parser_enter(p, Construct.StructDecl)
+    defer Parser_leave(p, outer_construct)
+    const line = p.current.line
+    Parser_advance(p) // consume 'struct'
+    if Parser_check(p, TokenType.Identifier) == false or Parser_lineEnded(p)
+        Parser_expectedNameInLine(p, PriorSite.Anywhere, "the struct's name")
+        return null
+    end
+    const name: string = p.current.lexeme
+    Parser_advance(p)
+    return Parser_parseStructBody(p, name, line)
+end
+
+fn Parser_parseResourceDef(p: *Parser) -> *ASTNode
+    const outer_construct: Construct = Parser_enter(p, Construct.ResourceDecl)
+    defer Parser_leave(p, outer_construct)
+    const line = p.current.line
+    Parser_advance(p) // consume 'resource'
+    if Parser_check(p, TokenType.Identifier) == false or Parser_lineEnded(p)
+        Parser_expectedNameInLine(p, PriorSite.Anywhere, "the resource's name")
+        return null
+    end
+    const name: string = p.current.lexeme
+    Parser_advance(p)
+    mut struct_node: *ASTNode = ASTNode.new(p.arena, NodeType.ResourceDef, name, line)
+    // A word this declaration had once, which no check read (#1547).
+    if Parser_check(p, TokenType.Identifier) and p.current.line == line and p.current.lexeme.eq("sendsafe")
+        Parser_printError(p, "E_SYNTAX: `sendsafe` is no word of a resource declaration, and it never made one safe to share — delete it. A task takes a resource by pointer: declare `fn work(r: *".concat(p.arena, name).concat(p.arena, ")` and write `spawn(arena) work(&r)`."), line)
+        Parser_advance(p)
+    end
+    const field_errors: i64 = p.error_count
+    Parser_parseFields(p, struct_node, false)
+    // Abandoned only when ITS fields failed: `p.has_error` is set by any
+    // earlier error, including one in an imported file, and asking it made
+    // every struct after the first error in a file fail to find its `end`.
+    if p.error_count > field_errors return null end
+    Parser_expect(p, "end")
+    return struct_node
+end
+
+fn Parser_parseUnionDef(p: *Parser) -> *ASTNode
+    const outer_construct: Construct = Parser_enter(p, Construct.UnionDecl)
+    defer Parser_leave(p, outer_construct)
+    const line = p.current.line
+    Parser_advance(p) // consume 'union'
+    
+    if Parser_check(p, TokenType.Identifier) == false or Parser_lineEnded(p)
+        Parser_expectedNameInLine(p, PriorSite.Anywhere, "the union's name")
+        return null
+    end
+    
+    const name: string = p.current.lexeme
+    Parser_advance(p)
+    
+    mut union_node: *ASTNode = ASTNode.new(p.arena, NodeType.UnionDef, name, line)
+    
+    loop
+        if Parser_check(p, TokenType.EOF) or (Parser_check(p, TokenType.Keyword) and p.current.lexeme.eq("end"))
+            break
+        end
+        
+        if Parser_check(p, TokenType.Identifier) == false
+            Parser_expectedName(p, PriorSite.Anywhere, "a variant name")
+            return null
+        end
+        
+        const variant_name: string = p.current.lexeme
+        mut variant_node: *ASTNode = ASTNode.new(p.arena, NodeType.UnionVariant, variant_name, p.current.line)
+        Parser_advance(p)
+        
+        // Optional payload: Variant(type). Parsed by the TYPE parser, for the
+        // same reason Parser_parseFields gives above: a payload IS a type, so
+        // it must produce the one type-expr shape every reader downstream
+        // expects — base name in the lexeme with pointer stars appended,
+        // generic arguments in ->left.
+        //
+        // It used to call Parser_parseExpression. A scalar payload survives
+        // that (`i64` parses to the same Identifier either way), which is why
+        // it looked fine, but the two shapes it cannot produce are exactly the
+        // two that broke: `*Node` became a UnaryOp whose lexeme is "*", so the
+        // pointee was dropped and the member emitted as `* Ref;`; and
+        // `Vec<i64>` became a generic CALL, pre-mangled to lexeme "Vec_i64"
+        // with no template base left to recognise, so
+        // CodeGen_collect_instantiations_from never registered the
+        // instantiation and `Vec_i64` was named by the union and defined by
+        // nothing.
+        if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq("(")
+            Parser_advance(p)
+            mut payload_type_expr: *ASTNode = Parser_parseTypeExpr(p)
+            if payload_type_expr != null
+                variant_node.condition = payload_type_expr
+            end
+            if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq(")")
+                Parser_advance(p)
+            else
+                Parser_expectedInLine(p, PriorSite.UnionPayload, "`)` after the payload's one type")
+                return null
+            end
+        end
+        
+        ASTNode_addChild(union_node, variant_node)
+    end
+    
+    Parser_expect(p, "end")
+    return union_node
+end
+
+fn Parser_parseEnumDef(p: *Parser) -> *ASTNode
+    const outer_construct: Construct = Parser_enter(p, Construct.EnumDecl)
+    defer Parser_leave(p, outer_construct)
+    const line = p.current.line
+    Parser_advance(p) // consume 'enum'
+    
+    if Parser_check(p, TokenType.Identifier) == false or Parser_lineEnded(p)
+        Parser_expectedNameInLine(p, PriorSite.Anywhere, "the enum's name")
+        return null
+    end
+    
+    const name: string = p.current.lexeme
+    Parser_advance(p)
+    
+    mut enum_node: *ASTNode = ASTNode.new(p.arena, NodeType.EnumDef, name, line)
+    
+    loop
+        if Parser_check(p, TokenType.EOF) or (Parser_check(p, TokenType.Keyword) and p.current.lexeme.eq("end"))
+            break
+        end
+        
+        if Parser_check(p, TokenType.Identifier) == false
+            Parser_expectedName(p, PriorSite.EnumBody, "a member name")
+            return null
+        end
+        
+        const field_name: string = p.current.lexeme
+        const field_line = p.current.line
+        Parser_advance(p)
+        
+        mut field_node: *ASTNode = ASTNode.new(p.arena, NodeType.Identifier, field_name, field_line)
+        ASTNode_addChild(enum_node, field_node)
+    end
+    
+    Parser_expect(p, "end")
+    return enum_node
+end
+
+// The source states of a transition arm, in the order written: a one-line arm
+// keeps its first source in ->left and the rest as children; a contracted arm
+// keeps its single source in ->right.
+fn Parser_armSources(p: *Parser, arm: *ASTNode) -> string
+    if arm.type == NodeType.TransitionDef
+        return arm.right.lexeme
+    end
+    mut out: string = arm.left.lexeme
+    for i in 0 .. arm.children.length
+        out = out.concat(p.arena, " | ").concat(p.arena, arm.children[i].lexeme)
+    end
+    return out
+end
+
+fn Parser_armDest(arm: *ASTNode) -> string
+    if arm.type == NodeType.TransitionDef
+        return arm.condition.lexeme
+    end
+    return arm.right.lexeme
+end
+
+// EVIDENCE(machines-dup-event-merged): where both arms have one destination the message joins their sources
+@doc(
+    purpose: "Reject a second `on <event>:` arm for an event this machine already declares (E_DUP_EVENT)."
+    why: "Each arm becomes one C function `<Machine>_<event>`, so a second arm with the same event reached GCC as `redefinition of 'Turnstile_shutdown'`, a symbol the author never wrote. Measured on a model writing a machine: it alternated for five rounds between that GCC error and `A, B -> Off`, because neither message named the form that works."
+    why: "When both arms go to the same state the message spells the ONE arm that replaces them, every source joined with `|`. When they go to different states the event would mean two things, so the fix is a second event name."
+)
+fn Parser_checkDupEvent(p: *Parser, machine: *ASTNode, arm: *ASTNode)
+    for i in 0 .. machine.children.length
+        const prev: *ASTNode = machine.children[i]
+        if prev.type != NodeType.BinaryOp and prev.type != NodeType.TransitionDef continue end
+        if prev.lexeme.eq(arm.lexeme) == false continue end
+        mut msg: string = "E_DUP_EVENT: `on ".concat(p.arena, arm.lexeme)
+        msg = msg.concat(p.arena, ":` is declared twice in machine `").concat(p.arena, machine.lexeme)
+        msg = msg.concat(p.arena, "` (lines ").concat(p.arena, String.fromInt(p.arena, prev.line))
+        msg = msg.concat(p.arena, " and ").concat(p.arena, String.fromInt(p.arena, arm.line)).concat(p.arena, ") — ")
+        const dst: string = Parser_armDest(arm)
+        if Parser_armDest(prev).eq(dst)
+            msg = msg.concat(p.arena, "an event is ONE arm; list every source state in it: `on ").concat(p.arena, arm.lexeme)
+            msg = msg.concat(p.arena, ": ").concat(p.arena, Parser_armSources(p, prev)).concat(p.arena, " | ")
+            msg = msg.concat(p.arena, Parser_armSources(p, arm)).concat(p.arena, " -> ").concat(p.arena, dst).concat(p.arena, "`")
+        else
+            msg = msg.concat(p.arena, "an event has ONE destination (here `").concat(p.arena, Parser_armDest(prev))
+            msg = msg.concat(p.arena, "` and `").concat(p.arena, dst).concat(p.arena, "`); give the second transition its own event name")
+        end
+        Parser_errorLine(p, msg, arm.line)
+        return
+    end
+end
+
+@doc(
+    purpose: "The tokens after p.current that stand on its own source line, read on a copy of the cursor so nothing is consumed."
+    why: "A machine member is one line, so the rest of the line is exactly what a foreign spelling of one (`event pay: A -> B`, `terminal state A, B`) has to be rewritten from."
+)
+fn Parser_restOfLine(p: *Parser) -> Vec<Token>
+    mut out: Vec<Token> = Vec.new(p.arena, 8)
+    mut lx: Lexer = p.lexer
+    loop
+        const t: Token = Lexer_nextToken(&lx)
+        if t.type == TokenType.EOF or t.type == TokenType.Invalid or t.line != p.current.line break end
+        out.push(t)
+    end
+    return out
+end
+
+// Tokens joined back into source text: one space between them, none before
+// `:` `,` `(` `)` `.` and none after `(` `.` — the spacing every machine and
+// compose line in the documentation uses (`door.Closed -> door.Open`), so a
+// rewritten line reads like one written by hand.
+fn Parser_joinTokens(p: *Parser, toks: *Vec<Token>, from: i64) -> string
+    mut s: string = ""
+    for i in from .. toks.length
+        const lx: string = toks[i].lexeme
+        const tight: bool = lx.eq(":") or lx.eq(",") or lx.eq("(") or lx.eq(")") or lx.eq(".")
+        if s.length > 0 and tight == false and s.endsWith("(") == false and s.endsWith(".") == false
+            s = s.concat(p.arena, " ")
+        end
+        s = s.concat(p.arena, lx)
+    end
+    return s
+end
+
+// `state A terminal` and `state B terminal`, or the one form — the lines a list
+// of state names written on one line becomes, one state per line.
+fn Parser_stateLines(p: *Parser, names: *Vec<string>, suffix: string) -> string
+    mut s: string = ""
+    for i in 0 .. names.length
+        if i > 0
+            if i == names.length - 1
+                s = s.concat(p.arena, " and ")
+            else
+                s = s.concat(p.arena, ", ")
+            end
+        end
+        s = s.concat(p.arena, "`state ").concat(p.arena, names[i])
+        if names[i].endsWith(suffix) == false s = s.concat(p.arena, suffix) end
+        s = s.concat(p.arena, "`")
+    end
+    if names.length > 1 s = s.concat(p.arena, ", each on its own line") end
+    return s
+end
+
+// The state names a line lists from toks[from] on: `A, B, C` (commas between),
+// stopping at the first token that is neither a name, a comma, nor a
+// `terminal` — which stays with the name it follows, as it does in Blitz.
+fn Parser_stateNames(p: *Parser, toks: *Vec<Token>, from: i64) -> Vec<string>
+    mut names: Vec<string> = Vec.new(p.arena, 4)
+    for i in from .. toks.length
+        if toks[i].type == TokenType.Identifier
+            names.push(toks[i].lexeme)
+        elif toks[i].lexeme.eq("terminal") and names.length > 0
+            const last: i64 = names.length - 1
+            names[last] = names[last].concat(p.arena, " terminal")
+        elif toks[i].lexeme.eq(",") == false
+            break
+        end
+    end
+    return names
+end
+
+@doc(
+    purpose: "Report a machine-body line that does not open with `state` or `on`, or a `state` line that lists several names — with the foreign-prior table's coded message and, when the line's own words allow it, that line rewritten in the Blitz form."
+    why: "The table (PriorSite.MachineBody) is what knows each prior and its code; this adds only the rewrite of the line the author wrote, because a model follows a message that spells its own fix and guesses at one that does not. Measured in the authoring runs: `terminal state Delivered, Cancelled` met the uncoded `Expected 'state' or 'on' declaration in machine` twice, and the cell ended unsolved on it."
+    why: "@field(names) is the state list already read off a `state A, B` line (the parser stands at its comma); empty for a line whose opening word is the prior."
+)
+fn Parser_machineMemberError(p: *Parser, names: *Vec<string>)
+    const word: string = p.current.lexeme
+    // Never empty: the site's wildcard row answers any word no row names.
+    const prior: string = ForeignPrior_message(p.arena, PriorSite.MachineBody, word)
+    mut rest: Vec<Token> = Parser_restOfLine(p)
+    mut here: string = ""
+    if word.eq(",")
+        mut all: Vec<string> = Vec.new(p.arena, 4)
+        for i in 0 .. names.length
+            all.push(names[i])
+        end
+        const more: Vec<string> = Parser_stateNames(p, &rest, 0)
+        for i in 0 .. more.length
+            all.push(more[i])
+        end
+        here = Parser_stateLines(p, &all, "")
+    elif prior.startsWith("E_TERMINAL_PREFIX")
+        mut from: i64 = 0
+        if rest.length > 0 and rest[0].lexeme.eq("state") from = 1 end
+        mut tnames: Vec<string> = Parser_stateNames(p, &rest, from)
+        if tnames.length > 0 here = Parser_stateLines(p, &tnames, " terminal") end
+    elif prior.startsWith("E_MACHINE_EVENT") and rest.length > 0
+        here = "`on ".concat(p.arena, Parser_joinTokens(p, &rest, 0)).concat(p.arena, "`")
+    end
+    if here.length == 0
+        Parser_report(p, prior)
+        return
+    end
+    Parser_report(p, prior.concat(p.arena, " — here, write ").concat(p.arena, here))
+end
+
+@doc(
+    purpose: "Report a compose-body line that opens with neither `invariant` nor `on` — with the foreign-prior table's coded message (PriorSite.ComposeBody) and, for a transition written with another word (`event`, `transition`), the line rewritten with `on` — and skip the rest of that line."
+    why: "The same priors a machine body meets arrive in a compose body, and got an uncoded \"Expected 'invariant', 'on', or 'end' in compose body\" once per token of the line. A transition keeps E_MACHINE_EVENT, the machine body's code for the same concept."
+)
+fn Parser_composeMemberError(p: *Parser)
+    const word: string = p.current.lexeme
+    const line: i64 = p.current.line
+    const prior: string = ForeignPrior_message(p.arena, PriorSite.ComposeBody, word)
+    mut rest: Vec<Token> = Parser_restOfLine(p)
+    mut msg: string = prior
+    if prior.startsWith("E_MACHINE_EVENT") and rest.length > 0
+        msg = msg.concat(p.arena, " — here, write `on ").concat(p.arena, Parser_joinTokens(p, &rest, 0)).concat(p.arena, "`")
+    end
+    Parser_errorLine(p, msg, line)
+    Parser_syncPastErrorLine(p)
+end
+
+// EVIDENCE(machines-no-wildcard): each source of an arm is one identifier, kept as a state name; none is a wildcard
+// EVIDENCE(machines-stage-parser): the parser of a machine declaration builds a MachineDef node
+fn Parser_parseMachineDef(p: *Parser) -> *ASTNode
+    const outer_construct: Construct = Parser_enter(p, Construct.MachineDecl)
+    defer Parser_leave(p, outer_construct)
+    Parser_expect(p, "machine")
+    if Parser_check(p, TokenType.Identifier) == false or Parser_lineEnded(p)
+        Parser_expectedNameInLine(p, PriorSite.Anywhere, "the machine's name")
+        return null
+    end
+    mut node = ASTNode.new(p.arena, NodeType.MachineDef, p.current.lexeme, p.current.line)
+    Parser_advance(p)
+    
+    loop
+        Parser_resync(p)
+        if Parser_check(p, TokenType.Keyword) and p.current.lexeme.eq("end")
+            break
+        end
+        // The end of the file before the machine's `end` is E_MISSING_END,
+        // reported by the expectation below with the machine's form.
+        if Parser_check(p, TokenType.EOF) break end
+        
+        if Parser_check(p, TokenType.Identifier) and p.current.lexeme.eq("state")
+            Parser_advance(p)
+            if Parser_check(p, TokenType.Identifier) == false or Parser_lineEnded(p)
+                Parser_expectedNameInLine(p, PriorSite.Anywhere, "a state name")
+                return null
+            end
+            mut state_node = ASTNode.new(p.arena, NodeType.Identifier, p.current.lexeme, p.current.line)
+            Parser_advance(p)
+
+            // `terminal` is the suffix of the state it follows ON THAT LINE. A
+            // `terminal` opening a later line is the prefix spelling
+            // `terminal state Done` of the NEXT state; read as this state's
+            // suffix it marked the wrong state terminal, and the verifier then
+            // certified a machine whose real final state deadlocked. Left
+            // unconsumed, it reaches the member check below as E_TERMINAL_PREFIX.
+            if Parser_check(p, TokenType.Keyword) and p.current.lexeme.eq("terminal") and p.current.line == state_node.line
+                state_node.condition = ASTNode.new(p.arena, NodeType.Identifier, "terminal", p.current.line)
+                Parser_advance(p)
+            end
+            // `state A, B` — one state per line.
+            if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq(",") and p.current.line == state_node.line
+                mut listed: Vec<string> = Vec.new(p.arena, 4)
+                if state_node.condition != null
+                    listed.push(state_node.lexeme.concat(p.arena, " terminal"))
+                else
+                    listed.push(state_node.lexeme)
+                end
+                Parser_machineMemberError(p, &listed)
+                return null
+            end
+            ASTNode_addChild(node, state_node)
+            
+        else
+            if Parser_check(p, TokenType.Identifier) and p.current.lexeme.eq("on")
+                Parser_advance(p)
+                if Parser_check(p, TokenType.Identifier) == false or Parser_lineEnded(p)
+                    Parser_expectedNameInLine(p, PriorSite.Anywhere, "the event's name")
+                    return null
+                end
+                const trans_name: string = p.current.lexeme
+                const trans_line: i64 = p.current.line
+                Parser_advance(p)
+
+                // Check for optional parameters: on withdraw(amount: i64, ...)
+                mut has_params: bool = false
+                mut param_nodes: Vec<*ASTNode> = Vec.new(p.arena, 16)
+                if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq("(")
+                    has_params = true
+                    Parser_advance(p) // consume '('
+                    loop
+                        if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq(")")
+                            break
+                        end
+                        if Parser_check(p, TokenType.EOF) break end
+                        if Parser_atParamName(p) == false
+                            Parser_expectedName(p, PriorSite.Anywhere, "a parameter name")
+                            break
+                        end
+                        mut pname: string = p.current.lexeme
+                        Parser_advance(p)
+                        mut ptype_node: *ASTNode = null
+                        if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq(":")
+                            Parser_advance(p)
+                            ptype_node = Parser_parseTypeExpr(p)
+                        end
+                        mut param_n: *ASTNode = ASTNode.new(p.arena, NodeType.Identifier, pname, trans_line)
+                        param_n.condition = ptype_node
+                        // Prefix form: an explicit type argument registers the
+                        // Vec<*T> monomorphization (see ASTNode_addChild).
+                        Vec_push<*ASTNode>(&param_nodes, param_n)
+                        if Parser_check(p, TokenType.Operator) == false or p.current.lexeme.eq(",") == false break end
+                        Parser_advance(p)
+                    end
+                    Parser_closeParams(p)
+                end
+                
+                Parser_expect(p, ":")
+                
+                if Parser_check(p, TokenType.Identifier) == false or Parser_lineEnded(p)
+                    Parser_expectedNameInLine(p, PriorSite.Anywhere, "the source state")
+                    return null
+                end
+                mut src_node: *ASTNode = ASTNode.new(p.arena, NodeType.Identifier, p.current.lexeme, p.current.line)
+                Parser_advance(p)
+
+                // Multi-origin transitions (explicit union): `on ev: A | B | C -> dst`.
+                // Collect the additional source states after the first one; they
+                // attach as children of the BinaryOp transition node and codegen
+                // consolidates them into one C dispatch function (no link collision).
+                // Grows: this is the source list of a multi-origin transition
+                // (`on shutdown: A | B | C -> Off`), which CLAUDE.md documents as
+                // THE canonical way to give every state a path to terminal — so a
+                // machine with more states than the cap is ordinary, not exotic,
+                // and the append below has no bounds test of its own.
+                mut extra_src: Vec<*ASTNode> = Vec.new(p.arena, 16)
+                loop
+                    if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq("|")
+                        Parser_advance(p)
+                        if Parser_check(p, TokenType.Identifier) == false or Parser_lineEnded(p)
+                            Parser_expectedNameInLine(p, PriorSite.Anywhere, "a source state after `|`")
+                            return null
+                        end
+                        Vec_push<*ASTNode>(&extra_src, ASTNode.new(p.arena, NodeType.Identifier, p.current.lexeme, p.current.line))
+                        Parser_advance(p)
+                    else
+                        break
+                    end
+                end
+
+                if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq("->")
+                    Parser_advance(p)
+                else
+                    Parser_expectedInLine(p, PriorSite.Transition, "`->`")
+                    return null
+                end
+                
+                if Parser_check(p, TokenType.Identifier) == false or Parser_lineEnded(p)
+                    Parser_expectedNameInLine(p, PriorSite.Anywhere, "the destination state")
+                    return null
+                end
+                mut dst_node: *ASTNode = ASTNode.new(p.arena, NodeType.Identifier, p.current.lexeme, p.current.line)
+                Parser_advance(p)
+
+                // Check if this transition has contracts (require/ensure/end block)
+                mut has_contracts: bool = false
+                if Parser_check(p, TokenType.Keyword) and p.current.lexeme.eq("require")
+                    has_contracts = true
+                end
+                if Parser_check(p, TokenType.Keyword) and p.current.lexeme.eq("ensure")
+                    has_contracts = true
+                end
+                if Parser_check(p, TokenType.Keyword) and p.current.lexeme.eq("end")
+                    // Empty contracted transition with just 'end'
+                    if has_params
+                        has_contracts = true
+                    end
+                end
+
+                // v1: multi-source (`A | B -> C`) is a simple-transition-only
+                // sugar. Combining it with parameters or contracts would need a
+                // per-source guard the contracted form can't express yet.
+                // EVIDENCE(machines-multi-pure): the parser refuses several sources with parameters or with contracts
+                if extra_src.length > 0 and (has_contracts or has_params)
+                    Parser_errorLine(p, "E_MULTI_SOURCE: a transition with several sources is one line, `on shutdown: Red | Green | Yellow -> Off`, and carries no parameters or contracts — write a transition that takes them with one source each: `on withdraw(amount: i64): Open -> Open`, its `require` / `ensure` lines, then `end`", trans_line)
+                    return null
+                end
+
+                if has_contracts or has_params
+                    // Build TransitionDef node
+                    mut trans_node: *ASTNode = ASTNode.new(p.arena, NodeType.TransitionDef, trans_name, trans_line)
+                    trans_node.right = src_node     // source state
+                    trans_node.condition = dst_node  // destination state
+
+                    // Add parameters as children
+                    for pi in 0 .. param_nodes.length
+                        ASTNode_addChild(trans_node, param_nodes[pi])
+                    end
+
+                    // Parse require clauses
+                    mut last_req: *ASTNode = null
+                    loop
+                        if Parser_check(p, TokenType.Keyword) and p.current.lexeme.eq("require")
+                            Parser_advance(p)
+                            mut req_node: *ASTNode = ASTNode.new(p.arena, NodeType.RequireClause, "require", p.current.line)
+                            req_node.condition = Parser_parseClause(p)
+                            if last_req == null
+                                trans_node.left = req_node
+                            else
+                                last_req.right = req_node
+                            end
+                            last_req = req_node
+                        else
+                            break
+                        end
+                    end
+
+                    // Parse ensure clauses
+                    mut last_ens: *ASTNode = null
+                    loop
+                        if Parser_check(p, TokenType.Keyword) and p.current.lexeme.eq("ensure")
+                            Parser_advance(p)
+                            mut ens_node: *ASTNode = ASTNode.new(p.arena, NodeType.EnsureClause, "ensure", p.current.line)
+                            ens_node.condition = Parser_parseClause(p)
+                            if last_ens == null
+                                trans_node.alt_body = ens_node
+                            else
+                                last_ens.right = ens_node
+                            end
+                            last_ens = ens_node
+                        else
+                            break
+                        end
+                    end
+
+                    // Consume 'end' closing the transition block
+                    Parser_expect(p, "end")
+
+                    Parser_checkDupEvent(p, node, trans_node)
+                    ASTNode_addChild(node, trans_node)
+                else
+                    // Simple one-line transition (backward compat) — BinaryOp.
+                    // left=src, right=dst, children=extra source states (multi-origin).
+                    mut trans_node = ASTNode.new(p.arena, NodeType.BinaryOp, trans_name, trans_line)
+                    trans_node.left = src_node
+                    trans_node.right = dst_node
+                    for si in 0 .. extra_src.length
+                        ASTNode_addChild(trans_node, extra_src[si])
+                    end
+                    Parser_checkDupEvent(p, node, trans_node)
+                    ASTNode_addChild(node, trans_node)
+                end
+            else
+                mut none: Vec<string> = Vec.new(p.arena, 1)
+                Parser_machineMemberError(p, &none)
+                return null
+            end
+        end
+    end
+    
+    Parser_expect(p, "end")
+    return node
+end
+
+@doc(
+    purpose: "Report a compose `on` line that is not `on <event>: <param>.<From> -> <param>.<To> when <condition>` (E_COMPOSE_ON), saying @field(why) and — when the line's own tokens (@field(toks), everything after `on`) can be read into that shape — the line rewritten; then skip the rest of the line."
+    why: "Each malformed part used to be its own uncoded \"Expected '.' between param and state\" or \"Expected 'when' clause\", which named a token rather than the form, and returned out of the whole compose. The rewrite reuses the author's event, states, parameters and guard, so it can be pasted over the line; a part it cannot fill is written as its placeholder."
+)
+fn Parser_composeOnError(p: *Parser, cdef: *ASTNode, toks: *Vec<Token>, line: i64, why: string)
+    mut msg: string = "E_COMPOSE_ON: ".concat(p.arena, why).concat(p.arena, ". A compose transition is `on <event>: <param>.<From> -> <param>.<To> when <condition>`")
+    const fix: string = Parser_composeOnRewrite(p, cdef, toks)
+    if fix.length > 0
+        msg = msg.concat(p.arena, " — here, write `").concat(p.arena, fix).concat(p.arena, "`")
+        if fix.contains("<param>")
+            mut names: string = ""
+            for i in 0 .. cdef.children.length
+                if i > 0 names = names.concat(p.arena, ", ") end
+                names = names.concat(p.arena, cdef.children[i].lexeme)
+            end
+            msg = msg.concat(p.arena, ", `<param>` being the parameter whose machine declares the state (").concat(p.arena, names).concat(p.arena, ")")
+        end
+    end
+    Parser_errorLine(p, msg, line)
+    Parser_syncPastErrorLine(p)
+end
+
+// What `<param>` stands for in a rewrite: the compose's only parameter, or the
+// placeholder when there are several and the line names none.
+fn Parser_composeParamSlot(p: *Parser, cdef: *ASTNode) -> string
+    if cdef.children.length == 1 return cdef.children[0].lexeme end
+    return "<param>"
+end
+
+// One side of a transition, `<param>.<State>`, from the tokens [from, to) of
+// the line: kept when it already is one, prefixed with `param` when it is a
+// bare state, "" when it is neither.
+fn Parser_composeSide(p: *Parser, toks: *Vec<Token>, from: i64, to: i64, param: string) -> string
+    if to - from == 3 and toks[from + 1].lexeme.eq(".")
+        return toks[from].lexeme.concat(p.arena, ".").concat(p.arena, toks[from + 2].lexeme)
+    end
+    if to - from == 1 and toks[from].type == TokenType.Identifier
+        return param.concat(p.arena, ".").concat(p.arena, toks[from].lexeme)
+    end
+    return ""
+end
+
+@doc(
+    purpose: "The compose `on` line whose tokens after `on` are @field(toks), rewritten into `on <event>: <param>.<From> -> <param>.<To> when <condition>`, or \"\" when it has no event or no `->` to read the two sides from."
+    why: "A bare state takes the parameter the OTHER side names, since a transition moves one machine, and a destination naming a second machine takes the source's. When neither side names one it is `<param>` (or the compose's only parameter). A missing guard is written `<condition>` rather than guessed. @field(cdef)"
+)
+fn Parser_composeOnRewrite(p: *Parser, cdef: *ASTNode, toks: *Vec<Token>) -> string
+    if toks.length == 0 or toks[0].type != TokenType.Identifier return "" end
+    mut colon: i64 = 0 - 1
+    mut arrow: i64 = 0 - 1
+    mut when_at: i64 = toks.length
+    for i in 0 .. toks.length
+        const lx: string = toks[i].lexeme
+        if colon < 0 and lx.eq(":") colon = i end
+        if arrow < 0 and lx.eq("->") arrow = i end
+        if when_at == toks.length and lx.eq("when") when_at = i end
+    end
+    if arrow < 0 or when_at < arrow return "" end
+    // With no `:`, the event is the first token and the source follows it.
+    mut src_from: i64 = 1
+    if colon > 0 and colon < arrow src_from = colon + 1 end
+    // A side that already names a parameter lends it to the other; the
+    // source's wins, since the transition moves the source's machine.
+    mut param: string = Parser_composeParamSlot(p, cdef)
+    if arrow - src_from == 3 and toks[src_from + 1].lexeme.eq(".")
+        param = toks[src_from].lexeme
+    elif when_at - (arrow + 1) == 3 and toks[arrow + 2].lexeme.eq(".")
+        param = toks[arrow + 1].lexeme
+    end
+    const src: string = Parser_composeSide(p, toks, src_from, arrow, param)
+    if src.length == 0 return "" end
+    // The destination's state, under the source's parameter.
+    mut dst: string = ""
+    if when_at - (arrow + 1) == 3 and toks[arrow + 2].lexeme.eq(".")
+        dst = param.concat(p.arena, ".").concat(p.arena, toks[arrow + 3].lexeme)
+    else
+        dst = Parser_composeSide(p, toks, arrow + 1, when_at, param)
+    end
+    if dst.length == 0 return "" end
+    mut guard: string = "<condition>"
+    if when_at + 1 < toks.length guard = Parser_joinTokens(p, toks, when_at + 1) end
+    mut out: string = "on ".concat(p.arena, toks[0].lexeme).concat(p.arena, ": ").concat(p.arena, src)
+    out = out.concat(p.arena, " -> ").concat(p.arena, dst).concat(p.arena, " when ").concat(p.arena, guard)
+    return out
+end
+
+// `compose Name(p1: Mach1, p2: Mach2) invariant: <expr> ... end`
+// The verifier walks ComposeDef nodes via Verifier_check (lazy BFS over the
+// product automaton) and emits V004 on invariant violations. The program runs
+// what it proved through the struct of the same name (Parser_composeStruct):
+// codegen fires a member's event through its `when` guards (codegen_compose.blz).
+@doc(
+    purpose: "The struct the composition @field(cdef) declares: `struct <Name>` with one field per parameter, named as the parameter and holding its machine by value."
+    why: "V004 proves the invariant of a model in which every event of a member fires only where its `when` guard holds. The program follows that model only if the members are one value that every guarded event fires through, so the composition is that value: `dl.door.open()` on a field of it is the guarded event. A struct the parser declares is a struct to every later stage, so its layout, literals, field reads and allocator are the ones every struct has."
+)
+fn Parser_composeStruct(p: *Parser, cdef: *ASTNode) -> *ASTNode
+    mut s: *ASTNode = ASTNode.new(p.arena, NodeType.StructDef, cdef.lexeme, cdef.line)
+    s.is_pub = cdef.is_pub
+    for i in 0 .. cdef.children.length
+        const param: *ASTNode = cdef.children[i]
+        if param == null or param.condition == null continue end
+        mut field: *ASTNode = ASTNode.new(p.arena, NodeType.Identifier, param.lexeme, param.line)
+        field.condition = ASTNode.new(p.arena, NodeType.Identifier, param.condition.lexeme, param.condition.line)
+        ASTNode_addChild(s, field)
+    end
+    return s
+end
+
+fn Parser_parseCompose(p: *Parser) -> *ASTNode
+    const outer_construct: Construct = Parser_enter(p, Construct.Compose)
+    defer Parser_leave(p, outer_construct)
+    Parser_expect(p, "compose")
+    if Parser_check(p, TokenType.Identifier) == false or Parser_lineEnded(p)
+        Parser_expectedNameInLine(p, PriorSite.Anywhere, "the composition's name")
+        return null
+    end
+    mut node: *ASTNode = ASTNode.new(p.arena, NodeType.ComposeDef, p.current.lexeme, p.current.line)
+    Parser_advance(p)
+
+    // Parameters: ( name: MachineType, name2: MachineType2, ... )
+    if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq("(")
+        Parser_advance(p)
+        loop
+            if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq(")") break end
+            if Parser_check(p, TokenType.EOF) break end
+            if Parser_check(p, TokenType.Identifier) == false
+                Parser_expectedName(p, PriorSite.Anywhere, "a parameter name")
+                return null
+            end
+            const pname: string = p.current.lexeme
+            const pline: i64 = p.current.line
+            Parser_advance(p)
+            Parser_expect(p, ":")
+            if Parser_check(p, TokenType.Identifier) == false or Parser_lineEnded(p)
+                Parser_expectedNameInLine(p, PriorSite.Anywhere, "the parameter's machine")
+                return null
+            end
+            mut machine_type: *ASTNode = ASTNode.new(p.arena, NodeType.Identifier, p.current.lexeme, p.current.line)
+            Parser_advance(p)
+            mut param_n: *ASTNode = ASTNode.new(p.arena, NodeType.Identifier, pname, pline)
+            param_n.condition = machine_type
+            ASTNode_addChild(node, param_n)
+            if Parser_check(p, TokenType.Operator) == false or p.current.lexeme.eq(",") == false break end
+            Parser_advance(p)
+        end
+        Parser_closeParams(p)
+    end
+
+    // Body: chain of `invariant: <expr>` (in alt_body) and
+    // `on <event>: <param>.<src> -> <param>.<dst> when <expr>` guards (in body).
+    mut last_inv: *ASTNode = null
+    mut last_guard: *ASTNode = null
+    loop
+        Parser_resync(p)
+        if Parser_check(p, TokenType.Keyword) and p.current.lexeme.eq("end") break end
+        // The end of the file before the `end`: E_MISSING_END, below.
+        if Parser_check(p, TokenType.EOF) break end
+        if Parser_check(p, TokenType.Keyword) and p.current.lexeme.eq("invariant")
+            const inv_line: i64 = p.current.line
+            Parser_advance(p)
+            // Optional ':' separator (matches verify_compose.blz syntax)
+            if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq(":")
+                Parser_advance(p)
+            end
+            mut inv_expr: *ASTNode = Parser_parseExpression(p)
+            mut inv_node: *ASTNode = ASTNode.new(p.arena, NodeType.InvariantDecl, "invariant", inv_line)
+            inv_node.condition = inv_expr
+            if last_inv == null
+                node.alt_body = inv_node
+            else
+                last_inv.right = inv_node
+            end
+            last_inv = inv_node
+        elif Parser_check(p, TokenType.Identifier) and p.current.lexeme.eq("on")
+            // Compose guard:
+            //   on <event>: <param>.<src> -> <param>.<dst> when <expr>
+            // Any other shape is E_COMPOSE_ON, which rewrites the line from its
+            // own tokens (snapshotted here, before any is consumed) and skips it.
+            const g_line: i64 = p.current.line
+            mut line_toks: Vec<Token> = Parser_restOfLine(p)
+            Parser_advance(p) // 'on'
+            if Parser_check(p, TokenType.Identifier) == false or p.current.line != g_line
+                Parser_composeOnError(p, node, &line_toks, g_line, "the line names no event after `on`")
+                continue
+            end
+            const g_event: string = p.current.lexeme
+            Parser_advance(p)
+            if Parser_check(p, TokenType.Operator) == false or p.current.lexeme.eq(":") == false
+                Parser_composeOnError(p, node, &line_toks, g_line, "the event name is followed by `:`")
+                continue
+            end
+            Parser_advance(p)
+            // src: <param>.<state>
+            if Parser_check(p, TokenType.Identifier) == false
+                Parser_composeOnError(p, node, &line_toks, g_line, "a transition's source is `<param>.<State>`")
+                continue
+            end
+            const g_src_param: string = p.current.lexeme
+            Parser_advance(p)
+            if Parser_check(p, TokenType.Operator) == false or p.current.lexeme.eq(".") == false
+                Parser_composeOnError(p, node, &line_toks, g_line, "a state in a compose is named through its machine's parameter (`door.Closed`), since two machines may declare the same state")
+                continue
+            end
+            Parser_advance(p)
+            if Parser_check(p, TokenType.Identifier) == false
+                Parser_composeOnError(p, node, &line_toks, g_line, "a transition's source is `<param>.<State>`")
+                continue
+            end
+            mut g_src_node: *ASTNode = ASTNode.new(p.arena, NodeType.Identifier, p.current.lexeme, p.current.line)
+            Parser_advance(p)
+            if Parser_check(p, TokenType.Operator) == false or p.current.lexeme.eq("->") == false
+                Parser_composeOnError(p, node, &line_toks, g_line, "the source and destination are joined by `->`")
+                continue
+            end
+            Parser_advance(p)
+            // dst: <param>.<state>
+            if Parser_check(p, TokenType.Identifier) == false
+                Parser_composeOnError(p, node, &line_toks, g_line, "a transition's destination is `<param>.<State>`")
+                continue
+            end
+            const g_dst_param: string = p.current.lexeme
+            Parser_advance(p)
+            if Parser_check(p, TokenType.Operator) == false or p.current.lexeme.eq(".") == false
+                Parser_composeOnError(p, node, &line_toks, g_line, "a state in a compose is named through its machine's parameter (`door.Open`), since two machines may declare the same state")
+                continue
+            end
+            Parser_advance(p)
+            if Parser_check(p, TokenType.Identifier) == false
+                Parser_composeOnError(p, node, &line_toks, g_line, "a transition's destination is `<param>.<State>`")
+                continue
+            end
+            mut g_dst_node: *ASTNode = ASTNode.new(p.arena, NodeType.Identifier, p.current.lexeme, p.current.line)
+            Parser_advance(p)
+            if g_src_param.eq(g_dst_param) == false
+                Parser_composeOnError(p, node, &line_toks, g_line, "a transition moves ONE machine, so its source and destination name the same parameter ('".concat(p.arena, g_src_param).concat(p.arena, "' and '").concat(p.arena, g_dst_param).concat(p.arena, "' differ); what the other machines must be is the `when` condition"))
+                continue
+            end
+            // 'when' <expr>
+            if Parser_check(p, TokenType.Keyword) == false or p.current.lexeme.eq("when") == false or p.current.line != g_line
+                Parser_composeOnError(p, node, &line_toks, g_line, "a compose transition ends with its guard, `when <condition>` over the other machines' states")
+                continue
+            end
+            Parser_advance(p)
+            mut g_expr: *ASTNode = Parser_parseExpression(p)
+            mut g_node: *ASTNode = ASTNode.new(p.arena, NodeType.ComposeGuard, g_event, g_line)
+            g_node.scope = g_src_param
+            g_node.right = g_src_node
+            g_node.condition = g_dst_node
+            g_node.body = g_expr
+            if last_guard == null
+                node.body = g_node
+            else
+                last_guard.left = g_node
+            end
+            last_guard = g_node
+        else
+            Parser_composeMemberError(p)
+        end
+    end
+    Parser_expect(p, "end")
+    return node
+end

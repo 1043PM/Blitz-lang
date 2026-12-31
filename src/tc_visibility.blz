@@ -1,0 +1,347 @@
+// =========================================================================
+// tc_visibility.blz — the TYPE half of declaration visibility
+// =========================================================================
+// The CALLEE half lives in tc_unknown_fn.blz (TypeChecker_check_visibility),
+// paired with E_UNKNOWN_FN because both ask questions of a resolved callee.
+// This file is its mirror for types, plus E_PRIV_LEAK.
+//
+// Two verdicts, ONE traversal. Both checks need the same thing — every type
+// NAME written inside a type expression, including through pointers, generic
+// arguments, container element types and closure phantom signatures — and they
+// differ only in what they conclude:
+//
+//   E_PRIVATE    a reference from OUTSIDE the type's module to a private type
+//   E_PRIV_LEAK  a `pub` declaration naming a private type, module irrelevant
+//
+// So the structure is walked once into a name list (TC_collect_type_names) and
+// each verdict reads that list. Writing two recursive walkers would have let
+// them drift, which is exactly how a `Vec<Private>` gets caught in one and
+// missed in the other.
+//
+// Defines: TC_collect_type_names, TC_check_type_ref_visibility,
+//          TC_leak_types_of, TC_leak_check_expr, TC_decl_is_pub_named,
+//          TypeChecker_check_visibility_surface
+
+// Base names come from the written type's tree (Ty_base_name), which sets aside both
+// pointer stars and generic arguments. A pointer to a private type is still a
+// reference to it — `*Cursor` in a `pub` signature leaks `Cursor` exactly as
+// `Cursor` does, since the consumer still cannot name it.
+
+import "src/std_unread.blz"
+import "src/tc_error_kind.blz"
+import "src/parser.blz"
+import "src/pkg_qualify.blz"
+import "src/tc_effects.blz"
+import "src/tc_hints.blz"
+import "src/tc_imports.blz"
+import "src/tc_registries.blz"
+import "src/tc_typeresolve.blz"
+import "src/typechecker.blz"
+import "src/error_path.blz"
+import "src/ty.blz"
+
+@doc(
+    purpose: "Collect every type NAME a type expression writes, into `out`."
+    why: "One traversal feeding both visibility verdicts. It descends the three "
+         "ways a type expression nests — the generic-argument chain (`left`, "
+         "linked by `right`), which is also how container element types appear; "
+         "and a closure phantom `fn(T) -> R`, whose parameter types are children "
+         "and whose return type is `condition`. @field(t) @field(out)"
+    why: "The phantom's own name `__fn_type__` is NOT collected: it is codegen's "
+         "encoding, not a declaration anyone can mark `pub`, so judging it would "
+         "report a type the author never wrote."
+)
+fn TC_collect_type_names(tc: *TypeChecker, t: *ASTNode, out: *Vec<string>)
+    if t == null return end
+    if ASTNode_is_fn_type(t)
+        for i in 0 .. t.children.length
+            TC_collect_type_names(tc, t.children[i], out)
+        end
+        TC_collect_type_names(tc, t.condition, out)
+        return
+    end
+    const base: string = Ty_base_name(TC_denotes(tc, t))
+    // A type parameter of the template in scope names that parameter, not a
+    // declaration — even when the program also declares a type so spelled.
+    if base.length > 0 and TC_is_type_param(tc, base) == false
+        out.push(base)
+    end
+    mut arg: *ASTNode = t.left
+    loop
+        if arg == null break end
+        TC_collect_type_names(tc, arg, out)
+        arg = arg.right
+    end
+end
+
+@doc(
+    purpose: "The top-level declaration a written NAME refers to, for visibility — the name itself when it is a declaration (a generic call's is its template's, which its node says), or the union of a variant constructor or tag (`Kind_A`, `Kind_B_`) — or \"\"."
+    why: "Visibility is a property of DECLARATIONS, and several spellings reach one without being its name. Asking the registry for the spelling alone answered \"not a declaration\" for each of them, and that answer is silence: a private union's constructor, an explicitly instantiated private generic, both compiled from another directory. @field(name)"
+)
+fn TC_visibility_owner(tc: *TypeChecker, name: string) -> string
+    if name.length == 0 return "" end
+    if VisibilityRegistry_module(tc.visibility, name).length > 0 return name end
+    mut v: string = name
+    if v.length > 1 and v[v.length - 1] == 95 v = v.slice(tc.arena, 0, v.length - 1) end
+    const parent: string = UnionVariantRegistry_parent(tc.union_variants_reg, v)
+    if parent.length > 0 and VisibilityRegistry_module(tc.visibility, parent).length > 0 return parent end
+    return ""
+end
+
+@doc(
+    purpose: "E_PRIVATE for any NAME — a callee, a literal's type, a method a dot call resolves to, a global const — written outside the module that declares it privately."
+    why: "One question for every position a name is written, resolved through TC_visibility_owner so a spelling that is not itself a declaration still answers for the declaration it names. Callers pass the name as WRITTEN, so the message quotes what the author typed. @field(name)"
+)
+fn TC_check_name_visibility(tc: *TypeChecker, name: string, line: i64)
+    const owner: string = TC_visibility_owner(tc, name)
+    if owner.length == 0 return end
+    if VisibilityRegistry_is_pub(tc.visibility, owner) return end
+    const there: string = VisibilityRegistry_module(tc.visibility, owner)
+    if tc.current_module.eq(there) return end
+    TCHint_private(tc, name, there, line)
+end
+
+@doc(
+    purpose: "E_PRIVATE for a TYPE named from outside its module."
+    why: "The mirror of the callee-side check. Hooked in TypeChecker_check_type_args, "
+         "which every parameter, return and local type annotation already flows "
+         "through, so the type side gains the check at the one place that already "
+         "sees every written type rather than at a list of syntactic sites. @field(t)"
+)
+fn TC_check_type_ref_visibility(tc: *TypeChecker, t: *ASTNode, line: i64)
+    if t == null return end
+    mut names: Vec<string> = Vec_new<string>(tc.arena, 4)
+    TC_collect_type_names(tc, t, &names)
+    for i in 0 .. names.length
+        const n: string = names[i]
+        const there: string = VisibilityRegistry_module(tc.visibility, n)
+        if there.length == 0 continue end
+        if VisibilityRegistry_is_pub(tc.visibility, n) continue end
+        if tc.current_module.eq(there) continue end
+        TCHint_private(tc, n, there, line)
+    end
+end
+
+@doc(
+    purpose: "E_PRIV_LEAK for every private type named in a `pub` declaration's signature."
+    why: "A `pub` declaration that hands back — or demands — a type the consumer "
+         "cannot name is public in spelling only: the call is unwritable. The "
+         "module is deliberately NOT compared here, unlike the E_PRIVATE side: a "
+         "leak is a leak even when declaration and type share a module, which is "
+         "in fact the common case. @field(owner) @field(t)"
+)
+fn TC_leak_types_of(tc: *TypeChecker, owner: string, t: *ASTNode, line: i64)
+    if t == null return end
+    mut names: Vec<string> = Vec_new<string>(tc.arena, 4)
+    TC_collect_type_names(tc, t, &names)
+    for i in 0 .. names.length
+        const n: string = names[i]
+        if VisibilityRegistry_module(tc.visibility, n).length == 0 continue end
+        if VisibilityRegistry_is_pub(tc.visibility, n) continue end
+        TCHint_priv_leak(tc, owner, n, line)
+    end
+end
+
+@doc(
+    purpose: "E_PRIV_LEAK for a private function named inside a `pub` decl's contract predicate."
+    why: "A `require`/`ensure` clause is part of the published contract — `blz doc` "
+         "projects it and `graph query contracts` reports it — so a predicate "
+         "calling a private function shows the consumer a guarantee stated in "
+         "terms they cannot read or reproduce. The leak is NOMINAL, not "
+         "structural: the predicate's own type is `bool`, so no type-level check "
+         "can see it, which is why this walks the expression. @field(e)"
+)
+fn TC_leak_check_expr(tc: *TypeChecker, owner: string, e: *ASTNode, line: i64)
+    if e == null return end
+    // The callees the walks resolved, in either spelling: `require b.ok()`
+    // names `B_ok` exactly as `require B_ok(b)` does (ASTNode_callees_n).
+    for c in 0 .. ASTNode_callees_n(e)
+        const n: string = ASTNode_callees_at(e, c)
+        if VisibilityRegistry_module(tc.visibility, n).length > 0
+            if VisibilityRegistry_is_pub(tc.visibility, n) == false
+                TCHint_priv_leak(tc, owner, n, line)
+            end
+        end
+    end
+    TC_leak_check_expr(tc, owner, e.left, line)
+    TC_leak_check_expr(tc, owner, e.right, line)
+    TC_leak_check_expr(tc, owner, e.condition, line)
+    for i in 0 .. e.children.length
+        TC_leak_check_expr(tc, owner, e.children[i], line)
+    end
+end
+
+// The declaration a top-level child really names: a GenericDef holds its type
+// parameters in `lexeme` and the declaration itself in `body`. Same unwrapping
+// TypeChecker_register_visibility does, and for the same reason.
+fn TC_decl_is_pub_named(decl: *ASTNode) -> *ASTNode
+    if decl == null return null end
+    if decl.type == NodeType.GenericDef and decl.body != null return decl.body end
+    return decl
+end
+
+@doc(
+    purpose: "Run E_PRIV_LEAK over every `pub` top-level declaration's signature."
+    why: "A separate pass rather than a hook in the body walk, because the leak is "
+         "a property of the DECLARATION, not of any use of it — a `pub fn` "
+         "returning a private type is wrong even if nothing ever calls it, and a "
+         "check that only fired at call sites would report it against the caller. "
+         "Runs after extract_globals so every declaration is registered and a "
+         "forward reference resolves. @field(tree)"
+    why: "The signature sites mirror the per-NodeType rows of the ASTNode table: a "
+         "FunctionDef's return type is `condition` and its parameters are children "
+         "carrying their own `condition`; a StructDef field type and a UnionVariant "
+         "payload type BOTH live in `member->condition`; contracts hang off `left` "
+         "(require) and `alt_body` (ensure)."
+)
+fn TypeChecker_check_visibility_surface(tc: *TypeChecker, tree: *ASTNode)
+    if tree == null return end
+    // A leak is reported at the declaration that has it, so the locus follows
+    // the file boundaries too — tracking the module alone printed a stdlib
+    // line number under the name of whichever file the pass was entered from.
+    const entry_file: string = tc.current_file
+    const entry_params: string = tc.generic_params
+    for i in 0 .. tree.children.length
+        mut child: *ASTNode = tree.children[i]
+        if child == null continue end
+        if child.type == NodeType.FileBoundary
+            tc.current_module = TC_module_of_file(tc, child.lexeme)
+            tc.current_file = child.lexeme
+            continue
+        end
+        if child.is_pub == false continue end
+        mut decl: *ASTNode = TC_decl_is_pub_named(child)
+        if decl == null continue end
+        const owner: string = decl.lexeme
+        // A generic's signature is read with its type parameters in scope, as
+        // the body walk reads it.
+        tc.generic_params = entry_params
+        if child.type == NodeType.GenericDef tc.generic_params = child.lexeme end
+
+        if decl.type == NodeType.FunctionDef
+            // return type
+            TC_leak_types_of(tc, owner, decl.condition, decl.line)
+            mut e: *ASTNode = ASTNode_error_set(decl)
+            loop
+                if e == null break end
+                TC_leak_types_of(tc, owner, TC_kind_enum_node(tc, e), decl.line)
+                e = e.right
+            end
+            // parameters
+            for pi in 0 .. decl.children.length
+                mut p: *ASTNode = decl.children[pi]
+                if p == null continue end
+                TC_leak_types_of(tc, owner, p.condition, p.line)
+            end
+            // Its contract predicates are judged by TC_check_contract_visibility,
+            // after the body pass has resolved the calls they make.
+            continue
+        end
+
+        if decl.type == NodeType.StructDef or decl.type == NodeType.ResourceDef or decl.type == NodeType.UnionDef
+            // A StructDef field type and a UnionVariant payload type both live in
+            // member->condition (null for a no-payload variant).
+            for fi in 0 .. decl.children.length
+                mut m: *ASTNode = decl.children[fi]
+                if m == null continue end
+                TC_leak_types_of(tc, owner, m.condition, m.line)
+            end
+            continue
+        end
+
+        if decl.type == NodeType.VariableDecl
+            TC_leak_types_of(tc, owner, decl.condition, decl.line)
+            continue
+        end
+    end
+    tc.generic_params = entry_params
+    tc.current_file = entry_file
+end
+
+@doc(
+    purpose: "E_PRIV_LEAK for a private function named inside a `pub` function's `require`/`ensure` predicates."
+    why: "Split from TypeChecker_check_visibility_surface because a predicate's CALLS are named by the callee the body pass resolves (ASTNode_callee): `require b.ok()` names `B_ok` only once the receiver's type is known, so this runs after that pass, where the signature checks do not need to wait. Judged off the record, the dot form a predicate is written in leaks exactly as the prefix form does. @field(tree)"
+)
+fn TC_check_contract_visibility(tc: *TypeChecker, tree: *ASTNode)
+    if tree == null return end
+    const entry_file: string = tc.current_file
+    const entry_module: string = tc.current_module
+    for i in 0 .. tree.children.length
+        mut child: *ASTNode = tree.children[i]
+        if child == null continue end
+        if child.type == NodeType.FileBoundary
+            tc.current_module = TC_module_of_file(tc, child.lexeme)
+            tc.current_file = child.lexeme
+            continue
+        end
+        if child.is_pub == false continue end
+        mut decl: *ASTNode = TC_decl_is_pub_named(child)
+        if decl == null or decl.type != NodeType.FunctionDef continue end
+        // require chain (left) and ensure chain (alt_body)
+        mut rq: *ASTNode = decl.left
+        loop
+            if rq == null break end
+            TC_leak_check_expr(tc, decl.lexeme, rq.condition, rq.line)
+            rq = rq.right
+        end
+        mut en: *ASTNode = decl.alt_body
+        loop
+            if en == null break end
+            TC_leak_check_expr(tc, decl.lexeme, en.condition, en.line)
+            en = en.right
+        end
+    end
+    tc.current_file = entry_file
+    tc.current_module = entry_module
+end
+
+struct TCPrivateHit
+    // The qualified spelling, "" when no module declares the name privately.
+    qualified: string
+    // The file of the declaration, as its FileBoundary spells it.
+    file: string
+end
+
+@doc(
+    purpose: "The qualified spelling a module PRIVATE written @field(name) was renamed to by PkgQ_qualify_program — the declaration's own, or for a name built on a private TYPE (`Shape_Circle` on a private `Shape`) that name on the type's qualified spelling — and the file declaring it; an empty hit when no module declares @field(name) privately."
+    why: "Qualification renames a module's private declarations and every reference inside their own module, so a reference from OUTSIDE still spells the original name and finds nothing. That is still the E_PRIVATE mistake, not an unknown name: this is what lets the unknown-name reporters say so, naming what was written (`Kind.A`, through the member the qualified spelling is) and marking the import the reference travelled. Scanned only on the error path. @field(name)"
+)
+fn TC_private_qualified(tc: *TypeChecker, name: string) -> TCPrivateHit
+    StdReach_heads(tc.named.reach, name)
+    ErrorPath_enter(tc.arena, "module-private scan")
+    const none = TCPrivateHit { qualified: "", file: "" }
+    if tc.program == null or name.length == 0 return none end
+    mut cur: string = ""
+    for i in 0 .. tc.program.children.length
+        mut c: *ASTNode = tc.program.children[i]
+        if c == null continue end
+        if c.type == NodeType.FileBoundary
+            cur = c.lexeme
+            continue
+        end
+        const q: string = PkgQ_decl_name(c)
+        const orig: string = PkgQ_original(tc.arena, q)
+        if orig.length == 0 continue end
+        if orig.eq(name) return TCPrivateHit { qualified: q, file: cur } end
+        if PkgQ_decl_is_prefix(c) and name.startsWith(orig.concat(tc.arena, "_"))
+            return TCPrivateHit { qualified: q.concat(tc.arena, name.slice(tc.arena, orig.length, name.length)), file: cur }
+        end
+    end
+    return none
+end
+
+// E_PRIVATE for a module private named from outside its module, reported by
+// an unknown-name path in place of its own message. False when @field(name)
+// is no module's private, or is named from inside its own module.
+fn TC_report_pkg_private(tc: *TypeChecker, name: string, line: i64) -> bool
+    const hit: TCPrivateHit = TC_private_qualified(tc, name)
+    const q: string = hit.qualified
+    if q.length == 0 return false end
+    const m: string = TC_module_of_file(tc, hit.file)
+    if m.eq(tc.current_module) return false end
+    // The reference reached the declaration through an import, which it used.
+    TC_scope_use(tc, q, line)
+    TCHint_private(tc, q, m, line)
+    return true
+end
+

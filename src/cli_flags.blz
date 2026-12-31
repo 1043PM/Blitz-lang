@@ -1,0 +1,262 @@
+// src/cli_flags.blz — the flag table of every blitzc command, and the one
+// reader of a command line against it.
+//
+// A command line is applied in full or rejected: every argument is a flag the
+// command takes (with a value it takes), or a positional the command has a use
+// for. The table below is the only list of flags; the reader recognizes a flag
+// by it and E_UNKNOWN_FLAG prints it, so no command can accept a flag it does
+// not list, list one it does not accept, or let an argument through unread.
+//
+// Defines:
+//   Cli_flag_row      the table, one `<command>\t<flag>` row per flag
+//   Cli_flag          the flags of one command, by index
+//   Cli_flag_match    the flag of a command that an argument is an instance of
+//   Cli_flag_key      the prefix an argument must begin with to be a flag
+//   Cli_flag_list     one command's flags, comma-separated
+//   Cli_parse         a command line read against one command's flags
+//   Cli_extra         E_EXTRA_ARG for a positional the command has no use for
+//   Cli_problem       the first refusal of a command line that checks no values
+//   Cli_int_flag      an integer flag's value, or E_FLAG_VALUE
+//   Cli_target_flag   `--target=`'s value, or E_FLAG_VALUE
+//   Cli_refuses       the ablation question every command-line refusal asks
+
+import "std/os.blz"
+import "src/effect_kinds.blz"
+import "src/diag_ablate.blz"
+
+// A command line that can't be carried out as written: a flag whose value is
+// none that it takes. The text is the whole message, its code first.
+enum UsageError
+    BadFlag
+end
+
+@doc(
+    purpose: "Row @field(i) of the flag table — `<command>\\t<flag>`, the flag spelled as the command's usage line spells it — or \"\" past the last row."
+    why: "The ONE list of every flag of every command. `<command>` is the words after `blitzc` that select the command (`graph query`), and `blitzc` for the compiling commands (run, verify, doc, testgen, api, a plain compile), which share their flags. A flag is spelled three ways, and the spelling says how its value is read: `--name` takes none, `--name=<v>` takes the text after the `=`, and `--name <v>` takes the next argument."
+)
+fn Cli_flag_row(i: i64) -> string
+    match i
+        case 0  => return "blitzc\t--json"
+        case 1  => return "blitzc\t--trace=<mode>"
+        case 2  => return "blitzc\t--trace-file=<path>"
+        case 3  => return "blitzc\t--task-grace-ms=<n>"
+        case 4  => return "blitzc\t--task-stack-kb=<n>"
+        case 5  => return "blitzc\t--verify-limit=<n>"
+        case 6  => return "blitzc\t--arena-mb=<n>"
+        case 7  => return "blitzc\t--target=<triple>"
+        case 8  => return "graph query\t--target=<triple>"
+        case 9  => return "graph patch\t--op <opspec>"
+        case 10 => return "graph patch\t--expect-file-hash <h16>"
+        case 11 => return "graph patch\t--dry-run"
+        case 12 => return "graph patch\t--with-index"
+        case 13 => return "graph patch\t--verify-limit=<n>"
+        case 14 => return "graph patch\t--strict-docs"
+        case 15 => return "graph patch\t--partial"
+        case 16 => return "cert\t--mutation"
+        case 17 => return "spec\t--json"
+        case 18 => return "mutate\t--decl <id>"
+        case 19 => return "mutate\t--file <path>"
+        case 20 => return "mutate\t--json"
+        case 21 => return "mutate\t--timeout=<s>"
+        case 22 => return "mutate\t--jobs=<n>"
+        case 23 => return "mutate\t--fresh"
+        case 24 => return "mutate\t--list"
+        case 25 => return "mutate\t--separate"
+        case 26 => return "mutate\t--suite"
+        case 27 => return "mutate\t--survivors"
+        case 28 => return "blitzc\t--checked"
+        case 29 => return "graph surface\t--program=<root.blz>"
+        case 30 => return "graph surface\t--summary"
+        case 31 => return "graph surface\t--fields"
+        case _  => return ""
+    end
+end
+
+@doc(
+    purpose: "The @field(n)-th flag (from 0) that @field(command) takes, spelled as Cli_flag_row spells it, or \"\" past its last."
+    why: "A command with no row takes no flags: `graph dump`, `cert diff`, `fleet`, `version` and `gcc-report` read only positionals, so every `-` argument given to one of them is E_UNKNOWN_FLAG."
+)
+fn Cli_flag(arena: *Arena, command: string, n: i64) -> string
+    mut seen: i64 = 0
+    mut i: i64 = 0
+    loop
+        const row: string = Cli_flag_row(i)
+        if row.length == 0 return "" end
+        const tab: i64 = row.indexOf("\t")
+        if row.slice(arena, 0, tab).eq(command)
+            if seen == n return row.slice(arena, tab + 1, row.length) end
+            seen = seen + 1
+        end
+        i = i + 1
+    end
+end
+
+// The prefix an argument must begin with to be flag @spelling: through the `=`,
+// up to the space before a value that is the next argument, or all of it.
+fn Cli_flag_key(arena: *Arena, spelling: string) -> string
+    const eq: i64 = spelling.indexOf("=")
+    if eq >= 0 return spelling.slice(arena, 0, eq + 1) end
+    const sp: i64 = spelling.indexOf(" ")
+    if sp >= 0 return spelling.slice(arena, 0, sp) end
+    return spelling
+end
+
+// Does flag @spelling take the NEXT argument as its value (`--op <opspec>`)?
+fn Cli_flag_takes_next(spelling: string) -> bool
+    return spelling.indexOf("=") < 0 and spelling.indexOf(" ") >= 0
+end
+
+@doc(
+    purpose: "The flag of @field(command) that @field(arg) is an instance of, as the table spells it, or \"\" when it is none of them."
+    why: "A `--name=` flag matches any argument that begins with its key — the value is checked by the command, where the message can name the flag — and every other flag matches only its key, exactly."
+)
+fn Cli_flag_match(arena: *Arena, command: string, arg: string) -> string
+    mut i: i64 = 0
+    loop
+        const spelling: string = Cli_flag(arena, command, i)
+        if spelling.length == 0 break end
+        const key: string = Cli_flag_key(arena, spelling)
+        if key.endsWith("=")
+            if arg.startsWith(key) return spelling end
+        elif arg.eq(key)
+            return spelling
+        end
+        i = i + 1
+    end
+    return ""
+end
+
+// Every flag of @command, comma-separated, as E_UNKNOWN_FLAG lists them.
+fn Cli_flag_list(arena: *Arena, command: string) -> string
+    mut sb = StringBuilder.new(arena, 128)
+    mut i: i64 = 0
+    loop
+        const spelling: string = Cli_flag(arena, command, i)
+        if spelling.length == 0 break end
+        if i > 0 sb.append(", ") end
+        sb.append(spelling)
+        i = i + 1
+    end
+    return sb.build()
+end
+
+@doc(
+    purpose: "The E_UNKNOWN_FLAG message for @field(arg), an argument beginning with `-` that is no flag of @field(command): it names the flags the command does take, or says it takes none."
+)
+fn Cli_unknown_flag(arena: *Arena, command: string, arg: string) -> string
+    const list: string = Cli_flag_list(arena, command)
+    if command.eq("blitzc")
+        return f"E_UNKNOWN_FLAG: '{arg}' is not a blitzc flag. The flags are: {list}"
+    end
+    if list.length == 0
+        return f"E_UNKNOWN_FLAG: '{arg}' is not a flag of `{command}`, which takes no flags"
+    end
+    return f"E_UNKNOWN_FLAG: '{arg}' is not a flag of `{command}`. The flags are: {list}"
+end
+
+@doc(
+    purpose: "A command line read against the flags of @field(command): each flag argument with the table spelling it matched and its value, in argv order, and the positionals."
+    why: "@field(problems) holds, per flag argument, the refusal it already is — E_UNKNOWN_FLAG for one the command does not take (its spelling is then \"\" and its value the argument), E_FLAG_VALUE for a `--name <v>` flag with nothing after it — and \"\" otherwise. The command walks the flags in order and judges each value itself, so the first refusal it reports is the first argument that is wrong, whichever kind of wrong it is."
+)
+struct CliArgs
+    command: string
+    flags: Vec<string>
+    values: Vec<string>
+    problems: Vec<string>
+    positionals: Vec<string>
+end
+
+@doc(
+    purpose: "Read argv from index @field(from) against the flags of @field(command): an argument beginning with `-` is a flag, every other one a positional."
+    why: "A positional cannot begin with `-`, in any command: one that could would make `--bogus` a file or a name, which is the silence this reader exists to end. A `test` block whose name begins with `-` is still reached by its id (`test:-1 stops`)."
+)
+fn Cli_parse(arena: *Arena, command: string, from: i64) -> CliArgs
+    mut a: CliArgs = CliArgs {
+        command: command,
+        flags: Vec.new(arena, 4),
+        values: Vec.new(arena, 4),
+        problems: Vec.new(arena, 4),
+        positionals: Vec.new(arena, 4)
+    }
+    mut i: i64 = from
+    loop
+        if i >= OS.argCount() break end
+        const arg: string = OS.getArg(arena, i)
+        i = i + 1
+        if arg.startsWith("-") == false
+            a.positionals.push(arg)
+            continue
+        end
+        const spelling: string = Cli_flag_match(arena, command, arg)
+        mut value: string = ""
+        mut problem: string = ""
+        if spelling.length == 0
+            value = arg
+            problem = Cli_unknown_flag(arena, command, arg)
+        elif Cli_flag_takes_next(spelling)
+            if i < OS.argCount()
+                value = OS.getArg(arena, i)
+                i = i + 1
+            else
+                problem = f"E_FLAG_VALUE: {spelling} takes a value, and nothing follows '{arg}'"
+            end
+        else
+            value = arg.slice(arena, Cli_flag_key(arena, spelling).length, arg.length)
+        end
+        a.flags.push(spelling)
+        a.values.push(value)
+        a.problems.push(problem)
+    end
+    return a
+end
+
+@doc(
+    purpose: "E_EXTRA_ARG for the first positional of @field(a) past the @field(max) its command has a use for, or \"\" when there is none; @field(takes) is what the command does take, as its usage line spells it."
+)
+fn Cli_extra(arena: *Arena, a: *CliArgs, max: i64, takes: string) -> string
+    if a.positionals.length <= max return "" end
+    return f"E_EXTRA_ARG: unexpected argument '{a.positionals[max]}': `{a.command}` takes {takes}"
+end
+
+@doc(
+    purpose: "The first refusal of @field(a) — a flag it does not take, or a flag missing its value — and then E_EXTRA_ARG past @field(max) positionals; \"\" when the command line is one the command applies in full."
+    why: "For the commands whose flags carry no value to judge (every `--name` flag, and `--name <v>` flags that take any text): the reader has already refused everything there is to refuse."
+)
+fn Cli_problem(arena: *Arena, a: *CliArgs, max: i64, takes: string) -> string
+    for i in 0 .. a.problems.length
+        if a.problems[i].length > 0 return a.problems[i] end
+    end
+    return Cli_extra(arena, a, max, takes)
+end
+
+@doc(
+    purpose: "The integer value of numeric flag @field(spelling), written @field(value); Error carries the E_FLAG_VALUE message."
+    why: "A value that does not parse used to leave the default in place without a word, so `--verify-limit=5O000` verified with 50000 and said nothing. @field(positive) is for the flags whose meaning has no zero or negative: a limit, and an arena size the compiler allocates before anything else runs."
+)
+fn Cli_int_flag(arena: *Arena, spelling: string, value: string, positive: bool) -> Result<i64>
+    const n: Result<i64> = value.toInt()
+    if positive
+        if n.ok and n.value > 0 return n end
+        return Error(UsageError.BadFlag, f"E_FLAG_VALUE: {spelling} takes a positive integer, not '{value}'")
+    end
+    if n.ok return n end
+    return Error(UsageError.BadFlag, f"E_FLAG_VALUE: {spelling} takes an integer, not '{value}'")
+end
+
+@doc(
+    purpose: "The target triple @field(value) of `--target=<triple>`; Error carries the E_FLAG_VALUE message naming the targets that exist."
+    why: "One check for every command that applies the flag, so a triple one command accepts is a triple every command accepts."
+)
+fn Cli_target_flag(arena: *Arena, value: string) -> Result<string>
+    if Target_known(value) return Ok(value) end
+    return Error(UsageError.BadFlag, f"E_FLAG_VALUE: --target=<triple> takes one of {Target_list(arena)}, not '{value}' — a program built without --target is native")
+end
+
+@doc(
+    purpose: "Is @field(problem) a refusal this command line must report — non-empty, and its code not disabled?"
+    why: "Every command-line refusal of every command asks here, under the one stage name the command line reports as (src/diag_ablate.blz), so disabling E_UNKNOWN_FLAG disables it in every command at once, and the command then goes on as if the check did not exist."
+)
+fn Cli_refuses(arena: *Arena, problem: string) -> bool
+    if problem.length == 0 return false end
+    return Ablate_drops_msg(arena, "Main", problem) == false
+end

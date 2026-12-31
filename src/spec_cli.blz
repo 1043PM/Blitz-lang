@@ -1,0 +1,290 @@
+// --- `blitz spec` — pin and read the spec lock (R70 R8, #164) ---
+//
+// The author's side of the lock in src/spec_lock.blz: `spec pin` writes an
+// item's current hash into `blitz.spec.lock`, `spec status` reads the lock
+// against the program with the same resolver every compile uses. Separate
+// from the lock itself so that api.blz, which runs the check inside its
+// pipeline, can import the lock without a cycle through the error envelope.
+//
+//   blitzc spec pin <file.blz> <item>...   [--json]
+//   blitzc spec status <file.blz>          [--json]
+//
+// Defines: SpecLock_report, SpecLock_front, SpecLock_pin, SpecLock_status,
+//          SpecLock_main
+
+import "src/cli_flags.blz"
+import "src/parser.blz"
+import "src/typechecker.blz"
+import "src/contract_verifier.blz"
+import "src/pkg.blz"
+import "src/error_collector.blz"
+import "src/diag_ablate.blz"
+import "src/json_emit.blz"
+import "src/api.blz"
+import "src/spec_lock.blz"
+
+@doc(
+    purpose: "Report the lock's E_SPEC_LOCK diagnostics the way the mode wants them — the api error envelope under @field(json), one line per error on stdout for a verdict command (@field(to_stdout)) and on stderr otherwise — and say whether there were any."
+    why: "One reporter for `run`, `test`, `verify`, `api`, `cert` and `spec status`: the same text and the same envelope wherever a lock refuses a program."
+)
+fn SpecLock_report(sl: *SpecLock, json: bool, to_stdout: bool) -> bool
+    if sl.has_error == false return false end
+    if json
+        API_emitErrorReport("spec", "e_spec_", sl.errors)
+        return true
+    end
+    for i in 0 .. ErrorList_count(sl.errors)
+        if to_stdout
+            println(sl.errors.messages[i])
+        else
+            eprintln(sl.errors.messages[i])
+        end
+    end
+    return true
+end
+
+// ── The `spec` command ──────────────────────────────────────────────────────
+
+@doc(
+    purpose: "Parse, typecheck and contract-verify @field(file) for the `spec` verbs; the program's AST, or null after the diagnostics were reported (as the api envelope under @field(json), as text otherwise)."
+    why: "A pin is a hash of what the contract verifier records, and the verifier reads a typechecked tree: a program that does not compile has no specification to pin yet."
+)
+@path(file)
+fn SpecLock_front(arena: *Arena, file: string, json: bool, cv: *ContractVerifier) -> *ASTNode
+    const fr: Result<string> = File.read(arena, file)
+    if fr.ok == false
+        if json
+            print("{")
+            JSON_emitToolIdent()
+            JSON_emitKeyBool("success", false)
+            print(",\"error\":{")
+            JSON_emitKeyStr("type", "IOError")
+            print(",")
+            JSON_emitKeyStr("message", f"cannot read {file}: {fr.error}")
+            println("}}")
+        else
+            eprintln(f"spec: cannot read {file}: {fr.error}")
+        end
+        return null
+    end
+    mut p: Parser = Parser_new_program(arena, fr.value, json, file)
+    mut ast: *ASTNode = Parser_parseProgram(&p)
+    if p.has_error
+        if json API_emitErrorReport("syntax", "e_syntax_", p.errors) end
+        return null
+    end
+    // EVIDENCE(src-std-kept): spec's TypeChecker is made with naming off
+    mut tc: TypeChecker = TypeChecker.new(arena, json)
+    TypeChecker_check(&tc, ast)
+    if tc.has_error
+        if json API_emitErrorReport("typecheck", "e_sem_", tc.errors) end
+        return null
+    end
+    ContractVerifier_check(cv, ast, tc.instances, tc.effects_reg)
+    return ast
+end
+
+@doc(
+    purpose: "`spec pin <file.blz> <item>...`: resolve every item in the program, refuse the whole command (E_SPEC_ITEM) when one cannot be pinned, else write each item's current hash into the nearest lock — creating `blitz.spec.lock` beside the file when none applies — and report what was pinned."
+    why: "All-or-nothing, so a typo in one item never leaves the lock half-updated. Re-pinning an item that is already pinned replaces its hash: that is how the author changes a pinned specification on purpose, and the lock file's diff shows it."
+)
+@path(file)
+fn SpecLock_pin(arena: *Arena, file: string, ids: *Vec<string>, json: bool) -> i64
+    mut cv: ContractVerifier = ContractVerifier.new(arena, false)
+    const ast: *ASTNode = SpecLock_front(arena, file, json, &cv)
+    if ast == null return 1 end
+    mut path: string = SpecLock_find(arena, file)
+    mut sl: SpecLock = SpecLock_new(arena, path)
+    if path.length > 0
+        sl = SpecLock_load(arena, path)
+        if SpecLock_report(&sl, json, false) return 1 end
+    else
+        path = Pkg_path_join(arena, Pkg_dirname(arena, file), SPEC_LOCK_FILE)
+        sl.path = path
+    end
+    mut pinned_ids: Vec<string> = Vec.new(arena, ids.length)
+    mut pinned_hashes: Vec<string> = Vec.new(arena, ids.length)
+    mut pinned_notes: Vec<string> = Vec.new(arena, ids.length)
+    for i in 0 .. ids.length
+        const id: string = ids[i]
+        const it: SpecItem = SpecLock_item(arena, &cv, ast, file, id)
+        if it.found == false and Ablate_drops(arena, "Spec", "E_SPEC_ITEM") == false
+            const msg: string = f"E_SPEC_ITEM: {id} cannot be pinned: {it.why}"
+            if json
+                print("{")
+                JSON_emitToolIdent()
+                JSON_emitKeyBool("success", false)
+                print(",\"error\":{")
+                JSON_emitKeyStr("type", "UsageError")
+                print(",")
+                JSON_emitKeyStr("code", "E_SPEC_ITEM")
+                print(",")
+                JSON_emitKeyStr("message", msg)
+                println("}}")
+            else
+                eprintln(msg)
+            end
+            return 1
+        end
+        mut at: i64 = -1
+        for k in 0 .. sl.items.length
+            if sl.items[k].eq(id) at = k end
+        end
+        if at < 0
+            sl.items.push(id)
+            sl.hashes.push(it.hash)
+            sl.notes.push(it.note)
+        else
+            sl.hashes[at] = it.hash
+            sl.notes[at] = it.note
+        end
+        pinned_ids.push(id)
+        pinned_hashes.push(it.hash)
+        pinned_notes.push(it.note)
+    end
+    const wr: Result<void> = File.write(path, SpecLock_render(arena, &sl))
+    if wr.ok == false
+        if json
+            print("{")
+            JSON_emitToolIdent()
+            JSON_emitKeyBool("success", false)
+            print(",\"error\":{")
+            JSON_emitKeyStr("type", "IOError")
+            print(",")
+            JSON_emitKeyStr("message", f"cannot write {path}: {wr.error}")
+            println("}}")
+        else
+            eprintln(f"spec: cannot write {path}: {wr.error}")
+        end
+        return 1
+    end
+    if json
+        print("{")
+        JSON_emitToolIdent()
+        JSON_emitKeyBool("success", true)
+        print(",")
+        JSON_emitKeyStr("lock", path)
+        print(",\"pinned\":[")
+        for i in 0 .. pinned_ids.length
+            if i > 0 print(",") end
+            print("{")
+            JSON_emitKeyStr("item", pinned_ids[i])
+            print(",")
+            JSON_emitKeyStr("hash", pinned_hashes[i])
+            print(",")
+            JSON_emitKeyStr("note", pinned_notes[i])
+            print("}")
+        end
+        println("]}")
+    else
+        for i in 0 .. pinned_ids.length
+            println(f"pinned {pinned_ids[i]}\t{pinned_hashes[i]}\t{pinned_notes[i]}")
+        end
+        println(f"{pinned_ids.length} item(s) pinned in {path}")
+    end
+    return 0
+end
+
+@doc(
+    purpose: "`spec status <file.blz>`: the lock that applies to the file and the status of every pinned item — `ok`, `changed` or `missing` with both hashes — as lines, or as one JSON document under `--json`; exit 1 when any item is not `ok`, with the E_SPEC_LOCK text of each."
+    why: "The author's view of the lock before and after a change: the same resolver the compile uses, so `status` never says `ok` for a program the compile would refuse."
+)
+@path(file)
+fn SpecLock_status(arena: *Arena, file: string, json: bool) -> i64
+    mut cv: ContractVerifier = ContractVerifier.new(arena, false)
+    const ast: *ASTNode = SpecLock_front(arena, file, json, &cv)
+    if ast == null return 1 end
+    mut sl: SpecLock = SpecLock_check(arena, &cv, ast, file)
+    if json
+        print("{")
+        JSON_emitToolIdent()
+        JSON_emitKeyBool("success", sl.has_error == false)
+        print(",")
+        SpecLock_emit_json(&sl)
+        print(",\"errors\":[")
+        for i in 0 .. ErrorList_count(sl.errors)
+            if i > 0 print(",") end
+            JSON_emitError("e_spec_", i, Ablate_code_of(arena, sl.errors.messages[i]), "error", sl.errors.messages[i], sl.errors.lines[i])
+            print("}")
+        end
+        println("]}")
+    else
+        if sl.path.length == 0
+            println(f"no spec lock applies to {file} (no blitz.spec.lock at or above its directory)")
+        else
+            println(f"spec lock {sl.path}: {sl.items.length} pinned item(s)")
+        end
+        for i in 0 .. sl.items.length
+            mut st: string = "unchecked"
+            if i < sl.status.length st = sl.status[i] end
+            println(f"{st}\t{sl.items[i]}\tpinned {sl.hashes[i]}\tnow {sl.now_hashes[i]}\t{sl.notes[i]}")
+        end
+        for i in 0 .. ErrorList_count(sl.errors)
+            println(sl.errors.messages[i])
+        end
+    end
+    if sl.has_error return 1 end
+    return 0
+end
+
+// Entry point. argv: 0=prog 1=spec 2=<verb> 3=<file.blz> 4..=<item>... [--json]
+@doc(
+    purpose: "The `spec` command: `pin <file.blz> <item>...` writes the lock, `status <file.blz>` reads it against the program; `--json` anywhere after the verb selects the JSON document."
+    why: "Two verbs, one resolver: the author pins by the ids `graph dump` prints and checks by the same ids. There is no `unpin` verb: a line removed from the lock is the unpin, and it is a visible edit of the author's file."
+)
+fn SpecLock_main(arena: *Arena) -> i64
+    const usage: string = "usage: blitzc spec pin <file.blz> <item>... | blitzc spec status <file.blz>   [--json]   (an item is fn:<name>, struct:<name>, machine:<name> or test:<name>)"
+    const cl: CliArgs = Cli_parse(arena, "spec", 2)
+    mut json: bool = false
+    for fi in 0 .. cl.flags.length
+        if cl.flags[fi].eq("--json") json = true end
+    end
+    const words: Vec<string> = cl.positionals
+    // `status` reads one file; `pin` takes the file and any number of items.
+    mut max: i64 = words.length
+    if words.length > 0 and words[0].eq("status") max = 2 end
+    const problem: string = Cli_problem(arena, &cl, max, "status <file.blz>")
+    if Cli_refuses(arena, problem) return SpecLock_usage_fail(arena, json, problem) end
+    if words.length < 2 return SpecLock_usage_fail(arena, json, usage) end
+    const verb: string = words[0]
+    const file: string = words[1]
+    if verb.eq("status")
+        return SpecLock_status(arena, file, json)
+    end
+    if verb.eq("pin")
+        if words.length < 3
+            if json return SpecLock_usage_fail(arena, json, "spec pin: name at least one item to pin") end
+            return SpecLock_usage_fail(arena, json, "spec pin: name at least one item to pin (fn:<name>, struct:<name>, machine:<name> or test:<name>)")
+        end
+        mut ids: Vec<string> = Vec.new(arena, words.length)
+        for i in 2 .. words.length
+            ids.push(words[i])
+        end
+        return SpecLock_pin(arena, file, &ids, json)
+    end
+    return SpecLock_usage_fail(arena, json, usage)
+end
+
+// A `spec` command line it does not apply: one UsageError document under
+// --json (with the message's code, when it carries one), else the message on
+// stderr; exit 1.
+fn SpecLock_usage_fail(arena: *Arena, json: bool, msg: string) -> i64
+    if json
+        print("{")
+        JSON_emitToolIdent()
+        JSON_emitKeyBool("success", false)
+        print(",\"error\":{")
+        JSON_emitKeyStr("type", "UsageError")
+        print(",")
+        const code: string = Ablate_code_of(arena, msg)
+        if code.length > 0
+            JSON_emitKeyStr("code", code)
+            print(",")
+        end
+        JSON_emitKeyStr("message", msg)
+        println("}}")
+    else
+        eprintln(msg)
+    end
+    return 1
+end

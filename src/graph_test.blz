@@ -1,0 +1,191 @@
+// Unit tests for the `blitz graph` protocol helpers (src/graph.blz).
+// End-to-end CLI behavior (lock, atomic write, gate rejection) is covered by
+// test/api_test_graph.sh; these blocks pin the pure building blocks.
+//
+// This file lives in `src/` — the SAME MODULE as what it tests — so it reaches
+// these helpers without any of them being `pub`. They are internal building
+// blocks of the graph protocol, not API: promoting nine of them to the module's
+// public surface just so a file in `test/` could name them would have made the
+// test's location decide the API, which is backwards.
+
+import "src/graph.blz"
+import "src/error_collector.blz"
+
+// NOTE: assertEq operands are bound to typed consts first — the intrinsic's
+// type dispatch doesn't yet resolve a CALL's string return type (flagged as a
+// follow-up interaction gap; identifiers dispatch fine).
+
+test "split/join round-trips byte-identically (LF + trailing newline)"
+    const src: string = "a\nbb\n\nccc\n"
+    const gl: GraphLines = Graph_split_lines(ambient, src)
+    assertEq(gl.length, 5)?
+    const joined: string = Graph_join_lines(ambient, &gl.items, gl.length)
+    assertEq(joined, src)?
+end
+
+test "split/join round-trips CRLF bytes untouched"
+    const src: string = "a\r\nbb\r\n"
+    const gl: GraphLines = Graph_split_lines(ambient, src)
+    const joined: string = Graph_join_lines(ambient, &gl.items, gl.length)
+    assertEq(joined, src)?
+end
+
+test "span canonical strips CR — hash is EOL-independent"
+    const lf: GraphLines = Graph_split_lines(ambient, "fn f()\n    x\nend\n")
+    const crlf: GraphLines = Graph_split_lines(ambient, "fn f()\r\n    x\r\nend\r\n")
+    const a: string = Graph_span_canonical(ambient, &lf.items, lf.length, 1, 3)
+    const b: string = Graph_span_canonical(ambient, &crlf.items, crlf.length, 1, 3)
+    assertEq(a, b)?
+    const ha: string = Graph_hash16(ambient, a)
+    const hb: string = Graph_hash16(ambient, b)
+    assertEq(ha, hb)?
+end
+
+test "hash16 is 16 chars and content-sensitive"
+    const h1: string = Graph_hash16(ambient, "hello")
+    const h2: string = Graph_hash16(ambient, "hello!")
+    assertEq(h1.length, 16)?
+    assertNe(h1, h2)?
+end
+
+test "opspec tokenizer: plain, quoted, escaped"
+    const t1: GraphLines = Graph_tokenize_opspec(ambient, "replace fn:foo expect=abc payload=dir/p.blz")
+    assertEq(t1.length, 4)?
+    assertEq(t1.items[0], "replace")?
+    assertEq(t1.items[1], "fn:foo")?
+    // single quotes group spaces; \' escapes a quote inside
+    const t2: GraphLines = Graph_tokenize_opspec(ambient, "delete 'test:agent\\'s retry works' expect=ff")
+    assertEq(t2.length, 3)?
+    assertEq(t2.items[1], "test:agent's retry works")?
+    // quotes can wrap a key=value VALUE too
+    const t3: GraphLines = Graph_tokenize_opspec(ambient, "insert after='test:a b' payload=p")
+    assertEq(t3.items[1], "after=test:a b")?
+end
+
+test "parse_op enforces the opspec contract"
+    const ok: GraphOp = Graph_parse_op(ambient, "replace fn:foo expect=aa payload=p.blz", 0)
+    assertEq(ok.err, "")?
+    assertEq(ok.verb, "replace")?
+    assertEq(ok.target, "fn:foo")?
+    assertEq(ok.expect, "aa")?
+    // replace without expect= is rejected (CAS is the point)
+    const e1: GraphOp = Graph_parse_op(ambient, "replace fn:foo payload=p.blz", 0)
+    assertTrue(e1.err.length > 0)?
+    // insert needs after= or append, not both
+    const e2: GraphOp = Graph_parse_op(ambient, "insert payload=p.blz", 0)
+    assertTrue(e2.err.length > 0)?
+    const e3: GraphOp = Graph_parse_op(ambient, "insert append after=fn:x payload=p.blz", 0)
+    assertTrue(e3.err.length > 0)?
+    // unknown verb
+    const e4: GraphOp = Graph_parse_op(ambient, "rename fn:foo expect=aa", 0)
+    assertTrue(e4.err.length > 0)?
+end
+
+test "splice: replace / delete / insert keep neighbors intact"
+    const gl: GraphLines = Graph_split_lines(ambient, "one\ntwo\nthree\nfour\n")
+    mut ins: GraphLines = Graph_split_lines(ambient, "TWO\nTWO-B")
+    // replace lines 2..2 (0-based at=1, del=1)
+    const r: GraphLines = Graph_splice(ambient, &gl.items, gl.length, 1, 1, &ins.items, ins.length)
+    const rj: string = Graph_join_lines(ambient, &r.items, r.length)
+    assertEq(rj, "one\nTWO\nTWO-B\nthree\nfour\n")?
+    // delete lines 3..4 of the original (at=2, del=2)
+    const d: GraphLines = Graph_splice(ambient, &gl.items, gl.length, 2, 2, null, 0)
+    const dj: string = Graph_join_lines(ambient, &d.items, d.length)
+    assertEq(dj, "one\ntwo\n")?
+end
+
+test "index: ids, spans, @derive prefix, generic unwrap, dup marking"
+    mut src: string = "fn alpha() -> i64\n    return 1\nend\n"
+    src = String.concat(ambient, src, "\n@derive(Equal, Hash)\nstruct Pt\n    x: i64\nend\n")
+    src = String.concat(ambient, src, "\ngeneric fn Box_get<T>(b: *T) -> T\n    return b[0]\nend\n")
+    src = String.concat(ambient, src, "\nfn alpha() -> i64\n    return 2\nend\n")
+    const idx: GraphIndex = Graph_build_index(ambient, src, "unit_test_virtual.blz")
+    assertTrue(idx.parse_ok)?
+    // fn:alpha appears twice → both marked dup
+    mut dup_count: i64 = 0
+    mut found_struct: bool = false
+    mut found_generic: bool = false
+    for i in 0 .. idx.decls.length
+        mut d: GraphDecl = idx.decls[i]
+        if d.id.eq("fn:alpha") and d.dup
+            dup_count = dup_count + 1
+        end
+        if d.id.eq("struct:Pt")
+            found_struct = true
+            // span starts at the @derive line (line 5), not the struct line
+            assertEq(d.line, 5)?
+            assertEq(d.end_line, 8)?
+        end
+        if d.id.eq("fn:Box_get")
+            found_generic = true
+        end
+    end
+    assertEq(dup_count, 2)?
+    assertTrue(found_struct)?
+    assertTrue(found_generic)?
+end
+
+test "index: a top-level const is a declaration, pub or not"
+    mut src: string = "const LIMIT: i64 = 3\npub const PUB_LIMIT: i64 = 4\n\nfn main()\n    println(LIMIT + PUB_LIMIT)\nend\n"
+    const idx: GraphIndex = Graph_build_index(ambient, src, "unit_test_virtual_const.blz")
+    assertTrue(idx.parse_ok)?
+    mut found_private: bool = false
+    mut found_pub: bool = false
+    for i in 0 .. idx.decls.length
+        mut d: GraphDecl = idx.decls[i]
+        if d.id.eq("const:LIMIT")
+            found_private = true
+            assertEq(d.line, 1)?
+            assertFalse(d.is_pub)?
+        end
+        if d.id.eq("const:PUB_LIMIT")
+            found_pub = true
+            assertTrue(d.is_pub)?
+        end
+    end
+    assertTrue(found_private)?
+    assertTrue(found_pub)?
+end
+
+test "index: a top-level mut is refused with G013, not dropped"
+    mut src: string = "mut counter: i64 = 0\n\nfn main()\n    println(1)\nend\n"
+    const idx: GraphIndex = Graph_build_index(ambient, src, "unit_test_virtual_mut.blz")
+    assertFalse(idx.parse_ok)?
+    mut named: bool = false
+    for i in 0 .. ErrorList_count(idx.errors)
+        if idx.errors.messages[i].startsWith("G013") named = true end
+    end
+    assertTrue(named)?
+end
+
+test "index: import lines are indexed via lexer scan, even duplicates"
+    mut src: string = "import \"std/io.blz\"\nimport \"std/io.blz\"\n\nfn main()\n    println(1)\nend\n"
+    const idx: GraphIndex = Graph_build_index(ambient, src, "unit_test_virtual2.blz")
+    assertTrue(idx.parse_ok)?
+    mut import_count: i64 = 0
+    mut dup_marked: i64 = 0
+    for i in 0 .. idx.decls.length
+        mut d: GraphDecl = idx.decls[i]
+        if d.id.eq("import:std/io.blz")
+            import_count = import_count + 1
+            if d.dup
+                dup_marked = dup_marked + 1
+            end
+        end
+    end
+    // the parser dedupes the 2nd import away, but the line scan sees BOTH
+    assertEq(import_count, 2)?
+    assertEq(dup_marked, 2)?
+end
+
+test "id kind prefix helper"
+    assertEq(Graph_id_kind_len("fn:factorial"), 2)?
+    assertEq(Graph_id_kind_len("nofcolon"), 0 - 1)?
+    // A colon makes no prefix unless what precedes it is an id kind.
+    assertEq(Graph_id_kind_len("test:empty cache: lookup returns -1"), 4)?
+    assertEq(Graph_id_kind_len("empty cache: lookup returns -1"), 0 - 1)?
+    assertEq(Graph_id_kind_len("x:withdraw"), 0 - 1)?
+    assertEq(Graph_id_kind_len(":withdraw"), 0 - 1)?
+    assertEq(Graph_id_kind_len("fn"), 0 - 1)?
+    assertEq(Graph_id_kind_len("trace:io:main"), 5)?
+end

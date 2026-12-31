@@ -1,0 +1,694 @@
+// =========================================================================
+// lcm_split.blz — the lifetime model's copy of a body, its blocks split by
+// what a condition tested more than once is known to be
+// =========================================================================
+// Two branches on one condition that nothing in between can change are
+// exclusive: after `if g … end`, a later `if not g` runs only on the paths that
+// skipped the first. The model joins the states of a branch's two paths at
+// its end, so it would read the second branch as reachable from both. Here
+// the body the model walks is split instead: each block is copied once per
+// value the tested conditions are known to have on entry, and a switch whose
+// condition is known goes to the one successor that value takes. Every path
+// of the split body is a path of the lowered body with the same statements,
+// and every path of the lowered body that a run can take is one of them, so
+// the model judges the same runs, without the ones no run takes.
+//
+// A condition is tracked when two or more switches test it. It is an
+// expression over locals whose value nothing but a store in this body can
+// change: a scalar local no `&` takes, no call hands by an implied address and
+// no closure captures. A store to one of them forgets what was known of every
+// condition that reads it.
+//
+// More conditions are no better split for that: the split by flags after this one (src/lcm_values.blz) follows a
+// flag that is stored in a block every run passes, and where a condition made two copies of that block no run passes both (#2163).
+// So a body is split by some of the numbers first, and by all of them (LcmSplit_unstable's @field(all)) only
+// where the verdict would count a finding that is left (Lcm_againSplit): a condition more costs no program its verdict.
+//
+// The model walks a body split only where its walk of the lowered body found
+// a read after a free (Lcm_split_wanted), the one finding a path no run takes
+// can make. The copies of a block are numbered after the block they copy, so
+// an edge forward in the lowered body is forward in the split one, and the
+// copies of a statement are its one allocation site (VirBody.s_orig).
+//
+// A body the runtime runs is first given the free the runtime makes as it leaves
+// (LcmSplit_left), so the model judges it as any other.
+//
+// Defines: LcmSplitStats, LCMSPLIT_FAULT_STORE, LcmCond, LcmSplit_body, LcmSplit_hasMore, LcmSplit_left, LcmSplit_paths
+// =========================================================================
+import "src/vir.blz"
+import "src/ty.blz"
+import "src/parser.blz"
+import "src/arena_hint.blz"
+
+// How many bodies were split, and how many were left whole because their
+// split met the size bound (LcmSplit_body): the `split=` and `split_capped=` of
+// the model's verdict line.
+// @field(fault): what BLITZ_LC_MODEL_SELFTEST leaves out (LcmProg.fault), of which one is
+// here: with LCMSPLIT_FAULT_STORE a store forgets nothing of what a condition was.
+struct LcmSplitStats
+    split: i64
+    capped: i64
+    fault: i64
+end
+
+const LCMSPLIT_FAULT_STORE: i64 = 3
+
+// The condition a switch tests: its key over the locals it reads, the
+// polarity of the test (false: the switch's first successor is taken when
+// the condition is false), the locals, and the first statement of the block
+// that reads one.
+struct LcmCond
+    key: string
+    pos: bool
+    locs: Vec<i64>
+    from: i64
+end
+
+// The local a place is rooted at, or -1 for a projection (a field, a
+// dereference, an element: memory a call or another name can write).
+fn LcmSplit_root(b: *VirBody, pl: i64) -> i64
+    if pl < 0 or pl >= b.p_kind.length or b.p_kind[pl] != 0 return 0 - 1 end
+    return b.p_local[pl]
+end
+
+// The local any place is rooted at.
+fn LcmSplit_base(b: *VirBody, pl: i64) -> i64
+    if pl < 0 or pl >= b.p_local.length return 0 - 1 end
+    return b.p_local[pl]
+end
+
+@doc(
+    purpose: "Per local of @field(b): can something other than a store this body makes to it change its value — its address taken (`&`, a receiver by address, an `Arena` in a `*Arena` slot), captured by a closure or a spawn, or a value that is not a scalar? Without @field(all) also each that a call reads beside an address no `&` spells (VIR_B_IMPLIED): `k` in `v.push(k)`."
+    why: "A condition over such a local can change between two tests with no store in between: a callee writes through the address, a closure writes its capture, a pointer's target is freed and reused. Only a local whose every change is a store here keeps a value the split may rely on. Nothing changes such a `k` either: it is left out by choice, of which conditions are split by first (the head of this file)."
+)
+fn LcmSplit_unstable(a: *Arena, b: *VirBody, all: bool) -> Vec<bool>
+    mut bad: Vec<bool> = Vec.filled(a, b.l_kind.length, false)
+    for i in 0 .. b.l_kind.length
+        const k: i64 = b.l_kind[i]
+        if k != VIR_L_LOCAL and k != VIR_L_PARAM and k != VIR_L_TEMP
+            bad[i] = true
+            continue
+        end
+        const t: *Ty = b.l_ty[i]
+        if k != VIR_L_TEMP and (t == null or t.ptrs > 0 or t.args.length > 0 or Ty_is_scalar(t.base) == false) bad[i] = true end
+    end
+    for o in 0 .. b.o_kind.length
+        const k: i64 = b.o_kind[o]
+        if k == VIR_O_ADDR
+            const l: i64 = LcmSplit_base(b, b.o_a[o])
+            if l >= 0 bad[l] = true end
+        elif k == VIR_O_CLOSURE
+            for i in 0 .. b.o_n[o]
+                const c: i64 = b.pool[b.o_b[o] + i]
+                if c >= 0 and b.o_kind[c] == VIR_O_COPY
+                    const l: i64 = LcmSplit_base(b, b.o_a[c])
+                    if l >= 0 bad[l] = true end
+                end
+            end
+        end
+    end
+    // (An address that no `&` spells is an operand of that kind too: Vir_converted.)
+    for s in 0 .. b.s_kind.length
+        if b.s_kind[s] != VIR_S_SPAWN and (all or Vir_implies(b, s) == false) continue end
+        for i in 0 .. b.s_n[s]
+            const c: i64 = b.pool[b.s_a0[s] + i]
+            if c >= 0 and b.o_kind[c] == VIR_O_COPY
+                const l: i64 = LcmSplit_base(b, b.o_a[c])
+                if l >= 0 bad[l] = true end
+            end
+        end
+    end
+    return bad
+end
+
+// Are there numbers in @field(b) that a split by all of them goes by, and the first one doesn't?
+fn LcmSplit_hasMore(a: *Arena, b: *VirBody) -> bool
+    const few: Vec<bool> = LcmSplit_unstable(a, b, false)
+    const all: Vec<bool> = LcmSplit_unstable(a, b, true)
+    for l in 0 .. few.length
+        if few[l] != all[l] return true end
+    end
+    return false
+end
+
+// The statement of block @field(blk) before @field(at) that last stores to
+// the temporary @field(l), or -1.
+fn LcmSplit_def(b: *VirBody, blk: i64, l: i64, at: i64) -> i64
+    mut j: i64 = at - 1
+    loop
+        if j < b.b_first[blk] or j < 0 break end
+        if b.s_dst[j] >= 0 and LcmSplit_base(b, b.s_dst[j]) == l
+            if b.s_kind[j] == VIR_S_ASSIGN and LcmSplit_root(b, b.s_dst[j]) == l return j end
+            return 0 - 1
+        end
+        j = j - 1
+    end
+    return 0 - 1
+end
+
+@doc(
+    purpose: "The key of operand @field(o), read before statement @field(at) of block @field(blk): a constant, a stable local (LcmSplit_unstable), or a temporary this block computed from those by a unary or binary operator — \"\" for anything else. The locals read go to @field(c).locs, the earliest statement that reads one to @field(c).from; a `not` on the chain from the switch flips @field(c).pos while @field(top) holds."
+    why: "Two tests are the same condition when they compute the same value from the same unchanged locals: `g` and `not g` are one condition, opposite in polarity, and `n % 2 == 1` tested twice is one. A call, a projection or a value from another block has no key, so nothing is assumed of it."
+)
+fn LcmSplit_expr(a: *Arena, b: *VirBody, bad: *Vec<bool>, blk: i64, o: i64, at: i64, c: *LcmCond, top: bool) -> string
+    if o < 0 return "" end
+    const k: i64 = b.o_kind[o]
+    if k == VIR_O_CONST return "c".concat(a, b.o_text[o]) end
+    if k != VIR_O_COPY return "" end
+    const l: i64 = LcmSplit_root(b, b.o_a[o])
+    if l < 0 or bad[l] return "" end
+    if b.l_kind[l] != VIR_L_TEMP
+        c.locs.push(l)
+        if at < c.from c.from = at end
+        return "l".concat(a, String.fromInt(a, l))
+    end
+    const j: i64 = LcmSplit_def(b, blk, l, at)
+    if j < 0 return "" end
+    const sub: i64 = b.s_sub[j]
+    if sub == VIR_R_USE and b.s_n[j] == 1 return LcmSplit_expr(a, b, bad, blk, b.pool[b.s_a0[j]], j, c, top) end
+    if sub == VIR_R_UNARY and b.s_n[j] == 1
+        if top and b.s_text[j].eq("not")
+            c.pos = c.pos == false
+            return LcmSplit_expr(a, b, bad, blk, b.pool[b.s_a0[j]], j, c, true)
+        end
+        const x: string = LcmSplit_expr(a, b, bad, blk, b.pool[b.s_a0[j]], j, c, false)
+        if x.length == 0 return "" end
+        return b.s_text[j].concat(a, "(").concat(a, x).concat(a, ")")
+    end
+    if sub == VIR_R_BINARY and b.s_n[j] == 2
+        const x: string = LcmSplit_expr(a, b, bad, blk, b.pool[b.s_a0[j]], j, c, false)
+        if x.length == 0 return "" end
+        const y: string = LcmSplit_expr(a, b, bad, blk, b.pool[b.s_a0[j] + 1], j, c, false)
+        if y.length == 0 return "" end
+        return b.s_text[j].concat(a, "(").concat(a, x).concat(a, ",").concat(a, y).concat(a, ")")
+    end
+    return ""
+end
+
+// The condition block @field(blk) switches on (LcmSplit_expr), or null: none,
+// one that reads no local, or one a store in the block changes after it is
+// read.
+fn LcmSplit_cond(a: *Arena, b: *VirBody, bad: *Vec<bool>, blk: i64) -> *LcmCond
+    if b.b_term[blk] != VIR_T_SWITCH or b.b_op[blk] < 0 return null end
+    mut c: *LcmCond = LcmCond.alloc(a)
+    c.pos = true
+    c.locs = Vec.new(a, 2)
+    mut upto: i64 = 0
+    if b.b_n[blk] > 0 upto = b.b_first[blk] + b.b_n[blk] end
+    c.from = upto
+    c.key = LcmSplit_expr(a, b, bad, blk, b.b_op[blk], upto, c, true)
+    if c.key.length == 0 or c.locs.length == 0 return null end
+    for s in c.from .. upto
+        if b.s_dst[s] < 0 continue end
+        const l: i64 = LcmSplit_base(b, b.s_dst[s])
+        for i in 0 .. c.locs.length
+            if c.locs[i] == l return null end
+        end
+    end
+    return c
+end
+
+// The new block for block @field(src) entered with the values @field(vals)
+// (one per tracked condition: 0 unknown, 1 true, 2 false; one per followed local,
+// LcmSplit_values), made if new.
+fn LcmSplit_at(a: *Arena, src: i64, vals: *Vec<i64>, ids: *HashMap<string, i64>, orig: *Vec<i64>, flat: *Vec<i64>) -> i64
+    mut sb: StringBuilder = StringBuilder.new(a, 8 + 4 * vals.length)
+    sb.appendInt(src)
+    for i in 0 .. vals.length
+        sb.append(",")
+        sb.appendInt(vals[i])
+    end
+    const key: string = sb.build()
+    const have: i64 = ids.get(key) ?? (0 - 1)
+    if have >= 0 return have end
+    const id: i64 = orig.length
+    ids.insert(key, id)
+    orig.push(src)
+    for i in 0 .. vals.length
+        flat.push(vals[i])
+    end
+    return id
+end
+
+// EVIDENCE(src-lcm-split): blocks split by what a tested condition is known to be
+@doc(
+    purpose: "The body the lifetime model walks for the lowered body @field(b): its blocks split by what the conditions two or more switches test are known to be on entry, a switch whose condition is known turned into a jump to the successor it takes; @field(b) itself when no condition is tested twice. @field(all): of all the numbers that it may go by (LcmSplit_unstable). A split that would pass @field(b)'s block count times two, plus 64, enters the remaining blocks knowing nothing; @field(stats) counts the bodies split and those bounded."
+    why: "Joining the two paths of a branch forgets which way it went, so a free on one path and a read on the other are read as one path (#1330). Splitting keeps them apart where it matters and nowhere else: a condition's value is carried only into blocks from which a switch on it is reachable, and forgotten at a store to a local it reads. Each copy keeps its source block's statements, so the model reads the same statements; b_orig names the source, which is how the model tells which blocks a loop repeats. Knowing less is always sound, so the size bound costs precision, never a verdict that runs contradict."
+)
+fn LcmSplit_body(a: *Arena, b: *VirBody, stats: *LcmSplitStats, all: bool) -> *VirBody
+    const nb: i64 = b.b_first.length
+    if nb < 4 return b end
+    mut bad: Vec<bool> = LcmSplit_unstable(a, b, all)
+    // The condition of each switch, and the conditions tested twice or more.
+    mut conds: Vec<*LcmCond> = Vec.new(a, nb)
+    mut count: HashMap<string, i64> = HashMap.new(a, 16)
+    for blk in 0 .. nb
+        const c: *LcmCond = LcmSplit_cond(a, b, &bad, blk)
+        conds.push(c)
+        if c != null count.insert(c.key, (count.get(c.key) ?? 0) + 1) end
+    end
+    mut atom_of: HashMap<string, i64> = HashMap.new(a, 16)
+    mut atoms: Vec<*LcmCond> = Vec.new(a, 4)
+    mut cond_atom: Vec<i64> = Vec.filled(a, nb, 0 - 1)
+    for blk in 0 .. nb
+        const c: *LcmCond = conds[blk]
+        if c == null or (count.get(c.key) ?? 0) < 2 continue end
+        mut k: i64 = atom_of.get(c.key) ?? (0 - 1)
+        if k < 0
+            k = atoms.length
+            atom_of.insert(c.key, k)
+            atoms.push(c)
+        end
+        cond_atom[blk] = k
+    end
+    const na: i64 = atoms.length
+    if na == 0 return b end
+    // Each block's predecessors, for the blocks a switch on each condition is
+    // reachable from (live), and the conditions a block's stores forget.
+    mut live: Vec<bool> = Vec.filled(a, nb * na, false)
+    mut pred_head: Vec<i64> = Vec.filled(a, nb, 0 - 1)
+    mut pred_next: Vec<i64> = Vec.new(a, nb * 2)
+    mut pred_from: Vec<i64> = Vec.new(a, nb * 2)
+    for u in 0 .. nb
+        if b.b_term[u] != VIR_T_GOTO and b.b_term[u] != VIR_T_SWITCH continue end
+        for e in 0 .. 2
+            mut v: i64 = b.b_t0[u]
+            if e == 1 v = b.b_t1[u] end
+            if v < 0 or v >= nb or (e == 1 and b.b_term[u] != VIR_T_SWITCH) continue end
+            pred_next.push(pred_head[v])
+            pred_from.push(u)
+            pred_head[v] = pred_from.length - 1
+        end
+    end
+    for k in 0 .. na
+        mut todo: Vec<i64> = Vec.new(a, 8)
+        for blk in 0 .. nb
+            if cond_atom[blk] == k
+                live[blk * na + k] = true
+                todo.push(blk)
+            end
+        end
+        mut at: i64 = 0
+        loop
+            if at >= todo.length break end
+            mut e: i64 = pred_head[todo[at]]
+            at = at + 1
+            loop
+                if e < 0 break end
+                const u: i64 = pred_from[e]
+                if live[u * na + k] == false
+                    live[u * na + k] = true
+                    todo.push(u)
+                end
+                e = pred_next[e]
+            end
+        end
+    end
+    mut kills: Vec<bool> = Vec.filled(a, nb * na, false)
+    for blk in 0 .. nb
+        for i in 0 .. b.b_n[blk]
+            const s: i64 = b.b_first[blk] + i
+            if b.s_dst[s] < 0 continue end
+            const l: i64 = LcmSplit_base(b, b.s_dst[s])
+            for k in 0 .. na
+                for j in 0 .. atoms[k].locs.length
+                    if atoms[k].locs[j] == l kills[blk * na + k] = true end
+                end
+            end
+        end
+    end
+    // The split: from the entry, knowing nothing.
+    // DEBT(lc-model-bounds): a split that would make more than twice the body's
+    // blocks plus 64 is not made, and the model walks the lowered body as
+    // written. Sound, and a loss of precision only: k conditions tested once
+    // each in turn and then again need 2^k copies of the block between to keep
+    // what each is known to be. A split cut off at the bound would know nothing
+    // past it, and its size costs the model's check more than linearly.
+    const limit: i64 = nb * 2 + 64
+    mut ids: HashMap<string, i64> = HashMap.new(a, nb * 2)
+    mut orig: Vec<i64> = Vec.new(a, nb * 2)
+    mut flat: Vec<i64> = Vec.new(a, nb * 2 * na)
+    mut term: Vec<i64> = Vec.new(a, nb * 2)
+    mut t0: Vec<i64> = Vec.new(a, nb * 2)
+    mut t1: Vec<i64> = Vec.new(a, nb * 2)
+    mut vals: Vec<i64> = Vec.filled(a, na, 0)
+    LcmSplit_at(a, 0, &vals, &ids, &orig, &flat)
+    mut n: i64 = 0
+    loop
+        if n >= orig.length break end
+        const src: i64 = orig[n]
+        for k in 0 .. na
+            vals[k] = flat[n * na + k]
+            if kills[src * na + k] and stats.fault != LCMSPLIT_FAULT_STORE vals[k] = 0 end
+        end
+        mut kind: i64 = b.b_term[src]
+        mut succ: Vec<i64> = Vec.new(a, 2)
+        mut fix: Vec<i64> = Vec.new(a, 2)
+        if kind == VIR_T_GOTO
+            succ.push(b.b_t0[src])
+            fix.push(0)
+        elif kind == VIR_T_SWITCH
+            // What the condition's value is on each edge: the first successor
+            // is taken when it is true, or false for a negated test.
+            const k: i64 = cond_atom[src]
+            mut tv: i64 = 1
+            mut fv: i64 = 2
+            if k >= 0 and conds[src].pos == false
+                tv = 2
+                fv = 1
+            end
+            if k >= 0 and vals[k] != 0
+                kind = VIR_T_GOTO
+                if vals[k] == tv
+                    succ.push(b.b_t0[src])
+                else
+                    succ.push(b.b_t1[src])
+                end
+                fix.push(0)
+            else
+                succ.push(b.b_t0[src])
+                succ.push(b.b_t1[src])
+                if k >= 0
+                    fix.push(tv)
+                    fix.push(fv)
+                else
+                    fix.push(0)
+                    fix.push(0)
+                end
+            end
+        end
+        term.push(kind)
+        t0.push(0 - 1)
+        t1.push(0 - 1)
+        for i in 0 .. succ.length
+            const v: i64 = succ[i]
+            if v < 0 or v >= nb continue end
+            mut next: Vec<i64> = Vec.filled(a, na, 0)
+            for k in 0 .. na
+                if live[v * na + k] next[k] = vals[k] end
+            end
+            if fix[i] != 0 and live[v * na + cond_atom[src]] next[cond_atom[src]] = fix[i] end
+            if orig.length >= limit
+                stats.capped = stats.capped + 1
+                return b
+            end
+            const id: i64 = LcmSplit_at(a, v, &next, &ids, &orig, &flat)
+            if i == 0
+                t0[n] = id
+            else
+                t1[n] = id
+            end
+        end
+        n = n + 1
+    end
+    // Nothing split and nothing cut: the lowered body itself.
+    mut same: bool = orig.length == nb
+    for i in 0 .. orig.length
+        if same == false break end
+        if orig[i] != i or term[i] != b.b_term[i] or t0[i] != b.b_t0[i] or (term[i] == VIR_T_SWITCH and t1[i] != b.b_t1[i]) same = false end
+    end
+    if same return b end
+    stats.split = stats.split + 1
+    return LcmSplit_build(a, b, &orig, &term, &t0, &t1, 0 - 1)
+end
+
+// The split body: @field(b)'s locals, places and operands, and per new block
+// the statements of its source (@field(orig)) under the new terminators.
+// Block @field(t) of the split body by its number in the built one; a target
+// that is no block (negative) stays.
+fn LcmSplit_renum(at: *Vec<i64>, t: i64) -> i64
+    if t < 0 return t end
+    return at[t]
+end
+
+// A statement of kind @field(kind) the runtime makes (VIR_F_LEFT), with no operand yet, at the end of the body made so far.
+fn LcmSplit_put(k: *VirBody, kind: i64, aux: i64, text: string, node: *ASTNode, blk: i64, orig: i64)
+    k.s_kind.push(kind)
+    k.s_sub.push(0)
+    k.s_dst.push(0 - 1)
+    k.s_a0.push(k.pool.length)
+    k.s_n.push(0)
+    k.s_aux.push(aux)
+    k.s_flags.push(VIR_F_LEFT)
+    k.s_text.push(text)
+    k.s_node.push(node)
+    k.s_block.push(blk)
+    k.s_orig.push(orig)
+end
+
+// A body with @field(b)'s locals, places and operands, and no statement or block yet:
+// room for @field(nn) blocks.
+fn LcmSplit_shell(a: *Arena, b: *VirBody, nn: i64) -> *VirBody
+    mut k: *VirBody = VirBody.alloc(a)
+    k.decl = b.decl
+    k.name = b.name
+    k.unit = b.unit
+    k.of = b.of
+    k.given = b.given
+    k.in_file = b.in_file
+    k.file = b.file
+    k.walk = b.walk
+    k.row_stmts = b.row_stmts
+    k.parent = b.parent
+    k.runs = b.runs
+    k.complete = b.complete
+    k.synthesized = b.synthesized
+    k.l_kind = b.l_kind
+    k.l_bid = b.l_bid
+    k.l_name = b.l_name
+    k.l_ty = b.l_ty
+    k.l_root = b.l_root
+    k.p_parent = b.p_parent
+    k.p_local = b.p_local
+    k.p_kind = b.p_kind
+    k.p_arg = b.p_arg
+    k.p_text = b.p_text
+    k.o_kind = b.o_kind
+    k.o_a = b.o_a
+    k.o_b = b.o_b
+    k.o_n = b.o_n
+    k.o_text = b.o_text
+    k.pool = b.pool
+    k.d_node = b.d_node
+    k.cap_outer = b.cap_outer
+    k.cap_inner = b.cap_inner
+    const ns: i64 = b.s_kind.length
+    k.s_kind = Vec.new(a, ns * 2)
+    k.s_sub = Vec.new(a, ns * 2)
+    k.s_dst = Vec.new(a, ns * 2)
+    k.s_a0 = Vec.new(a, ns * 2)
+    k.s_n = Vec.new(a, ns * 2)
+    k.s_aux = Vec.new(a, ns * 2)
+    k.s_flags = Vec.new(a, ns * 2)
+    k.s_text = Vec.new(a, ns * 2)
+    k.s_node = Vec.new(a, ns * 2)
+    k.s_block = Vec.new(a, ns * 2)
+    k.b_first = Vec.new(a, nn)
+    k.b_n = Vec.new(a, nn)
+    k.b_term = Vec.new(a, nn)
+    k.b_op = Vec.new(a, nn)
+    k.b_t0 = Vec.new(a, nn)
+    k.b_t1 = Vec.new(a, nn)
+    k.b_orig = Vec.new(a, nn)
+    k.s_orig = Vec.new(a, ns * 2)
+    k.ia_stmt = Vec.new(a, b.ia_stmt.length * 2)
+    k.ia_arg = Vec.new(a, b.ia_arg.length * 2)
+    return k
+end
+
+// Statement @field(s) of @field(b), at the end of the body made so far, in its block @field(w).
+fn LcmSplit_stmt(k: *VirBody, b: *VirBody, s: i64, w: i64)
+    k.s_kind.push(b.s_kind[s])
+    k.s_sub.push(b.s_sub[s])
+    k.s_dst.push(b.s_dst[s])
+    k.s_a0.push(b.s_a0[s])
+    k.s_n.push(b.s_n[s])
+    k.s_aux.push(b.s_aux[s])
+    k.s_flags.push(b.s_flags[s])
+    k.s_text.push(b.s_text[s])
+    k.s_node.push(b.s_node[s])
+    k.s_block.push(w)
+    k.s_orig.push(s)
+end
+
+// With @field(freed), an operand of the body, each block that returns ends in a
+// destroy of it (LcmSplit_left).
+fn LcmSplit_build(a: *Arena, b: *VirBody, orig: *Vec<i64>, term: *Vec<i64>, t0: *Vec<i64>, t1: *Vec<i64>, freed: i64) -> *VirBody
+    const nn: i64 = orig.length
+    const ns: i64 = b.s_kind.length
+    mut k: *VirBody = LcmSplit_shell(a, b, nn)
+    // The blocks numbered by the block they copy, those of one block in the
+    // order they were made: an edge forward in the lowered body is forward here
+    // too, so a walk that takes the blocks in order and loops only where an edge
+    // goes back takes them as it takes the lowered body's (Lcm_looped). Block 0,
+    // the entry, stays first.
+    mut count: Vec<i64> = Vec.filled(a, b.b_first.length + 1, 0)
+    for i in 0 .. nn
+        count[orig[i] + 1] = count[orig[i] + 1] + 1
+    end
+    for v in 0 .. b.b_first.length
+        count[v + 1] = count[v + 1] + count[v]
+    end
+    mut at: Vec<i64> = Vec.filled(a, nn, 0)
+    mut order: Vec<i64> = Vec.filled(a, nn, 0)
+    for i in 0 .. nn
+        at[i] = count[orig[i]]
+        order[at[i]] = i
+        count[orig[i]] = count[orig[i]] + 1
+    end
+    // The implied-address entries of each statement of the lowered body.
+    mut ia_at: Vec<i64> = Vec.filled(a, ns + 1, 0)
+    for e in 0 .. b.ia_stmt.length
+        ia_at[b.ia_stmt[e] + 1] = ia_at[b.ia_stmt[e] + 1] + 1
+    end
+    for s in 0 .. ns
+        ia_at[s + 1] = ia_at[s + 1] + ia_at[s]
+    end
+    mut ia_of: Vec<i64> = Vec.filled(a, b.ia_stmt.length, 0)
+    mut fill: Vec<i64> = Vec.slice(a, &ia_at, 0, ia_at.length)
+    for e in 0 .. b.ia_stmt.length
+        ia_of[fill[b.ia_stmt[e]]] = e
+        fill[b.ia_stmt[e]] = fill[b.ia_stmt[e]] + 1
+    end
+    for w in 0 .. nn
+        const i: i64 = order[w]
+        const src: i64 = orig[i]
+        mut n: i64 = b.b_n[src]
+        mut first: i64 = 0 - 1
+        if n > 0 first = k.s_kind.length end
+        mut last: *ASTNode = b.decl
+        const all: i64 = n
+        for j in 0 .. all
+            const s: i64 = b.b_first[src] + j
+            // (Their end comes after the runtime's free, and nothing after that.)
+            if freed >= 0 and b.s_kind[s] == VIR_S_DEAD and (b.s_flags[s] & VIR_F_MAINS) != 0
+                n = n - 1
+                continue
+            end
+            LcmSplit_stmt(k, b, s, w)
+            if b.s_node[s] != null last = b.s_node[s] end
+            for q in ia_at[s] .. ia_at[s + 1]
+                k.ia_stmt.push(k.s_kind.length - 1)
+                k.ia_arg.push(b.ia_arg[ia_of[q]])
+            end
+        end
+        if freed >= 0 and term[i] == VIR_T_RETURN
+            const from: i64 = k.s_kind.length
+            // A `test` is a C function of its own, and the harness destroys the
+            // arena once it has returned: what its locals held is gone before the
+            // arena's cleanups run and its tasks are joined. `main` destroys it
+            // before it returns, with its locals still there.
+            if b.runs == VIR_RUNS_TEST
+                for l in 0 .. b.l_kind.length
+                    const lk: i64 = b.l_kind[l]
+                    if lk == VIR_L_LOCAL or lk == VIR_L_TEMP or lk == VIR_L_ARENA LcmSplit_put(k, VIR_S_DEAD, l, "", last, w, ns) end
+                end
+            end
+            LcmSplit_put(k, VIR_S_FREE, 0, ARENA_KILL_OP, last, w, ns)
+            k.s_n[k.s_n.length - 1] = 1
+            k.pool.push(freed)
+            if n == 0 first = from end
+            n = n + k.s_kind.length - from
+        end
+        k.b_first.push(first)
+        k.b_n.push(n)
+        k.b_term.push(term[i])
+        k.b_op.push(b.b_op[src])
+        k.b_t0.push(LcmSplit_renum(&at, t0[i]))
+        k.b_t1.push(LcmSplit_renum(&at, t1[i]))
+        k.b_orig.push(src)
+    end
+    return k
+end
+
+@doc(
+    purpose: "Body @field(b), `main` or a `test` block, with the destroy of its ambient arena as the last statement of each block that returns; the body itself where it has no such arena, or never returns."
+    why: "The runtime makes the arena before the body and destroys it after the body's defers (CodeGen_emit_main_arena, the test harness), and neither is written in the body, so the lowered form has no statement for it. Without one the model judged a body that destroys the arena itself, and a cleanup registered on it, by rules of their own. The other readers of the lowered form have the body as written: what is handed here is the model's own copy."
+)
+fn LcmSplit_left(a: *Arena, b: *VirBody) -> *VirBody
+    mut amb: i64 = 0 - 1
+    for l in 0 .. b.l_kind.length
+        if b.l_kind[l] == VIR_L_AMBIENT and amb < 0 amb = l end
+    end
+    mut leaves: bool = false
+    mut orig: Vec<i64> = Vec.new(a, b.b_first.length)
+    for v in 0 .. b.b_first.length
+        orig.push(v)
+        if b.b_term[v] == VIR_T_RETURN leaves = true end
+    end
+    if amb < 0 or leaves == false return b end
+    mut k: *VirBody = LcmSplit_build(a, b, &orig, &b.b_term, &b.b_t0, &b.b_t1, Vir_copy(b, b.l_root[amb]))
+    k.b_orig = Vec.new(a, 1)
+    k.s_orig = Vec.new(a, 1)
+    return k
+end
+
+@doc(
+    purpose: "Body @field(b) with each call of a body that may return and may not (@field(may), per statement) told apart. With @field(back) false, such a call is two: one that does not return, which ends the path (VIR_F_ENDS), and one that does (VIR_F_BACK), and which of them a run takes is not known. With @field(back) true, it is the body's runs that return: without the blocks no return is reached from (@field(gone)), and each such call the one that returns."
+    why: "A helper that frees and exits on one path and returns untouched on the other was one summary, so what it freed where it ended was freed for its caller after the call (#1664). Every run of such a call takes one of the two, and each is judged by a summary that holds all it may do: the ending one by the body's whole one, as before, the returning one by that of the runs that return."
+)
+fn LcmSplit_paths(a: *Arena, b: *VirBody, gone: *Vec<bool>, may: *Vec<bool>, back: bool) -> *VirBody
+    const nb: i64 = b.b_first.length
+    mut at: Vec<i64> = Vec.new(a, nb + 1)
+    mut nn: i64 = 0
+    for v in 0 .. nb
+        at.push(nn)
+        if gone[v] and back continue end
+        nn = nn + 1
+        for j in 0 .. b.b_n[v]
+            if may[b.b_first[v] + j] and back == false nn = nn + 2 end
+        end
+    end
+    mut k: *VirBody = LcmSplit_shell(a, b, nn)
+    for v in 0 .. nb
+        if gone[v] and back continue end
+        mut first: i64 = k.s_kind.length
+        for j in 0 .. b.b_n[v]
+            const s: i64 = b.b_first[v] + j
+            if may[s] and back == false
+                const w: i64 = k.b_first.length
+                LcmSplit_close(k, first, VIR_T_SWITCH, 0 - 1, w + 1, w + 2)
+                first = k.s_kind.length
+                LcmSplit_stmt(k, b, s, w + 1)
+                k.s_flags[first] = k.s_flags[first] | VIR_F_ENDS
+                LcmSplit_close(k, first, VIR_T_UNREACHABLE, 0 - 1, 0 - 1, 0 - 1)
+                first = k.s_kind.length
+            end
+            LcmSplit_stmt(k, b, s, k.b_first.length)
+            if may[s] k.s_flags[k.s_flags.length - 1] = b.s_flags[s] | VIR_F_BACK end
+        end
+        mut term: i64 = b.b_term[v]
+        mut op: i64 = b.b_op[v]
+        mut t0: i64 = b.b_t0[v]
+        mut t1: i64 = b.b_t1[v]
+        if back and term == VIR_T_SWITCH and (gone[t0] or gone[t1])
+            if gone[t0] t0 = t1 end
+            term = VIR_T_GOTO
+            op = 0 - 1
+            t1 = 0 - 1
+        end
+        LcmSplit_close(k, first, term, op, LcmSplit_renum(&at, t0), LcmSplit_renum(&at, t1))
+    end
+    // The implied addresses of a statement, on each of its copies.
+    for s in 0 .. k.s_kind.length
+        for e in 0 .. b.ia_stmt.length
+            if b.ia_stmt[e] != k.s_orig[s] continue end
+            k.ia_stmt.push(s)
+            k.ia_arg.push(b.ia_arg[e])
+        end
+    end
+    k.b_orig = Vec.new(a, 1)
+    k.s_orig = Vec.new(a, 1)
+    return k
+end
+
+// The block of the statements from @field(first) on, with its terminator.
+fn LcmSplit_close(k: *VirBody, first: i64, term: i64, op: i64, t0: i64, t1: i64)
+    const n: i64 = k.s_kind.length - first
+    if n > 0 k.b_first.push(first) else k.b_first.push(0 - 1) end
+    k.b_n.push(n)
+    k.b_term.push(term)
+    k.b_op.push(op)
+    k.b_t0.push(t0)
+    k.b_t1.push(t1)
+end

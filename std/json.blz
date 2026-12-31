@@ -1,0 +1,1274 @@
+import "std/string.blz"
+import "std/math.blz"   // .toInt() — JSON_getInt's explicit truncation
+import "std/hashmap.blz" // per-object duplicate-key index — JSONParser_parseObject
+
+@doc(
+    purpose: "An array's elements."
+    why: "The payload of JSONValue.Array: a pointer array that doubles, its count and its capacity."
+)
+@owner
+pub struct JSONList
+    items: **JSONNode
+    count: i64
+    cap: i64
+end
+
+@doc(
+    purpose: "An object's members, in first-seen order."
+    why: "The payload of JSONValue.Object: parallel key and value arrays that grow together, so one index is valid in both and lookup scans one array."
+)
+@owner
+pub struct JSONMap
+    keys: *string
+    values: **JSONNode
+    count: i64
+    cap: i64
+end
+
+// A JSON value: one variant per kind, carrying only that kind's payload.
+//
+// A node used to carry every kind's fields at once — a string, an f64, an
+// i64, two flags, a child array, a key array and a value array — 88 bytes for
+// a value that is one of them. A union is the size of its largest payload
+// plus a tag: 40 bytes. Measured on benchmark/std_stress/json_stringify_grow
+// (100k objects built and parsed back): the node was 528 of the ~650 bytes
+// each object cost.
+//
+// A JSON number is one syntactic category but two representations, and f64
+// alone cannot hold both: every integer past 2^53 would be rounded, so an id
+// like 9007199254740993 came back 9007199254740992. Int and Float are two
+// variants; JSON_type reports both as JSONType_Number.
+pub union JSONValue
+    Null
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    Str(string)
+    Array(JSONList)
+    Object(JSONMap)
+end
+
+@doc(
+    purpose: "A parsed or built JSON value; every JSON_* function takes or returns a pointer to one."
+    why: "One field, so the node keeps its name and its pointer identity across the API while its shape is the union's. Read it through JSON_type / JSON_count / JSON_key / JSON_value / JSON_index and the JSON_get* accessors, or match on @field(value)."
+)
+@owner
+pub struct JSONNode
+    value: JSONValue
+end
+
+// Why a text is no JSON document. `Truncated`: it ends before its value does, so
+// a reader that has more to come waits for it, and what a document cut short
+// anywhere gives. `Malformed`: what is there is wrong, whatever follows.
+pub enum JSONError
+    Truncated
+    Malformed
+end
+
+pub struct JSONParser
+    arena: *Arena
+    src: string
+    pos: i64
+    length: i64
+    hasError: bool
+    kind: JSONError
+    error: string
+    depth: i64          // current container-nesting depth; bounded to reject stack-exhausting input
+end
+
+@doc(
+    purpose: "A copy of @field(node) in @field(arena), and of all under it, that shares no memory with it."
+    why: "A document is a tree: the parser makes one, and refuses one nested past its limit, so the copy ends as deep as the document goes."
+)
+pub fn JSONNode_clone(node: *JSONNode, arena: *Arena) -> JSONNode
+    match node.value
+        case JSONValue.Str(s) => return JSONNode { value: JSONValue.Str(s.clone(arena)) }
+        case JSONValue.Array(l) => return JSONNode { value: JSONValue.Array(l.clone(arena)) }
+        case JSONValue.Object(m) => return JSONNode { value: JSONValue.Object(m.clone(arena)) }
+        case _ => return JSONNode { value: node.value }
+    end
+end
+
+// The copy of the node @field(node) points at, at an address of its own; null
+// for null.
+fn JSON_copy_node(node: *JSONNode, arena: *Arena) -> *JSONNode
+    if node == null return null end
+    mut out: *JSONNode = JSONNode_alloc(arena)
+    out.value = node.clone(arena).value
+    return out
+end
+
+@doc(
+    purpose: "A copy of @field(l) in @field(arena) that shares no memory with it: each element's whole tree is copied."
+)
+pub fn JSONList_clone(l: *JSONList, arena: *Arena) -> JSONList
+    // An array's and an object's buffers are not cleared, here or where they
+    // grow: the first `count` elements are read, and each is written first.
+    mut items: **JSONNode = null
+    if l.count > 0 items = __arena_alloc_uncleared(arena, l.count, *JSONNode) end
+    for i in 0 .. l.count
+        raw(items[i]) = JSON_copy_node(raw(l.items[i]), arena)
+    end
+    return JSONList { items: items, count: l.count, cap: l.count }
+end
+
+@doc(
+    purpose: "A copy of @field(m) in @field(arena) that shares no memory with it: each key's text, and each value's whole tree, in the same order."
+)
+pub fn JSONMap_clone(m: *JSONMap, arena: *Arena) -> JSONMap
+    mut keys: *string = null
+    mut values: **JSONNode = null
+    if m.count > 0
+        keys = __arena_alloc_uncleared(arena, m.count, string)
+        values = __arena_alloc_uncleared(arena, m.count, *JSONNode)
+    end
+    for i in 0 .. m.count
+        raw(keys[i]) = raw(m.keys[i]).clone(arena)
+        raw(values[i]) = JSON_copy_node(raw(m.values[i]), arena)
+    end
+    return JSONMap { keys: keys, values: values, count: m.count, cap: m.count }
+end
+
+@doc(
+    purpose: "Make room for one more element in an array payload."
+    why: "Doubling keeps push amortized O(1). The block is extended where it stands when it is the arena's most recent allocation (Vec_push's rule); otherwise the abandoned block is arena memory that cannot be returned."
+    why: "The first block holds four: most arrays and objects in real documents are that small, and a first block of eight cost a two-element array 64 bytes for 16 of elements — measured as a third of a parsed document's footprint (benchmark/std_stress/json_stringify_grow)."
+)
+fn JSON_grow_list(arena: *Arena, l: *JSONList)
+    if l.count < l.cap return end
+    mut newcap: i64 = l.cap * 2
+    if newcap < 4 newcap = 4 end
+    if l.cap > 0 and __arena_try_extend_uncleared(arena, l.items, l.cap, newcap, *JSONNode)
+        l.cap = newcap
+        return
+    end
+    mut bigger: **JSONNode = __arena_alloc_uncleared(arena, newcap, *JSONNode)
+    for k in 0 .. l.count
+        raw(bigger[k]) = raw(l.items[k])
+    end
+    l.items = bigger
+    l.cap = newcap
+end
+
+@doc(
+    purpose: "Make room for one more member in an object payload."
+    why: "Keys and values grow together so an index is valid in both, which is what lets lookup scan one array. First block of four, doubling after, as JSON_grow_list."
+)
+fn JSON_grow_map(arena: *Arena, m: *JSONMap)
+    if m.count < m.cap return end
+    mut newcap: i64 = m.cap * 2
+    if newcap < 4 newcap = 4 end
+    mut bk: *string = __arena_alloc_uncleared(arena, newcap, string)
+    mut bv: **JSONNode = __arena_alloc_uncleared(arena, newcap, *JSONNode)
+    for k in 0 .. m.count
+        raw(bk[k]) = raw(m.keys[k])
+        raw(bv[k]) = raw(m.values[k])
+    end
+    m.keys = bk
+    m.values = bv
+    m.cap = newcap
+end
+
+// Decrement nesting depth; deferred at the head of each recursive container parse.
+@doc(
+    purpose: "Decrement the nesting budget, refusing when exhausted."
+    why: "The defence against a hostile document: deeply nested input would otherwise recurse until the C stack dies, which is a crash and not a parse error."
+)
+pub fn JSON_decDepth(p: *JSONParser)
+    p.depth = p.depth - 1
+end
+
+pub const JSONType_Null: i64 = 0
+pub const JSONType_Bool: i64 = 1
+pub const JSONType_Number: i64 = 2
+pub const JSONType_String: i64 = 3
+pub const JSONType_Array: i64 = 4
+pub const JSONType_Object: i64 = 5
+
+@doc(
+    purpose: "A parser over a source string."
+    why: "Holds the arena, the cursor and the depth budget — everything a recursive descent needs without a global."
+)
+pub fn JSONParser_new(arena: *Arena, src: string) -> JSONParser
+    return JSONParser {
+        arena: arena,
+        src: src,
+        pos: 0,
+        length: src.length,
+        hasError: false,
+        kind: JSONError.Malformed,
+        error: "",
+        depth: 0
+    }
+end
+
+@doc(
+    purpose: "Record a parse failure."
+    why: "Sets a flag rather than returning a value, which is this module's KNOWN debt: the rest of std/ signals failure with Result<T> (Golden Rule #3) and json still does not."
+)
+pub fn JSONParser_error(p: *JSONParser, msg: string)
+    p.hasError = true
+    p.kind = JSONError.Malformed
+    p.error = msg
+end
+
+@doc(
+    purpose: "Record that something else was expected at the cursor: Truncated where the text ends there, else Malformed."
+    why: "The cursor stands at what was not expected, so a caller asks before it consumes."
+)
+fn JSONParser_expected(p: *JSONParser, msg: string)
+    JSONParser_error(p, msg)
+    if p.pos >= p.length p.kind = JSONError.Truncated end
+end
+
+// Consume a literal keyword, or record a syntax error and consume nothing.
+//
+// The keyword's own bytes decide BOTH the comparison and the cursor advance.
+// Branching on the first byte and then advancing a hand-counted 4 or 5 is what
+// let `tree` and `tram` parse as `true` and `none` as `null` — the first byte
+// is a dispatch hint, never the acceptance test.
+@doc(
+    purpose: "Consume the literal keyword at the cursor, or fail without moving."
+    why: "Every byte of the keyword is compared and the advance is its own length, so a keyword can neither be accepted on its first byte nor be added with a miscounted advance."
+)
+pub fn JSONParser_expectKeyword(p: *JSONParser, kw: string) -> bool
+    mut a: *Arena = p.arena
+    for i in 0 .. kw.length
+        const ended: bool = p.pos + i >= p.length
+        if ended or p.src[p.pos + i] != kw[i]
+            JSONParser_error(p, f"Unexpected character parsing JSON: expected '{kw}'")
+            if ended p.kind = JSONError.Truncated end
+            return false
+        end
+    end
+    p.pos = p.pos + kw.length
+    return true
+end
+
+@doc(
+    purpose: "The current byte without consuming it."
+    why: "Recursive descent branches on a byte it has not consumed; without peek every arm would need to seek back."
+)
+pub fn JSONParser_peek(p: *JSONParser) -> i64
+    if p.pos >= p.length
+        return 0
+    end
+    return p.src[p.pos]
+end
+
+@doc(
+    purpose: "Consume one byte."
+    why: "The single place the cursor moves, so a bounds check lives here rather than at every caller."
+)
+pub fn JSONParser_advance(p: *JSONParser) -> i64
+    if p.pos >= p.length
+        return 0
+    end
+    mut c: i64 = p.src[p.pos]
+    p.pos = p.pos + 1
+    return c
+end
+
+@doc(
+    purpose: "Skip insignificant whitespace."
+    why: "The four bytes RFC 8259 permits between tokens — not the wider set a lexer might skip."
+)
+pub fn JSONParser_skipWhitespace(p: *JSONParser)
+    loop
+        mut c: i64 = JSONParser_peek(p)
+        if c == 32 or c == 9 or c == 10 or c == 13 // space, tab, lf, cr
+            JSONParser_advance(p)
+        else
+            break
+        end
+    end
+end
+
+// --- String escapes ---------------------------------------------------
+//
+// Parsing and serialization are INVERSES: whatever `JSON_appendEscaped`
+// encodes, `JSONParser_decodeString` decodes back to the same bytes. They used
+// to disagree — the parser sliced the raw source and decoded nothing while the
+// serializer escaped on the way out — so every backslash doubled on each
+// parse->emit cycle and a read-modify-write pipeline corrupted its data a
+// little more each pass.
+//
+// The pair is value-preserving, not text-preserving: `é` decodes to the
+// two UTF-8 bytes of "é" and re-emits as those raw bytes (valid JSON, and the
+// shorter spelling), so the first cycle may normalize the TEXT. Every cycle
+// after it is a fixpoint, and the VALUE never changes. The parser is as strict
+// as the RFC about a control byte: U+0000..U+001F inside a string MUST be
+// escaped (§7), so a raw one is an error, not a byte carried through. A reader
+// that accepts what a reference parser rejects cannot validate an untrusted
+// document, and strictness costs the round trip nothing — the emitted form is
+// always valid.
+
+// Value of one hex digit, or -1 when `c` is not one.
+@doc(
+    purpose: "One hex digit's value, or -1."
+    why: "-1 rather than 0, so an invalid digit is distinguishable from a valid zero."
+)
+fn JSON_hex_digit(c: i64) -> i64
+    if c >= 48 and c <= 57 return c - 48 end      // '0'..'9'
+    if c >= 97 and c <= 102 return c - 87 end     // 'a'..'f'
+    if c >= 65 and c <= 70 return c - 55 end      // 'A'..'F'
+    return -1
+end
+
+// Inverse of JSON_hex_digit: the lowercase hex character for 0..15.
+@doc(
+    purpose: "A nibble as a hex character."
+    why: "The encode direction, kept beside the decode so the two cannot drift."
+)
+fn JSON_hex_char(v: u8) -> u8
+    if v < 10 return 48 + v end                   // '0'..'9'
+    return 87 + v                                 // 'a'..'f'
+end
+
+// The four hex digits of a \uXXXX escape, or -1 if fewer than four remain
+// before `limit` or any of them is not a hex digit.
+@doc(
+    purpose: "Read the four hex digits of a \\u escape."
+    why: "Exactly four, per RFC 8259 — a shorter run is malformed rather than a shorter codepoint."
+)
+fn JSON_read_hex4(src: string, at: i64, limit: i64) -> i64
+    if at + 4 > limit return -1 end
+    mut v: i64 = 0
+    for k in 0 .. 4
+        const d: i64 = JSON_hex_digit(src[at + k])
+        if d < 0 return -1 end
+        v = (v * 16) + d
+    end
+    return v
+end
+
+@doc(
+    purpose: "Consume the four hex digits of a \\u escape and answer their value, or record the failure and answer -1."
+    why: "@field(low) asks for the second half of a surrogate pair, and without it such a half may not stand. The first two digits decide that, so an escape cut after them is judged by them: no more text would mend it."
+)
+fn JSONParser_escapedUnit(p: *JSONParser, low: bool) -> i64
+    mut v: i64 = 0
+    for k in 0 .. 4
+        if p.pos >= p.length
+            JSONParser_expected(p, "Unterminated string")
+            return -1
+        end
+        const d: i64 = JSON_hex_digit(p.src[p.pos])
+        if d < 0
+            JSONParser_error(p, "Invalid \\u escape: expected four hex digits")
+            return -1
+        end
+        p.pos = p.pos + 1
+        v = (v * 16) + d
+        // D as the first digit and C to F as the second are the low half's.
+        if low and ((k == 0 and v != 13) or (k == 1 and v < 220))
+            JSONParser_error(p, "Invalid \\u escape: unpaired high surrogate")
+            return -1
+        end
+        if not low and k == 1 and v >= 220 and v <= 223
+            JSONParser_error(p, "Invalid \\u escape: unpaired low surrogate")
+            return -1
+        end
+    end
+    return v
+end
+
+@doc(
+    purpose: "Consume the escape whose backslash was just consumed: false when it is none, its failure recorded."
+    why: "Judged where it stands, before the closing quote is looked for: an escape that nothing can mend is Malformed also in a text that ends inside the string."
+)
+fn JSONParser_skipEscape(p: *JSONParser) -> bool
+    if p.pos >= p.length
+        JSONParser_expected(p, "Unterminated string")
+        return false
+    end
+    match JSONParser_advance(p)
+        // " \ / b f n r t
+        case 34 | 92 | 47 | 98 | 102 | 110 | 114 | 116 => return true
+        case 117 =>     // \uXXXX
+            const v: i64 = JSONParser_escapedUnit(p, false)
+            if v < 55296 or v > 56319 return v >= 0 end
+            // A high surrogate has no UTF-8 encoding of its own: only a low
+            // one straight after it completes a scalar.
+            for k in 0 .. 2
+                if p.pos >= p.length
+                    JSONParser_expected(p, "Unterminated string")
+                    return false
+                end
+                if (k == 0 and p.src[p.pos] != 92) or (k == 1 and p.src[p.pos] != 117)
+                    JSONParser_error(p, "Invalid \\u escape: unpaired high surrogate")
+                    return false
+                end
+                p.pos = p.pos + 1
+            end
+            return JSONParser_escapedUnit(p, true) >= 0
+        case _ =>
+            JSONParser_error(p, "Invalid escape sequence in string")
+            return false
+    end
+end
+
+// Append one Unicode scalar as UTF-8.
+@doc(
+    purpose: "Encode a codepoint as UTF-8 bytes."
+    why: "The output side of \\u decoding: JSON escapes name codepoints and the document carries UTF-8, so a conversion is unavoidable."
+)
+fn JSON_append_utf8(sb: *StringBuilder, cp: i64)
+    // Each byte is computed in i64 and is below 256 by the branch it sits in
+    // (the lead byte's range is what the `cp <` tests select); `wrapping` is
+    // the byte extraction — the low 8 bits, which here are the whole value.
+    if cp < 128
+        sb.appendChar(wrapping(cp))
+        return
+    end
+    if cp < 2048
+        sb.appendChar(wrapping(192 + (cp >> 6)))
+        sb.appendChar(wrapping(128 + (cp & 63)))
+        return
+    end
+    if cp < 65536
+        sb.appendChar(wrapping(224 + (cp >> 12)))
+        sb.appendChar(wrapping(128 + ((cp >> 6) & 63)))
+        sb.appendChar(wrapping(128 + (cp & 63)))
+        return
+    end
+    sb.appendChar(wrapping(240 + (cp >> 18)))
+    sb.appendChar(wrapping(128 + ((cp >> 12) & 63)))
+    sb.appendChar(wrapping(128 + ((cp >> 6) & 63)))
+    sb.appendChar(wrapping(128 + (cp & 63)))
+end
+
+// Decode the escape-bearing span src[start_pos, end_pos) into its real bytes.
+// Every escape in it is one: JSONParser_skipEscape judged them on the way to
+// the closing quote.
+@doc(
+    purpose: "Decode a string literal, resolving escapes."
+    why: "Resolves \\u including SURROGATE PAIRS, which is the case a naive decoder gets wrong: an astral character arrives as two escapes that must be combined before encoding."
+)
+fn JSONParser_decodeString(p: *JSONParser, start_pos: i64, end_pos: i64) -> string
+    mut sb: StringBuilder = StringBuilder.new(p.arena, (end_pos - start_pos) + 1)
+    mut i: i64 = start_pos
+    loop
+        if i >= end_pos break end
+        const c: u8 = p.src[i]
+        if c != 92 // not '\'
+            sb.appendChar(c)
+            i = i + 1
+            continue
+        end
+        i = i + 1
+        const e: i64 = p.src[i]
+        i = i + 1
+        if e == 98        // \b
+            sb.appendChar(8)
+        elif e == 102     // \f
+            sb.appendChar(12)
+        elif e == 110     // \n
+            sb.appendChar(10)
+        elif e == 114     // \r
+            sb.appendChar(13)
+        elif e == 116     // \t
+            sb.appendChar(9)
+        elif e == 117     // \uXXXX
+            mut cp: i64 = JSON_read_hex4(p.src, i, end_pos)
+            i = i + 4
+            if cp >= 55296 and cp <= 56319
+                // A pair: the escape of its low half follows.
+                const lo: i64 = JSON_read_hex4(p.src, i + 2, end_pos)
+                i = i + 6
+                cp = 65536 + ((cp - 55296) * 1024) + (lo - 56320)
+            end
+            JSON_append_utf8(&sb, cp)
+        else              // \" \\ \/ stand for themselves
+            sb.appendChar(p.src[i - 1])
+        end
+    end
+    return sb.build()
+end
+
+// Append `s` as a quoted JSON string literal, escaping every byte the grammar
+// requires. This is the ONE encoder: object keys and string values both go
+// through it, so a key can no longer emit a raw quote and break the document.
+@doc(
+    purpose: "Append a string with JSON escaping applied."
+    why: "The serializer's mirror of decodeString; the two were once out of step, with the parser decoding no escape while this side wrote them."
+)
+pub fn JSON_appendEscaped(sb: *StringBuilder, s: string)
+    sb.appendChar(34) // "
+    for i in 0 .. s.length
+        const bp: *u8 = s.data + i
+        const c: u8 = raw(bp[0])
+        if c == 34        // "
+            sb.appendChar(92)
+            sb.appendChar(34)
+        elif c == 92      // backslash
+            sb.appendChar(92)
+            sb.appendChar(92)
+        elif c == 8       // \b
+            sb.appendChar(92)
+            sb.appendChar(98)
+        elif c == 12      // \f
+            sb.appendChar(92)
+            sb.appendChar(102)
+        elif c == 10      // \n
+            sb.appendChar(92)
+            sb.appendChar(110)
+        elif c == 13      // \r
+            sb.appendChar(92)
+            sb.appendChar(114)
+        elif c == 9       // \t
+            sb.appendChar(92)
+            sb.appendChar(116)
+        elif c < 32
+            // Every other control byte has no short form; \u00XX is the only
+            // legal spelling, and emitting it raw would be invalid JSON.
+            sb.appendChar(92)
+            sb.appendChar(117) // u
+            sb.appendChar(48)  // 0
+            sb.appendChar(48)  // 0
+            sb.appendChar(JSON_hex_char(c >> 4))
+            sb.appendChar(JSON_hex_char(c & 15))
+        else
+            // >= 0x80 passes through: UTF-8 is legal unescaped in JSON, and
+            // leaving it raw is what makes \uXXXX input converge in one cycle.
+            sb.appendChar(c)
+        end
+    end
+    sb.appendChar(34) // "
+end
+
+@doc(
+    purpose: "Parse a string value."
+    why: "Delegates the escape handling to decodeString so parse and serialize share one definition of what an escape is."
+)
+pub fn JSONParser_parseString(p: *JSONParser) -> *JSONNode
+    const str_val: string = JSONParser_parseStringText(p)
+    if p.hasError return null end
+    mut node: *JSONNode = JSONNode_alloc(p.arena)
+    node.value = JSONValue.Str(str_val)
+    return node
+end
+
+@doc(
+    purpose: "Scan a string token at the cursor and return its decoded text, no node."
+    why: "An object KEY is text, not a value: wrapping each key in an 88-byte node that the object then dropped cost a parsed document a node per key. The value path (JSONParser_parseString) wraps this text; the key path stores it."
+)
+fn JSONParser_parseStringText(p: *JSONParser) -> string
+    // Consume '"'
+    JSONParser_advance(p)
+    mut start_pos: i64 = p.pos
+    mut has_escape: bool = false
+
+    // Pass 1 — locate the closing quote and judge each escape on the way. An
+    // escape is consumed whole, so an escaped quote never terminates the string.
+    loop
+        mut c: i64 = JSONParser_advance(p)
+        // A 0 is the end, where nothing was consumed, or a NUL byte of the text.
+        if c == 0 and p.src[p.pos - 1] != 0
+            JSONParser_expected(p, "Unterminated string")
+            return ""
+        end
+        if c == 92 // '\'
+            has_escape = true
+            if not JSONParser_skipEscape(p) return "" end
+            continue
+        end
+        if c == 34 // '"'
+            break
+        end
+        // RFC 8259 §7: U+0000 through U+001F MUST be escaped inside a string.
+        // A raw one is a malformed document, not a byte to carry through.
+        if c < 32
+            JSONParser_error(p, "Unescaped control character in string")
+            return ""
+        end
+    end
+    const end_pos: i64 = p.pos - 1
+
+    // Pass 2 — decode, but only when there is something to decode. Without an
+    // escape the raw span IS the value, so the common case still costs one
+    // slice and no copy.
+    if has_escape
+        return JSONParser_decodeString(p, start_pos, end_pos)
+    end
+    return p.src.slice(p.arena, start_pos, end_pos)
+end
+
+@doc(
+    purpose: "Parse an array."
+    why: "Spends a unit of the depth budget, so nesting is bounded here rather than by the C stack."
+)
+pub fn JSONParser_parseArray(p: *JSONParser) -> *JSONNode
+    p.depth = p.depth + 1
+    defer JSON_decDepth(p)
+    if p.depth > 1000
+        JSONParser_error(p, "JSON nesting too deep")
+        return null
+    end
+    // Consume '['
+    JSONParser_advance(p)
+    JSONParser_skipWhitespace(p)
+
+    // Empty: the first element sizes the array through JSON_grow_list,
+    // which already doubles. Reserving 1024 slots up front cost 8 KB for a
+    // two-element array — see JSON_newArray for the rule.
+    mut node: *JSONNode = JSONNode_alloc(p.arena)
+    mut list: JSONList = JSONList { items: null, count: 0, cap: 0 }
+    node.value = JSONValue.Array(list)
+
+    if JSONParser_peek(p) == 93 // ']'
+        JSONParser_advance(p)
+        return node
+    end
+    
+    loop
+        mut child: *JSONNode = JSONParser_parseValue(p)
+        if p.hasError return null end
+
+        // Add to array
+        JSON_grow_list(p.arena, &list)
+        raw(list.items[list.count]) = child
+        list.count = list.count + 1
+        node.value = JSONValue.Array(list)
+        
+        JSONParser_skipWhitespace(p)
+        mut c: i64 = JSONParser_peek(p)
+        if c == 93 // ']'
+            JSONParser_advance(p)
+            break
+        elif c == 44 // ','
+            JSONParser_advance(p)
+        else
+            JSONParser_expected(p, "Expected ',' or ']' in array")
+            return null
+        end
+    end
+    
+    return node
+end
+
+@doc(
+    purpose: "Parse an object."
+    why: "Spends a unit of the depth budget, like arrays."
+)
+pub fn JSONParser_parseObject(p: *JSONParser) -> *JSONNode
+    p.depth = p.depth + 1
+    defer JSON_decDepth(p)
+    if p.depth > 1000
+        JSONParser_error(p, "JSON nesting too deep")
+        return null
+    end
+    // Consume '{'
+    JSONParser_advance(p)
+    JSONParser_skipWhitespace(p)
+
+    // Empty: JSON_grow_kv sizes the parallel arrays on the first member.
+    mut node: *JSONNode = JSONNode_alloc(p.arena)
+    mut map: JSONMap = JSONMap { keys: null, values: null, count: 0, cap: 0 }
+    node.value = JSONValue.Object(map)
+    
+    if JSONParser_peek(p) == 125 // '}'
+        JSONParser_advance(p)
+        return node
+    end
+
+    // A duplicate key replaces the earlier value (JSON_set's rule). The
+    // earlier keys are scanned, as JSON_get scans them, up to sixteen; an
+    // object larger than that gets a map, built then from the keys it has.
+    // A map from the first key cost every small object ~400 bytes of table.
+    mut seen: HashMap<string, i64> = HashMap.new(p.arena, 1)
+    mut indexed: bool = false
+
+    loop
+        JSONParser_skipWhitespace(p)
+        if JSONParser_peek(p) != 34 // '"'
+            JSONParser_expected(p, "Expected string key in object")
+            return null
+        end
+
+        const key: string = JSONParser_parseStringText(p)
+        if p.hasError return null end
+
+        JSONParser_skipWhitespace(p)
+        if JSONParser_peek(p) != 58 // ':'
+            JSONParser_expected(p, "Expected ':' after key")
+            return null
+        end
+        JSONParser_advance(p)
+
+        mut val_node: *JSONNode = JSONParser_parseValue(p)
+        if p.hasError return null end
+
+        mut idx: i64 = -1
+        if indexed
+            const existing: Result<i64> = seen.get(key)
+            if existing.ok idx = existing.value end
+        else
+            for k in 0 .. map.count
+                if String.eq(raw(map.keys[k]), key)
+                    idx = k
+                    break
+                end
+            end
+        end
+        JSON_map_put(p.arena, &map, idx, key, val_node)
+        node.value = JSONValue.Object(map)
+        if idx < 0
+            if indexed
+                seen.insert(key, map.count - 1)
+            elif map.count >= 16
+                for k in 0 .. map.count
+                    seen.insert(raw(map.keys[k]), k)
+                end
+                indexed = true
+            end
+        end
+
+        JSONParser_skipWhitespace(p)
+        mut c: i64 = JSONParser_peek(p)
+        if c == 125 // '}'
+            JSONParser_advance(p)
+            break
+        elif c == 44 // ','
+            JSONParser_advance(p)
+        else
+            JSONParser_expected(p, "Expected ',' or '}' in object")
+            return null
+        end
+    end
+    
+    return node
+end
+
+@doc(
+    purpose: "Whether a scanned token has the RFC 8259 number shape."
+    why: "The scanner collects every byte a number can contain, and strtol/strtod then accept more than JSON does (`01`, `00`, `-01` read as 1, 0, -1). The grammar is stated here once: an optional minus, `0` or a nonzero digit then digits, an optional fraction of at least one digit, an optional exponent of at least one digit. What String_toInt would tolerate no longer decides what a document may contain."
+)
+fn JSON_number_grammar_ok(s: string) -> bool
+    const n: i64 = s.length
+    mut i: i64 = 0
+    if i < n and s[i] == 45 i = i + 1 end                       // '-'
+    if i >= n return false end
+    if s[i] == 48                                               // '0' stands alone
+        i = i + 1
+    elif s[i] >= 49 and s[i] <= 57                              // '1'..'9' then digits
+        loop
+            if i >= n or s[i] < 48 or s[i] > 57 break end
+            i = i + 1
+        end
+    else
+        return false
+    end
+    if i < n and s[i] == 46                                     // '.' needs a digit after it
+        i = i + 1
+        const frac_start: i64 = i
+        loop
+            if i >= n or s[i] < 48 or s[i] > 57 break end
+            i = i + 1
+        end
+        if i == frac_start return false end
+    end
+    if i < n and (s[i] == 101 or s[i] == 69)                    // 'e' / 'E'
+        i = i + 1
+        if i < n and (s[i] == 43 or s[i] == 45) i = i + 1 end   // optional sign
+        const exp_start: i64 = i
+        loop
+            if i >= n or s[i] < 48 or s[i] > 57 break end
+            i = i + 1
+        end
+        if i == exp_start return false end
+    end
+    return i == n
+end
+
+@doc(
+    purpose: "Parse any value by dispatching on the first byte."
+    why: "One byte decides the shape, which is what makes JSON parseable by recursive descent without lookahead."
+)
+pub fn JSONParser_parseValue(p: *JSONParser) -> *JSONNode
+    JSONParser_skipWhitespace(p)
+    mut c: i64 = JSONParser_peek(p)
+    
+    if c == 34 // '"'
+        return JSONParser_parseString(p)
+    end
+    if c == 91 // '['
+        return JSONParser_parseArray(p)
+    end
+    if c == 123 // '{'
+        return JSONParser_parseObject(p)
+    end
+    
+    // Parse true/false/null. The first byte only SELECTS which keyword to
+    // expect; JSONParser_expectKeyword decides whether the input actually
+    // spells it, and consumes exactly that keyword's length.
+    // true = 116 't', false = 102 'f', null = 110 'n'
+    if c == 116
+        if JSONParser_expectKeyword(p, "true") == false
+            return null
+        end
+        mut node: *JSONNode = JSONNode_alloc(p.arena)
+        node.value = JSONValue.Bool(true)
+        return node
+    end
+    if c == 102
+        if JSONParser_expectKeyword(p, "false") == false
+            return null
+        end
+        mut node: *JSONNode = JSONNode_alloc(p.arena)
+        node.value = JSONValue.Bool(false)
+        return node
+    end
+    if c == 110
+        if JSONParser_expectKeyword(p, "null") == false
+            return null
+        end
+        mut node: *JSONNode = JSONNode_alloc(p.arena)
+        node.value = JSONValue.Null
+        return node
+    end
+    
+    // Numbers. The token's EXTENT is scanned first — every byte that can occur
+    // inside a JSON number, `e`/`E`/`+` included — and its SHAPE is then judged
+    // by String_toInt / String_toFloat. Scanning only [0-9.-] is what made
+    // `1e3` end the token at `e`, leaving `e3` to fail as an object separator
+    // and take the whole document down.
+    mut is_num: bool = false
+    if (c >= 48 and c <= 57) or c == 45 // 0-9 or '-'
+        is_num = true
+    end
+
+    if is_num
+        mut start: i64 = p.pos
+        mut fractional: bool = false
+        loop
+            mut nc: i64 = JSONParser_peek(p)
+            if (nc >= 48 and nc <= 57) or nc == 46 or nc == 45 or nc == 43 or nc == 101 or nc == 69
+                // '.', 'e', 'E' mean the value is not an integer.
+                if nc == 46 or nc == 101 or nc == 69
+                    fractional = true
+                end
+                JSONParser_advance(p)
+            else
+                break
+            end
+        end
+        const num_str: string = p.src.view(start, p.pos - start)   // a view: the text is only read
+        if not JSON_number_grammar_ok(num_str)
+            JSONParser_error(p, "Invalid number '".concat(p.arena, num_str).concat(p.arena, "': not a decimal number"))
+            // Cut short where one digit more would make it a number: `-`, `1.`, `1e+`.
+            if p.pos >= p.length and JSON_number_grammar_ok(num_str.concat(p.arena, "0")) p.kind = JSONError.Truncated end
+            return null
+        end
+        mut node: *JSONNode = JSONNode_alloc(p.arena)
+
+        if fractional == false
+            mut ir: Result<i64> = num_str.toInt()
+            if ir.ok
+                node.value = JSONValue.Int(ir.value)
+                return node
+            end
+            // Past i64. JSON bounds integers nowhere, so widen to the nearest
+            // double rather than reject a number the document legitimately
+            // contains — the one place this module is knowingly lossy, and
+            // only for magnitudes no i64 could have held anyway.
+        end
+
+        mut fr: Result<f64> = num_str.toFloat()
+        if fr.ok == false
+            mut a: *Arena = p.arena
+            JSONParser_error(p, f"Invalid number '{num_str}': {fr.error}")
+            // Past f64, but where the text ends an exponent may still make it smaller.
+            const grows: bool = (num_str.contains("e") or num_str.contains("E")) and not (num_str.contains("e-") or num_str.contains("E-"))
+            if p.pos >= p.length and not grows p.kind = JSONError.Truncated end
+            return null
+        end
+        node.value = JSONValue.Float(fr.value)
+        return node
+    end
+    
+    JSONParser_expected(p, "Unexpected character parsing JSON")
+    return null
+end
+
+// Parse one complete JSON document.
+//
+// Every failure the parser detects already carries a precise message
+// ("Unterminated string", "Expected ',' or '}' in object"). Handing back the
+// node alone threw that message away and left the caller a bare null, so a
+// malformed document was indistinguishable from an absent one — and
+// `JSON_stringify` turned that null back into the *valid* document `null`,
+// which is a parse failure laundered into data. Errors are values: propagate
+// with `?`, or inspect both branches with `match`.
+@doc(
+    purpose: "Parse a document into a node tree."
+    why: "The entry point. A text cut short is JSONError.Truncated, so a reader of a stream knows that it should wait for more."
+)
+pub fn JSON_parse(arena: *Arena, src: string) -> Result<*JSONNode, JSONError>
+    mut p: JSONParser = JSONParser.new(arena, src)
+    mut node: *JSONNode = JSONParser_parseValue(&p)
+    if p.hasError return Error(p.kind, p.error) end
+    if node == null return Error(JSONError.Truncated, "empty document") end
+    // RFC 8259: a JSON text is ONE value. Without this, "{} {}" and a truncated
+    // stream both parsed as their first value and the rest vanished silently.
+    JSONParser_skipWhitespace(&p)
+    if p.pos < p.length
+        return Error(JSONError.Malformed, "trailing content after JSON value")
+    end
+    return Ok(node)
+end
+
+@doc(
+    purpose: "The kind of a value, as a JSONType_* constant."
+    why: "Int and Float both report JSONType_Number: the two variants are one JSON category, and a caller asking the kind is asking the category. A null pointer has no kind and reports JSONType_Null."
+)
+pub fn JSON_type(node: *JSONNode) -> i64
+    if node == null return JSONType_Null end
+    match node.value
+        case JSONValue.Null => return JSONType_Null
+        case JSONValue.Bool(b) => return JSONType_Bool
+        case JSONValue.Int(i) => return JSONType_Number
+        case JSONValue.Float(f) => return JSONType_Number
+        case JSONValue.Str(t) => return JSONType_String
+        case JSONValue.Array(l) => return JSONType_Array
+        case JSONValue.Object(m) => return JSONType_Object
+    end
+end
+
+@doc(
+    purpose: "How many elements an array has, or members an object has; 0 for any other value."
+    why: "The one count a reader needs, whichever container it has: the accessor every reader used to take off the node's child_count field."
+)
+pub fn JSON_count(node: *JSONNode) -> i64
+    if node == null return 0 end
+    match node.value
+        case JSONValue.Array(l) => return l.count
+        case JSONValue.Object(m) => return m.count
+        case _ => return 0
+    end
+end
+
+@doc(
+    purpose: "The key of an object's member at `idx`, in first-seen order; empty for anything else."
+)
+pub fn JSON_key(node: *JSONNode, idx: i64) -> string
+    if node == null return "" end
+    match node.value
+        case JSONValue.Object(m) =>
+            if idx < 0 or idx >= m.count return "" end
+            return raw(m.keys[idx])
+        case _ => return ""
+    end
+end
+
+@doc(
+    purpose: "The value of an object's member at `idx`, in first-seen order; null for anything else."
+    why: "With JSON_key, a reader walks an object's members by index without seeing the node's layout."
+)
+pub fn JSON_value(node: *JSONNode, idx: i64) -> *JSONNode
+    if node == null return null end
+    match node.value
+        case JSONValue.Object(m) =>
+            if idx < 0 or idx >= m.count return null end
+            return raw(m.values[idx])
+        case _ => return null
+    end
+end
+
+@doc(
+    purpose: "Look up a member by key."
+    why: "Returns null for a missing key or a non-object node, so chained lookups do not explode on the first absent field; the null-chain idiom is for exactly this."
+)
+pub fn JSON_get(node: *JSONNode, key: string) -> *JSONNode
+    if node == null return null end
+    match node.value
+        case JSONValue.Object(m) =>
+            for i in 0 .. m.count
+                if String.eq(raw(m.keys[i]), key)
+                    return raw(m.values[i])
+                end
+            end
+            return null
+        case _ => return null
+    end
+end
+
+@doc(
+    purpose: "Index into an array."
+    why: "Same null-on-miss contract as JSON_get, for the same reason."
+)
+pub fn JSON_index(node: *JSONNode, idx: i64) -> *JSONNode
+    if node == null return null end
+    match node.value
+        case JSONValue.Array(l) =>
+            if idx < 0 or idx >= l.count return null end
+            return raw(l.items[idx])
+        case _ => return null
+    end
+end
+
+@doc(
+    purpose: "A member's string value."
+    why: "Typed accessor; a non-string node yields the empty string rather than a crash."
+)
+pub fn JSON_getString(node: *JSONNode) -> string
+    if node == null return "" end
+    match node.value
+        case JSONValue.Str(t) => return t
+        case _ => return ""
+    end
+end
+
+@doc(
+    purpose: "A member's boolean value."
+    why: "Typed accessor; a non-bool node reads as false."
+)
+pub fn JSON_getBool(node: *JSONNode) -> bool
+    if node == null return false end
+    match node.value
+        case JSONValue.Bool(b) => return b
+        case _ => return false
+    end
+end
+
+@doc(
+    purpose: "A member's integer value."
+    why: "Typed accessor; a number the parser could not read is a parse failure, not a silent zero."
+    why: "A non-integral number truncates toward zero, through the explicit toInt_f64 rather than an implicit narrowing — which also removes the undefined behaviour the bare cast had for a magnitude past i64. Such a value now joins the other unreadable cases at 0, matching this accessor's existing contract for a null node and a non-Number."
+)
+pub fn JSON_getInt(node: *JSONNode) -> i64
+    if node == null return 0 end
+    match node.value
+        case JSONValue.Int(i) => return i
+        case JSONValue.Float(f) => return f.toInt() ?? 0
+        case _ => return 0
+    end
+end
+
+@doc(
+    purpose: "A member's float value."
+    why: "Typed accessor for the non-integral case."
+)
+pub fn JSON_getFloat(node: *JSONNode) -> f64
+    if node == null return 0.0 end
+    match node.value
+        case JSONValue.Int(i) => return i
+        case JSONValue.Float(f) => return f
+        case _ => return 0.0
+    end
+end
+
+// -------------------------------------------------------
+// JSON Construction & Serialization
+// -------------------------------------------------------
+
+@doc(
+    purpose: "A null node."
+    why: "Constructors exist so a caller builds a document without touching the node layout."
+)
+pub fn JSON_newNull(arena: *Arena) -> *JSONNode
+    mut node: *JSONNode = JSONNode_alloc(arena)
+    node.value = JSONValue.Null
+    return node
+end
+
+@doc(
+    purpose: "A boolean node."
+    why: "Constructor."
+)
+pub fn JSON_newBool(arena: *Arena, val: bool) -> *JSONNode
+    mut node: *JSONNode = JSONNode_alloc(arena)
+    node.value = JSONValue.Bool(val)
+    return node
+end
+
+@doc(
+    purpose: "An integer node."
+    why: "Kept distinct from float so a round trip does not turn 1 into 1.0."
+)
+pub fn JSON_newInt(arena: *Arena, val: i64) -> *JSONNode
+    mut node: *JSONNode = JSONNode_alloc(arena)
+    node.value = JSONValue.Int(val)
+    return node
+end
+
+// The construction counterpart of parsing a fractional number. Without it the
+// module could read a float it had no way to write.
+@doc(
+    purpose: "A float node."
+    why: "Distinct from int for the same round-trip reason."
+)
+pub fn JSON_newFloat(arena: *Arena, val: f64) -> *JSONNode
+    mut node: *JSONNode = JSONNode_alloc(arena)
+    node.value = JSONValue.Float(val)
+    return node
+end
+
+@doc(
+    purpose: "A string node."
+    why: "Holds `val` itself, not a copy: the node lives in `arena`, its text where `val` is. Text of a shorter-lived arena is copied first, `JSON.newString(a, s.clone(a))`."
+)
+pub fn JSON_newString(arena: *Arena, val: string) -> *JSONNode
+    mut node: *JSONNode = JSONNode_alloc(arena)
+    node.value = JSONValue.Str(val)
+    return node
+end
+
+// A container's capacity comes from what is put IN it. JSON_grow_children /
+// JSON_grow_kv already double on demand, so reserving a flat 256 (or, in the
+// parser, 1024) entries up front was capacity nothing had asked for: it made
+// the cost of a node depend on a constant instead of on its content, and an
+// arena never gives it back.
+@doc(
+    purpose: "An empty array node."
+    why: "Grows on push; the initial capacity is a hint, not a limit."
+)
+pub fn JSON_newArray(arena: *Arena) -> *JSONNode
+    mut node: *JSONNode = JSONNode_alloc(arena)
+    node.value = JSONValue.Array(JSONList { items: null, count: 0, cap: 0 })
+    return node
+end
+
+@doc(
+    purpose: "An empty object node."
+    why: "Grows on set, like arrays."
+)
+pub fn JSON_newObject(arena: *Arena) -> *JSONNode
+    mut node: *JSONNode = JSONNode_alloc(arena)
+    node.value = JSONValue.Object(JSONMap { keys: null, values: null, count: 0, cap: 0 })
+    return node
+end
+
+@doc(
+    purpose: "Append to an array."
+    why: "The payload is copied out, grown, written and stored back: a union changes by whole-value assignment, and the payload is three words."
+)
+pub fn JSON_push(arena: *Arena, arr: *JSONNode, val: *JSONNode)
+    if arr == null return end
+    match arr.value
+        case JSONValue.Array(l) =>
+            mut list: JSONList = l
+            JSON_grow_list(arena, &list)
+            raw(list.items[list.count]) = val
+            list.count = list.count + 1
+            arr.value = JSONValue.Array(list)
+        case _ => return
+    end
+end
+
+@doc(
+    purpose: "Write a member at a resolved slot: replace the value at `idx`, or append the pair when `idx` is -1."
+    why: "The one write path a caller uses once it has already decided WHERE the pair goes — JSON_set's scan and JSONParser_parseObject's scan-or-map both resolve an index (or -1) and hand it here, so the two can never drift on how a slot is actually written."
+)
+fn JSON_map_put(arena: *Arena, m: *JSONMap, idx: i64, key: string, val: *JSONNode)
+    if idx >= 0
+        raw(m.values[idx]) = val
+        return
+    end
+    JSON_grow_map(arena, m)
+    raw(m.keys[m.count]) = key
+    raw(m.values[m.count]) = val
+    m.count = m.count + 1
+end
+
+@doc(
+    purpose: "Set an object member."
+    why: "Replaces an existing key's VALUE in place rather than appending a duplicate, so an object built through this one insertion path can never hold the same key twice — RFC 8259 leaves duplicate-key handling unspecified, and every mainstream parser (Python, JS, serde) resolves it last-wins."
+    why: "The scan is linear because a hand-built object (this function's caller) is expected to be small; JSONParser_parseObject scans the same way up to sixteen members and keeps a map past that, so a large parsed object stays O(1) per member."
+)
+pub fn JSON_set(arena: *Arena, obj: *JSONNode, key: string, val: *JSONNode)
+    if obj == null return end
+    match obj.value
+        case JSONValue.Object(m) =>
+            mut map: JSONMap = m
+            mut idx: i64 = -1
+            for i in 0 .. map.count
+                if String.eq(raw(map.keys[i]), key)
+                    idx = i
+                    break
+                end
+            end
+            JSON_map_put(arena, &map, idx, key, val)
+            obj.value = JSONValue.Object(map)
+        case _ => return
+    end
+end
+
+// True for every real number; false for NaN and both infinities.
+// `v != v` holds only for NaN, and `v - v` is NaN (so non-zero) for an
+// infinity — together they cover the non-finite set without needing an
+// isfinite() FFI or a magnitude threshold to keep in sync with f64's range.
+@doc(
+    purpose: "Is this f64 renderable as JSON?"
+    why: "JSON has NO representation for NaN or infinity, so a serializer must decide before writing rather than emit a token no parser accepts."
+)
+fn JSON_is_finite(v: f64) -> bool
+    if v != v return false end
+    if (v - v) != 0.0 return false end
+    return true
+end
+
+// Serialize a JSON node to string
+@doc(
+    purpose: "Serialize a node tree to text."
+    why: "The inverse of JSON_parse, and the pair a round-trip test asserts on."
+)
+pub fn JSON_stringify(arena: *Arena, node: *JSONNode) -> string
+    if node == null return "null" end
+    mut sb: StringBuilder = StringBuilder.new(arena, 256)
+    JSON_stringifyNode(&sb, node)
+    return sb.build()
+end
+
+@doc(
+    purpose: "Serialize one node into a builder."
+    why: "The recursive worker; building into one StringBuilder keeps a large document to a single growth chain."
+)
+pub fn JSON_stringifyNode(sb: *StringBuilder, node: *JSONNode)
+    if node == null
+        sb.append("null")
+        return
+    end
+    match node.value
+        case JSONValue.Null => sb.append("null")
+        case JSONValue.Bool(b) =>
+            if b
+                sb.append("true")
+            else
+                sb.append("false")
+            end
+        case JSONValue.Int(i) => sb.appendInt(i)
+        case JSONValue.Float(f) =>
+            // JSON has no spelling for NaN or an infinity; null is what
+            // JSON.stringify does. Only reachable via JSON_newFloat — the
+            // parser never produces one.
+            if JSON_is_finite(f) == false
+                sb.append("null")
+            else
+                sb.append(String.fromFloat(sb.arena, f))
+            end
+        case JSONValue.Str(t) => JSON_appendEscaped(sb, t)
+        case JSONValue.Array(l) =>
+            sb.appendChar(91) // [
+            for i in 0 .. l.count
+                if i > 0
+                    sb.appendChar(44) // ,
+                end
+                JSON_stringifyNode(sb, raw(l.items[i]))
+            end
+            sb.appendChar(93) // ]
+        case JSONValue.Object(m) =>
+            sb.appendChar(123) // {
+            for i in 0 .. m.count
+                if i > 0
+                    sb.appendChar(44) // ,
+                end
+                // Key — the same encoder as a string value. Appending it raw is
+                // what let a key containing a quote emit `{"a"b":1}`.
+                JSON_appendEscaped(sb, raw(m.keys[i]))
+                sb.appendChar(58) // :
+                JSON_stringifyNode(sb, raw(m.values[i]))
+            end
+            sb.appendChar(125) // }
+    end
+end

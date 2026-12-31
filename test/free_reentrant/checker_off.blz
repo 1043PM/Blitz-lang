@@ -1,0 +1,229 @@
+// The cases of the runtime's rule for a free inside a free (#662;
+// lib/preamble.h, "A free inside a free") that need a cleanup to free an
+// arena, compiled with the lifetime checks off: a cleanup frees no arena and
+// starts no task (L019, #924), so the full checker rejects each cleanup below.
+// test/api_test_arena_free_reentrant.sh compiles this file once with the full
+// checker, which rejects it, and once with L015 and L019 ablated, and runs it
+// against lib/ and against the runtime without the rule. The rule is the one
+// test/test_arena_free_reentrant.blz states: a free of an arena whose free is
+// already running its cleanups on this thread returns at once, and each
+// registration's cleanup runs exactly once.
+//
+// Against the runtime before the rule, the self-reset and the resource close
+// recurse (the nested free ran the same list again: the first overflows the
+// stack, the second stops at the log's counter overflow), and the self-destroy
+// crashes without the check in Arena_destroy: the nested destroy hands back
+// the first chunk while the outer reset is still running.
+
+struct Log
+    runs: i64      // how many cleanups ran, of every kind
+    order: i64     // each cleanup appends its id as a decimal digit
+end
+
+fn Log_note(log: *Log, id: i64)
+    log.runs = log.runs + 1
+    log.order = log.order * 10 + id
+end
+
+// A cleanup that frees nothing, and reads its own object's string, which is
+// in the arena being freed, while it runs.
+@derive(Destroy)
+struct Plain
+    id: i64
+    name: string
+    log: *Log
+end
+
+fn Plain_destroy(self: *Plain)
+    if self.name.eq("plain") Log_note(self.log, self.id) end
+end
+
+fn Plain_on(a: *Arena, id: i64, log: *Log) -> *Plain
+    mut p: *Plain = Plain_allocTracked(a)
+    p.id = id
+    p.name = "pla".concat(a, "in")
+    p.log = log
+    return p
+end
+
+// A cleanup that resets the arena it lives in, and reads its own object — a
+// string in that arena among it — after the reset.
+@derive(Destroy)
+struct SelfReset
+    id: i64
+    tag: string
+    a: *Arena
+    log: *Log
+end
+
+fn SelfReset_destroy(self: *SelfReset)
+    self.a.reset()
+    if self.tag.eq("self") Log_note(self.log, self.id) end
+end
+
+fn SelfReset_on(a: *Arena, id: i64, log: *Log) -> *SelfReset
+    mut r: *SelfReset = SelfReset_allocTracked(a)
+    r.id = id
+    r.tag = "se".concat(a, "lf")
+    r.a = a
+    r.log = log
+    return r
+end
+
+// A cleanup that resets another arena.
+@derive(Destroy)
+struct ResetOther
+    id: i64
+    other: *Arena
+    log: *Log
+end
+
+fn ResetOther_destroy(self: *ResetOther)
+    Log_note(self.log, self.id)
+    self.other.reset()
+end
+
+// A resource whose close resets the arena it lives in.
+resource SelfClosing
+    id: i64
+    a: *Arena
+    log: *Log
+end
+
+implement Disposable for SelfClosing
+    fn close(self: *SelfClosing)
+        Log_note(self.log, self.id)
+        self.a.reset()
+    end
+end
+
+// A cleanup that destroys the arena it lives in. The checker reads that
+// destroy as a destroy: the arena's later uses, and the owner's own
+// `defer tmp.destroy()`, are uses of a destroyed arena (L015). The runtime
+// absorbs it into the free that runs the cleanup.
+@derive(Destroy)
+struct SelfDestroy
+    id: i64
+    a: *Arena
+    log: *Log
+end
+
+fn SelfDestroy_destroy(self: *SelfDestroy)
+    Log_note(self.log, self.id)
+    self.a.destroy()
+end
+
+// The arena is made, freed and destroyed inside, so the test reads what its
+// `defer` ran after it returns.
+fn self_destroy_under_reset(log: *Log)
+    mut tmp = Arena.new(4096)
+    defer tmp.destroy()
+    Plain_on(&tmp, 1, log)
+    mut d: *SelfDestroy = SelfDestroy_allocTracked(&tmp)
+    d.id = 2
+    d.a = &tmp
+    d.log = log
+    tmp.reset()
+    // The reset finished as a reset: the arena takes allocations again. The
+    // destroy at the end of the function runs this one's cleanup, and that
+    // cleanup's own destroy of the arena is absorbed into it.
+    mut e: *SelfDestroy = SelfDestroy_allocTracked(&tmp)
+    e.id = 3
+    e.a = &tmp
+    e.log = log
+    Plain_on(&tmp, 4, log)
+end
+
+test "a cleanup that destroys its own arena runs once, under a reset and under a destroy"
+    mut log_v: Log = Log { runs: 0, order: 0 }
+    self_destroy_under_reset(&log_v)
+    assertEq(log_v.runs, 4)?
+    assertEq(log_v.order, 2143)?
+end
+
+test "a cleanup that resets its own arena runs once, and the cleanups after it still read their memory"
+    mut log_v: Log = Log { runs: 0, order: 0 }
+    mut tmp = Arena.new(4096)
+    defer tmp.destroy()
+    Plain_on(&tmp, 1, &log_v)
+    SelfReset_on(&tmp, 2, &log_v)
+    tmp.reset()
+    // LIFO: the self-reset (2) first, then the plain one (1). Both read their
+    // own strings after the self-reset's own `reset()`: that reset freed
+    // nothing, so they are still the arena's live memory.
+    assertEq(log_v.runs, 2)?
+    assertEq(log_v.order, 21)?
+    assertEq(tmp.footprint(), 0)?
+    // The reset left the arena usable, and its list empty.
+    SelfReset_on(&tmp, 3, &log_v)
+    tmp.reset()
+    tmp.reset()
+    assertEq(log_v.runs, 3)?
+    assertEq(log_v.order, 213)?
+end
+
+test "a resource whose close resets its own arena is closed once"
+    mut log_v: Log = Log { runs: 0, order: 0 }
+    mut tmp = Arena.new(4096)
+    defer tmp.destroy()
+    Plain_on(&tmp, 1, &log_v)
+    mut h: *SelfClosing = SelfClosing_newTracked(&tmp)
+    h.id = 2
+    h.a = &tmp
+    h.log = &log_v
+    tmp.reset()
+    assertEq(log_v.runs, 2)?
+    assertEq(log_v.order, 21)?
+    tmp.reset()
+    assertEq(log_v.runs, 2)?
+end
+
+test "a cleanup that frees another, unrelated arena runs that arena's cleanups"
+    mut log_v: Log = Log { runs: 0, order: 0 }
+    // b is made first, so a's destroy runs first and b is alive for every
+    // cleanup a's destroy may run.
+    mut b = Arena.new(4096)
+    defer b.destroy()
+    mut a = Arena.new(4096)
+    defer a.destroy()
+    Plain_on(&b, 2, &log_v)
+    mut r: *ResetOther = ResetOther_allocTracked(&a)
+    r.id = 1
+    r.other = &b
+    r.log = &log_v
+    a.reset()
+    assertEq(log_v.runs, 2)?
+    assertEq(log_v.order, 12)?
+    assertEq(b.footprint(), 0)?
+    b.reset()
+    assertEq(log_v.runs, 2)?
+end
+
+// In either destroy order, the arena destroyed second has a cleanup that
+// resets the one destroyed first. It ran once, at the first reset, and was
+// taken off the list then, so neither destroy runs a cleanup.
+test "two arenas whose cleanups reset each other run each cleanup once"
+    mut log_v: Log = Log { runs: 0, order: 0 }
+    mut a = Arena.new(4096)
+    defer a.destroy()
+    mut b = Arena.new(4096)
+    defer b.destroy()
+    mut in_a: *ResetOther = ResetOther_allocTracked(&a)
+    in_a.id = 1
+    in_a.other = &b
+    in_a.log = &log_v
+    mut in_b: *ResetOther = ResetOther_allocTracked(&b)
+    in_b.id = 2
+    in_b.other = &a
+    in_b.log = &log_v
+    // a's free runs in_a, which resets b. b's free runs in_b, which resets a.
+    // a is already being freed, so that reset returns at once.
+    a.reset()
+    assertEq(log_v.runs, 2)?
+    assertEq(log_v.order, 12)?
+    b.reset()
+    a.reset()
+    assertEq(log_v.runs, 2)?
+    assertEq(a.footprint(), 0)?
+    assertEq(b.footprint(), 0)?
+end

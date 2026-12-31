@@ -1,0 +1,592 @@
+// --- blitz graph query: agent-facing knowledge-graph queries ---
+// Narrow, token-efficient answers about ONE declaration, projected from the
+// same pipeline blitz doc uses: certified contract status (proven C001 /
+// runtime C002 / caller_enforced), effects, and descriptive call edges
+// (a direct call's resolved callee, in either spelling — no lifetime/escape
+// inference).
+// Deliberately a CLI, not an MCP server: a per-query process returns only the
+// answer, with zero standing context cost in the agent's window.
+//
+//   blitzc graph query <file.blz> decl|contracts|callers|calls|effects|body|grant <name>
+//
+// Every verb resolves <name> through one lookup (GraphQuery_resolve) and
+// answers only for the kinds of entry it has a meaning for (GraphQuery_verbs);
+// `calls` and `callers` read one edge (GraphQuery_edge) over the same entry
+// list the lookup reads (GraphQuery_entries).
+
+import "src/parser.blz"
+import "src/tc_error_sets.blz"
+import "src/typechecker.blz"
+import "src/contract_verifier.blz"
+import "src/doc_emit.blz"
+import "src/json_emit.blz"
+import "src/grant.blz"
+import "src/tc_effects.blz"
+import "src/tc_templates.blz"
+import "src/graph.blz"
+import "src/cli_flags.blz"
+import "src/api.blz"
+import "src/pkg_qualify.blz"
+import "src/lc_told.blz"
+import "src/lifetime_checker.blz"
+import "src/verifier.blz"
+
+@doc(
+    purpose: "What a `graph query` name means: its @field(kind) (\"\" when nothing has that name), the top-level node that declares it (@field(decl): span, `@doc`, visibility; null for a callable no top-level node declares), the node the call-reading verbs read (@field(body): a function — a generic's inner one —, a `test` block, or the body the grant index holds), the file that declares it (@field(file)), the name its calls and effect row are recorded under (@field(callee)) and the name its contracts are (@field(owner))."
+    why: "The two names differ only for a machine event: it is called as `Door_open`, the function emitted for it, and its clauses are recorded under `Door.open`, the member its machine declares. Either spelling reaches it."
+)
+struct GraphQueryHit
+    kind: string
+    decl: *ASTNode
+    body: *ASTNode
+    file: string
+    callee: string
+    owner: string
+end
+
+fn GraphQueryHit_none() -> GraphQueryHit
+    return GraphQueryHit { kind: "", decl: null, body: null, file: "", callee: "", owner: "" }
+end
+
+@doc(
+    purpose: "Every entry a `graph query` name can mean in the program @field(ast) read from @field(source_file), in program order: each top-level declaration with an id kind (Graph_kind_of; a `test` block included), each machine event at its machine (TC_event_units), then each `implement` method and generated function the grant index holds (@field(g), in the order it indexed them)."
+    why: "The one list both the lookup (GraphQuery_resolve) and the edge verbs (GraphQuery_edge) read, so a name `callers` answers for is a name `calls` can list, whatever kind it is: `calls` used to walk the declared functions only, so a machine event or a generated function was another function's callee in `callers` and absent from that function's `calls`."
+)
+fn GraphQuery_entries(tc: *TypeChecker, g: *GrantGraph, ast: *ASTNode, source_file: string) -> Vec<GraphQueryHit>
+    const arena: *Arena = tc.arena
+    mut out: Vec<GraphQueryHit> = Vec.new(arena, ast.children.length + g.order.length)
+    mut current_file: string = source_file
+    for i in 0 .. ast.children.length
+        mut decl: *ASTNode = ast.children[i]
+        if decl == null continue end
+        if decl.type == NodeType.FileBoundary
+            current_file = decl.lexeme
+            continue
+        end
+        if decl.type == NodeType.MachineDef
+            // Its events: `Door_open` as it is called, `Door.open` as it is declared.
+            mut enames: Vec<string> = Vec.new(arena, 4)
+            mut eroots: Vec<*ASTNode> = Vec.new(arena, 4)
+            TC_event_units(tc, decl, &enames, &eroots)
+            for k in 0 .. enames.length
+                const member: string = f"{decl.lexeme}.{enames[k].slice(arena, decl.lexeme.length + 1, enames[k].length)}"
+                out.push(GraphQueryHit { kind: "machine event", decl: null, body: eroots[k], file: current_file, callee: enames[k], owner: member })
+            end
+        end
+        const k: string = Graph_kind_of(decl)
+        if k.length == 0 continue end
+        const name: string = Graph_name_of(arena, decl)
+        mut body: *ASTNode = decl
+        if decl.type == NodeType.GenericDef and decl.body != null body = decl.body end
+        out.push(GraphQueryHit { kind: k, decl: decl, body: body, file: current_file, callee: name, owner: name })
+    end
+    for i in 0 .. g.order.length
+        const c: GrantEntry = GrantGraph_callable(g, g.order[i])
+        if c.kind.eq("implement method") or c.kind.eq("generated fn")
+            out.push(GraphQueryHit { kind: c.kind, decl: null, body: c.body, file: c.file, callee: g.order[i], owner: g.order[i] })
+        end
+    end
+    return out
+end
+
+@doc(
+    purpose: "Resolve @field(name) — of the id kind @field(kind), or any kind when \"\" — to the entry (GraphQuery_entries, over @field(entries)) it means in the program read from @field(source_file): a top-level declaration, by the identity `graph dump` gives it (Graph_kind_of, Graph_name_of); a machine event, by either of its names; another callable no top-level node declares, by its name; a `test` block, through the index a grant is computed from (GrantGraph_test, over @field(g))."
+    why: "One lookup for every verb, so two verbs cannot disagree about whether an entry exists, or answer for one another verb does not find — `effects` reading `unknown` for a `test` block whose grant it could compute. The `test` blocks and the callables no top-level node declares (an `implement` method, a generated function) come from the grant's own index, so what `grant` resolves is what every verb resolves."
+    why: "A bare name that several kinds declare means the kind that comes first in the id-kind table (Graph_id_kind_at), a callable no top-level node declares ranking just after `fn`; within a kind the target file's own declaration wins over the import closure's, so an import can never shadow it. An id names its kind, so `test:main` reaches the test even beside `fn main`; a callable no top-level node declares has no id, and is reached by its name."
+)
+fn GraphQuery_resolve(arena: *Arena, g: *GrantGraph, entries: *Vec<GraphQueryHit>, source_file: string, name: string, kind: string) -> GraphQueryHit
+    // Rank of a candidate: four times its row in the id-kind table, +2 for a
+    // callable no top-level node declares (ranked just after `fn`; +3 for one
+    // the grant index holds, so a machine event of the target file comes
+    // first), +1 when it is outside the target file — lower wins.
+    const callable_rank: i64 = 4 * GraphQuery_kind_row("fn") + 2
+    mut best: GraphQueryHit = GraphQueryHit_none()
+    mut best_rank: i64 = 0
+    for i in 0 .. entries.length
+        const e: GraphQueryHit = entries[i]
+        if e.kind.eq("test") continue end
+        mut away: i64 = 0
+        if e.file.eq(source_file) == false away = 1 end
+        mut rank: i64 = -1
+        // Named as its author wrote it: a module's private answers to its
+        // source spelling (pkg_qualify.blz), never to its C name.
+        const callee: string = PkgQ_demangle(arena, e.callee)
+        if e.kind.eq("machine event")
+            if kind.length == 0 and (callee.eq(name) or PkgQ_demangle(arena, e.owner).eq(name)) rank = callable_rank + away end
+        elif e.kind.eq("implement method") or e.kind.eq("generated fn")
+            if kind.length == 0 and callee.eq(name) rank = callable_rank + 1 end
+        elif (kind.length == 0 or e.kind.eq(kind)) and callee.eq(name)
+            rank = 4 * GraphQuery_kind_row(e.kind) + away
+        end
+        if rank >= 0 and (best.kind.length == 0 or rank < best_rank)
+            best = e
+            best_rank = rank
+        end
+    end
+    // A `test` block at its own row; it never displaces one that ranks first.
+    if kind.length == 0 or kind.eq("test")
+        if best.kind.length == 0 or best_rank > 4 * GraphQuery_kind_row("test") + 1
+            const t: GrantEntry = GrantGraph_test(g, name)
+            if t.kind.length > 0 return GraphQueryHit { kind: "test", decl: t.body, body: t.body, file: t.file, callee: name, owner: name } end
+        end
+    end
+    return best
+end
+
+// The row of the id kind @kind in the id-kind table (Graph_id_kind_at).
+fn GraphQuery_kind_row(kind: string) -> i64
+    mut i: i64 = 0
+    loop
+        const row: GraphIdKind = Graph_id_kind_at(i)
+        if row.kind.length == 0 or row.kind.eq(kind) return i end
+        i = i + 1
+    end
+end
+
+@doc(
+    purpose: "The verbs that answer for an entry of @field(kind), space-separated: every verb for a function and a `test` block; the declaration's own views, contracts and edges for a struct or a machine; the effect and edge verbs for a callable no top-level node declares (and `grant` for an `implement` method, which has a function body); the declaration's own views for every other kind."
+    why: "A verb asked of an entry it has no meaning for says so, naming the ones that do (GraphQuery_main) — never an answer that reads as a fact, like `unknown` effects for an entry it found, or empty contracts and callers for a name nothing declares. `effects` and `grant` read an effect row, which only a callable has; `decl` and `body` read a top-level node's span, which a callable the compiler indexes without one (a machine event, a generated function) does not have."
+)
+fn GraphQuery_verbs(kind: string) -> string
+    if kind.eq("fn") or kind.eq("test") return "decl contracts callers calls effects body grant" end
+    if kind.eq("struct") or kind.eq("machine") return "decl contracts callers calls body" end
+    if kind.eq("implement method") return "contracts callers effects grant" end
+    if kind.eq("machine event") or kind.eq("generated fn") return "contracts callers effects" end
+    return "decl body"
+end
+
+// Whether @verb is one of the space-separated @verbs.
+fn GraphQuery_has_verb(arena: *Arena, verbs: string, verb: string) -> bool
+    const vs: Vec<string> = verbs.split(arena, " ")
+    for i in 0 .. vs.length
+        if vs[i].eq(verb) return true end
+    end
+    return false
+end
+
+// {"contracts": [{clause, predicate, status, line}, ...]} — the certified
+// attributes. Transition clauses ("Machine.event") match their machine.
+@doc(
+    purpose: "Emit @field(name)'s require/ensure clauses as JSON, each with its certified proven/runtime/caller-enforced status."
+    why: "This status is a verifier verdict, not text — invisible to grep/bgrep at any cost. It's the whole reason the query surface exists: an agent learns whether a contract is statically PROVEN or only runtime-checked without reading (or re-verifying) the source."
+)
+fn GraphQuery_emit_contracts(cv: *ContractVerifier, name: string)
+    print("\"contracts\":[")
+    mut first: bool = true
+    for i in 0 .. cv.clause_fns.length
+        if DocEmit_owned_by(cv.clause_fns[i], name)
+            if first == false print(",") end
+            print("{")
+            JSON_emitKeyStr("clause", cv.clause_kinds[i])
+            print(",")
+            JSON_emitKeyStr("predicate", PkgQ_demangle_source(cv.arena, cv.clause_preds[i]))
+            print(",")
+            JSON_emitKeyStr("status", cv.clause_status[i])
+            print(",")
+            JSON_emitKeyInt("line", cv.clause_lines[i])
+            JSON_emitInstances(cv.clause_in[i], cv.clause_ofs[i], PkgQ_demangle(cv.arena, cv.clause_not[i]))
+            print("}")
+            first = false
+        end
+    end
+    print("]")
+end
+
+@doc(
+    purpose: "Whether @field(caller) calls @field(callee): the caller is an entry the `calls` verb answers for (a function, a `test` block, a struct, a machine — GraphQuery_verbs), the callee one `callers` answers for that is not a `test` block, the two are different entries, and the caller's body makes a direct call to the callee, in either spelling (DocEmit_fn_calls)."
+    why: "The one edge both `calls` and `callers` read, so each is the other's inverse for every callee kind: a callee is in `calls f` exactly when `f` is in `callers` of it. The edge is the callee the typechecker resolved for each direct call, so `b.bump()` and `B_bump(b)` are one edge — but no aliasing or call-through-closure is followed. A `test` block is never a callee: the harness runs it."
+)
+fn GraphQuery_edge(tc: *TypeChecker, arena: *Arena, caller: *GraphQueryHit, callee: *GraphQueryHit) -> bool
+    if caller.body == null or callee.body == caller.body return false end
+    if callee.kind.eq("test") return false end
+    if GraphQuery_has_verb(arena, GraphQuery_verbs(caller.kind), "calls") == false return false end
+    if GraphQuery_has_verb(arena, GraphQuery_verbs(callee.kind), "callers") == false return false end
+    return DocEmit_fn_calls(tc, caller.body, callee.callee)
+end
+
+// An entry in a `calls` or `callers` list: a bare name for one of the target
+// file — a `test` block by its id, `test:<name>` — and {"fn"|"test"|<kind>,
+// "file"} for one of another file. A callable is keyed "fn" whatever declares
+// it; a generated function, which no file declares, is a bare name.
+fn GraphQuery_emit_entry(arena: *Arena, e: *GraphQueryHit, source_file: string)
+    const is_test: bool = e.kind.eq("test")
+    // The name its author wrote, not a module-qualified C name; an entry of
+    // another file carries that file, which tells two modules' privates apart.
+    const shown: string = PkgQ_source_name(arena, e.callee)
+    if e.file.length == 0 or e.file.eq(source_file)
+        print("\"")
+        if is_test print("test:") end
+        JSON_printEscaped(shown)
+        print("\"")
+        return
+    end
+    mut key: string = "fn"
+    if is_test
+        key = "test"
+    elif e.decl != null and GraphQuery_has_verb(arena, GraphQuery_verbs(e.kind), "effects") == false
+        key = e.kind
+    end
+    print("{")
+    JSON_emitKeyStr(key, shown)
+    print(",")
+    JSON_emitKeyStr("file", e.file)
+    print("}")
+end
+
+@doc(
+    purpose: "Emit every entry of the import closure (@field(entries)) that calls @field(target) — the blast radius of touching it: the callers of the edge GraphQuery_edge."
+    why: "Answers who-depends-on-X in ~80 tokens vs. a bgrep dump of raw match lines the agent must still map back to enclosing functions. Foreign-file callers carry their origin file so the answer is actionable across the closure."
+    why: "A `test` block is a caller like any function — `calls` on it lists what it calls, and the two verbs are transposes — so it is listed, by the id `graph dump` gives it (`test:<name>`), which no function name can collide with."
+)
+fn GraphQuery_emit_callers(tc: *TypeChecker, arena: *Arena, entries: *Vec<GraphQueryHit>, source_file: string, target: *GraphQueryHit)
+    print("\"callers\":[")
+    mut first: bool = true
+    for i in 0 .. entries.length
+        mut e: GraphQueryHit = entries[i]
+        if GraphQuery_edge(tc, arena, &e, target)
+            if first == false print(",") end
+            GraphQuery_emit_entry(arena, &e, source_file)
+            first = false
+        end
+    end
+    print("]")
+end
+
+@doc(
+    purpose: "Emit every entry of the import closure (@field(entries)) that @field(target) calls — the outbound edge, the callees of GraphQuery_edge, so `calls` is the inverse of `callers`."
+    why: "Read off the same entry list and the same edge as `callers`, never a narrower list: a machine event, a generated function and an `implement` method are callees like a declared function, and an agent computing blast radius from `calls` would otherwise miss every transition the function fires."
+)
+fn GraphQuery_emit_calls(tc: *TypeChecker, arena: *Arena, entries: *Vec<GraphQueryHit>, source_file: string, target: *GraphQueryHit)
+    print("\"calls\":[")
+    mut first: bool = true
+    for i in 0 .. entries.length
+        mut e: GraphQueryHit = entries[i]
+        if GraphQuery_edge(tc, arena, target, &e)
+            if first == false print(",") end
+            GraphQuery_emit_entry(arena, &e, source_file)
+            first = false
+        end
+    end
+    print("]")
+end
+
+@doc(
+    purpose: "The effect row of the entry @field(hit) named @field(name): a callable's row in the typechecker's effect registry — declared, or inferred from what its body calls —, and for a `test` block what its calls perform, as its grant reads it (Grant_entry_effects); \"\" is `pure`. An Error when the registry holds no row for a callable."
+    why: "Read from what the pipeline resolved, not re-parsed from a `performs` clause. A `test` block is no inference unit and has no row of its own, so its effects are computed the one way its grant computes them, and `effects` and `grant` cannot disagree about one."
+)
+fn GraphQuery_effects_of(tc: *TypeChecker, hit: *GraphQueryHit, name: string) -> Result<string>
+    if hit.kind.eq("test") return Ok(Grant_entry_effects(tc, hit.body)) end
+    for ei in 0 .. tc.effects_reg.names.length
+        if String.eq(tc.effects_reg.names[ei], name) return Ok(tc.effects_reg.effects[ei]) end
+    end
+    const arena: *Arena = tc.arena
+    return Error(LookupError.NoSuchKey, f"no effect row is recorded for the {hit.kind} '{name}'")
+end
+
+// "effects": "pure" | the effect row @eff.
+fn GraphQuery_emit_effects(eff: string)
+    print("\"effects\":\"")
+    if eff.length == 0
+        print("pure")
+    else
+        JSON_printEscaped(eff)
+    end
+    print("\"")
+end
+
+// ,"errors": what the function @name fails with (ErrSets_shown); nothing for one
+// that returns no Result.
+fn GraphQuery_emit_errors(tc: *TypeChecker, name: string)
+    const set: string = ErrSets_shown(tc, name)
+    if set.length == 0 return end
+    print(",")
+    JSON_emitKeyStr("errors", set)
+end
+
+@doc(
+    purpose: "Emit a declaration's own source lines as a JSON array, with the span that produced them."
+    why: "The `--section` of code. An agent that wants one function out of a 2,400-line file has to know where it starts and ends, and today discovers that by Read-ing enough of the file to find out — measured at 18.5% of all tool-output tokens, with typechecker.blz read 22 times in 62 sessions. The span is already computed for `graph dump`, so answering costs a slice, not a scan."
+    why: "A span of 0 is a diagnostic, never an empty body: a decl the indexer could not locate must not read as a decl with no source."
+)
+fn GraphQuery_emit_body(arena: *Arena, source: string, d: *ASTNode)
+    JSON_emitKeyInt("line", ASTNode_span_start(d))
+    print(",")
+    JSON_emitKeyInt("end_line", ASTNode_end_line(d))
+    print(",\"body\":[")
+    const lines: Vec<string> = source.split(arena, "\n")
+    mut first: bool = true
+    for i in 0 .. lines.length
+        const ln: i64 = i + 1
+        if ln < ASTNode_span_start(d) continue end
+        if ln > ASTNode_end_line(d) continue end
+        if first == false print(",") end
+        first = false
+        print("\"")
+        JSON_printEscaped(lines[i])
+        print("\"")
+    end
+    print("]")
+end
+
+// "contracts": a `test` block declares no `require` or `ensure`, so it has
+// none — never the clauses of a function that happens to share its name.
+fn GraphQuery_emit_contracts_of(cv: *ContractVerifier, is_test: bool, name: string)
+    if is_test
+        print("\"contracts\":[]")
+        return
+    end
+    GraphQuery_emit_contracts(cv, name)
+end
+
+// One error document on stdout, the shape of every `graph query` refusal.
+fn GraphQuery_fail(msg: string)
+    print("{")
+    JSON_emitToolIdent()
+    JSON_emitKeyStr("error", msg)
+    println("}")
+end
+
+@doc(
+    purpose: "Open an answer about the entry @field(hit) asked of the file @field(source_file): the tool identity, then the file that declares the entry (@field(hit).file) when it is not the target file."
+    why: "A name resolves through the target's whole import closure, so an answer may describe a declaration in another file; its span, its clause lines and its source are that file's. Every verb opens here, so none can describe a foreign declaration without naming where it is — `body` once printed the target file's lines at a span read from the declaring one, with nothing to show the two differed."
+)
+fn GraphQuery_open(hit: *GraphQueryHit, source_file: string)
+    print("{")
+    JSON_emitToolIdent()
+    if hit.file.length > 0 and hit.file.eq(source_file) == false
+        JSON_emitKeyStr("file", hit.file)
+        print(",")
+    end
+end
+
+// Entry point. argv: 0=prog 1=graph 2=query, then <file> <verb> <name> and the
+// flags of `graph query` (src/cli_flags.blz), in any order.
+@doc(
+    purpose: "Entry + verb dispatch: parse/typecheck/verify the file, resolve the name once (GraphQuery_resolve), then answer decl|contracts|callers|calls|effects|body|grant for it as narrow JSON — or refuse a verb with no meaning for what the name is, naming the verbs that do."
+    why: "A fresh CLI process per query — NOT a standing MCP server — so an agent pays zero context to keep a knowledge graph resident; each answer costs only the query. Accepts both a bare name and a semantic id (fn:withdraw) so a graph-dump id round-trips as a query key. Runs the full api.blz pipeline because every answer (certified contracts, resolved effects) is a pipeline fact, not a textual one — a WIP file that doesn't typecheck can't be queried (use bgrep there)."
+)
+fn GraphQuery_main(arena: *Arena) -> i64
+    const usage: string = "<file.blz> decl|contracts|callers|calls|effects|body|grant <name> [--target=<triple>]"
+    const cl: CliArgs = Cli_parse(arena, "graph query", 3)
+    // The build the answers describe: "" is native, as for `blz doc`.
+    mut target: string = ""
+    mut problem: string = ""
+    for fi in 0 .. cl.flags.length
+        if problem.length > 0 break end
+        problem = cl.problems[fi]
+        if problem.length == 0 and cl.flags[fi].eq("--target=<triple>")
+            const t: Result<string> = Cli_target_flag(arena, cl.values[fi])
+            match t
+                case Ok(v)      => target = v
+                case Error(msg) => problem = msg
+            end
+        end
+    end
+    if problem.length == 0 problem = Cli_extra(arena, &cl, 3, usage) end
+    if Cli_refuses(arena, problem)
+        GraphQuery_fail(problem)
+        return 1
+    end
+    if cl.positionals.length < 3
+        GraphQuery_fail(f"usage: blitzc graph query {usage}")
+        return 1
+    end
+    const file: string = cl.positionals[0]
+    const verb: string = cl.positionals[1]
+    mut name: string = cl.positionals[2]
+
+    // Accept graph semantic ids ("fn:withdraw") as well as bare names: a
+    // prefix is an id's only when it is a kind `graph dump` emits, so any
+    // other colon — a `test` block's name holds them freely — is the name's.
+    // The id's kind restricts what the name may resolve to.
+    const raw: string = name
+    mut id_kind: string = ""
+    const kind_len: i64 = Graph_id_kind_len(name)
+    if kind_len > 0
+        id_kind = name.slice(arena, 0, kind_len)
+        name = name.slice(arena, kind_len + 1, name.length)
+    end
+    const all_verbs: string = "decl contracts callers calls effects body grant"
+    if GraphQuery_has_verb(arena, all_verbs, verb) == false
+        GraphQuery_fail("unknown verb (decl|contracts|callers|calls|effects|body|grant)")
+        return 1
+    end
+
+    mut fr = File.read(arena, file)
+    if fr.ok == false
+        print("{")
+        JSON_emitToolIdent()
+        println("\"error\":\"cannot read file\"}")
+        return 1
+    end
+    mut source: string = fr.value
+
+    // Same pipeline api.blz drives: parse -> typecheck -> contract verify.
+    mut p: Parser = Parser_new_program(arena, source, true, file)
+    mut ast: *ASTNode = Parser_parseProgram(&p)
+    // A file that does not parse or typecheck is answered with the
+    // diagnostics that stopped it, in the report every JSON command emits.
+    if p.has_error
+        API_emitErrorReport("syntax", "e_syntax_", p.errors)
+        return 1
+    end
+    mut tc: TypeChecker = TypeChecker.new(arena, true)
+    tc.target = target
+    TypeChecker_check(&tc, ast)
+    if tc.has_error
+        API_emitErrorReport("typecheck", "e_sem_", tc.errors)
+        return 1
+    end
+    // Which cleanups the frees of the program run is the lifetime checker's to say, and they are among the calls
+    // and the effects every verb but the two on the text answers with (LcTold_effects). A program with none isn't judged.
+    if tc.cleanup_all.length > 0 and verb.eq("contracts") == false and verb.eq("body") == false
+        mut lc: LifetimeChecker = LifetimeChecker.new(arena)
+        lc.is_json_mode = true
+        LifetimeChecker_check(&lc, ast, TC_arena_args(&tc))
+        LcTold_judge(arena, &tc, ast, &lc)
+        if lc.has_error
+            const asked: Verifier = Verifier.new(arena, false)
+            API_emitVerifyReport(&asked, &lc, null)
+            return 1
+        end
+    end
+    mut cv: ContractVerifier = ContractVerifier.new(arena, false)
+    ContractVerifier_check(&cv, ast, tc.instances, tc.effects_reg)
+
+    // Every verb resolves the name through one lookup (GraphQuery_resolve),
+    // and answers only for an entry it has a meaning for.
+    const graph: *GrantGraph = Grant_graph(&tc, ast, file)
+    mut entries: Vec<GraphQueryHit> = GraphQuery_entries(&tc, graph, ast, file)
+    mut hit: GraphQueryHit = GraphQuery_resolve(arena, graph, &entries, file, name, id_kind)
+    if hit.kind.length == 0
+        GraphQuery_fail(f"'{raw}' not found: no declaration, callable or `test` block has that name")
+        return 1
+    end
+    const verbs: string = GraphQuery_verbs(hit.kind)
+    if GraphQuery_has_verb(arena, verbs, verb) == false
+        GraphQuery_fail(f"`{verb}` does not answer for the {hit.kind} '{name}' — the verbs that do: {verbs}")
+        return 1
+    end
+    const is_test: bool = hit.kind.eq("test")
+    mut eff: string = ""
+    if GraphQuery_has_verb(arena, verbs, "effects") and (verb.eq("effects") or verb.eq("decl"))
+        const r: Result<string> = GraphQuery_effects_of(&tc, &hit, hit.callee)
+        if r.ok == false
+            GraphQuery_fail(r.error)
+            return 1
+        end
+        eff = r.value
+    end
+
+    if verb.eq("contracts")
+        GraphQuery_open(&hit, file)
+        GraphQuery_emit_contracts_of(&cv, is_test, hit.owner)
+        println("}")
+        return 0
+    end
+    if verb.eq("callers")
+        GraphQuery_open(&hit, file)
+        GraphQuery_emit_callers(&tc, arena, &entries, file, &hit)
+        println("}")
+        return 0
+    end
+    if verb.eq("effects")
+        GraphQuery_open(&hit, file)
+        GraphQuery_emit_effects(eff)
+        GraphQuery_emit_errors(&tc, hit.callee)
+        println("}")
+        return 0
+    end
+    if verb.eq("grant")
+        // The entry point's grant (src/grant.blz): a function, or a `test`
+        // block by its name — each is an entry point with a grant of its own.
+        const grant: Grant = Grant_of_body(&tc, graph, hit.body, hit.file, name)
+        GraphQuery_open(&hit, file)
+        print("\"grant\":")
+        Grant_emit_json(arena, &grant)
+        println("}")
+        return 0
+    end
+    if verb.eq("calls")
+        GraphQuery_open(&hit, file)
+        GraphQuery_emit_calls(&tc, arena, &entries, file, &hit)
+        println("}")
+        return 0
+    end
+
+    // `decl` and `body` read the declaring node; its id is the one `graph dump` gives it.
+    mut d: *ASTNode = hit.decl
+    const id: string = f"{hit.kind}:{Graph_name_of(arena, d)}"
+    if verb.eq("body")
+        if ASTNode_span_start(d) == 0 or ASTNode_end_line(d) < ASTNode_span_start(d)
+            GraphQuery_fail("decl has no source span (synthesized)")
+            return 1
+        end
+        GraphQuery_open(&hit, file)
+        JSON_emitKeyStr("id", id)
+        print(",")
+        // The lines are the declaring file's: its span is a position in it.
+        mut decl_source: string = source
+        if hit.file.eq(file) == false
+            mut dr = File.read(arena, hit.file)
+            if dr.ok == false
+                GraphQuery_fail(f"cannot read {hit.file}, the file that declares '{name}'")
+                return 1
+            end
+            decl_source = dr.value
+        end
+        GraphQuery_emit_body(arena, decl_source, d)
+        println("}")
+        return 0
+    end
+    // decl: the node, with the answer of every other verb that answers for it.
+    GraphQuery_open(&hit, file)
+    JSON_emitKeyStr("id", id)
+    print(",")
+    JSON_emitKeyStr("kind", hit.kind)
+    print(",")
+    // Visibility travels with the decl view: "may I depend on this, and does
+    // changing it break anyone outside this module" is the question the
+    // blast-radius verbs exist to answer, and it is unanswerable without it.
+    JSON_emitKeyBool("is_pub", d.is_pub)
+    print(",")
+    // The parameter marks as the checker holds them — written, or inferred on
+    // a private function (src/tc_marks.blz): the typechecker ran above, so an
+    // inferred mark is on the parameter node exactly where a written one is.
+    const marks: string = Graph_param_marks(arena, d)
+    if marks.length > 0
+        print("\"marks\":[")
+        const ms: Vec<string> = marks.split(arena, "\n")
+        for mi in 0 .. ms.length
+            if mi > 0 print(",") end
+            print("\"")
+            JSON_printEscaped(ms[mi])
+            print("\"")
+        end
+        print("],")
+    end
+    JSON_emitKeyInt("line", d.line)
+    print(",")
+    JSON_emitKeyStr("purpose", DocEmit_doc_intent(arena, ASTNode_doc(d)))
+    print(",")
+    JSON_emitKeyStr("rationale", DocEmit_doc_rationale(arena, ASTNode_doc(d)))
+    if GraphQuery_has_verb(arena, verbs, "effects")
+        print(",")
+        GraphQuery_emit_effects(eff)
+        GraphQuery_emit_errors(&tc, hit.callee)
+    end
+    if GraphQuery_has_verb(arena, verbs, "contracts")
+        print(",")
+        GraphQuery_emit_contracts_of(&cv, is_test, hit.owner)
+    end
+    if GraphQuery_has_verb(arena, verbs, "callers")
+        print(",")
+        GraphQuery_emit_callers(&tc, arena, &entries, file, &hit)
+    end
+    if GraphQuery_has_verb(arena, verbs, "calls")
+        print(",")
+        GraphQuery_emit_calls(&tc, arena, &entries, file, &hit)
+    end
+    println("}")
+    return 0
+end

@@ -1,0 +1,1183 @@
+// Blitz Native Standard Library
+// String Operations (v3.0)
+
+// The string struct is natively wired in the compiler,
+// but we define utility methods here to augment it via UFCS.
+
+// The one import this module carries. `String_split` returns `Vec<string>`, so the
+// generic has to be in scope. std/vec.blz imports nothing itself, so there is no
+// cycle.
+import "std/error.blz"
+import "std/vec.blz"
+
+// Vectorized byte copy. FFI to libc memcpy — gcc does not vectorize the
+// equivalent pure-Blitz loop because it assumes struct-field aliasing.
+@doc(
+    purpose: "The C leaf under Memcpy: copy n bytes from src to dst."
+    why: "`@writes(dst)`: its body is C, which the parameter-mutation summary cannot read, so the declaration states the one pointer it writes through. std/'s marks are a binding's whole write set, so `src` is read."
+    why: "Declared here, in the module every other std/ module that copies bytes already imports, because a run of bytes in std/ is copied by this and never by a byte loop: the loop reloads its struct fields every byte and checks an overflow on every index, so gcc can neither vectorize it nor see a memcpy."
+)
+@writes(dst) @keeps(none) @frees(none)
+fn Mem_rawCopy(dst: *u8, src: *u8, len: i64)
+end
+
+@doc(
+    purpose: "Are the @field(len) bytes at @field(a) those at @field(b)? Mem_rawCopy's twin, C's memcmp."
+    why: "A loop here is one load and one branch for each byte, for the reason that is said there."
+    why: "The name begins with `__`, which no program can write: another would be taken from the programs that have it for a function of their own."
+)
+@keeps(none) @frees(none)
+fn __Mem_rawEqual(a: *u8, b: *u8, len: i64) -> bool
+end
+
+@doc(
+    purpose: "Allocate @field(size) bytes in @field(arena): the bump allocation every other one is made of."
+    why: "Declared like every other runtime function, so a call is typed and counted as one, and whatever asks what an allocator's signature says (arena first, a pointer back) reads it here."
+    why: "In this module because every std/ module that allocates bytes already imports it."
+)
+@keeps(none) @frees(none)
+pub fn Arena_allocBytes(arena: *Arena, size: i64) -> *u8
+end
+
+// EVIDENCE(errors-at-value): s.at returns a Result
+@doc(
+    purpose: "The byte at `index`, or Error when it is out of range."
+    why: "The value form of `s[i]`, matching `v.at(i)`: `s[i]` stops the program on an index outside"
+    why: "[0, length), and this turns that failure into an Error the caller handles — an expected"
+    why: "input, said by the `if` in the body, like Vec_at's. A -1 sentinel would be a failure"
+    why: "channel Blitz uses nowhere else."
+)
+pub fn String_at(s: string, index: i64) -> Result<u8, LookupError.NoSuchIndex>
+    if index < 0 or index >= s.length
+        return Error(LookupError.NoSuchIndex, "index out of range")
+    end
+    const p: *u8 = s.data + index
+    return Ok(raw(p[0]))
+end
+
+// Check if string contains only alphabetic characters
+@doc(
+    purpose: "Is the byte at i an ASCII letter, `a`-`z` or `A`-`Z`?"
+    why: "ASCII only, not a Unicode category. `_` is not a letter: an identifier rule that admits it tests it itself, as the lexer does."
+)
+pub fn String_isAlpha(s: string, index: i64) -> bool
+    if index < 0 or index >= s.length return false end
+    const p: *u8 = s.data + index
+    const c: u8 = raw(p[0])
+    return (c >= 97 and c <= 122) or (c >= 65 and c <= 90) // a-z, A-Z
+end
+
+// Check if string contains only digits
+@doc(
+    purpose: "Is the byte at i an ASCII digit?"
+    why: "ASCII only, for the same reason as isAlpha: this is the lexer's number rule."
+)
+pub fn String_isDigit(s: string, index: i64) -> bool
+    if index < 0 or index >= s.length return false end
+    const p: *u8 = s.data + index
+    const c: u8 = raw(p[0])
+    return c >= 48 and c <= 57 // 0-9
+end
+
+// Check if string contains only alphanumeric characters
+@doc(
+    purpose: "Is the byte at i an ASCII letter or digit?"
+    why: "Letters and digits only; `_` is not alphanumeric, so an identifier rule that admits it tests it itself."
+)
+pub fn String_isAlphaNumeric(s: string, index: i64) -> bool
+    return s.isAlpha(index) or s.isDigit(index)
+end
+
+// Check if string contains only whitespace at an index
+@doc(
+    purpose: "Is the byte at i a space, tab, newline or carriage return?"
+    why: "The four the lexer skips; vertical tab and form feed are deliberately absent — no Blitz source uses them."
+)
+pub fn String_isWhitespace(s: string, index: i64) -> bool
+    if index < 0 or index >= s.length return false end
+    const p: *u8 = s.data + index
+    const c: u8 = raw(p[0])
+    return c == 32 or c == 10 or c == 13 or c == 9 // space, newline, cr, tab
+end
+
+// Check if two strings are identical
+@doc(
+    purpose: "Byte-exact equality."
+    why: "Compares lengths first, so unequal-length strings cost nothing. Then the first byte, where most texts of one length differ, before the call that compares the rest."
+    why: "Equality is over BYTES, so two different UTF-8 normalisations of the same text are not equal — the compiler never needs them to be."
+)
+pub fn String_eq(a: string, b: string) -> bool
+    if a.length != b.length
+        return false
+    end
+    if a.length == 0
+        return true
+    end
+    const p1: *u8 = a.data
+    const p2: *u8 = b.data
+    if raw(p1[0]) != raw(p2[0])
+        return false
+    end
+    return __Mem_rawEqual(p1, p2, a.length)
+end
+
+// Lexicographic byte-wise compare (memcmp semantics): negative when a < b,
+// zero when equal, positive when a > b. Pure — no allocation. This is
+// the ingredient for range-style string matching via a match GUARD
+// (`case s if String_cmp(s, "a") >= 0 and String_cmp(s, "m") <= 0 =>`) —
+// string/f64 RANGE PATTERNS are by-design out (see CLAUDE.md match section).
+@doc(
+    purpose: "Lexicographic order: negative, zero or positive, memcmp semantics."
+    why: "Compares the shared prefix byte by byte, then falls back to the length difference — so `ab` precedes `abc`."
+    why: "This is the ingredient for a string range test, which match patterns deliberately do NOT provide: write a guarded arm using cmp."
+)
+pub fn String_cmp(a: string, b: string) -> i64
+    mut n: i64 = a.length
+    if b.length < n
+        n = b.length
+    end
+    for i in 0 .. n
+        const pa: *u8 = a.data + i
+        const pb: *u8 = b.data + i
+        const ca: i64 = raw(pa[0])
+        const cb: i64 = raw(pb[0])
+        if ca != cb
+            return ca - cb
+        end
+    end
+    return a.length - b.length
+end
+
+// Slice a string from start to end
+@doc(
+    purpose: "A string over @field(n) bytes newly placed at @field(p) in an arena: its tag is the generation of the page they landed in, its length goes through the one length-word constructor."
+    why: "One of the two ways Blitz code makes a string over bytes (the other is `s.view`), so that no string is ever built without its tag: a string whose tag were left out would never be checked, and a read of it after its arena's reset would not stop."
+    why: "Stops when @field(p) is in memory no arena chunk holds, and when @field(n) is below 0 or not below 2^40."
+    why: "Between those, @field(n) is the caller's word: a `*u8` carries no length, so nothing checks that @field(n) bytes are at @field(p)."
+)
+@keeps(none) @frees(none)
+pub fn String_placed(p: *u8, n: i64) -> string
+end
+
+@doc(
+    purpose: "The bytes [@field(start), @field(start) + @field(n)) of @field(s), shared, not copied: the parent's tag, so a read of the view after the parent's arena was reset or destroyed stops as a read of the parent does."
+    why: "Stops when the range is not inside @field(s), as an index outside a string does."
+)
+@keeps(none) @frees(none)
+pub fn String_view(s: string, start: i64, n: i64) -> string
+end
+
+// EVIDENCE(arch-strings): slice copies into the arena handed to it
+@doc(
+    purpose: "A fresh substring [start, end) copied into the arena."
+    why: "CLAMPS rather than failing: a negative start becomes 0 and an end past the length becomes the length, so a scanner walking off the end yields \"\" instead of an error it would only ignore."
+    why: "The copy is null-terminated so the result can cross to libc unchanged, even though Blitz itself reads through the length."
+)
+pub fn String_slice(arena: *Arena, s: string, start: i64, end_idx: i64) -> string
+    mut cl_start: i64 = start
+    mut cl_end: i64 = end_idx
+    
+    if cl_start < 0 cl_start = 0 end
+    if cl_end > s.length cl_end = s.length end
+    if cl_start >= cl_end
+        return ""
+    end
+    
+    const len: i64 = cl_end - cl_start
+    mut dest: *u8 = arena.allocBytes(len + 1)
+    Mem_rawCopy(dest, s.data + cl_start, len)
+    
+    // Null terminate
+    mut end_p: *u8 = dest + len
+    raw(end_p[0]) = 0
+    
+    return String.placed(dest, len)
+end
+
+// Copy a string into a destination arena
+@doc(
+    purpose: "A fresh copy of `s` owned by `arena`, independent of where `s` lives."
+    why: "The copy-out step of the scratch-arena pattern: a value read in a per-item scratch arena must be re-rooted in the long-lived arena before the scratch dies, and this is the one spelling that says so."
+    why: "Named rather than spelled `s.slice(arena, 0, s.length)` or `s.concat(arena, \"\")`, which copy too and say \"substring\" and \"join\" when they mean \"copy\"."
+    why: "A full-range slice IS the copy, so this delegates rather than repeating the byte loop."
+)
+pub fn String_clone(arena: *Arena, s: string) -> string
+    return s.slice(arena, 0, s.length)
+end
+
+// Concatenate two strings
+// EVIDENCE(arch-strings): concat allocates its result in the arena handed to it
+@doc(
+    purpose: "Join two strings into a fresh arena allocation."
+    why: "Allocates once for the combined length; chaining it in a loop is O(N^2) and StringBuilder exists for that case."
+    why: "The result is always in `arena`, one side empty or not: whether a value lives in the arena it was asked for in must not depend on the text."
+)
+pub fn String_concat(arena: *Arena, s1: string, s2: string) -> string
+    const total_length: i64 = s1.length + s2.length
+    if total_length == 0 return "" end
+    mut dest: *u8 = arena.allocBytes(total_length + 1)
+    
+    Mem_rawCopy(dest, s1.data, s1.length)
+    Mem_rawCopy(dest + s1.length, s2.data, s2.length)
+    
+    // Null terminate
+    mut end_p: *u8 = dest + total_length
+    raw(end_p[0]) = 0
+    
+    return String.placed(dest, total_length)
+end
+
+// Simple contains substring
+@doc(
+    purpose: "Does the haystack contain the needle?"
+    why: "Answers presence only; indexOf answers where, and the two share the same search."
+)
+pub fn String_contains(s: string, sub: string) -> bool
+    return s.indexOf(sub) >= 0
+end
+
+// Parses an integer from the string (base 10).
+//
+// The kind says which of the two went wrong, a text that is no number or one
+// past i64, and the text is a constant: a caller that wants the input in it
+// hands the failure on with a text of its own, `case Error(e) => return
+// Error(e, f"parse {s}: {e}")`.
+@doc(
+    purpose: "Parse a decimal i64. Rejects empty input, non-digits, and overflow."
+    why: "Accumulates on the NEGATIVE side deliberately: the most-negative i64 has no positive counterpart, so building the magnitude and negating at the end would report overflow on -9223372036854775808 — a value String_fromInt itself emits."
+    why: "Fallible, so the caller decides; `?` propagates and `??` substitutes."
+)
+pub fn String_toInt(s: string) -> Result<i64, NumberError.NotANumber | NumberError.OutOfRange>
+    if s.length == 0 return Error(NumberError.NotANumber, "empty string") end
+
+    const IMAX: i64 = 9223372036854775807
+    const IMIN: i64 = -9223372036854775807 - 1
+
+    // Accumulate on the NEGATIVE side. The most-negative i64 has no positive
+    // counterpart, so building the magnitude first and negating it at the end
+    // cannot represent "-9223372036854775808" — it would report overflow on a
+    // value that fits, and String_fromInt emits exactly that text.
+    mut val: i64 = 0
+    mut is_neg: bool = false
+    mut start_idx: i64 = 0
+
+    const p0: *u8 = s.data
+    if raw(p0[0]) == 45 // '-'
+        is_neg = true
+        start_idx = 1
+    end
+
+    mut has_digit: bool = false
+    // A text past i64 is a number only if it is one to its end.
+    mut past: bool = false
+
+    for i in start_idx .. s.length
+        const p: *u8 = s.data + i
+        const c: u8 = raw(p[0])
+
+        if c >= 48 and c <= 57 // '0' .. '9'
+            const d: u8 = c - 48           // a digit, 0..9, subtracted as the byte it is
+            const digit: i64 = d
+            // Reject before the multiply overflows i64 (signed overflow is UB in
+            // the emitted C) rather than returning a wrapped garbage value.
+            past = past or val < (IMIN + digit) / 10
+            if not past val = (val * 10) - digit end
+            has_digit = true
+        else
+            return Error(NumberError.NotANumber, "invalid character")
+        end
+    end
+
+    if has_digit == false
+        return Error(NumberError.NotANumber, "no digits found")
+    end
+    if past return Error(NumberError.OutOfRange, "integer overflow") end
+
+    if is_neg
+        return Ok(val)
+    end
+    // Only the negative side can hold IMIN's magnitude, so flipping it back is
+    // the one case that does not fit.
+    if val == IMIN
+        return Error(NumberError.OutOfRange, "integer overflow")
+    end
+    return Ok(0 - val)
+end
+
+// Parses a decimal float (base 10). The accepted grammar is exactly
+//   -? digit+ ( '.' digit+ )? ( [eE] [+-]? digit+ )?
+// so leading whitespace, a leading '+', "inf"/"nan", hex floats and a
+// trailing-dot "1." are all rejected — matching String_toInt, which likewise
+// accepts the whole text or nothing.
+//
+// Correct rounding requires arbitrary-precision arithmetic, so the body is an
+// FFI over libc strtod (lib/preamble.h) rather than a Blitz digit loop: a
+// hand-rolled accumulate-and-scale is off by an ulp on inputs as ordinary as
+// 0.1, and being wrong in the last place is worse than not existing.
+//
+// Out of range means OVERFLOW only. strtod raises ERANGE for underflow too,
+// but an underflow returns the correctly-rounded subnormal (or zero), which is
+// the representable answer — there is nothing wrong with it to report. Treating
+// the two alike rejected every subnormal, and since the JSON parser propagates
+// this error, one `5e-324` anywhere in a document failed the WHOLE document.
+//
+// Errors: "empty string", "not a decimal number", "number out of range for f64".
+@doc(
+    purpose: "Parse an f64."
+    why: "FFI to strtod — the exact-rounding path is C's, and reimplementing decimal-to-binary correctly is not this module's job."
+    why: "Rejects overflow, ACCEPTS underflow: an infinity is not the number that was written, but a subnormal is."
+)
+@keeps(none) @frees(none)
+pub fn String_toFloat(s: string) -> Result<f64, NumberError.NotANumber | NumberError.OutOfRange>
+end
+
+// From Char
+@doc(
+    purpose: "A one-byte string from a character code."
+    why: "The building block for character-at-a-time assembly where StringBuilder would be heavier than the result."
+)
+pub fn String_fromChar(arena: *Arena, c: u8) -> string
+    mut dest: *u8 = arena.allocBytes(2)
+    raw(dest[0]) = c
+    mut p_end: *u8 = dest + 1
+    raw(p_end[0]) = 0
+    return String.placed(dest, 1)
+end
+
+// Get a hashcode from the string (djb2).
+//
+// djb2 is arithmetic modulo 2^64 BY DEFINITION, so the accumulator says so with
+// `wrapping(...)` — the one spelling for arithmetic that is meant to wrap, which
+// is what keeps this loop meaning the same thing when default arithmetic stops
+// wrapping (R63 D1). Each byte is read as the u64 it is added as, so no
+// operation mixes signedness.
+//
+// The fold clears the sign bit rather than negating: negating INT64_MIN has no
+// i64 answer, and a masked value always fits, so its conversion to the i64
+// return is a same-width reinterpretation of a value that is already
+// non-negative.
+//
+// The masked fold returns DIFFERENT values than the old negation did for hashes
+// that landed negative. A program may store a hash, so the values this returns
+// do not change again.
+@doc(
+    purpose: "djb2 hash of the bytes, always non-negative — the hash whose values are stored."
+    why: "Clears the sign bit so the result can index a bucket array directly — a negative hash would need masking at every call site instead of once here."
+    why: "Its values are kept: a program may store them, and test_overflow_forms pins them. It is not collision-resistant (\"ab\" and \"bA\" hash alike), so equal hashes never stand for equal strings. A hash table hashes its string keys with String_keyHash, which reads a word per step."
+)
+pub fn String_hash(s: string) -> i64
+    mut acc: u64 = 5381
+    for i in 0 .. s.length
+        const c: u64 = s[i]   // a byte, 0..255, widened to the u64 it is added as
+        acc = wrapping(acc * 33 + c)
+    end
+    // Clear the sign bit: always non-negative, never INT64_MIN.
+    return wrapping(acc & 0x7FFFFFFFFFFFFFFF)
+end
+
+@doc(
+    purpose: "The hash a hash table takes of a string key: non-negative, eight bytes per multiply, and one multiply for a key of up to eight bytes."
+    why: "djb2 (String_hash) chains one multiply per byte, each waiting on the last. This folds eight bytes in per multiply. A key of four to eight bytes — most of a compiler's names — is one fold of two overlapping four-byte halves, a longer key's last word overlaps the one before it, and a key of one to three bytes is its first, middle and last byte, so no key is finished a byte at a time. Words are assembled from their bytes low-first, so the value is the same on every host, and a final avalanche makes the low bits a power-of-two table masks depend on every byte."
+    why: "A separate function, not a new String_hash: String_hash's values may be stored by a program and are pinned by tests, and this one's are not promised beyond equal strings hashing equal — the invariant a HashMap<string, V>, a @derive(Hash) string field and the typechecker's name index rest on."
+    why: "Written as one body with no helper calls, so a hash costs no call in an unoptimized build either."
+)
+pub fn String_keyHash(s: string) -> i64
+    const p: *u8 = s.data
+    const n: i64 = s.length
+    const len: u64 = wrapping(n)
+    mut h: u64 = 0x9E3779B97F4A7C15 ^ len
+    if n >= 8
+        // Whole words, then — when fewer than eight bytes remain — the last
+        // eight, overlapping the word before.
+        mut i: i64 = 0
+        loop
+            if i >= n break end
+            mut q: *u8 = p + i
+            if i + 8 > n q = p + n - 8 end
+            const b0: u64 = raw(q[0])
+            const b1: u64 = raw(q[1])
+            const b2: u64 = raw(q[2])
+            const b3: u64 = raw(q[3])
+            const b4: u64 = raw(q[4])
+            const b5: u64 = raw(q[5])
+            const b6: u64 = raw(q[6])
+            const b7: u64 = raw(q[7])
+            const w: u64 = wrapping(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24) | (b4 << 32) | (b5 << 40) | (b6 << 48) | (b7 << 56))
+            const m: u64 = wrapping((h ^ w) * 0xBF58476D1CE4E5B9)
+            h = m ^ (m >> 31)
+            i = i + 8
+        end
+    elif n >= 4
+        // The first four bytes and the last four, overlapping under eight.
+        const t: *u8 = p + n - 4
+        const b0: u64 = raw(p[0])
+        const b1: u64 = raw(p[1])
+        const b2: u64 = raw(p[2])
+        const b3: u64 = raw(p[3])
+        const b4: u64 = raw(t[0])
+        const b5: u64 = raw(t[1])
+        const b6: u64 = raw(t[2])
+        const b7: u64 = raw(t[3])
+        const w: u64 = wrapping(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24) | (b4 << 32) | (b5 << 40) | (b6 << 48) | (b7 << 56))
+        const m: u64 = wrapping((h ^ w) * 0xBF58476D1CE4E5B9)
+        h = m ^ (m >> 31)
+    elif n > 0
+        const first: u64 = raw(p[0])
+        const mid: u64 = raw(p[n / 2])
+        const last: u64 = raw(p[n - 1])
+        const m: u64 = wrapping((h ^ (first | (mid << 8) | (last << 16))) * 0xBF58476D1CE4E5B9)
+        h = m ^ (m >> 31)
+    end
+    h = wrapping((h ^ (h >> 32)) * 0xD6E8FEB86659FD93)
+    h = h ^ (h >> 29)
+    return wrapping(h & 0x7FFFFFFFFFFFFFFF)
+end
+
+// -------------------------------------------------------
+// StringBuilder — O(1) amortized append, arena-backed
+// -------------------------------------------------------
+// Replaces the O(N²) pattern of chained String_concat calls.
+//
+// Usage:
+//   mut sb = StringBuilder_new(&arena, 256)
+//   sb.append("hello ")
+//   sb.append("world")
+//   const result: string = sb.build()
+//
+// The buffer lives in the arena. When the arena resets,
+// the StringBuilder and all its data are freed together.
+// -------------------------------------------------------
+
+@owner
+pub struct StringBuilder
+    data: *u8
+    length: i64
+    capacity: i64
+    arena: *Arena
+end
+
+// Create a new StringBuilder with an initial capacity
+@doc(
+    purpose: "An arena-backed growable buffer with amortized O(1) append."
+    why: "Exists because chained String_concat is O(N^2): each link copies everything built so far."
+    why: "The arena is supplied ONCE here and carried on the receiver, so no append takes an arena argument."
+)
+pub fn StringBuilder_new(arena: *Arena, initial_capacity: i64) -> StringBuilder
+    mut capacity: i64 = initial_capacity
+    if capacity < 64
+        capacity = 64
+    end
+    mut buf: *u8 = arena.allocBytes(capacity)
+    return StringBuilder {
+        data: buf,
+        length: 0,
+        capacity: capacity,
+        arena: arena
+    }
+end
+
+@doc(
+    purpose: "A copy of @field(sb) in @field(arena) that shares no memory with it: the text built so far, in a buffer of its own that grows there."
+)
+pub fn StringBuilder_clone(sb: *StringBuilder, arena: *Arena) -> StringBuilder
+    mut out: StringBuilder = StringBuilder_new(arena, sb.length)
+    if sb.length > 0 Mem_rawCopy(out.data, sb.data, sb.length) end
+    out.length = sb.length
+    return out
+end
+
+// Ensure the buffer has room for `needed` more bytes
+@doc(
+    purpose: "Ensure room for n more bytes, reallocating into the arena if needed."
+    why: "Doubles rather than fitting exactly, which is what makes append amortized O(1)."
+    why: "An arena has no free, so the old buffer is abandoned in place — the cost of growth is memory, never a copy the caller can see."
+)
+pub fn StringBuilder_grow(sb: *StringBuilder, needed: i64)
+    if sb.length + needed <= sb.capacity
+        return
+    end
+    // Double capacity until it fits
+    mut new_cap: i64 = sb.capacity * 2
+    if new_cap < sb.length + needed
+        new_cap = sb.length + needed
+    end
+    // The buffer is usually the arena's most recent allocation — a builder
+    // appends, it does not interleave other work — and then the arena absorbs
+    // the new capacity where the buffer stands: no copy, no stranded block.
+    // The same rule as Vec_push; the fall-through is the allocate-and-copy
+    // that strands the old buffer until the arena resets.
+    if __arena_try_extend_uncleared(sb.arena, sb.data, sb.capacity, new_cap, u8)
+        sb.capacity = new_cap
+        return
+    end
+    mut new_buf: *u8 = sb.arena.allocBytes(new_cap)
+    if sb.length > 0 Mem_rawCopy(new_buf, sb.data, sb.length) end
+    sb.data = new_buf
+    sb.capacity = new_cap
+end
+
+@doc(
+    purpose: "Append the decimal digits of `n`."
+    why: "Formats straight into the buffer: `sb.append(String.fromInt(a, n))` allocates a string the builder then copies, and that allocation lands after the buffer, so the builder's next growth can no longer extend in place. A serializer writing a million numbers paid both."
+)
+pub fn StringBuilder_appendInt(sb: *StringBuilder, n: i64)
+    if n == 0
+        sb.appendChar(48)
+        return
+    end
+    // Count on the negative side, as String_fromInt does: the most negative
+    // i64 has no positive twin.
+    mut val: i64 = n
+    if n > 0 val = 0 - n end
+    mut digits: i64 = 0
+    mut probe: i64 = val
+    loop
+        if probe == 0 break end
+        probe = probe / 10
+        digits = digits + 1
+    end
+    mut len: i64 = digits
+    if n < 0 len = len + 1 end
+    if sb.length + len > sb.capacity sb.grow(len) end
+    mut pos: i64 = sb.length + len - 1
+    loop
+        if val == 0 break end
+        const q: i64 = val / 10
+        const digit: i64 = (q * 10) - val
+        mut dp: *u8 = sb.data + pos
+        raw(dp[0]) = wrapping(digit + 48)
+        val = q
+        pos = pos - 1
+    end
+    if n < 0
+        mut mp: *u8 = sb.data + pos
+        raw(mp[0]) = 45
+    end
+    sb.length = sb.length + len
+end
+
+// Append a string to the builder
+@doc(
+    purpose: "Append a string's bytes."
+    why: "Reads the arena off the receiver, so the call is `sb.append(x)` and nothing else."
+)
+pub fn StringBuilder_append(sb: *StringBuilder, s: string)
+    if s.length == 0
+        return
+    end
+    // The capacity test is here, so only a real growth costs a call.
+    if sb.length + s.length > sb.capacity sb.grow(s.length) end
+    Mem_rawCopy(sb.data + sb.length, s.data, s.length)
+    sb.length = sb.length + s.length
+end
+
+// Append a single byte/char to the builder
+@doc(
+    purpose: "Append one byte."
+    why: "Takes the code as an i64 because Blitz has no char literal; 32 is a space, 10 a newline."
+)
+pub fn StringBuilder_appendChar(sb: *StringBuilder, c: u8)
+    if sb.length >= sb.capacity sb.grow(1) end
+    mut dst: *u8 = sb.data + sb.length
+    raw(dst[0]) = c
+    sb.length = sb.length + 1
+end
+
+// Build the final immutable string (null-terminated)
+@doc(
+    purpose: "Finish and return the accumulated string."
+    why: "Null-terminates in place and hands back a view of the buffer — no final copy, so building is one allocation chain, not two."
+)
+pub fn StringBuilder_build(sb: *StringBuilder) -> string
+    // Null-terminate
+    sb.grow(1)
+    mut end_p: *u8 = sb.data + sb.length
+    raw(end_p[0]) = 0
+    return String.placed(sb.data, sb.length)
+end
+
+// Get the current length
+// Reset the builder (reuse the same buffer)
+@doc(
+    purpose: "Reset the write position, keeping the buffer."
+    why: "The buffer is arena memory that cannot be returned, so reuse is the only way to avoid paying for it twice."
+)
+pub fn StringBuilder_clear(sb: *StringBuilder)
+    sb.length = 0
+end
+
+@doc(
+    purpose: "Shorten the builder to its first `n` bytes, keeping its buffer."
+    why: "The way back to a saved mark: note `sb.length`, append, and drop what was appended when it turns out not to be wanted. The length is what `build` reads the buffer by, so outside std/ it is read and never written, and a shortened builder must still describe bytes it holds."
+    why: "@require states that `n` is neither negative nor past the current length — truncation never grows. Either is the caller's defect and stops at its call, so there is no Error to return."
+)
+pub fn StringBuilder_truncate(sb: *StringBuilder, n: i64)
+require n >= 0
+require n <= sb.length
+ensure sb.length == n
+    sb.length = n
+end
+
+// Append a string padded to `width` columns (used by f-string format specs).
+// If `align_left` is true, the value goes first and trailing spaces fill;
+// otherwise leading spaces fill and the value goes last. If the value is
+// already at least `width` long, it's appended as-is (no truncation).
+@doc(
+    purpose: "Append a string padded with spaces to a minimum width, left- or right-aligned."
+    why: "A string at least `width` long is appended unchanged — this pads, it never truncates, so no caller silently loses data."
+    why: "The one place the f-string `:>N` / `:<N` specs lower to."
+)
+pub fn StringBuilder_appendPadded(sb: *StringBuilder, s: string, width: i64, align_left: bool)
+    if s.length >= width
+        sb.append(s)
+        return
+    end
+    mut pad: i64 = width - s.length
+    if align_left
+        sb.append(s)
+        mut i: i64 = 0
+        loop
+            if i >= pad break end
+            sb.appendChar(32)
+            i = i + 1
+        end
+    else
+        mut i: i64 = 0
+        loop
+            if i >= pad break end
+            sb.appendChar(32)
+            i = i + 1
+        end
+        sb.append(s)
+    end
+end
+
+// Check if string starts with a given prefix
+@doc(
+    purpose: "Does the string begin with this prefix?"
+    why: "Length-checked first, so a prefix longer than the string is false rather than a read past the end."
+)
+pub fn String_startsWith(s: string, prefix: string) -> bool
+    if prefix.length > s.length return false end
+    if prefix.length == 0 return true end
+    // Most answers are no, and by the first byte: that is asked before a loop is set up.
+    if raw(s.data[0]) != raw(prefix.data[0]) return false end
+    for i in 1 .. prefix.length
+        const a: *u8 = s.data + i
+        const b: *u8 = prefix.data + i
+        if raw(a[0]) != raw(b[0]) return false end
+    end
+    return true
+end
+
+// Check if string ends with a given suffix
+@doc(
+    purpose: "Does the string end with this suffix?"
+    why: "The mirror of startsWith, and the pair the import resolver uses to classify a path."
+)
+pub fn String_endsWith(s: string, suffix: string) -> bool
+    if suffix.length > s.length return false end
+    mut offset: i64 = s.length - suffix.length
+    for i in 0 .. suffix.length
+        const a: *u8 = s.data + (offset + i)
+        const b: *u8 = suffix.data + i
+        if raw(a[0]) != raw(b[0]) return false end
+    end
+    return true
+end
+
+// Find the first occurrence of `sub` in `s`, or -1. Returns 0 for an empty
+// needle, -1 when `sub` is longer than `s`.
+//
+// ONE implementation: libc memmem (glibc/bionic, SIMD-accelerated) with a
+// memchr-skipping scalar fallback elsewhere. A pure-Blitz scalar loop beside it
+// would be a second spelling of the same operation whose only distinguishing
+// property is being slower — a name that says "this one is fast" is the
+// admission that the other should not exist.
+// C impl in lib/preamble.h.
+@doc(
+    purpose: "Byte offset of the first occurrence, or -1."
+    why: "FFI to memmem, so the search is the platform's and not a hand-rolled loop."
+    why: "-1 rather than a Result: 'absent' is the ordinary answer to a search, not a failure, and every caller here branches on it."
+)
+@keeps(none) @frees(none)
+pub fn String_indexOf(s: string, sub: string) -> i64
+end
+
+// Count non-overlapping occurrences of `needle` in `s`.
+// Matches Python's `str.count` / `strstr`-loop semantics: after each match,
+// the search resumes at match-end (overlapping matches NOT counted).
+// O(N) via String_indexOf (libc memmem). Returns 0 when needle is empty
+// or longer than the haystack.
+//
+// Common uses:
+//   String_count(text, "\n")     // count lines
+//   String_count(haystack, ", ") // count CSV separators (non-overlapping)
+@doc(
+    purpose: "How many NON-OVERLAPPING times the needle appears."
+    why: "Non-overlapping is the choice Python's str.count makes: `\"aaaa\".count(\"aa\")` is 2, not 3, because each match consumes its bytes."
+    why: "An empty needle answers 0 rather than looping forever."
+)
+pub fn String_count(s: string, needle: string) -> i64
+    if needle.length == 0 return 0 end
+    if s.length < needle.length return 0 end
+    mut count: i64 = 0
+    mut pos: i64 = 0
+    loop
+        if pos + needle.length > s.length break end
+        mut tail: string = s.view(pos, s.length - pos)
+        const idx: i64 = tail.indexOf(needle)
+        if idx < 0 break end
+        count = count + 1
+        pos = pos + idx + needle.length
+    end
+    return count
+end
+
+// What is left of a string without the whitespace (space/tab/newline/
+// carriage-return) at its ends, shared and not copied. trim, trimLeft and
+// trimRight copy these, so each end is searched for in one place.
+@doc(
+    purpose: "The text without its leading whitespace, as a view of `s`."
+    why: "Takes no arena: the answer is memory of `s`, for any text, and ends with it. It allocates nothing, so a loop that skips the blanks before each token of a text stays linear."
+    why: "A text that is all blank gives an empty view."
+)
+pub fn String_trimLeftView(s: string) -> string
+    mut start: i64 = 0
+    loop
+        if start >= s.length break end
+        const c: *u8 = s.data + start
+        if raw(c[0]) == 32 or raw(c[0]) == 9 or raw(c[0]) == 10 or raw(c[0]) == 13
+            start = start + 1
+        else
+            break
+        end
+    end
+    return s.view(start, s.length - start)
+end
+
+@doc(
+    purpose: "The text without its trailing whitespace, as a view of `s`."
+    why: "The other end of trimLeftView, under the same rule: no arena, no copy, memory of `s`."
+)
+pub fn String_trimRightView(s: string) -> string
+    mut end_idx: i64 = s.length
+    loop
+        if end_idx <= 0 break end
+        const c: *u8 = s.data + (end_idx - 1)
+        if raw(c[0]) == 32 or raw(c[0]) == 9 or raw(c[0]) == 10 or raw(c[0]) == 13
+            end_idx = end_idx - 1
+        else
+            break
+        end
+    end
+    return s.view(0, end_idx)
+end
+
+@doc(
+    purpose: "The text without the whitespace at its two ends, as a view of `s`."
+    why: "The form for a text that is only read: `s.trim(arena)` is a copy of this one."
+)
+pub fn String_trimView(s: string) -> string
+    return s.trimLeftView().trimRightView()
+end
+
+// Trim whitespace from both ends
+@doc(
+    purpose: "A copy with leading and trailing whitespace removed."
+    why: "Arena-first, like every allocating string op, so the receiver form reads `s.trim(arena)`."
+    why: "The result is always in `arena`, with nothing to trim too: whether a value lives in the arena it was asked for in must not depend on the text."
+    why: "Costs the length of the result, in time and in `arena`, on every call: a text that is only read takes `s.trimView()`, which copies nothing."
+)
+pub fn String_trim(arena: *Arena, s: string) -> string
+    return s.trimView().clone(arena)
+end
+
+// Convert to lowercase (ASCII only)
+@doc(
+    purpose: "An ASCII-lowercased copy."
+    why: "ASCII only — a Unicode-correct fold is locale-dependent and would need a table this runtime deliberately does not carry."
+)
+pub fn String_toLower(arena: *Arena, s: string) -> string
+    if s.length == 0 return "" end
+    mut dest: *u8 = arena.allocBytes(s.length + 1)
+    for i in 0 .. s.length
+        const src: *u8 = s.data + i
+        mut dst: *u8 = dest + i
+        if raw(src[0]) >= 65 and raw(src[0]) <= 90
+            raw(dst[0]) = raw(src[0]) + 32
+        else
+            raw(dst[0]) = raw(src[0])
+        end
+    end
+    mut end_p: *u8 = dest + s.length
+    raw(end_p[0]) = 0
+    return String.placed(dest, s.length)
+end
+
+// Convert to uppercase (ASCII only)
+@doc(
+    purpose: "An ASCII-uppercased copy."
+    why: "ASCII only, for the same reason as toLower."
+)
+pub fn String_toUpper(arena: *Arena, s: string) -> string
+    if s.length == 0 return "" end
+    mut dest: *u8 = arena.allocBytes(s.length + 1)
+    for i in 0 .. s.length
+        const src: *u8 = s.data + i
+        mut dst: *u8 = dest + i
+        if raw(src[0]) >= 97 and raw(src[0]) <= 122
+            raw(dst[0]) = raw(src[0]) - 32
+        else
+            raw(dst[0]) = raw(src[0])
+        end
+    end
+    mut end_p: *u8 = dest + s.length
+    raw(end_p[0]) = 0
+    return String.placed(dest, s.length)
+end
+
+// Render a float as the SHORTEST decimal text that parses back to the same
+// f64, so `String_toFloat(String_fromFloat(a, x))` is x for every finite x.
+// An integral value gets no decimal point (6.0 renders "6"). NaN and the
+// infinities render "nan" / "inf" / "-inf" — the same spellings f-string
+// interpolation of an f64 already produces.
+//
+// FFI over snprintf + strtod (lib/preamble.h): finding the shortest form means
+// re-parsing each candidate, which needs the correctly-rounded parser.
+@doc(
+    purpose: "Render an f64 as text."
+    why: "FFI, so the shortest-round-trip formatting is C's; an f-string's bare `{x}` on an f64 lowers here."
+)
+@keeps(none) @frees(none)
+pub fn String_fromFloat(arena: *Arena, v: f64) -> string
+end
+
+// Convert integer to string
+@doc(
+    purpose: "Render an i64 as decimal text."
+    why: "Handles the most-negative i64, whose magnitude is not representable — the case a naive negate-and-render gets wrong."
+)
+pub fn String_fromInt(arena: *Arena, n: i64) -> string
+    if n == 0
+        mut z: *u8 = arena.allocBytes(2)
+        raw(z[0]) = 48
+        mut z1: *u8 = z + 1
+        raw(z1[0]) = 0
+        return String.placed(z, 1)
+    end
+    mut buf: *u8 = arena.allocBytes(21)
+    mut pos: i64 = 20
+    mut is_neg: bool = n < 0
+    // Accumulate on the NEGATIVE side. Negating the most-negative i64 overflows
+    // (its magnitude has no i64 representation), which used to leave `val`
+    // negative and emit punctuation instead of digits.
+    mut val: i64 = n
+    if is_neg == false
+        val = 0 - n
+    end
+    loop
+        if val == 0 break end
+        mut dp: *u8 = buf + pos
+        const q: i64 = val / 10
+        mut digit: i64 = (q * 10) - val
+        raw(dp[0]) = wrapping(digit + 48)     // '0'..'9', a byte by construction
+        val = q
+        pos = pos - 1
+    end
+    if is_neg
+        mut mp: *u8 = buf + pos
+        raw(mp[0]) = 45
+        pos = pos - 1
+    end
+    // pos now points one before the first digit
+    mut start: i64 = pos + 1
+    mut len: i64 = 20 - pos
+    mut result: *u8 = arena.allocBytes(len + 1)
+    Mem_rawCopy(result, buf + start, len)
+    mut end_p: *u8 = result + len
+    raw(end_p[0]) = 0
+    return String.placed(result, len)
+end
+
+// Replace all occurrences of `from` with `to` in string
+@doc(
+    purpose: "Replace every occurrence of a needle with a replacement."
+    why: "Scans once and builds into a StringBuilder, so a long input is one growth chain rather than one allocation per match."
+    why: "Finds each match with String_indexOf and copies the run before it whole, so the search is the platform's and not a byte loop."
+    why: "An empty `from` matches nothing: the result is a copy of `s`, in `arena` like every other."
+)
+pub fn String_replace(arena: *Arena, s: string, from: string, to: string) -> string
+    if from.length == 0 return s.clone(arena) end
+    if s.length == 0 return "" end
+    mut sb: StringBuilder = StringBuilder.new(arena, s.length)
+    mut pos: i64 = 0
+    loop
+        const rest = s.view(pos, s.length - pos)
+        const idx = rest.indexOf(from)
+        if idx < 0 break end
+        sb.append(rest.view(0, idx))
+        sb.append(to)
+        pos = pos + idx + from.length
+    end
+    sb.append(s.view(pos, s.length - pos))
+    return sb.build()
+end
+
+// Split string by delimiter
+// EVIDENCE(memint-split-copy): one copy of the text, NUL per piece
+@doc(
+    purpose: "Split on a delimiter into a Vec<string>."
+    why: "Returns the same Vec<T> every other container use goes through, so indexing is `parts[i]` and the length `parts.length` — a string list of its own would be a Vec spelled a second way."
+    why: "The pieces are the arena's, so they outlive the source: one copy of the text holds them all, each ended by a NUL where its delimiter began."
+    why: "k delimiters give k + 1 pieces, with no exception for the empty string: `\"\"` is one empty piece, so `parts[0]` exists for every input, as it does in Go, Python and Rust."
+    why: "Each delimiter is looked for once: the list grows behind the text, where nothing else is allocated, and gives back what it did not fill. Where its chunk ends, the rest is counted and the list moves once, to its exact size; its old place is given back first, so none stays for the arena's life."
+)
+pub fn String_split(arena: *Arena, s: string, delim: string) -> Vec<string>
+    if delim.length == 0
+        mut single: Vec<string> = Vec.new(arena, 1)
+        single.push(s.clone(arena))
+        return single
+    end
+    if s.length == 0
+        mut one: Vec<string> = Vec.new(arena, 1)
+        one.push("")
+        return one
+    end
+    mut text: *u8 = arena.allocBytes(s.length + 1)
+    Mem_rawCopy(text, s.data, s.length)
+    mut stop: *u8 = text + s.length
+    raw(stop[0]) = 0
+    // The list is the arena's last allocation until this returns.
+    mut result: Vec<string> = Vec.new(arena, 1)
+    mut start: i64 = 0
+    loop
+        const rest = s.view(start, s.length - start)
+        const idx = rest.indexOf(delim)
+        if idx < 0 break end
+        // A place for this piece, and one for the tail.
+        if result.length + 2 > result.capacity String.split_grow(&result, rest, delim) end
+        stop = text + (start + idx)
+        raw(stop[0]) = 0
+        mut piece: string = ""
+        if idx > 0 piece = String.placed(text + start, idx) end
+        raw(result.data[result.length]) = piece
+        result.length = result.length + 1
+        start = start + idx + delim.length
+    end
+    mut last: string = ""
+    if start < s.length last = String.placed(text + start, s.length - start) end
+    result.push(last)
+    // EVIDENCE(memint-split-grow): what the list did not fill is given back
+    const exact: i64 = Container_minCapacity(result.length)
+    if exact < result.capacity and __arena_try_extend_uncleared(arena, result.data, result.capacity, exact, string)
+        result.capacity = exact
+    end
+    return result
+end
+
+// Room in @field(v), split's list and its arena's last allocation, for one piece
+// more and the tail: twice its places where it stands. Where the arena's chunk or
+// a cap leaves no room for that, places for all of @field(rest), the text not split
+// yet, so that this is asked once: where it stands, or else moved.
+// EVIDENCE(memint-split-grow): grows in place, counts only when the chunk ends
+fn String_split_grow(v: *Vec<string>, rest: string, delim: string)
+    const twice: i64 = v.capacity * 2
+    if __arena_try_extend_uncleared(v.arena, v.data, v.capacity, twice, string)
+        v.capacity = twice
+        return
+    end
+    const all: i64 = v.length + rest.count(delim) + 1
+    if not __arena_try_extend_uncleared(v.arena, v.data, v.capacity, all, string)
+        // Given back before the new one is asked for, so that a cap counts one of
+        // them. The arena writes nothing there before the move, and a cap that
+        // lets one allocation past it gives the same place again.
+        __arena_try_extend_uncleared(v.arena, v.data, v.capacity, 0, string)
+        mut moved: *string = __arena_alloc_uncleared(v.arena, all, string)
+        if moved != v.data Vec_moveRun<string>(moved, v.data, v.length) end
+        v.data = moved
+    end
+    v.capacity = all
+end
+
+// Repeat a string n times (n <= 0 returns empty string)
+@doc(
+    purpose: "The string concatenated with itself n times."
+    why: "Sizes the buffer from n up front, so repetition is one allocation regardless of count."
+)
+pub fn String_repeat(arena: *Arena, s: string, n: i64) -> string
+    if n <= 0 return "" end
+    if s.length == 0 return "" end
+
+    const total_length: i64 = s.length * n
+    mut dest: *u8 = arena.allocBytes(total_length + 1)
+
+    for i in 0 .. n
+        Mem_rawCopy(dest + i * s.length, s.data, s.length)
+    end
+
+    // Null terminate
+    mut end_p: *u8 = dest + total_length
+    raw(end_p[0]) = 0
+
+    return String.placed(dest, total_length)
+end
+
+// Left-pad string with first character of pad until length >= width
+@doc(
+    purpose: "Pad with a fill character on the left to a minimum width."
+    why: "Pads only: an input already at least `width` long comes back as a copy rather than truncated, as it does for an empty `pad`."
+)
+pub fn String_padLeft(arena: *Arena, s: string, width: i64, pad: string) -> string
+    if s.length >= width return s.clone(arena) end
+    if pad.length == 0 return s.clone(arena) end
+
+    const pad_count: i64 = width - s.length
+    const pad_char: *u8 = pad.data
+
+    const total_length: i64 = width
+    mut dest: *u8 = arena.allocBytes(total_length + 1)
+
+    // Fill padding
+    for i in 0 .. pad_count
+        mut dst: *u8 = dest + i
+        raw(dst[0]) = raw(pad_char[0])
+    end
+
+    // Copy original string
+    Mem_rawCopy(dest + pad_count, s.data, s.length)
+
+    // Null terminate
+    mut end_p: *u8 = dest + total_length
+    raw(end_p[0]) = 0
+
+    return String.placed(dest, total_length)
+end
+
+// Right-pad string with first character of pad until length >= width
+@doc(
+    purpose: "Pad with a fill character on the right to a minimum width."
+    why: "The mirror of padLeft, never truncating for the same reason."
+)
+pub fn String_padRight(arena: *Arena, s: string, width: i64, pad: string) -> string
+    if s.length >= width return s.clone(arena) end
+    if pad.length == 0 return s.clone(arena) end
+
+    const pad_count: i64 = width - s.length
+    const pad_char: *u8 = pad.data
+
+    const total_length: i64 = width
+    mut dest: *u8 = arena.allocBytes(total_length + 1)
+
+    // Copy original string
+    Mem_rawCopy(dest, s.data, s.length)
+
+    // Fill padding
+    for i in 0 .. pad_count
+        mut dst: *u8 = dest + (s.length + i)
+        raw(dst[0]) = raw(pad_char[0])
+    end
+
+    // Null terminate
+    mut end_p: *u8 = dest + total_length
+    raw(end_p[0]) = 0
+
+    return String.placed(dest, total_length)
+end
+
+// Trim whitespace from the left (space/tab/newline/carriage-return)
+@doc(
+    purpose: "A copy with leading whitespace removed."
+    why: "Kept separate from trim because a caller stripping indentation must not lose trailing structure."
+    why: "Costs the length of the result on every call, so trimming what is left of a text in a loop is quadratic: that loop takes `s.trimLeftView()`, which copies nothing."
+)
+pub fn String_trimLeft(arena: *Arena, s: string) -> string
+    return s.trimLeftView().clone(arena)
+end
+
+// Trim whitespace from the right (space/tab/newline/carriage-return)
+@doc(
+    purpose: "A copy with trailing whitespace removed."
+    why: "The half a line-reader wants: strip the newline without touching leading indentation."
+    why: "Costs the length of the result on every call: a text that is only read takes `s.trimRightView()`, which copies nothing."
+)
+pub fn String_trimRight(arena: *Arena, s: string) -> string
+    return s.trimRightView().clone(arena)
+end
+
+// Find index of last occurrence of substring, returns -1 if not found
+@doc(
+    purpose: "Byte offset of the LAST occurrence, or -1."
+    why: "The last match, which is what a path split wants: the last separator, not the first."
+    why: "Walks the matches front to back with String_indexOf, so the search is the platform's and not a byte loop."
+)
+pub fn String_lastIndexOf(s: string, sub: string) -> i64
+    if sub.length == 0 return -1 end
+    if s.length < sub.length return -1 end
+
+    // Each search resumes one byte past the previous match, so overlapping
+    // matches count: "aaa".lastIndexOf("aa") is 1.
+    mut last_idx: i64 = -1
+    mut pos: i64 = 0
+    loop
+        const rest = s.view(pos, s.length - pos)
+        const idx = rest.indexOf(sub)
+        if idx < 0 break end
+        last_idx = pos + idx
+        pos = last_idx + 1
+    end
+    return last_idx
+end
+
+// Join array of strings with separator
+@doc(
+    purpose: "Join a Vec<string> with a separator."
+    why: "The inverse of split, and the pair a round-trip test can assert on."
+)
+pub fn String_join(arena: *Arena, arr: Vec<string>, sep: string) -> string
+    if arr.length == 0 return "" end
+
+    // Calculate total length
+    mut total_length: i64 = 0
+    for i in 0 .. arr.length
+        total_length = total_length + arr[i].length
+        if i < arr.length - 1
+            total_length = total_length + sep.length
+        end
+    end
+
+    // Build result using StringBuilder
+    mut sb: StringBuilder = StringBuilder.new(arena, total_length + 1)
+    for i in 0 .. arr.length
+        sb.append(arr[i])
+        if i < arr.length - 1
+            sb.append(sep)
+        end
+    end
+
+    return sb.build()
+end
+
+// Reverse a string byte-wise
+@doc(
+    purpose: "Reverse the BYTES of a string."
+    why: "Bytes, not characters: reversing a multi-byte UTF-8 sequence produces invalid UTF-8, so this is for ASCII and for byte-level work only."
+)
+pub fn String_reverse(arena: *Arena, s: string) -> string
+    if s.length == 0 return "" end
+
+    mut dest: *u8 = arena.allocBytes(s.length + 1)
+
+    // Copy bytes in reverse order
+    for i in 0 .. s.length
+        const src: *u8 = s.data + (s.length - 1 - i)
+        mut dst: *u8 = dest + i
+        raw(dst[0]) = raw(src[0])
+    end
+
+    // Null terminate
+    mut end_p: *u8 = dest + s.length
+    raw(end_p[0]) = 0
+
+    return String.placed(dest, s.length)
+end

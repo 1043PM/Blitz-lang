@@ -1,0 +1,372 @@
+// =========================================================================
+// codegen_bounds.blz — lowering an element access `x[i]`
+// =========================================================================
+// R64: `v[i]` on a `Vec<T>` and `s[i]` on a `string` read the element
+// out of the container's `data`; a subscript of any other pointer is a raw C
+// subscript. What a subscript indexes is decided by the typechecker and
+// recorded on the node (TC_note_index); a node it never saw is classified here
+// from the receiver's recorded type, by the same rule.
+//
+// Defines: CodeGen_index_class, CodeGen_checked_container,
+//          CodeGen_is_data_buffer, CodeGen_emit_index, CodeGen_emit_index_operand,
+//          CodeGen_emit_bounds_text, CodeGen_bounds_site
+
+import "src/codegen.blz"
+import "src/codegen_contract.blz"
+import "src/codegen_overflow.blz"
+import "src/codegen_typeresolve.blz"
+import "src/contract_verifier.blz"
+import "src/parser.blz"
+import "src/ty.blz"
+
+@doc(
+    purpose: "What the subscript @field(node) indexes (IndexClass), or IndexClass.None when neither the typechecker's record nor the receiver's type says."
+    why: "The record (ASTNode.index_class, TC_note_index) wins: it was made from the program as written, which is what keeps a `*T` subscript raw in a `generic fn` instance that binds T to a Vec. The fallback reads the receiver's recorded type by the typechecker's own rule (TC_checked_container)."
+)
+fn CodeGen_index_class(cg: *CodeGen, node: *ASTNode) -> IndexClass
+    if node.index_class != IndexClass.None return node.index_class end
+    if CodeGen_is_data_buffer(cg, node.left) return IndexClass.Raw end
+    return IndexClass_of_type(cg.arena, CodeGen_recv_type(cg, node.left), false, node.in_raw)
+end
+
+// The checked container a type spelling (pointer already stripped) names:
+// "Vec", "string", or "" — TC_checked_container's rule, read off the base of
+// the checker's record (`Vec<i64>`). No C instance name (`Vec_i64`) reaches
+// here: an instrumented build answering for one over the 1,430-file corpus
+// never did, so a program's own `Vec_thing` is never read as a Vec.
+fn CodeGen_checked_container(cg: *CodeGen, t: *Ty) -> string
+    if t == null or t.ptrs > 0 return "" end
+    if Ty_is_named(t, "string") return "string" end
+    if t.base.eq("Vec") return "Vec" end
+    return ""
+end
+
+// Is @field(e) the `data` field of a checked container (TC_is_data_buffer)?
+fn CodeGen_is_data_buffer(cg: *CodeGen, e: *ASTNode) -> bool
+    if e == null or e.type != NodeType.BinaryOp return false end
+    if e.lexeme.eq(".") == false and e.lexeme.eq("?.") == false return false end
+    if e.right == null or e.right.lexeme.eq("data") == false return false end
+    return CodeGen_checked_container(cg, Ty_pointee(cg.arena, CodeGen_recv_type(cg, e.left))).length > 0
+end
+
+@doc(
+    purpose: "Emit the subscript @field(node): a checked element of a Vec or a string, or a raw pointer subscript."
+    why: "R64 D1: an element access yields the element or stops the program at that line, in every build. The receiver is evaluated ONCE, then the index, in that order; then one unsigned compare checks `0 <= i < length` (a negative index is a huge unsigned one); then the element is addressed through the receiver's `data` — read after the index expression ran, so an index that grows the Vec cannot leave a stale buffer behind. The test and the stop are the runtime's `__blitz_bounds_index(i, length, expr, site)`, which returns the index: the site passes its expression and site text, built at compile time, and the report is byte for byte the one an inline test printed (#391 rule 3 — inline, every access was a statement expression with two temporaries, a branch and a call)."
+    why: "When the receiver only reads (a name, or a field chain through names: CodeGen_ovf_reads_only) and the index writes nothing (CodeGen_expr_writes_nothing, codegen_overflow.blz), the access is `R.data[__blitz_bounds_index(i, R.length, ...)]` with no temporaries: reading the receiver twice yields the same container, and with nothing written no evaluation order is observable — a stop inside the index still comes first, because a call's arguments are evaluated before it. Otherwise the receiver is bound once, first, and an index that may write is bound next, into a temporary, before the length and `data` are read."
+    why: "A Vec element is an lvalue — the value is `*(data + i)` — and a string byte is an rvalue, which is what the typechecker allows of each. An lvalue receiver is bound by address, so the element written is the container's own; a receiver with no address (a call's result) is bound by value, whose `data` is the same buffer."
+)
+fn CodeGen_emit_index(cg: *CodeGen, node: *ASTNode)
+    // A `--checked` compile reaches the container and its buffer through
+    // their checked addresses (CodeGen_emit_index_checked); any other emits
+    // what follows, which carries no pointer check.
+    if CodeGen_tags(cg)
+        CodeGen_emit_index_checked(cg, node)
+        return
+    end
+    const cls: IndexClass = CodeGen_index_class(cg, node)
+    if cls != IndexClass.Vec and cls != IndexClass.Str
+        if node.left != null CodeGen_visit_expr(cg, node.left) end
+        CodeGen_emit(cg, "[")
+        if node.right != null CodeGen_visit_expr(cg, node.right) end
+        CodeGen_emit(cg, "]")
+        return
+    end
+    const rt: *Ty = CodeGen_recv_type(cg, node.left)
+    if rt == null
+        mut m: string = "E_TYPE_UNRESOLVED: the receiver of `".concat(cg.arena, ContractVerifier_expr_str(cg.arena, node))
+        m = m.concat(cg.arena, "` has no resolved type, so its length cannot be checked.")
+        CodeGen_error(cg, node.line, m, "  hint: annotate the binding the receiver is read from (`const v: Vec<i64> = ...`).")
+        return
+    end
+    mut by_ptr: bool = rt.ptrs > 0
+    // A versioned loop's check-free copy: its precheck showed this index is in
+    // range in every iteration (loop_version.blz).
+    const unchecked: bool = node.lv_ok and cg.site.lv_fast
+    const index_pure: bool = CodeGen_expr_writes_nothing(node.right)
+    if CodeGen_ovf_reads_only(node.left) and index_pure
+        mut acc: string = ")."
+        if by_ptr acc = ")->" end
+        CodeGen_emit(cg, "((")
+        CodeGen_visit_expr(cg, node.left)
+        CodeGen_emit2(cg, acc, "data[")
+        // A string's byte is read only while its arena generation holds: the index passes through the check.
+        const live: string = CodeGen_live_call(cg, node, cls, "__blitz_live_index")
+        if live.length > 0
+            CodeGen_emit(cg, live)
+            if by_ptr CodeGen_emit(cg, "*(") else CodeGen_emit(cg, "(") end
+            CodeGen_visit_expr(cg, node.left)
+            CodeGen_emit(cg, "), ")
+        end
+        if unchecked
+            CodeGen_emit_index_operand(cg, node)
+        else
+            CodeGen_emit(cg, "__blitz_bounds_index(")
+            CodeGen_emit_index_operand(cg, node)
+            if cls == IndexClass.Str
+                // A string's count is the low 40 bits of its length word.
+                CodeGen_emit(cg, ", __BLZ_SLEN((")
+                CodeGen_visit_expr(cg, node.left)
+                if by_ptr CodeGen_emit(cg, ")[0])") else CodeGen_emit(cg, "))") end
+            else
+                CodeGen_emit(cg, ", (")
+                CodeGen_visit_expr(cg, node.left)
+                CodeGen_emit2(cg, acc, "length")
+            end
+            CodeGen_emit_bounds_text(cg, node)
+        end
+        if live.length > 0 CodeGen_emit3(cg, ", ", CodeGen_live_site(cg, node), ")") end
+        CodeGen_emit(cg, "])")
+        return
+    end
+    const k: string = CodeGen_ovf_fresh(cg)
+    // `__exact_` (tools/lint_auto_type.sh): the receiver temporary's C type IS
+    // its Blitz type — a pointer to the container, or the container aggregate
+    // itself (a struct: no promotion, no literal default) — so letting C read it
+    // off the initializer chooses nothing Blitz did not.
+    const bv: string = "__exact_bv".concat(cg.arena, k)
+    if cls == IndexClass.Vec CodeGen_emit(cg, "(*") end
+    CodeGen_emit(cg, "({ ")
+    if by_ptr
+        CodeGen_emit3(cg, "__auto_type ", bv, " = (")
+    elif CodeGen_expr_is_lvalue(cg, node.left)
+        CodeGen_emit3(cg, "__auto_type ", bv, " = &(")
+        by_ptr = true
+    else
+        CodeGen_emit3(cg, "__auto_type ", bv, " = (")
+    end
+    CodeGen_visit_expr(cg, node.left)
+    CodeGen_emit(cg, "); ")
+    mut bi: string = ""
+    if index_pure == false
+        bi = "__blz_bi".concat(cg.arena, k)
+        CodeGen_emit3(cg, "int64_t ", bi, " = ")
+        CodeGen_emit_index_operand(cg, node)
+        CodeGen_emit(cg, "; ")
+    end
+    mut acc: string = "."
+    if by_ptr acc = "->" end
+    CodeGen_emit2(cg, bv, acc)
+    if cls == IndexClass.Vec CodeGen_emit(cg, "data + ") else CodeGen_emit(cg, "data[") end
+    const live2: string = CodeGen_live_call(cg, node, cls, "__blitz_live_index")
+    if live2.length > 0
+        if by_ptr CodeGen_emit3(cg, live2, "*", bv) else CodeGen_emit2(cg, live2, bv) end
+        CodeGen_emit(cg, ", ")
+    end
+    if unchecked == false CodeGen_emit(cg, "__blitz_bounds_index(") end
+    if bi.length > 0 CodeGen_emit(cg, bi) else CodeGen_emit_index_operand(cg, node) end
+    if unchecked == false
+        if cls == IndexClass.Str
+            if by_ptr CodeGen_emit3(cg, ", __BLZ_SLEN(*", bv, ")") else CodeGen_emit3(cg, ", __BLZ_SLEN(", bv, ")") end
+        else
+            CodeGen_emit3(cg, ", ", bv, acc)
+            CodeGen_emit(cg, "length")
+        end
+        CodeGen_emit_bounds_text(cg, node)
+    end
+    if cls == IndexClass.Vec
+        CodeGen_emit(cg, "; }))")
+    else
+        // A string byte is a value, not a place.
+        if live2.length > 0 CodeGen_emit3(cg, ", ", CodeGen_live_site(cg, node), ")") end
+        CodeGen_emit(cg, "]; })")
+    end
+end
+
+// CodeGen_emit_index for a `--checked` compile: the same element access and the
+// same evaluation order, with a pointer receiver and a Vec's buffer reached
+// through their checked addresses (CodeGen_emit_deref, `__BLZ_PD`).
+//   - A receiver that is a tracked pointer binding is its alias; the check its
+//     plan asks for is made once, ahead of the element, and the element stays
+//     a place: `(*(__BLZ_CK(v), &__BLZ_PD(alias->data)[i]))`.
+//   - Any other pointer receiver is bound once, through its checked address,
+//     so it is checked once however often the access reads it.
+fn CodeGen_emit_index_checked(cg: *CodeGen, node: *ASTNode)
+    const cls: IndexClass = CodeGen_index_class(cg, node)
+    if cls != IndexClass.Vec and cls != IndexClass.Str
+        if CodeGen_value_is_ptr(cg, node.left)
+            CodeGen_emit_deref(cg, node, node.left)
+        elif node.left != null
+            CodeGen_visit_expr(cg, node.left)
+        end
+        CodeGen_emit(cg, "[")
+        if node.right != null CodeGen_visit_expr(cg, node.right) end
+        CodeGen_emit(cg, "]")
+        return
+    end
+    const rt: *Ty = CodeGen_recv_type(cg, node.left)
+    if rt == null
+        mut m: string = "E_TYPE_UNRESOLVED: the receiver of `".concat(cg.arena, ContractVerifier_expr_str(cg.arena, node))
+        m = m.concat(cg.arena, "` has no resolved type, so its length cannot be checked.")
+        CodeGen_error(cg, node.line, m, "  hint: annotate the binding the receiver is read from (`const v: Vec<i64> = ...`).")
+        return
+    end
+    mut by_ptr: bool = rt.ptrs > 0
+    const recv_is_ptr: bool = by_ptr
+    const tracked: bool = recv_is_ptr and node.left.type == NodeType.Identifier and node.lv_plan != 0
+    const unchecked: bool = node.lv_ok and cg.site.lv_fast
+    const index_pure: bool = CodeGen_expr_writes_nothing(node.right)
+    if CodeGen_ovf_reads_only(node.left) and index_pure and (recv_is_ptr == false or (tracked and cls == IndexClass.Vec))
+        // The receiver as every read of it is written, and what joins it to a field.
+        mut recv: string = ""
+        mut acc: string = "."
+        mut pre: bool = false
+        if tracked
+            recv = CodeGen_ptr_alias(cg, ASTNode_c_name(node.left))
+            acc = "->"
+            pre = node.lv_plan != 0 - 1
+        end
+        if pre
+            CodeGen_emit(cg, "(*(")
+            if node.lv_plan == 1
+                CodeGen_emit3(cg, "__BLZ_CK(", ASTNode_c_name(node.left), "), &")
+            else
+                CodeGen_emit4(cg, "__BLZ_CKF(__gl", String.fromInt(cg.arena, 0 - node.lv_plan - 2), ", ", ASTNode_c_name(node.left))
+                CodeGen_emit(cg, "), &")
+            end
+        else
+            CodeGen_emit(cg, "(")
+        end
+        if cls == IndexClass.Vec CodeGen_emit(cg, "__BLZ_PD(") end
+        if tracked
+            CodeGen_emit(cg, recv)
+        else
+            CodeGen_emit(cg, "(")
+            CodeGen_visit_expr(cg, node.left)
+            CodeGen_emit(cg, ")")
+        end
+        CodeGen_emit2(cg, acc, "data")
+        if cls == IndexClass.Vec CodeGen_emit(cg, ")") end
+        CodeGen_emit(cg, "[")
+        const live: string = CodeGen_live_call(cg, node, cls, "__blitz_live_index")
+        if live.length > 0
+            CodeGen_emit2(cg, live, "(")
+            CodeGen_visit_expr(cg, node.left)
+            CodeGen_emit(cg, "), ")
+        end
+        if unchecked
+            CodeGen_emit_index_operand(cg, node)
+        else
+            CodeGen_emit(cg, "__blitz_bounds_index(")
+            CodeGen_emit_index_operand(cg, node)
+            if cls == IndexClass.Str
+                CodeGen_emit(cg, ", __BLZ_SLEN((")
+                CodeGen_visit_expr(cg, node.left)
+                CodeGen_emit(cg, "))")
+            elif tracked
+                CodeGen_emit3(cg, ", ", recv, "->length")
+            else
+                CodeGen_emit(cg, ", (")
+                CodeGen_visit_expr(cg, node.left)
+                CodeGen_emit(cg, ").length")
+            end
+            CodeGen_emit_bounds_text(cg, node)
+        end
+        if live.length > 0 CodeGen_emit3(cg, ", ", CodeGen_live_site(cg, node), ")") end
+        if pre CodeGen_emit(cg, "]))") else CodeGen_emit(cg, "])") end
+        return
+    end
+    const k: string = CodeGen_ovf_fresh(cg)
+    const bv: string = "__exact_bv".concat(cg.arena, k)
+    if cls == IndexClass.Vec CodeGen_emit(cg, "(*") end
+    CodeGen_emit(cg, "({ ")
+    if recv_is_ptr
+        // Bound to the address the pointer holds, checked as its plan says.
+        CodeGen_emit3(cg, "__auto_type ", bv, " = (")
+        CodeGen_emit_deref(cg, node, node.left)
+    elif CodeGen_expr_is_lvalue(cg, node.left)
+        CodeGen_emit3(cg, "__auto_type ", bv, " = &(")
+        by_ptr = true
+        CodeGen_visit_expr(cg, node.left)
+    else
+        CodeGen_emit3(cg, "__auto_type ", bv, " = (")
+        CodeGen_visit_expr(cg, node.left)
+    end
+    CodeGen_emit(cg, "); ")
+    mut bi: string = ""
+    if index_pure == false
+        bi = "__blz_bi".concat(cg.arena, k)
+        CodeGen_emit3(cg, "int64_t ", bi, " = ")
+        CodeGen_emit_index_operand(cg, node)
+        CodeGen_emit(cg, "; ")
+    end
+    mut acc: string = "."
+    if by_ptr acc = "->" end
+    if cls == IndexClass.Vec CodeGen_emit(cg, "__BLZ_PD(") end
+    CodeGen_emit2(cg, bv, acc)
+    if cls == IndexClass.Vec CodeGen_emit(cg, "data) + ") else CodeGen_emit(cg, "data[") end
+    const live2: string = CodeGen_live_call(cg, node, cls, "__blitz_live_index")
+    if live2.length > 0
+        if by_ptr CodeGen_emit3(cg, live2, "*", bv) else CodeGen_emit2(cg, live2, bv) end
+        CodeGen_emit(cg, ", ")
+    end
+    if unchecked == false CodeGen_emit(cg, "__blitz_bounds_index(") end
+    if bi.length > 0 CodeGen_emit(cg, bi) else CodeGen_emit_index_operand(cg, node) end
+    if unchecked == false
+        if cls == IndexClass.Str
+            if by_ptr CodeGen_emit3(cg, ", __BLZ_SLEN(*", bv, ")") else CodeGen_emit3(cg, ", __BLZ_SLEN(", bv, ")") end
+        else
+            CodeGen_emit3(cg, ", ", bv, acc)
+            CodeGen_emit(cg, "length")
+        end
+        CodeGen_emit_bounds_text(cg, node)
+    end
+    if cls == IndexClass.Vec
+        CodeGen_emit(cg, "; }))")
+    else
+        if live2.length > 0 CodeGen_emit3(cg, ", ", CodeGen_live_site(cg, node), ")") end
+        CodeGen_emit(cg, "]; })")
+    end
+end
+
+@doc(
+    purpose: "The call that opens the arena-generation check of the string read @field(node): @field(base) and its `(`; `<base>_if(__gl<id>, ` when a loop tested the binding before its first pass; \"\" when an earlier check of the same binding covers it, or @field(cls) says the read is not a string's byte (live_elide.blz decides, on ASTNode.lv_plan)."
+)
+fn CodeGen_live_call(cg: *CodeGen, node: *ASTNode, cls: IndexClass, base: string) -> string
+    // The site a read's check names is its caller's wherever the code is not
+    // the author's: in a runtime C function (lib/preamble.h, __BLZ_HERE), in
+    // a std/ body and in a helper the compiler generates (CodeGen_live_site,
+    // `__blitz_site`; codegen_contract.blz).
+    // DEBT(g-strings-only): only a STRING carries its generation in every
+    // build (in its length word), so only a string's read is checked in a
+    // release build. A read through any other arena pointer kind — a `*T`, a
+    // `Vec<T>`'s elements, a `HashMap<K, V>`'s entries, an `alloc T {}`,
+    // pointer arithmetic, a struct or union holding one — is checked in the
+    // build `blz run` and `blz test` make (CodeGen_emit_deref; lib/preamble.h,
+    // "Pointer tags") and nowhere else: in a release build L015 is the only
+    // net for them, on its fragment.
+    if cls != IndexClass.Str return "" end
+    // Through a `*string` the node's plan is the POINTER's (CodeGen_emit_deref):
+    // the string it points to is not a tracked binding, so its check is taken.
+    if CodeGen_value_is_ptr(cg, node.left) return base.concat(cg.arena, "(") end
+    if node.lv_plan == 0 - 1 return "" end
+    if node.lv_plan <= 0 - 2
+        const id: i64 = 0 - node.lv_plan - 2
+        // Inside the copy of a loop entered only when this test held.
+        for i in 0 .. cg.site.live_true.length
+            if cg.site.live_true[i] == id return "" end
+        end
+        mut c: string = base.concat(cg.arena, "_if(__gl")
+        c = c.concat(cg.arena, String.fromInt(cg.arena, id))
+        return c.concat(cg.arena, ", ")
+    end
+    return base.concat(cg.arena, "(")
+end
+
+// The index of the access @field(node), as the int64_t the check compares.
+fn CodeGen_emit_index_operand(cg: *CodeGen, node: *ASTNode)
+    CodeGen_emit(cg, "(int64_t)(")
+    if node.right != null CodeGen_visit_expr(cg, node.right) end
+    CodeGen_emit(cg, ")")
+end
+
+// The rest of a `__blitz_bounds_index` call after its length: the access's
+// expression and its site, as the report prints them.
+fn CodeGen_emit_bounds_text(cg: *CodeGen, node: *ASTNode)
+    CodeGen_emit3(cg, ", \"", CodeGen_c_str_body(cg, ContractVerifier_expr_str(cg.arena, node)), "\", \"")
+    CodeGen_emit2(cg, CodeGen_bounds_site(cg, node), "\")")
+end
+
+// The `<file>:<line>` a bounds failure names, as a C literal body.
+fn CodeGen_bounds_site(cg: *CodeGen, node: *ASTNode) -> string
+    return CodeGen_c_str_body(cg, CodeGen_site_text(cg, node.line))
+end

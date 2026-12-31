@@ -1,0 +1,677 @@
+// --- graph_uses.blz — which declarations each file of a program uses from another ---
+//
+// The REAL surface of a file: the declarations it makes that code in ANOTHER
+// file of the same program uses, whether they carry `pub` or not. A module is
+// a directory, so inside one (all of `src/` is one) `pub` says nothing about
+// what the rest of the program depends on; this does.
+//
+// The rule: a declaration is on its file's real surface when the compiler's
+// own name resolution bound at least one reference to it from a different
+// file of the program. It is read off what the typechecker RECORDED on the
+// tree after it checked the whole program, never off text:
+//
+//   a call (plain, dot form, static `Type.name(...)`, a generic instance, a
+//   union variant constructor, a machine event)
+//                       the declaration the typechecker recorded as its callee
+//                       (ASTNode_callees_n / _at — an instance's included); a
+//                       callee the compiler generates for a type (`Foo.alloc`,
+//                       a derived `p.equal(q)`) is the declaration of the type
+//                       its receiver or namespace names
+//   a written type      every node the typechecker marked as a type it denotes
+//                       (ASTNode.denotes: a signature, an annotation, a field,
+//                       a payload, a type argument, a struct literal's type)
+//   a name read as a value — a `const`, a function passed as a value, an enum
+//                       member, a machine state — an Identifier bound to no
+//                       local (binding_id 0) the expression pass typed; a
+//                       member's declaration is its type's
+//   a field read        `x.f`: the declaration of the type recorded for `x`
+//   a match pattern     a member named in a pattern: the scrutinee's type
+//   `implement P for T` the protocol P and the type T
+//   a lifetime          an annotation `@x` names the lifetime `x`
+//
+// What is NOT a use: a `test` block (the harness runs it, nothing in the
+// program calls it, so a declaration only a test names is not something the
+// program depends on), a `@doc` reference (prose), an `import` line, and a
+// call the compiler emits for a lowering that no name in the file spells
+// (ASTNode_emits: an f-string's `<T>_toString`, an invariant check).
+//
+// A reference that names something no declaration and no builtin of the
+// language answers for is UNRESOLVED and is reported, never dropped: the
+// surface is read off resolution, and a reference this pass cannot place is a
+// reference the surface could be short of.
+//
+// Defines: GraphUses, GraphUses_build, GraphUses_walk_program
+
+import "src/parser.blz"
+import "src/tc_failure.blz"
+import "src/typechecker.blz"
+import "src/tc_typeresolve.blz"
+import "src/tc_typenames.blz"
+import "src/tc_visibility.blz"
+import "src/tc_effects.blz"
+import "src/tc_registries.blz"
+import "src/decl_index.blz"
+import "src/scope.blz"
+import "src/intrinsics.blz"
+import "src/graph.blz"
+import "src/ty.blz"
+import "src/tc_generated.blz"
+import "src/chars.blz"
+
+@doc(
+    purpose: "The declarations of a program and which other files use each: the top-level node of each (@field(nodes)), its file, kind and name (@field(files), @field(kinds), @field(names), as `graph dump` names it), and how many distinct files other than its own bind a reference to it (@field(users)); the files of the program in order (@field(program_files)); every reference no declaration was found for (@field(unresolved)); and how many references were bound to a declaration (@field(refs)) or to the language itself (@field(builtins))."
+    why: "One record for the summary and the per-declaration lines alike, so the table's surface count is the number of lines the line mode prints for the file. The two counters exist so a run can be told from one that walked nothing: a walk that resolved no reference has a surface of zero for every file, which reads the same as a program with no cross-file uses."
+)
+struct GraphUses
+    tc: *TypeChecker
+    nodes: Vec<*ASTNode>
+    files: Vec<string>
+    kinds: Vec<string>
+    names: Vec<string>
+    users: Vec<i64>
+    // The first declaration of each name, as DeclIndex keeps it.
+    by_name: HashMap<string, i64>
+    // A callable no top-level node is named for: a machine event's machine,
+    // an `implement` method's block.
+    owner_of: HashMap<string, i64>
+    // "<declaration>\t<file>" for each pair already counted in `users`.
+    seen: HashMap<string, bool>
+    // The files of the program by the label every result names a file by
+    // (Parser_file_label: `std/<m>.blz` for a std/ file, however it was
+    // reached), in the order first met, and the path each label was read from.
+    program_files: Vec<string>
+    file_seen: HashMap<string, bool>
+    path_of: HashMap<string, string>
+    std_prefix: string
+    // The same files by identity (GraphUses_file_key), in the order first met:
+    // the label and the path to read of each, and whether the label is the one
+    // its declarations follow.
+    keys: Vec<string>
+    key_seen: HashMap<string, bool>
+    label_of: HashMap<string, string>
+    path_of_key: HashMap<string, string>
+    labelled: HashMap<string, bool>
+    unresolved: Vec<string>
+    refs: i64
+    builtins: i64
+    // The walk: the file of the declaration being walked, the line of the
+    // node at hand, and the scrutinee type of the innermost `match`.
+    from: string
+    line: i64
+    match_ty: *Ty
+    // The node whose field the walk is in (GraphUses_walk), and the parent of
+    // the node being bound (GraphUses_ident reads it).
+    parent: *ASTNode
+    cur_parent: *ASTNode
+    // The `compose` being walked, whose parameters name its participants.
+    in_compose: *ASTNode
+end
+
+@doc(
+    purpose: "The kind a top-level node @field(c) is counted as a declaration under (Graph_kind_of), or \"\" for one that is not a declaration a reference can bind to: a `test` block, an `allow` or `trace` line, an `import`."
+    why: "The identity is `graph dump`'s, so a line of the real surface names a declaration the way every other graph command does. The four kinds left out declare nothing a name can reach: a `test` block is run by the harness, the others are directives."
+)
+fn GraphUses_kind(c: *ASTNode) -> string
+    const k: string = Graph_kind_of(c)
+    if k.eq("test") or k.eq("allow") or k.eq("trace") or k.eq("import") return "" end
+    return k
+end
+
+@doc(
+    purpose: "Index the declarations of the program @field(ast), read from @field(root_file) and typechecked by @field(tc), then walk every one (GraphUses_walk_program)."
+    why: "The index and the walk are one step so that no caller can ask for users before the walk filled them."
+)
+fn GraphUses_build(tc: *TypeChecker, ast: *ASTNode, root_file: string) -> *GraphUses
+    const arena: *Arena = tc.arena
+    mut u: *GraphUses = GraphUses.alloc(arena)
+    u.tc = tc
+    u.nodes = Vec.new(arena, ast.children.length)
+    u.files = Vec.new(arena, ast.children.length)
+    u.kinds = Vec.new(arena, ast.children.length)
+    u.names = Vec.new(arena, ast.children.length)
+    u.users = Vec.new(arena, ast.children.length)
+    u.by_name = HashMap.new(arena, ast.children.length * 2 + 16)
+    u.owner_of = HashMap.new(arena, 64)
+    u.seen = HashMap.new(arena, 4096)
+    u.program_files = Vec.new(arena, 64)
+    u.file_seen = HashMap.new(arena, 128)
+    u.path_of = HashMap.new(arena, 128)
+    u.std_prefix = Parser_std_prefix(arena)
+    u.keys = Vec.new(arena, 64)
+    u.key_seen = HashMap.new(arena, 128)
+    u.label_of = HashMap.new(arena, 128)
+    u.path_of_key = HashMap.new(arena, 128)
+    u.labelled = HashMap.new(arena, 128)
+    u.unresolved = Vec.new(arena, 8)
+    u.refs = 0
+    u.builtins = 0
+    u.from = root_file
+    u.line = 0
+    u.match_ty = null
+    u.parent = null
+    u.cur_parent = null
+    u.in_compose = null
+    // A file is known by its canonical path — the parser's own rule for file
+    // identity (Parser_parseImport) — because one file is reached by several
+    // spellings: an import as written (`decls.blz`) opens a boundary, and the
+    // parse of the file opens another with the path it was read from.
+    mut cur: string = GraphUses_file_key(u, root_file, true)
+    mut cur_spelling: string = root_file
+    mut decl_keys: Vec<string> = Vec.new(arena, ast.children.length)
+    for i in 0 .. ast.children.length
+        const c: *ASTNode = ast.children[i]
+        if c == null continue end
+        if c.type == NodeType.FileBoundary
+            cur = GraphUses_file_key(u, c.lexeme, false)
+            cur_spelling = c.lexeme
+            continue
+        end
+        const kind: string = GraphUses_kind(c)
+        if kind.length == 0 continue end
+        // Named by the spelling its declarations follow: the path the parser
+        // read the file from.
+        if u.labelled.has(cur) == false
+            GraphUses_file_key(u, cur_spelling, true)
+            u.labelled.insert(cur, true)
+            u.label_of.insert(cur, Parser_file_label(arena, u.std_prefix, cur_spelling))
+            u.path_of_key.insert(cur, cur_spelling)
+        end
+        mut d: *ASTNode = c
+        if c.type == NodeType.GenericDef and c.body != null d = c.body end
+        const idx: i64 = u.nodes.length
+        const name: string = Graph_name_of(arena, c)
+        u.nodes.push(c)
+        decl_keys.push(cur)
+        u.kinds.push(kind)
+        u.names.push(name)
+        u.users.push(0)
+        if u.by_name.has(name) == false u.by_name.insert(name, idx) end
+        if d.type == NodeType.MachineDef
+            // An event is called by the name the compiler gives it (`Door_open`).
+            mut enames: Vec<string> = Vec.new(arena, 4)
+            mut eroots: Vec<*ASTNode> = Vec.new(arena, 4)
+            TC_event_units(tc, d, &enames, &eroots)
+            for k in 0 .. enames.length
+                if u.owner_of.has(enames[k]) == false u.owner_of.insert(enames[k], idx) end
+            end
+        end
+        if d.type == NodeType.ImplementDef
+            for k in 0 .. d.children.length
+                const m: *ASTNode = d.children[k]
+                if m != null and m.type == NodeType.FunctionDef and u.owner_of.has(m.lexeme) == false
+                    u.owner_of.insert(m.lexeme, idx)
+                end
+            end
+        end
+    end
+    for i in 0 .. u.keys.length
+        const label: string = GraphUses_label(u, u.keys[i])
+        u.program_files.push(label)
+        u.file_seen.insert(label, true)
+        u.path_of.insert(label, u.path_of_key.get(u.keys[i]) ?? u.keys[i])
+    end
+    for i in 0 .. decl_keys.length
+        u.files.push(GraphUses_label(u, decl_keys[i]))
+    end
+    GraphUses_walk_program(u, ast, root_file)
+    return u
+end
+
+@doc(
+    purpose: "The identity of the file a boundary spelled @field(path) opens — its canonical path, or the spelling itself when it resolves to no file — recorded as a file of the program when it resolves or when @field(always) says the file is one."
+    why: "An import as written (`decls.blz`) is spelled relative to the file that imports it, so from here it resolves to nothing, and the boundary that follows it — the path the parser read the file from — is the file. A spelling that resolves to no file is a file of the program only when a declaration is in it or it is the root (@field(always))."
+)
+fn GraphUses_file_key(u: *GraphUses, path: string, always: bool) -> string
+    const arena: *Arena = u.tc.arena
+    const canon: Result<string> = Path_canonical(arena, path)
+    mut key: string = path
+    if canon.ok key = canon.value end
+    if u.key_seen.has(key) == false and (canon.ok or always)
+        u.key_seen.insert(key, true)
+        u.keys.push(key)
+        u.label_of.insert(key, Parser_file_label(arena, u.std_prefix, path))
+        u.path_of_key.insert(key, path)
+    end
+    return key
+end
+
+// The label of the file whose identity is @key.
+fn GraphUses_label(u: *GraphUses, key: string) -> string
+    return u.label_of.get(key) ?? key
+end
+
+@doc(
+    purpose: "Walk every declaration of the program @field(ast) (read from @field(root_file)) in the file that declares it, binding each reference it makes (GraphUses_walk)."
+    why: "A declaration's file is the one its FileBoundary names, as every graph command reads it: a reference is from that file. The type parameters of a generic — and of a protocol, whose one is the type that implements it (PROTOCOL_SELF) — are set as the typechecker sets them while it walks the declaration (TypeChecker.generic_params), so TC_is_type_param answers for a name in it exactly as it did then."
+)
+fn GraphUses_walk_program(u: *GraphUses, ast: *ASTNode, root_file: string)
+    mut tc: *TypeChecker = u.tc
+    mut cur: string = GraphUses_label(u, GraphUses_file_key(u, root_file, true))
+    const saved_params: string = tc.generic_params
+    for i in 0 .. ast.children.length
+        const c: *ASTNode = ast.children[i]
+        if c == null continue end
+        if c.type == NodeType.FileBoundary
+            cur = GraphUses_label(u, GraphUses_file_key(u, c.lexeme, false))
+            continue
+        end
+        if GraphUses_kind(c).length == 0 continue end
+        u.from = cur
+        u.match_ty = null
+        u.in_compose = null
+        if c.type == NodeType.ComposeDef u.in_compose = c end
+        tc.generic_params = ""
+        if c.type == NodeType.GenericDef tc.generic_params = c.lexeme end
+        if c.type == NodeType.ProtocolDef tc.generic_params = PROTOCOL_SELF end
+        GraphUses_walk(u, c)
+    end
+    tc.generic_params = saved_params
+end
+
+@doc(
+    purpose: "Count a reference from the file being walked bound to the declaration @field(idx): one more bound reference, and, the first time this file binds one to it, one more user when the declaration is another file's."
+)
+fn GraphUses_note(u: *GraphUses, idx: i64)
+    u.refs = u.refs + 1
+    if u.files[idx].eq(u.from) return end
+    const arena: *Arena = u.tc.arena
+    const key: string = f"{idx}\t{u.from}"
+    if u.seen.has(key) return end
+    u.seen.insert(key, true)
+    u.users[idx] = u.users[idx] + 1
+end
+
+// Report a reference of the file being walked that no declaration and no
+// builtin answers for: @what says what it was.
+fn GraphUses_missing(u: *GraphUses, what: string)
+    const arena: *Arena = u.tc.arena
+    u.unresolved.push(f"{u.from}:{u.line}: {what}")
+end
+
+@doc(
+    purpose: "The declaration the name @field(name) — as a resolution recorded it — names: a declaration of that name; a machine event's machine or an `implement` method's block; the template a generic instance was stamped from (DeclIndex_resolve_callable); the declaration the typechecker's visibility check reads a spelling as (TC_visibility_owner: a union variant's union); a machine's state type's machine (TC_state_type_machine); the type a per-type helper the compiler generates belongs to, as the helper table reads the name back (TC_helper_split). -1 when none does."
+    why: "Every spelling a name reaches a declaration by is resolved the way a pass of the compiler already resolves it, so this index cannot place a reference anywhere the typechecker would not."
+)
+fn GraphUses_named(u: *GraphUses, name: string) -> i64
+    if name.length == 0 return -1 end
+    const direct: Result<i64> = u.by_name.get(name)
+    if direct.ok return direct.value end
+    const owned: Result<i64> = u.owner_of.get(name)
+    if owned.ok return owned.value end
+    const tmpl: *ASTNode = DeclIndex_resolve_callable(DeclIndex_for(u.tc), name)
+    if tmpl != null
+        const t: Result<i64> = u.by_name.get(tmpl.lexeme)
+        if t.ok return t.value end
+        const tm: Result<i64> = u.owner_of.get(tmpl.lexeme)
+        if tm.ok return tm.value end
+    end
+    const owner: string = TC_visibility_owner(u.tc, name)
+    if owner.length > 0 and owner.eq(name) == false
+        const o: Result<i64> = u.by_name.get(owner)
+        if o.ok return o.value end
+    end
+    // A machine's state type (`Door__State`): the machine.
+    const of_state: string = TC_state_type_machine(u.tc, name)
+    if of_state.length > 0
+        const m: Result<i64> = u.by_name.get(of_state)
+        if m.ok return m.value end
+    end
+    // A per-type helper the compiler generates (`Node_alloc`, a derived
+    // `Point_equal`): the type the helper table reads it back to.
+    mut helper_owner: string = ""
+    mut owner_p: *string = &helper_owner
+    if TC_helper_split(u.tc, name, owner_p).length > 0
+        const h: Result<i64> = u.by_name.get(raw(owner_p[0]))
+        if h.ok return h.value end
+    end
+    return -1
+end
+
+@doc(
+    purpose: "Whether the typechecker registered @field(name) as a declaration of the program (its visibility registry holds every named top-level declaration)."
+    why: "The line between a builtin and a hole in this index: a name the registry holds is a declaration, so failing to place it is this pass's defect and is reported; a name it does not hold, that the checker accepted, is the language's own."
+)
+fn GraphUses_is_declared(u: *GraphUses, name: string) -> bool
+    return VisibilityRegistry_module(u.tc.visibility, name).length > 0
+end
+
+@doc(
+    purpose: "Bind the type @field(t) (a type the checker recorded) to the declaration its base names, behind any pointers; a type of the language (a scalar, `string`, `void`, a seeded runtime type, `Result`), a type parameter of the template being walked and a dependent type bind none. @field(what) says where the type came from, for a report."
+    why: "A union payload's member type is spelled by the checker as `<Union>.payload` (the field table above `struct ASTNode`): its declaration is the union's."
+)
+fn GraphUses_bind_ty(u: *GraphUses, t: *Ty, what: string)
+    if t == null or t.dep > 0 return end
+    mut base: string = Ty_base_name(t)
+    if base.length == 0 return end
+    if Ty_is_fn_phantom(base) return end
+    if TC_is_type_param(u.tc, base) return end
+    const dot: i64 = base.indexOf(".")
+    if dot > 0 base = base.slice(u.tc.arena, 0, dot) end
+    const idx: i64 = GraphUses_named(u, base)
+    if idx >= 0
+        GraphUses_note(u, idx)
+        return
+    end
+    if GraphUses_is_declared(u, base) == false and TC_type_name_resolves(u.tc, base)
+        u.builtins = u.builtins + 1
+        return
+    end
+    const arena: *Arena = u.tc.arena
+    GraphUses_missing(u, f"{what} '{base}' names no declaration")
+end
+
+@doc(
+    purpose: "Whether the dot-form call @field(n) is written `Type.name(...)`: its left side is a name bound to no local, and no declaration the call names — in the template or in any instance (ASTNode_callees_recv_at) — takes it in a receiver slot."
+    why: "The namespace is a written name of the type, not a value, so it is walked as a reference to the type. The answer is read off every callee the call names, not the template's alone: in a generic body the template may name none and each instance one."
+)
+fn GraphUses_namespace(n: *ASTNode) -> bool
+    if n.type != NodeType.MethodCall or n.left == null return false end
+    if n.left.type != NodeType.Identifier or n.left.binding_id != 0 return false end
+    for i in 0 .. ASTNode_callees_n(n)
+        if ASTNode_callees_recv_at(n, i) >= 0 return false end
+    end
+    return true
+end
+
+@doc(
+    purpose: "Bind the callee @field(name) the typechecker recorded for the call @field(n): its declaration (GraphUses_named); else, for a function the compiler generates for a type, the declaration of the type the call's namespace or receiver names; else a builtin of the language — a signature the checker registered with no declaration, an intrinsic, a Result constructor."
+    why: "A generated callee (`Foo.alloc(a)` → `Foo_alloc`, a derived `p.equal(q)`) has no declaration of its own; the typechecker built its name from the type it read off the receiver or the namespace (TC_ufcs_call_name), so that type's declaration is the one the call depends on."
+)
+fn GraphUses_callee(u: *GraphUses, n: *ASTNode, name: string)
+    const idx: i64 = GraphUses_named(u, name)
+    if idx >= 0
+        GraphUses_note(u, idx)
+        return
+    end
+    const arena: *Arena = u.tc.arena
+    if GraphUses_is_declared(u, name)
+        GraphUses_missing(u, f"callee '{name}' is declared but not indexed")
+        return
+    end
+    if n.type == NodeType.MethodCall and n.left != null
+        mut owner: *Ty = n.left.value_ty
+        if GraphUses_namespace(n)
+            owner = Ty_named(arena, n.left.lexeme)
+        end
+        if owner != null
+            const oidx: i64 = GraphUses_named(u, Ty_base_name(owner))
+            if oidx >= 0
+                GraphUses_note(u, oidx)
+                return
+            end
+        end
+    end
+    if TC_fail_is_any_ctor(n)
+        u.builtins = u.builtins + 1
+        return
+    end
+    // An instance of one of the program's generics is the program's, never the
+    // language's, whatever signature the checker registered for it.
+    const inst: string = TC_generic_instance_of(u.tc, name)
+    if inst.length > 0
+        GraphUses_missing(u, f"callee '{name}' ({inst}) is placed at no declaration")
+        return
+    end
+    if FnSigRegistry_arity(u.tc.fn_sigs, name) >= 0 or Intrinsic_is(&u.tc.intrinsics, name) or GraphUses_root_symbol(u, name)
+        u.builtins = u.builtins + 1
+        return
+    end
+    GraphUses_missing(u, f"callee '{name}' names no declaration")
+end
+
+// Whether the typechecker's ROOT scope binds @name — what the language seeds
+// before any declaration (a builtin function, a runtime type, `ambient`).
+fn GraphUses_root_symbol(u: *GraphUses, name: string) -> bool
+    mut root: *Scope = u.tc.current_scope
+    loop
+        if root == null or root.parent == null break end
+        root = root.parent
+    end
+    return Scope_lookup(root, name) != null
+end
+
+@doc(
+    purpose: "Bind every callee the call @field(n) names (ASTNode_callees_n: its own, and the ones its generic body's instances name), and the type its namespace names when it is written `Type.name(...)`."
+    why: "A struct literal is a FunctionCall whose type node is the reference (it carries `denotes`); a call of a local closure (`f(x)`, `f` a parameter) names a binding, not a declaration. A dot-form call in a template whose receiver is typed by a type parameter names no declaration in the template and one per instance, which the instance walks add to the call's set; a template no one instantiates has none to bind."
+)
+fn GraphUses_call(u: *GraphUses, n: *ASTNode)
+    if n.type == NodeType.FunctionCall and n.condition != null return end
+    if n.type == NodeType.FunctionCall and n.left != null and n.left.binding_id != 0 return end
+    const count: i64 = ASTNode_callees_n(n)
+    for i in 0 .. count
+        GraphUses_callee(u, n, ASTNode_callees_at(n, i))
+    end
+    if GraphUses_namespace(n)
+        // `Type.name(...)`: the namespace is a written name of the type.
+        const t: i64 = GraphUses_named(u, n.left.lexeme)
+        if t >= 0 GraphUses_note(u, t) end
+        if t < 0 and GraphUses_is_declared(u, n.left.lexeme)
+            const arena: *Arena = u.tc.arena
+            GraphUses_missing(u, f"namespace '{n.left.lexeme}' is declared but not indexed")
+        end
+    end
+    if count > 0 return end
+    if n.type == NodeType.MethodCall and n.left != null and n.left.value_ty != null and TC_is_type_param(u.tc, Ty_base_name(n.left.value_ty)) return end
+    const arena: *Arena = u.tc.arena
+    GraphUses_missing(u, f"call '{n.lexeme}' has no recorded callee")
+end
+
+@doc(
+    purpose: "Bind the name the Identifier @field(n) reads — at no declaring position (GraphUses_declares), bound to no local (binding_id 0) and written as no type: typed by the expression pass, it is a top-level `const`, a function passed as a value, an enum member or a machine state (whose declaration is its type's: the type recorded for the node, or for a pattern the scrutinee's), or a name the language binds; untyped, it is bound by the node it is written in (GraphUses_bound_by_parent) or, spelled like a declaration, reported."
+    why: "A name the language binds is read off the typechecker's own record, not a list of names: TC_resolve_expr_type_raw types a name no scope binds only where the language binds it — `true`/`false`/`null` everywhere, `ambient` in an `allocs` function, a `test` block or a `with arena` block (elsewhere it is L013 and the program does not compile) — so a typed name that binds no local and is no declaration's is the language's wherever the checker bound it. A declaration's spelling there is reported instead: the program's declarations are indexed, so one that is not is this pass's gap, never the language's."
+)
+fn GraphUses_ident(u: *GraphUses, n: *ASTNode)
+    if n.binding_id != 0 or n.denotes != null return end
+    if GraphUses_declares(n, u.cur_parent) return end
+    const arena: *Arena = u.tc.arena
+    if n.value_ty == null
+        if GraphUses_is_declared(u, n.lexeme) and GraphUses_bound_by_parent(n, u.cur_parent) == false
+            GraphUses_missing(u, f"name '{n.lexeme}' carries no record")
+        end
+        return
+    end
+    const idx: i64 = GraphUses_named(u, n.lexeme)
+    if idx >= 0
+        GraphUses_note(u, idx)
+        return
+    end
+    if ASTNode_member(n).length > 0
+        GraphUses_bind_ty(u, n.value_ty, "the type of a member")
+        return
+    end
+    if GraphUses_is_declared(u, n.lexeme)
+        GraphUses_missing(u, f"name '{n.lexeme}' is declared but not indexed")
+        return
+    end
+    u.builtins = u.builtins + 1
+end
+
+@doc(
+    purpose: "Whether the Identifier @field(n) stands where its parent @field(parent) DECLARES a name — one of the parent's `children` where its kind's children are declarations (ASTNode_kind_children_declare): a parameter, a field, an enum member, a machine state, a compose participant."
+    why: "A declared name is no reference, whatever its spelling: a field `size` is not a use of a function `size`. Decided by the node's role in its parent, as the field table above `struct ASTNode` gives it, so every declaring position is one answer and none is fitted to the names a program happens to use."
+)
+fn GraphUses_declares(n: *ASTNode, parent: *ASTNode) -> bool
+    if parent == null or ASTNode_kind_children_declare(parent.type) == false return false end
+    for i in 0 .. parent.children.length
+        if parent.children[i] == n return true end
+    end
+    return false
+end
+
+@doc(
+    purpose: "Whether the Identifier @field(n), read where an expression or a type is read and given no type and no binding by the typechecker, is bound by the node it is written in, @field(parent): the written name of a call (the call's recorded callee binds it, and GraphUses_call reports a call with none) or the receiver of a field read (GraphUses_walk_shape binds it as the type it names)."
+    why: "These are the two read positions whose binding is the parent's own record rather than the name's. Any other read of a name with no record that is spelled like a declaration is reported by GraphUses_ident: a declaring position never reaches here (GraphUses_declares)."
+)
+fn GraphUses_bound_by_parent(n: *ASTNode, parent: *ASTNode) -> bool
+    if parent == null return false end
+    if parent.type == NodeType.FunctionCall and parent.left == n return true end
+    return parent.type == NodeType.BinaryOp and parent.left == n and (parent.lexeme.eq(".") or parent.lexeme.eq("?."))
+end
+
+@doc(
+    purpose: "Walk the node @field(n) of a declaration, binding every reference it makes, then every node under it."
+    why: "Every child field is walked (left, right, condition, body, alt_body, children) so no part of a declaration — a `require` chain, a field default, an invariant, a closure body — is skipped by the shape of a list. The few shapes whose parts are not all references are read whole by GraphUses_walk_shape."
+)
+fn GraphUses_walk(u: *GraphUses, n: *ASTNode)
+    if n == null return end
+    if n.line > 0 u.line = n.line end
+    if n.type == NodeType.TestDef return end
+    const up: *ASTNode = u.parent
+    u.cur_parent = up
+    u.parent = n
+    GraphUses_walk_node(u, n)
+    u.parent = up
+end
+
+fn GraphUses_walk_node(u: *GraphUses, n: *ASTNode)
+    if n.denotes != null GraphUses_bind_ty(u, n.denotes, "the type") end
+    if GraphUses_walk_shape(u, n) return end
+    if n.type == NodeType.Identifier
+        if n.scope.length > 1 and n.scope[0] == CH_AT
+            const lt_name: string = n.scope.slice(u.tc.arena, 1, n.scope.length)
+            const lt: i64 = GraphUses_named(u, lt_name)
+            if lt >= 0 GraphUses_note(u, lt) end
+            if lt < 0 and GraphUses_is_declared(u, lt_name)
+                const arena: *Arena = u.tc.arena
+                GraphUses_missing(u, f"lifetime '{lt_name}' is declared but not indexed")
+            end
+        end
+        GraphUses_ident(u, n)
+    end
+    if n.type == NodeType.FunctionCall or n.type == NodeType.MethodCall GraphUses_call(u, n) end
+    if ASTNode_member(n).length > 0 and n.type != NodeType.GenericDef and n.value_ty == null and u.match_ty != null
+        // A member named in a pattern: the scrutinee's type declares it.
+        GraphUses_bind_ty(u, u.match_ty, "the scrutinee type of a pattern")
+    end
+    GraphUses_walk(u, n.left)
+    GraphUses_walk(u, n.right)
+    GraphUses_walk(u, n.condition)
+    GraphUses_walk(u, n.body)
+    GraphUses_walk(u, n.alt_body)
+    for i in 0 .. n.children.length
+        GraphUses_walk(u, n.children[i])
+    end
+end
+
+@doc(
+    purpose: "The machine type the participant @field(id) of the `compose` being walked was declared with — its parameter's written type, as the typechecker recorded it (`denotes`) — or null when @field(id) names no participant."
+    why: "A compose's guards and invariant read a participant's state (`door.Open`), which the verifier reads and the typechecker types nothing of: the participant's declaration is the record, and the machine it names is what the read depends on."
+)
+fn GraphUses_participant(u: *GraphUses, id: *ASTNode) -> *Ty
+    if u.in_compose == null or id.type != NodeType.Identifier or id.binding_id != 0 return null end
+    for i in 0 .. u.in_compose.children.length
+        const cp: *ASTNode = u.in_compose.children[i]
+        if cp != null and cp.condition != null and cp.lexeme.eq(id.lexeme) return cp.condition.denotes end
+    end
+    return null
+end
+
+@doc(
+    purpose: "Walk the transition @field(t) of the machine being walked: its `require` chain, its `ensure` chain and its parameters — not its source and destination (`right`, `condition`), which name states the machine itself declares."
+    why: "A transition's endpoints are the machine's own states (`on close: Open -> Shut`), checked by the typechecker against the machine and recorded nowhere: they are names of the declaration they are written in, never a reference to another, whatever their spelling."
+)
+fn GraphUses_walk_transition(u: *GraphUses, t: *ASTNode)
+    const up: *ASTNode = u.parent
+    u.parent = t
+    GraphUses_walk(u, t.left)
+    GraphUses_walk(u, t.alt_body)
+    for i in 0 .. t.children.length
+        GraphUses_walk(u, t.children[i])
+    end
+    u.parent = up
+end
+
+@doc(
+    purpose: "Walk the node @field(n) whole when it is one of the shapes whose parts are not all references, and say so: the terminal of a fused iterator chain (Iter_fused_head, the typechecker's verdict on its head), whose links are the language's lowering and no declaration; a `Type.name(...)` call, whose namespace is a name of the type and no value; a field read `x.f`, whose `f` is the type's member and whose `x` is typed, a type's name, or a `compose` participant (GraphUses_participant); a machine, whose states hold the `terminal` marker where a type would be and whose arms name its own states (a one-line arm only those; a contracted one also clauses and parameters, GraphUses_walk_transition); an `implement` block, which names its protocol and type; a `match`, whose arms are read with its scrutinee type in hand. False for every other node, which GraphUses_walk reads field by field."
+)
+fn GraphUses_walk_shape(u: *GraphUses, n: *ASTNode) -> bool
+    const arena: *Arena = u.tc.arena
+    if n.type == NodeType.MethodCall and Iter_fused_head(n) != null
+        // A fused chain is the language's lowering, not a declaration: each
+        // link binds the language; what its literals and the head read is walked.
+        mut links: Vec<*ASTNode> = Vec.new(arena, 4)
+        const head: *ASTNode = Iter_links(n, &links)
+        for i in 0 .. links.length
+            u.builtins = u.builtins + 1
+            for k in 0 .. links[i].children.length
+                GraphUses_walk(u, links[i].children[k])
+            end
+        end
+        GraphUses_walk(u, head)
+        return true
+    end
+    if GraphUses_namespace(n)
+        GraphUses_call(u, n)
+        for i in 0 .. n.children.length
+            GraphUses_walk(u, n.children[i])
+        end
+        return true
+    end
+    if n.type == NodeType.BinaryOp and (n.lexeme.eq(".") or n.lexeme.eq("?."))
+        GraphUses_walk(u, n.left)
+        if n.left == null return true end
+        if n.left.value_ty != null
+            GraphUses_bind_ty(u, n.left.value_ty, "the type of a field read's receiver")
+            return true
+        end
+        const part: *Ty = GraphUses_participant(u, n.left)
+        if part != null
+            GraphUses_bind_ty(u, part, "a compose participant's machine")
+            return true
+        end
+        // A bare name the checker read as no value names a TYPE (`Kind.A`
+        // reads an enum member; TypeChecker_check_expr records it as a use of
+        // the name, not as a typed receiver).
+        if n.left.type == NodeType.Identifier and n.left.binding_id == 0
+            const t: i64 = GraphUses_named(u, n.left.lexeme)
+            if t >= 0
+                GraphUses_note(u, t)
+                return true
+            end
+            GraphUses_missing(u, f"type '{n.left.lexeme}' named by a member read names no declaration")
+            return true
+        end
+        GraphUses_missing(u, "a field read whose receiver has no recorded type")
+        return true
+    end
+    if n.type == NodeType.MachineDef
+        for i in 0 .. n.children.length
+            const ch: *ASTNode = n.children[i]
+            // A state (Identifier) and a one-line arm (BinaryOp: its event,
+            // then its sources and destination) name only what the machine
+            // declares; a contracted arm also holds clauses and parameters.
+            if ch != null and ch.type == NodeType.TransitionDef
+                GraphUses_walk_transition(u, ch)
+            elif ch != null and ch.type != NodeType.Identifier and ch.type != NodeType.BinaryOp
+                GraphUses_walk(u, ch)
+            end
+        end
+        return true
+    end
+    if n.type == NodeType.ImplementDef
+        const t: i64 = GraphUses_named(u, n.lexeme)
+        if t >= 0 GraphUses_note(u, t) end
+        if t < 0 and GraphUses_is_declared(u, n.lexeme) GraphUses_missing(u, f"implemented type '{n.lexeme}' is declared but not indexed") end
+        const proto_name: string = ASTNode_condition_name(n)
+        if proto_name.length > 0
+            const p: i64 = GraphUses_named(u, proto_name)
+            if p >= 0 GraphUses_note(u, p) end
+            if p < 0 GraphUses_missing(u, f"protocol '{proto_name}' names no declaration") end
+        end
+        for i in 0 .. n.children.length
+            GraphUses_walk(u, n.children[i])
+        end
+        return true
+    end
+    if n.type == NodeType.MatchStmt
+        GraphUses_walk(u, n.condition)
+        const outer: *Ty = u.match_ty
+        u.match_ty = n.value_ty
+        for i in 0 .. n.children.length
+            GraphUses_walk(u, n.children[i])
+        end
+        u.match_ty = outer
+        return true
+    end
+    return false
+end

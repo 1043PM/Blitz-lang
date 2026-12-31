@@ -1,0 +1,2445 @@
+// --- `blitz mutate` — can the evidence fail? (R70 R7.2, V12 §4 T4, #163) ---
+//
+// No check fires on a property nobody stated, so the specification itself has
+// to be measured: change the code, and see whether anything that claims to
+// check it notices. A test that kills no mutant of the function it calls, or a
+// contract clause that no mutant of its body can violate, demands nothing —
+// whatever the reason (an empty test, a tautology, an `_equal` that is always
+// true, special-cased output, output `main` hard-codes, a vacuous clause).
+//
+//   blitzc mutate <file.blz> [--decl <id>]... [--file <path>]... [--json]
+//                            [--timeout=<s>] [--jobs=<n>] [--fresh] [--list]
+//
+// THE MUTANTS. Each declaration in scope (a `fn`, a generic `fn`, an
+// `implement` member — never `main` and never a `test` block, which are the
+// evidence) is walked in one fixed order (MutWalk), and every site offers its
+// mutants as it is reached:
+//
+//   arith       + -> -, - -> +, * -> /, / -> *, % -> *
+//   relational  < -> <=, <= -> <, > -> >=, >= -> >, == -> !=, != -> ==
+//   logical     and -> or, or -> and
+//   bitwise     & -> |, | -> &, ^ -> &, << -> >>, >> -> <<
+//   negation    a unary `-` or `not` removed
+//   literal     an integer 0 -> 1, 1 -> 0, n -> n + 1; a float 0 -> 1.0, x -> 0.0;
+//               true <-> false; a non-empty string -> ""
+//   condition   an `if` / `elif` condition c -> not (c)
+//   return      `return e` -> `return <zero>` (0, 0.0, false, "", or 1 / true
+//               when e already is that zero), in a function returning a
+//               number, a bool or a string; a function returning nothing
+//               returns at entry
+//   statement   an assignment, a call or a `?` statement removed
+//
+// A mutant is made in the AST, never in the text: the program is parsed afresh,
+// the walk is run again to the mutant's ordinal, the one node is changed, and
+// the WHOLE pipeline `blz run` / `blz test` runs judges it — typecheck, the
+// verifiers, the contract prover, codegen, gcc. A mutant that does not get
+// through is INVALID, not killed. Each mutant is one child process: this
+// compiler's `mutant` verb (Mutate_mutant_main) builds its C, gcc compiles it,
+// and the binary runs under a 2 GiB address space and a time limit, at most
+// --jobs children at once (one `xargs -P`). A test that runs past --timeout is
+// failed by the harness itself (`blz test --timeout`, #261), a program by
+// `timeout`; either is KILLED (timeout).
+//
+// THE EVIDENCE is what the unmutated program is measured by, run twice first
+// (it must agree with itself): in a file with `test` blocks, every test (every
+// row of a table test) that passes; in a program, `main`'s stdout and exit
+// status. A mutant is KILLED when a passing test fails, or when the program's
+// stdout or status differs; a stop that names a contract clause credits that
+// clause too. Otherwise it SURVIVED: `survived: <file>:<line> <op> <before> →
+// <after>; no test or clause noticed`.
+//
+// THE SCORE of a declaration is killed / (killed + survived) — invalid mutants
+// count for nothing — and `blz cert --mutation` carries it (`mutation`, which
+// `blz cert diff` reads as a decrease when it drops).
+//
+// SAVED RESULTS (mutate_saved.blz): a declaration's results are used again when
+// nothing that produced them changed, and only by `blz mutate`: `blz cert
+// --mutation` measures every time. `--fresh` measures again.
+//
+// Defines: Mutant, MutWalk, MutTarget, MutBuild, MutCtx, MutReport, MutRun,
+//          Mutate_binop_swap, Mutate_binop_class, Mutate_literal_after,
+//          MutWalk_offer, MutWalk_fn, MutWalk_block, MutWalk_stmt, MutWalk_expr,
+//          Mutate_targets, Mutate_target_fn, Mutate_build, Mutate_mutant_main,
+//          Mutate_front, Mutate_batch, Mutate_run,
+//          Mutate_report_json, Mutate_report_text, Mutate_main
+
+import "std/os.blz"
+import "std/process.blz"
+import "src/cli_flags.blz"
+import "std/json.blz"
+import "std/hashset.blz"
+import "src/parser.blz"
+import "src/tc_templates.blz"
+import "src/typechecker.blz"
+import "src/verifier.blz"
+import "src/lifetime_checker.blz"
+import "src/lc_told.blz"
+import "src/contract_verifier.blz"
+import "src/codegen.blz"
+import "src/cg_registries.blz"
+import "src/graph.blz"
+import "src/rejects.blz"
+import "src/json_emit.blz"
+import "src/spec_lock.blz"
+import "src/diag_ablate.blz"
+import "src/error_collector.blz"
+import "src/mutate_saved.blz"
+import "src/mutate_schemata.blz"
+import "src/mutate_suite.blz"
+import "src/pkg_qualify.blz"
+
+allow env, fs, time, unsafe
+allow proc exec("/**")
+
+// The address space a mutant's program may take, in KiB (`ulimit -v`): a mutant
+// that turns a loop's bound into an endless `push` stops at the limit rather
+// than taking the machine.
+const MUTATE_MEM_KB: i64 = 2097152
+
+
+@doc(
+    purpose: "One mutant: the declaration it changes (@field(decl), `fn:name`; @field(fname), the certificate's key; @field(file)), its place in that declaration's walk (@field(ordinal)), its site (@field(line)), the operator kind (@field(op)) and the code before and after, as the contract verifier renders it; then how it was judged: @field(outcome) `survived` | `killed` | `invalid`, @field(reason) (for a kill: `test` | `contract` | `timeout` | `output`; for an invalid one, the stage that refused it), @field(by) the tests (`test:<name>`), clauses (`clause:<i>`, an index into the run's clause table) and `main` that noticed it, and @field(detail), the first line of what was printed."
+)
+struct Mutant
+    decl: string
+    fname: string
+    file: string
+    ordinal: i64
+    line: i64
+    op: string
+    before: string
+    after: string
+    outcome: string
+    reason: string
+    by: Vec<string>
+    detail: string
+    cached: bool
+end
+
+@doc(
+    purpose: "The walk of one declaration, in one of three modes: @field(collect) records every mutant into @field(out); @field(ids) non-null MARKS the tree for a schemata build — the node each mutant would change gets the mutant's id (`ids[ordinal]`, -1 for one left out) and what the change is (ASTAnnex.mut_*), and nothing is changed; otherwise the walk applies the one mutant numbered @field(target) and sets @field(applied). @field(ordinal) counts the mutants offered so far; @field(ret_type) is the enclosing function's declared return type (null for none)."
+    why: "ONE walk for all three, so the mutant numbered k when the list is made is exactly the mutant changed when its program is built, and exactly the switch a schemata build emits for it: the numbering is not a second description of the tree that could drift from the first."
+)
+struct MutWalk
+    arena: *Arena
+    collect: bool
+    ids: *Vec<i64>
+    marked: i64
+    target: i64
+    ordinal: i64
+    applied: bool
+    out: *Vec<Mutant>
+    decl: string
+    fname: string
+    file: string
+    ret_type: *ASTNode
+end
+
+@doc(
+    purpose: "A declaration in scope: @field(id) (`fn:name`), @field(fname), the file it is declared in (@field(file), as the program's file boundary names it), its `graph dump` hash (@field(hash)), its first @field(line), and where it sits in the parsed program — @field(index) into the program's top-level declarations and, for an `implement` member, @field(member) (-1 otherwise); @field(cached) is whether its results are saved ones."
+)
+struct MutTarget
+    id: string
+    fname: string
+    file: string
+    hash: string
+    line: i64
+    index: i64
+    member: i64
+    cached: bool
+end
+
+@doc(
+    purpose: "How one build of the program (the unmutated one, or a mutant) went: @field(ok), else the @field(stage) that refused it and its first @field(message)."
+)
+struct MutBuild
+    ok: bool
+    stage: string
+    message: string
+end
+
+@doc(
+    purpose: "One run of `mutate`: the program (@field(root), its @field(source)), the toolchain paths (@field(lib), the scratch directory @field(work)), the limits (@field(timeout_s) seconds, @field(jobs) at once), the evidence the unmutated program established — @field(mode) `test` or `run`; per test unit (a test, or a row of a table test) its @field(units) name, how a report names it (@field(unit_labels)), its harness header (@field(unit_heads), @field(unit_rows): -1 for a plain test, else the row's index) and its verdict (@field(base_verdicts)); or `main`'s @field(base_stdout) and @field(base_rc) — the contract clauses of the program (@field(cl_fns), @field(cl_kinds), @field(cl_preds), @field(cl_files), @field(cl_lines)), and the scope asked for (@field(decls), @field(files)), @field(fresh) and @field(err), the first refusal."
+)
+struct MutCtx
+    arena: *Arena
+    root: string
+    source: string
+    lib: string
+    self: string
+    work: string
+    timeout_s: i64
+    timeout_given: bool
+    jobs: i64
+    fresh: bool
+    list_only: bool
+    mode: string
+    units: Vec<string>
+    unit_labels: Vec<string>
+    unit_heads: Vec<string>
+    unit_rows: Vec<i64>
+    base_verdicts: Vec<string>
+    base_stdout: string
+    base_rc: i64
+    base_stop: string
+    cl_fns: Vec<string>
+    cl_kinds: Vec<string>
+    cl_preds: Vec<string>
+    cl_files: Vec<string>
+    cl_lines: Vec<i64>
+    decls: Vec<string>
+    files: Vec<string>
+    err: string
+    // Saved results (mutate_saved.blz): may this run read and write them, the
+    // std/ this compile resolved, and the files the program is made of.
+    saves: bool
+    std_dir: string
+    program_files: Vec<string>
+    // Each mutant on its own build (`--separate`), instead of the schemata.
+    separate: bool
+    // The evidence is this checkout's test suite with the program as the
+    // compiler (`--suite`, mutate_suite.blz); survivors grouped by function
+    // (`--survivors`).
+    suite: bool
+    survivors: bool
+end
+
+@doc(
+    purpose: "What a run of `mutate` established: the declarations measured (@field(targets)), every mutant in walk order (@field(mutants)), the totals, and how they were run (@field(method), @field(in_schemata), @field(notes))."
+)
+struct MutReport
+    ok: bool
+    err: string
+    root: string
+    mode: string
+    targets: Vec<MutTarget>
+    mutants: Vec<Mutant>
+    seconds: i64
+    // How the mutants were run: `schemata` (one build carries them,
+    // mutate_schemata.blz) or `separate` (each its own build); how many the
+    // schemata carried (the rest were built on their own); why one could not
+    // carry some.
+    method: string
+    in_schemata: i64
+    own_builds: i64
+    notes: Vec<string>
+end
+
+// ── The operator set ────────────────────────────────────────────────────────
+
+@doc(
+    purpose: "The operator a binary operator @field(op) is mutated to, or \"\" when it is not one the set mutates."
+    why: "One replacement per operator, chosen to move the result the least that still changes it (a boundary for a comparison, the inverse for arithmetic): a test that misses it is one that does not pin the operator down."
+)
+fn Mutate_binop_swap(op: string) -> string
+    match op
+        case "+" => return "-"
+        case "-" => return "+"
+        case "*" => return "/"
+        case "/" => return "*"
+        case "%" => return "*"
+        case "<" => return "<="
+        case "<=" => return "<"
+        case ">" => return ">="
+        case ">=" => return ">"
+        case "==" => return "!="
+        case "!=" => return "=="
+        case "and" => return "or"
+        case "or" => return "and"
+        case "&" => return "|"
+        case "|" => return "&"
+        case "^" => return "&"
+        case "<<" => return ">>"
+        case ">>" => return "<<"
+        case _ => return ""
+    end
+end
+
+// The operator kind a mutated binary operator belongs to.
+fn Mutate_binop_class(op: string) -> string
+    match op
+        case "+" | "-" | "*" | "/" | "%" => return "arith"
+        case "<" | "<=" | ">" | ">=" | "==" | "!=" => return "relational"
+        case "and" | "or" => return "logical"
+        case _ => return "bitwise"
+    end
+end
+
+// The value of digit byte @c in base @base, or -1.
+fn Mutate_digit(c: i64, base: i64) -> i64
+    mut d: i64 = -1
+    if c >= 48 and c <= 57 d = c - 48 end
+    if c >= 97 and c <= 102 d = c - 87 end
+    if c >= 65 and c <= 70 d = c - 55 end
+    if d >= base return -1 end
+    return d
+end
+
+@doc(
+    purpose: "The value of the integer literal @field(text) — decimal, `0x`, `0b` or `0o`, with `_` between digits — or an Error when it is not one an i64 holds."
+    why: "The literal mutant is a value one away from the written one, so the value has to be read the way the lexer reads it; one past i64 is no literal the mutant could be written as, and is left alone."
+)
+fn Mutate_int_value(text: string) -> Result<i64>
+    mut base: i64 = 10
+    mut start: i64 = 0
+    if text.length > 2 and text[0] == 48
+        const c1: i64 = text[1]
+        if c1 == 120 or c1 == 88
+            base = 16
+            start = 2
+        elif c1 == 98 or c1 == 66
+            base = 2
+            start = 2
+        elif c1 == 111 or c1 == 79
+            base = 8
+            start = 2
+        end
+    end
+    if start >= text.length return Error(NumberError.NotANumber, "no digits") end
+    mut v: i64 = 0
+    for k in start .. text.length
+        const c: i64 = text[k]
+        if c == 95 continue end
+        const d: i64 = Mutate_digit(c, base)
+        if d < 0 return Error(NumberError.NotANumber, "not an integer literal") end
+        if v > (9223372036854775807 - d) / base return Error(NumberError.OutOfRange, "past i64") end
+        v = v * base + d
+    end
+    return Ok(v)
+end
+
+@doc(
+    purpose: "The text a number literal @field(text) is mutated to, or \"\" when it has none: an integer 0 -> 1, 1 -> 0, n -> n + 1; a float 0 -> 1.0 and any other -> 0.0."
+    why: "0 and 1 swap because they are the values code most often special-cases (an empty count, a first index, a multiplicative identity); any other value moves by one, the smallest change a test pinning the value can see."
+)
+fn Mutate_literal_after(arena: *Arena, text: string) -> string
+    const is_radix: bool = text.length > 1 and text[0] == 48 and (text[1] == 120 or text[1] == 88 or text[1] == 98 or text[1] == 66 or text[1] == 111 or text[1] == 79)
+    if is_radix == false and (text.contains(".") or text.contains("e") or text.contains("E"))
+        const f: Result<f64> = text.toFloat()
+        if f.ok == false return "" end
+        if f.value == 0.0 return "1.0" end
+        return "0.0"
+    end
+    const v: Result<i64> = Mutate_int_value(text)
+    if v.ok == false return "" end
+    if v.value == 0 return "1" end
+    if v.value == 1 return "0" end
+    if v.value == 9223372036854775807 return "" end
+    return String.fromInt(arena, v.value + 1)
+end
+
+@doc(
+    purpose: "The literal a `return` in a function returning the type @field(t) is mutated to, given the returned expression @field(e): the type's zero — 0, 0.0, false, \"\" — or, when @field(e) already is that zero, 1, 1.0, true, \"x\"; \"\" for a type with no literal (a struct, a pointer, a Result, a type argument)."
+    why: "Read off the declared type as written, so the replacement is a value of that type by construction; anything wider has no literal of its own here and gets no return mutant rather than a guess the typechecker would refuse."
+)
+fn Mutate_return_after(t: *ASTNode, e: *ASTNode) -> string
+    if t == null or t.left != null return "" end
+    mut is_lit: bool = e != null and (e.type == NodeType.NumberLiteral or e.type == NodeType.StringLiteral or e.type == NodeType.Identifier)
+    mut lit: string = ""
+    if is_lit lit = e.lexeme end
+    match t.lexeme
+        case "i64" | "i32" | "i16" | "i8" | "u64" | "u32" | "u16" | "u8" =>
+            if lit.eq("0") return "1" end
+            return "0"
+        case "f64" | "f32" =>
+            if lit.eq("0.0") return "1.0" end
+            return "0.0"
+        case "bool" =>
+            if lit.eq("false") return "true" end
+            return "false"
+        case "string" =>
+            if lit.eq("\"\"") return "\"x\"" end
+            return "\"\""
+        case _ => return ""
+    end
+end
+
+// ── The walk ───────────────────────────────────────────────────────────────
+
+@doc(
+    purpose: "Offer the mutant at the current place of walk @field(w): the @field(node) it changes and how (@field(kind), MUT_SITE_*, putting @field(to) in place), @field(line), operator kind @field(op), the code @field(before) and @field(after). In collect mode it is recorded and the answer is false; in mark mode the node is marked with the mutant's id and the answer is false; in apply mode the answer is true exactly once, for the target, and the caller then makes the change."
+    why: "Every site calls this in walk order, so the ordinal IS the mutant's identity within its declaration."
+)
+fn MutWalk_offer(w: *MutWalk, node: *ASTNode, kind: i64, to: string, line: i64, op: string, before: string, after: string) -> bool
+    const k: i64 = w.ordinal
+    w.ordinal = w.ordinal + 1
+    if w.ids != null
+        if k < w.ids.length and w.ids[k] >= 0
+            mut a: *ASTAnnex = ASTNode_annex(w.arena, node)
+            a.mut_site = w.ids[k] + 1
+            a.mut_kind = kind
+            a.mut_to = to
+            w.marked = w.marked + 1
+        end
+        return false
+    end
+    if w.collect
+        w.out.push(Mutant {
+            decl: w.decl, fname: w.fname, file: w.file, ordinal: k, line: line, op: op,
+            before: before, after: after, outcome: "", reason: "", by: Vec.new(w.arena, 2),
+            detail: "", cached: false
+        })
+        return false
+    end
+    if w.applied or k != w.target return false end
+    w.applied = true
+    return true
+end
+
+@doc(
+    purpose: "A statement @field(s) rendered for a report: an assignment, a declaration, a return, a call, an `if` head, else its kind."
+    why: "The report names the line too, so this only has to say WHICH statement on it."
+)
+fn MutWalk_stmt_str(arena: *Arena, s: *ASTNode) -> string
+    if s == null return "" end
+    match s.type
+        case NodeType.Assignment =>
+            return ContractVerifier_expr_str(arena, s.left).concat(arena, " = ").concat(arena, ContractVerifier_expr_str(arena, s.right))
+        case NodeType.VariableDecl =>
+            return s.scope.concat(arena, " ").concat(arena, s.lexeme).concat(arena, " = ").concat(arena, ContractVerifier_expr_str(arena, s.right))
+        case NodeType.ReturnStmt =>
+            if s.right == null return "return" end
+            return "return ".concat(arena, ContractVerifier_expr_str(arena, s.right))
+        case NodeType.IfStmt =>
+            return "if ".concat(arena, ContractVerifier_expr_str(arena, s.condition))
+        case NodeType.ForStmt =>
+            return "for ".concat(arena, s.lexeme)
+        case NodeType.LoopStmt => return "loop"
+        case NodeType.MatchStmt =>
+            return "match ".concat(arena, ContractVerifier_expr_str(arena, s.condition))
+        case _ =>
+            const t: string = ContractVerifier_expr_str(arena, s)
+            if t.length > 0 return t end
+            return "statement"
+    end
+end
+
+// Is @s a statement whose removal leaves a program: an assignment, a call, or a `?` of one.
+fn MutWalk_removable(s: *ASTNode) -> bool
+    if s == null return false end
+    if s.type == NodeType.Assignment or s.type == NodeType.FunctionCall or s.type == NodeType.MethodCall or s.type == NodeType.Pipeline return true end
+    if s.type == NodeType.UnaryOp and s.lexeme.eq("?") return true end
+    return false
+end
+
+@doc(
+    purpose: "Walk the function @field(f): the early-return mutant of a function that returns nothing, then its body."
+    why: "The contract clauses (@field(f).left and .alt_body) and the parameters are the specification and the signature: never walked."
+)
+fn MutWalk_fn(w: *MutWalk, f: *ASTNode)
+    const outer: *ASTNode = w.ret_type
+    w.ret_type = f.condition
+    if f.body != null
+        if f.condition == null and f.body.children.length > 0
+            const first: *ASTNode = f.body.children[0]
+            if MutWalk_offer(w, f.body, MUT_SITE_ENTRY, "", first.line, "return", MutWalk_stmt_str(w.arena, first), "return")
+                mut ret: *ASTNode = ASTNode.new(w.arena, NodeType.ReturnStmt, "return", first.line)
+                mut nv: Vec<*ASTNode> = Vec.new(w.arena, f.body.children.length + 1)
+                nv.push(ret)
+                for i in 0 .. f.body.children.length
+                    nv.push(f.body.children[i])
+                end
+                f.body.children = nv
+            end
+        end
+        MutWalk_block(w, f.body)
+    end
+    w.ret_type = outer
+end
+
+@doc(
+    purpose: "Walk a block @field(b): each statement's removal is offered before what is inside it."
+)
+fn MutWalk_block(w: *MutWalk, b: *ASTNode)
+    if b == null return end
+    mut i: i64 = 0
+    loop
+        if i >= b.children.length break end
+        const s: *ASTNode = b.children[i]
+        if MutWalk_removable(s)
+            if MutWalk_offer(w, s, MUT_SITE_REMOVE, "", s.line, "statement", MutWalk_stmt_str(w.arena, s), "(removed)")
+                mut nv: Vec<*ASTNode> = Vec.new(w.arena, b.children.length)
+                for k in 0 .. b.children.length
+                    if k != i nv.push(b.children[k]) end
+                end
+                b.children = nv
+                return
+            end
+        end
+        MutWalk_stmt(w, s)
+        i = i + 1
+    end
+end
+
+@doc(
+    purpose: "Walk one statement @field(s)."
+    why: "A `defer`, a `spawn` and a `with arena`'s size are not walked: a cleanup, a task and an arena's capacity are no place a test observes a value, so their mutants would be ones nothing could kill."
+)
+fn MutWalk_stmt(w: *MutWalk, s: *ASTNode)
+    if s == null return end
+    match s.type
+        case NodeType.Block => MutWalk_block(w, s)
+        case NodeType.VariableDecl => s.right = MutWalk_expr(w, s.right)
+        case NodeType.Assignment =>
+            s.left = MutWalk_expr(w, s.left)
+            s.right = MutWalk_expr(w, s.right)
+        case NodeType.IfStmt =>
+            const c: *ASTNode = s.condition
+            if c != null
+                const shown: string = ContractVerifier_expr_str(w.arena, c)
+                if MutWalk_offer(w, s, MUT_SITE_COND, "", s.line, "condition", shown, "not (".concat(w.arena, shown).concat(w.arena, ")"))
+                    mut neg: *ASTNode = ASTNode.new(w.arena, NodeType.UnaryOp, "not", c.line)
+                    neg.right = c
+                    s.condition = neg
+                    return
+                end
+                s.condition = MutWalk_expr(w, c)
+            end
+            MutWalk_block(w, s.body)
+            MutWalk_block(w, s.alt_body)
+        case NodeType.LoopStmt => MutWalk_block(w, s.body)
+        case NodeType.ForStmt =>
+            s.left = MutWalk_expr(w, s.left)
+            s.right = MutWalk_expr(w, s.right)
+            MutWalk_block(w, s.body)
+        case NodeType.WithArenaStmt => MutWalk_block(w, s.body)
+        case NodeType.ReturnStmt =>
+            if s.right != null
+                // A returned literal is the literal mutant's already: the same change twice is one mutant.
+                const r: *ASTNode = s.right
+                const is_lit: bool = r.type == NodeType.NumberLiteral or r.type == NodeType.StringLiteral or (r.type == NodeType.Identifier and (r.lexeme.eq("true") or r.lexeme.eq("false")))
+                mut after: string = ""
+                if is_lit == false after = Mutate_return_after(w.ret_type, r) end
+                if after.length > 0
+                    if MutWalk_offer(w, s, MUT_SITE_RETURN, after, s.line, "return", "return ".concat(w.arena, ContractVerifier_expr_str(w.arena, s.right)), "return ".concat(w.arena, after))
+                        s.right = MutWalk_literal_node(w, after, s.right.line)
+                        return
+                    end
+                end
+                s.right = MutWalk_expr(w, s.right)
+            end
+        case NodeType.MatchStmt =>
+            s.condition = MutWalk_expr(w, s.condition)
+            for i in 0 .. s.children.length
+                const arm: *ASTNode = s.children[i]
+                if arm == null continue end
+                // The pattern (condition), its binding (left) and alternatives are
+                // not code; the guard (right) and the body are.
+                arm.right = MutWalk_expr(w, arm.right)
+                MutWalk_block(w, arm.body)
+            end
+        case NodeType.DeferStmt =>
+        case NodeType.SpawnExpr =>
+        case _ =>
+            const r: *ASTNode = MutWalk_expr(w, s)
+            if r != s
+                // A statement that is an expression the walk replaced (a removed
+                // negation): the statement is the replacement.
+                s.type = r.type
+                s.lexeme = r.lexeme
+                s.left = r.left
+                s.right = r.right
+                s.children = r.children
+            end
+    end
+end
+
+// A literal node of text @text (a number, `true`/`false`, or a quoted string).
+fn MutWalk_literal_node(w: *MutWalk, text: string, line: i64) -> *ASTNode
+    if text.eq("true") or text.eq("false")
+        return ASTNode.new(w.arena, NodeType.Identifier, text, line)
+    end
+    if text.length > 0 and text[0] == 34
+        return ASTNode.new(w.arena, NodeType.StringLiteral, text, line)
+    end
+    return ASTNode.new(w.arena, NodeType.NumberLiteral, text, line)
+end
+
+@doc(
+    purpose: "Walk the expression @field(e) and answer the node that stands in its place: @field(e) itself, or — when the mutant applied here removes a negation — its operand."
+    why: "Returning the node lets one walk both replace a node (a removed `-`) and change one in place (an operator, a literal), so the parent never needs a pointer to its own field."
+)
+fn MutWalk_expr(w: *MutWalk, e: *ASTNode) -> *ASTNode
+    if e == null return null end
+    const arena: *Arena = w.arena
+    match e.type
+        case NodeType.NumberLiteral =>
+            const after: string = Mutate_literal_after(arena, e.lexeme)
+            if after.length > 0
+                if MutWalk_offer(w, e, MUT_SITE_LEXEME, after, e.line, "literal", e.lexeme, after) e.lexeme = after end
+            end
+        case NodeType.StringLiteral =>
+            if e.lexeme.length > 2
+                if MutWalk_offer(w, e, MUT_SITE_LEXEME, "\"\"", e.line, "literal", e.lexeme, "\"\"") e.lexeme = "\"\"" end
+            end
+        case NodeType.Identifier =>
+            if e.lexeme.eq("true")
+                if MutWalk_offer(w, e, MUT_SITE_LEXEME, "false", e.line, "literal", "true", "false") e.lexeme = "false" end
+            elif e.lexeme.eq("false")
+                if MutWalk_offer(w, e, MUT_SITE_LEXEME, "true", e.line, "literal", "false", "true") e.lexeme = "true" end
+            end
+        case NodeType.BinaryOp =>
+            const op: string = e.lexeme
+            if op.eq(".") or op.eq("?.") or op.eq("->")
+                // A field access: the receiver is code, the field's name is not.
+                e.left = MutWalk_expr(w, e.left)
+                return e
+            end
+            const to: string = Mutate_binop_swap(op)
+            if to.length > 0
+                const before: string = ContractVerifier_expr_str(arena, e)
+                e.lexeme = to
+                const after: string = ContractVerifier_expr_str(arena, e)
+                e.lexeme = op
+                if MutWalk_offer(w, e, MUT_SITE_LEXEME, to, e.line, Mutate_binop_class(op), before, after)
+                    e.lexeme = to
+                    return e
+                end
+            end
+            e.left = MutWalk_expr(w, e.left)
+            e.right = MutWalk_expr(w, e.right)
+        case NodeType.UnaryOp =>
+            if e.lexeme.eq("-") or e.lexeme.eq("not")
+                const operand: *ASTNode = e.right
+                if operand != null
+                    if MutWalk_offer(w, e, MUT_SITE_OPERAND, "", e.line, "negation", ContractVerifier_expr_str(arena, e), ContractVerifier_expr_str(arena, operand))
+                        return operand
+                    end
+                end
+            end
+            e.right = MutWalk_expr(w, e.right)
+        case NodeType.FunctionCall =>
+            // The callee (left) and a struct literal's type (condition) are names.
+            for i in 0 .. e.children.length
+                const c: *ASTNode = e.children[i]
+                if c == null continue end
+                if c.type == NodeType.FieldInit or c.type == NodeType.SpreadField
+                    c.left = MutWalk_expr(w, c.left)
+                else
+                    e.children[i] = MutWalk_expr(w, c)
+                end
+            end
+        case NodeType.MethodCall =>
+            e.left = MutWalk_expr(w, e.left)
+            for i in 0 .. e.children.length
+                e.children[i] = MutWalk_expr(w, e.children[i])
+            end
+        case NodeType.Pipeline =>
+            e.left = MutWalk_expr(w, e.left)
+            e.right = MutWalk_expr(w, e.right)
+        case NodeType.OverflowForm =>
+            for i in 0 .. e.children.length
+                e.children[i] = MutWalk_expr(w, e.children[i])
+            end
+        case NodeType.AllocExpr => e.left = MutWalk_expr(w, e.left)
+        case NodeType.InterpolatedString =>
+            // The literal parts are the format; the interpolated values are code.
+            for i in 0 .. e.children.length
+                const c: *ASTNode = e.children[i]
+                if c == null or c.type == NodeType.StringLiteral continue end
+                if c.type == NodeType.FormatSpec
+                    c.left = MutWalk_expr(w, c.left)
+                else
+                    e.children[i] = MutWalk_expr(w, c)
+                end
+            end
+        case NodeType.FunctionLiteral =>
+            MutWalk_fn(w, e)
+        case _ =>
+    end
+    return e
+end
+
+// ── The declarations in scope ──────────────────────────────────────────────
+
+@doc(
+    purpose: "The function node target @field(t) names in the program @field(ast) — a top-level `fn`, a generic `fn`'s body, or an `implement` member — or null."
+    why: "A target is found by its POSITION in the program, which a fresh parse of the same source reproduces exactly: the mutant's program is parsed again for every mutant, and the walk must start at the same node it started at when the mutant was numbered."
+)
+fn Mutate_target_fn(ast: *ASTNode, t: *MutTarget) -> *ASTNode
+    if t.index < 0 or t.index >= ast.children.length return null end
+    const n: *ASTNode = ast.children[t.index]
+    if n == null return null end
+    if n.type == NodeType.GenericDef return n.body end
+    if n.type == NodeType.ImplementDef
+        if t.member < 0 or t.member >= n.children.length return null end
+        return n.children[t.member]
+    end
+    return n
+end
+
+@doc(
+    purpose: "Every function of the parsed program @field(ast) that can be mutated, with its file, its `graph dump` hash and its position: top-level `fn`s, generic `fn`s and `implement` members — not `main`, which is evidence."
+    why: "Read off the tree the parser makes, before the typechecker adds or rewrites anything, so the positions are the ones every mutant's fresh parse reproduces."
+)
+fn Mutate_targets(arena: *Arena, ast: *ASTNode, root: string) -> Vec<MutTarget>
+    mut out: Vec<MutTarget> = Vec.new(arena, 32)
+    mut current_file: string = root
+    mut src_file: string = ""
+    mut lines: GraphLines = Graph_empty_lines(arena)
+    for i in 0 .. ast.children.length
+        const n: *ASTNode = ast.children[i]
+        if n == null continue end
+        if n.type == NodeType.FileBoundary
+            current_file = n.lexeme
+            continue
+        end
+        mut f: *ASTNode = null
+        if n.type == NodeType.FunctionDef f = n end
+        if n.type == NodeType.GenericDef and n.body != null and n.body.type == NodeType.FunctionDef f = n.body end
+        const is_impl: bool = n.type == NodeType.ImplementDef
+        if f == null and is_impl == false continue end
+        if src_file.eq(current_file) == false
+            const fr: Result<string> = File.read(arena, current_file)
+            if fr.ok
+                lines = Graph_split_lines(arena, fr.value)
+            else
+                lines = Graph_empty_lines(arena)
+            end
+            src_file = current_file
+        end
+        const start: i64 = ASTNode_span_start(n)
+        const stop: i64 = ASTNode_end_line(n)
+        mut hash: string = ""
+        if start > 0 and stop >= start
+            hash = Graph_hash16(arena, Graph_span_canonical(arena, &lines.items, lines.length, start, stop))
+        end
+        if f != null
+            if f.lexeme.eq("main") continue end
+            // Its id names it as its author wrote it — `<module>/<name>` for a
+            // module's private, which another module may spell alike
+            // (PkgQ_display_name); `fname` is the declaration's own name.
+            out.push(MutTarget { id: "fn:".concat(arena, PkgQ_display_name(arena, f.lexeme)), fname: f.lexeme, file: current_file, hash: hash, line: f.line, index: i, member: -1, cached: false })
+            continue
+        end
+        for k in 0 .. n.children.length
+            const m: *ASTNode = n.children[k]
+            if m == null or m.type != NodeType.FunctionDef continue end
+            out.push(MutTarget { id: "fn:".concat(arena, PkgQ_display_name(arena, m.lexeme)), fname: m.lexeme, file: current_file, hash: hash, line: m.line, index: i, member: k, cached: false })
+        end
+    end
+    return out
+end
+
+@doc(
+    purpose: "Does the file @field(file) of the program name the same file as the path @field(asked) the caller wrote?"
+    why: "A file boundary carries the path an import was written with; the caller writes a path from where they stand. Both are made canonical, so `./a.blz`, `a.blz` and `/abs/a.blz` are one file."
+)
+@path(file)
+@path(asked)
+fn Mutate_same_file(arena: *Arena, file: string, asked: string) -> bool
+    if file.eq(asked) return true end
+    // A path that cannot be resolved is its own spelling, as in Parser_import_file.
+    return (Path_canonical(arena, file) ?? file).eq(Path_canonical(arena, asked) ?? asked)
+end
+
+@doc(
+    purpose: "Narrow @field(all) to the scope @field(ctx) asks for: the `--decl` ids, else the declarations of the `--file`s, else those of the root file; @field(ctx).err says what was asked for and is not there."
+    why: "An agent mutates what it just changed: one declaration, or one file of a program whose tests live elsewhere — the compiler's own `*_test.blz` files test the modules they import."
+)
+fn Mutate_scope(arena: *Arena, ctx: *MutCtx, all: *Vec<MutTarget>) -> Vec<MutTarget>
+    mut out: Vec<MutTarget> = Vec.new(arena, all.length)
+    if ctx.decls.length > 0
+        for d in 0 .. ctx.decls.length
+            mut found: i64 = 0
+            for i in 0 .. all.length
+                if all[i].id.eq(ctx.decls[d])
+                    if ctx.files.length == 0 or Mutate_in_files(arena, ctx, all[i].file)
+                        out.push(all[i])
+                        found = found + 1
+                    end
+                end
+            end
+            if found == 0
+                const msg: string = f"E_MUTATE_SCOPE: {ctx.decls[d]} is no function of {ctx.root} that can be mutated — a `fn`, a generic `fn` or an `implement` member other than `main`. `blz graph dump {ctx.root}` lists the ids."
+                if ctx.err.length == 0 and Ablate_drops_msg(arena, "Mutate", msg) == false ctx.err = msg end
+            end
+        end
+        return out
+    end
+    if ctx.files.length > 0
+        for f in 0 .. ctx.files.length
+            mut found: i64 = 0
+            for i in 0 .. all.length
+                if Mutate_same_file(arena, all[i].file, ctx.files[f])
+                    out.push(all[i])
+                    found = found + 1
+                end
+            end
+            if found == 0
+                const msg: string = f"E_MUTATE_SCOPE: {ctx.files[f]} declares no function that can be mutated, or is not a file of {ctx.root}'s program (the root and what it imports)."
+                if ctx.err.length == 0 and Ablate_drops_msg(arena, "Mutate", msg) == false ctx.err = msg end
+            end
+        end
+        return out
+    end
+    for i in 0 .. all.length
+        if Mutate_same_file(arena, all[i].file, ctx.root) out.push(all[i]) end
+    end
+    return out
+end
+
+// Is @file one of the `--file`s of @ctx?
+@path(file)
+fn Mutate_in_files(arena: *Arena, ctx: *MutCtx, file: string) -> bool
+    for f in 0 .. ctx.files.length
+        if Mutate_same_file(arena, file, ctx.files[f]) return true end
+    end
+    return false
+end
+
+// ── Building a program ─────────────────────────────────────────────────────
+
+@doc(
+    purpose: "Build the program @field(source) (rooted at @field(root); @field(is_run) when it is a program with `main` rather than a test file) — unmutated when @field(index) is -1, else with mutant @field(ordinal) of the function at @field(index) / @field(member) (Mutate_target_fn) applied — through every stage `blz run` / `blz test` runs before gcc, writing the C to @field(out_c);"
+    why: "The stages a mutant has to pass are exactly those a program has to pass, so `invalid` means what it says: this compiler would not build it. Diagnostics are collected, never printed — the first one is the mutant's detail. It runs in the `mutant` child (Mutate_mutant_main), so what a build allocates ends with that process."
+)
+@path(out_c)
+@path(root)
+fn Mutate_build(arena: *Arena, source: string, root: string, is_run: bool, index: i64, member: i64, ordinal: i64, out_c: string) -> MutBuild
+    mut p: Parser = Parser_new_program(arena, source, true, root)
+    mut ast: *ASTNode = Parser_parseProgram(&p)
+    if p.has_error
+        return MutBuild { ok: false, stage: "parse", message: Mutate_first(p.errors) }
+    end
+    if index >= 0
+        mut where = MutTarget { id: "", fname: "", file: "", hash: "", line: 0, index: index, member: member, cached: false }
+        const f: *ASTNode = Mutate_target_fn(ast, &where)
+        if f == null return MutBuild { ok: false, stage: "internal", message: "internal: the mutated function is not where the walk found it" } end
+        mut sink: Vec<Mutant> = Vec.new(arena, 1)
+        mut w = MutWalk { arena: arena, collect: false, ids: null, marked: 0, target: ordinal, ordinal: 0, applied: false, out: &sink, decl: "", fname: "", file: "", ret_type: null }
+        MutWalk_fn(&w, f)
+        if w.applied == false
+            return MutBuild { ok: false, stage: "internal", message: f"internal: mutant {ordinal} was not reached" }
+        end
+    end
+    return Mutate_stages(arena, ast, root, source, Parser_source_bytes(&p), is_run, null, out_c)
+end
+
+@doc(
+    purpose: "Run every stage `blz run` / `blz test` runs before gcc over the parsed program @field(ast) of the file @field(root) whose text is @field(source) (@field(is_run) for a program with `main`), writing its C to @field(out_c) — a schemata build's when @field(schema) is not null."
+    why: "One sequence for a mutant's own build and for the schemata build, so a mutant the schemata carries passed exactly the stages its own build would have."
+)
+@path(out_c)
+@path(root)
+// EVIDENCE(src-std-kept): mutate's TypeChecker is made with naming off
+fn Mutate_stages(arena: *Arena, ast: *ASTNode, root: string, source: string, source_bytes: i64, is_run: bool, schema: *MutSchema, out_c: string) -> MutBuild
+    mut tc: TypeChecker = TypeChecker.new(arena, true)
+    TypeChecker_check(&tc, ast)
+    if tc.has_error return MutBuild { ok: false, stage: "typecheck", message: Mutate_first(tc.errors) } end
+    if is_run
+        TypeChecker_check_entry_point(&tc, ast)
+        if tc.has_error return MutBuild { ok: false, stage: "typecheck", message: Mutate_first(tc.errors) } end
+    end
+    mut verifier: Verifier = Verifier.new(arena, Verifier_partial_fails(arena, false))
+    Verifier_check(&verifier, ast, 50000)
+    if verifier.has_error
+        return MutBuild { ok: false, stage: "verify", message: Mutate_first_of(verifier.error_messages) }
+    end
+    mut lc: LifetimeChecker = LifetimeChecker.new(arena)
+    lc.is_json_mode = true
+    LifetimeChecker_check(&lc, ast, TC_arena_args(&tc))
+    LcTold_judge(arena, &tc, ast, &lc)
+    if lc.has_error
+        return MutBuild { ok: false, stage: "verify", message: Mutate_first_of(lc.error_messages) }
+    end
+    mut cv: ContractVerifier = ContractVerifier.new(arena, Verifier_partial_fails(arena, false))
+    ContractVerifier_check(&cv, ast, tc.instances, tc.effects_reg)
+    if cv.has_error
+        return MutBuild { ok: false, stage: "verify", message: Mutate_first_of(cv.error_messages) }
+    end
+    Rejects_evaluate(arena, ast, root, source, 50000)
+    mut cg: CodeGen = CodeGen.new(arena, &tc, out_c, 0, TASK_GRACE_MS_DEFAULT, TASK_STACK_KB_DEFAULT, source_bytes)
+    cg.site.schema = schema
+    CodeGen_generate(&cg, ast)
+    const closed: Result<void> = CodeGen_close(&cg)
+    if closed.ok == false return MutBuild { ok: false, stage: "codegen", message: closed.error } end
+    if cg.has_error return MutBuild { ok: false, stage: "codegen", message: Mutate_first(tc.errors) } end
+    return MutBuild { ok: true, stage: "", message: "" }
+end
+
+@doc(
+    purpose: "The `mutant` verb — `blitzc mutant <root> <index> <member> <ordinal> run|test <out.c>` — the child half of `mutate`: build one mutant (or, at index -1, the unmutated program) to C. Exit 0 when the C was written; else 1 after printing `<stage>\\t<first diagnostic>`. `blitzc mutant <root> schemata <plan> run|test <out.c>` builds the schemata of the plan's mutants instead (Mutate_build_schemata) and prints `unemitted\\t<id>` for each mutant it could not place."
+    why: "Each mutant's front end runs in a process of its own, beside its gcc and its run: the memory a compile takes ends with the process, the front ends of --jobs mutants run at once, and a front end that crashes on a strange mutant ends nothing but its child."
+)
+fn Mutate_mutant_main(arena: *Arena) -> i64
+    const schemata: bool = OS.argCount() == 7 and OS.getArg(arena, 3).eq("schemata")
+    if OS.argCount() != 8 and schemata == false
+        eprintln("usage: blitzc mutant <root.blz> <index> <member> <ordinal> run|test <out.c>  |  blitzc mutant <root.blz> schemata <plan> run|test <out.c>  (the child half of `blitzc mutate`)")
+        return 2
+    end
+    const root: string = OS.getArg(arena, 2)
+    const fr: Result<string> = File.read(arena, root)
+    if fr.ok == false
+        println(f"io\tcannot read {root}: {fr.error}")
+        return 1
+    end
+    if schemata
+        const plan: Result<string> = File.read(arena, OS.getArg(arena, 4))
+        if plan.ok == false
+            println(f"io\tcannot read the plan {OS.getArg(arena, 4)}: {plan.error}")
+            return 1
+        end
+        const sb: MutBuild = Mutate_build_schemata(arena, fr.value, root, OS.getArg(arena, 5).eq("run"), plan.value, OS.getArg(arena, 6))
+        if sb.ok return 0 end
+        println(f"{sb.stage}\t{Mutate_line1(arena, sb.message)}")
+        return 1
+    end
+    const index: i64 = OS.getArg(arena, 3).toInt() ?? -2
+    const member: i64 = OS.getArg(arena, 4).toInt() ?? -2
+    const ordinal: i64 = OS.getArg(arena, 5).toInt() ?? -2
+    const is_run: bool = OS.getArg(arena, 6).eq("run")
+    const out_c: string = OS.getArg(arena, 7)
+    const b: MutBuild = Mutate_build(arena, fr.value, root, is_run, index, member, ordinal, out_c)
+    if b.ok return 0 end
+    println(f"{b.stage}\t{Mutate_line1(arena, b.message)}")
+    return 1
+end
+
+@doc(
+    purpose: "Build the schemata of the program @field(source) (rooted at @field(root)) to @field(out_c): every mutant the plan @field(plan) lists — `schema\\t<id>`, `count\\t<n>`, then `<id>\\t<file>\\t<line>\\t<fn>\\t<ordinal>` per mutant, its function named by file, first line and name — marked on the parsed tree and emitted behind its switch (codegen_schemata.blz). Prints `unemitted\\t<id>` for every listed mutant no switch was emitted for."
+    why: "A function is found by what names it in any program that contains it — its file, line and name — not by its position, so the compiler and a test file that imports the same module carry the same mutant under the same id. The marking walk is the walk that numbered the mutants (MutWalk), so the id lands on the node the mutant changes. A mutant the code generator never reaches (a node a pass replaced) is reported, never silently left out: the caller judges it on its own build."
+)
+@path(root)
+@path(out_c)
+fn Mutate_build_schemata(arena: *Arena, source: string, root: string, is_run: bool, plan: string, out_c: string) -> MutBuild
+    mut p: Parser = Parser_new_program(arena, source, true, root)
+    mut ast: *ASTNode = Parser_parseProgram(&p)
+    if p.has_error
+        return MutBuild { ok: false, stage: "parse", message: Mutate_first(p.errors) }
+    end
+    // The program's functions by `<name>:<line>:<file>`.
+    const all: Vec<MutTarget> = Mutate_targets(arena, ast, root)
+    mut where: HashMap<string, i64> = HashMap.new(arena, all.length * 2 + 16)
+    for t in 0 .. all.length
+        const canon: string = Path_canonical(arena, all[t].file) ?? all[t].file
+        where.insert(f"{all[t].fname}:{all[t].line}:{canon}", t)
+    end
+    mut ids: Vec<Vec<i64>> = Vec.new(arena, all.length)
+    for t in 0 .. all.length
+        ids.push(Vec.new(arena, 0))
+    end
+    mut schema: string = ""
+    mut count: i64 = 0
+    mut listed: Vec<i64> = Vec.new(arena, 64)
+    const lines: Vec<string> = plan.split(arena, "\n")
+    for i in 0 .. lines.length
+        const f: Vec<string> = lines[i].split(arena, "\t")
+        if f.length == 2 and f[0].eq("schema") schema = f[1] end
+        if f.length == 2 and f[0].eq("count") count = f[1].toInt() ?? 0 end
+        if f.length != 5 continue end
+        const id: i64 = f[0].toInt() ?? -1
+        const ordinal: i64 = f[4].toInt() ?? -1
+        if id < 0 or ordinal < 0 continue end
+        listed.push(id)
+        const canon: string = Path_canonical(arena, f[1]) ?? f[1]
+        const t: i64 = where.get(f"{f[3]}:{f[2]}:{canon}") ?? -1
+        if t < 0 continue end
+        loop
+            if ids[t].length > ordinal break end
+            ids[t].push(-1)
+        end
+        ids[t][ordinal] = id
+    end
+    if schema.length == 0 or count <= 0
+        return MutBuild { ok: false, stage: "plan", message: "the schemata plan names no schema or no mutants" }
+    end
+    for t in 0 .. all.length
+        if ids[t].length == 0 continue end
+        const fnode: *ASTNode = Mutate_target_fn(ast, &all[t])
+        if fnode == null continue end
+        mut sink: Vec<Mutant> = Vec.new(arena, 1)
+        mut w = MutWalk { arena: arena, collect: false, ids: &ids[t], marked: 0, target: -1, ordinal: 0, applied: false, out: &sink, decl: "", fname: "", file: "", ret_type: null }
+        MutWalk_fn(&w, fnode)
+        if w.marked > 0 ASTNode_annex(arena, fnode).mut_kind = MUT_SITE_ROOT end
+    end
+    mut ms = MutSchema { schema: schema, count: count, plain: false, skip: null, emitted: Vec.filled(arena, count, false) }
+    const b: MutBuild = Mutate_stages(arena, ast, root, source, Parser_source_bytes(&p), is_run, &ms, out_c)
+    if b.ok == false return b end
+    for i in 0 .. listed.length
+        const id: i64 = listed[i]
+        if id >= count or ms.emitted[id] == false println(f"unemitted\t{id}") end
+    end
+    return b
+end
+
+@doc(
+    purpose: "Run the front end over the unmutated program of @field(ctx) in this process — every stage a build runs, and the spec lock — and fill @field(ctx)'s clause table; the typechecked program, or null with @field(ctx).err set."
+    why: "The parent needs what no child can hand back as text: the clauses every stop is matched against, and what the evidence performs. A program the lock refuses is refused here, as `blz run` refuses it."
+)
+fn Mutate_front(ctx: *MutCtx) -> *ASTNode
+    const arena: *Arena = ctx.arena
+    mut p: Parser = Parser_new_program(arena, ctx.source, true, ctx.root)
+    mut ast: *ASTNode = Parser_parseProgram(&p)
+    mut stage: string = ""
+    mut why: string = ""
+    mut tc: TypeChecker = TypeChecker.new(arena, true)
+    mut cv: ContractVerifier = ContractVerifier.new(arena, Verifier_partial_fails(arena, false))
+    if p.has_error
+        stage = "parse"
+        why = Mutate_first(p.errors)
+    else
+        TypeChecker_check(&tc, ast)
+        if tc.has_error == false and ctx.mode.eq("run") TypeChecker_check_entry_point(&tc, ast) end
+        if tc.has_error
+            stage = "typecheck"
+            why = Mutate_first(tc.errors)
+        end
+    end
+    if stage.length == 0
+        mut verifier: Verifier = Verifier.new(arena, Verifier_partial_fails(arena, false))
+        Verifier_check(&verifier, ast, 50000)
+        mut lc: LifetimeChecker = LifetimeChecker.new(arena)
+        lc.is_json_mode = true
+        LifetimeChecker_check(&lc, ast, TC_arena_args(&tc))
+        LcTold_judge(arena, &tc, ast, &lc)
+        ContractVerifier_check(&cv, ast, tc.instances, tc.effects_reg)
+        if verifier.has_error
+            stage = "verify"
+            why = Mutate_first_of(verifier.error_messages)
+        elif lc.has_error
+            stage = "verify"
+            why = Mutate_first_of(lc.error_messages)
+        elif cv.has_error
+            stage = "verify"
+            why = Mutate_first_of(cv.error_messages)
+        end
+    end
+    if stage.length == 0
+        mut sl: SpecLock = SpecLock_check(arena, &cv, ast, ctx.root)
+        if sl.has_error
+            stage = "spec"
+            why = Mutate_first(sl.errors)
+        end
+    end
+    if stage.length > 0
+        const msg: string = f"E_MUTATE_BASELINE: {ctx.root} does not build ({stage}), so there is nothing to measure mutants against: {why}"
+        if Ablate_drops_msg(arena, "Mutate", msg) == false
+            ctx.err = msg
+            return null
+        end
+    end
+    if ctx.saves ctx.saves = MutSaved_repeatable(&tc, ast) end
+    // A clause is matched against the stop the program prints, which names
+    // what the author wrote, and is reported the same way (pkg_qualify.blz).
+    for i in 0 .. cv.clause_fns.length
+        ctx.cl_fns.push(PkgQ_demangle(arena, cv.clause_fns[i]))
+        ctx.cl_kinds.push(cv.clause_kinds[i])
+        ctx.cl_preds.push(PkgQ_demangle(arena, cv.clause_preds[i]))
+        ctx.cl_files.push(cv.clause_files[i])
+        ctx.cl_lines.push(cv.clause_lines[i])
+    end
+    return ast
+end
+
+// The first message of an ErrorList, or "".
+fn Mutate_first(e: *ErrorList) -> string
+    if ErrorList_count(e) == 0 return "" end
+    return e.messages[0]
+end
+
+// The first of a list of messages, or "".
+fn Mutate_first_of(v: Vec<string>) -> string
+    if v.length == 0 return "" end
+    return v[0]
+end
+
+// ── Running a program ──────────────────────────────────────────────────────
+
+@doc(
+    purpose: "The shell command that builds one program to a binary @field(bin): the `mutant` verb of this compiler (@field(ctx).self) writes the C of target position @field(index) / @field(member), mutant @field(ordinal) (-1: unmutated) to `<bin>.c`, and gcc compiles it. It ends the child printing `front` or `gcc` when that step refused."
+    why: "Every path was checked shell-safe before it is quoted here."
+)
+fn Mutate_build_cmd(arena: *Arena, ctx: *MutCtx, index: i64, member: i64, ordinal: i64, bin: string) -> string
+    const c: string = bin.concat(arena, ".c")
+    mut sb = StringBuilder.new(arena, 512)
+    sb.append("\"")
+    sb.append(ctx.self)
+    sb.append("\" mutant \"")
+    sb.append(ctx.root)
+    sb.append(f"\" {index} {member} {ordinal} {ctx.mode} \"")
+    sb.append(c)
+    sb.append("\" > \"")
+    sb.append(bin)
+    sb.append(".front\" 2>&1 || exec echo front; gcc ")
+    sb.append(BLZ_CSEM)
+    sb.append(" -I \"")
+    sb.append(ctx.lib)
+    sb.append("\" \"")
+    sb.append(c)
+    sb.append("\" -o \"")
+    sb.append(bin)
+    sb.append("\" -O0 -lm -w > \"")
+    sb.append(bin)
+    sb.append(".gcc\" 2>&1 || exec echo gcc")
+    return sb.build()
+end
+
+@doc(
+    purpose: "The shell command that runs the binary @field(bin) once — under the address-space limit, with its own TMPDIR, the per-test limit in BLITZ_TEST_TIMEOUT, the variable assignments @field(env) (a schemata build's switch) and an outer `timeout` — writing its stdout and stderr to `<out>.out` / `<out>.err` and printing `rc <status>`."
+    why: "A mutant that crashes, loops or exhausts memory ends its child and nothing else; a test past the limit is failed by the harness itself (`blz test --timeout`, #261), a program by `timeout`."
+)
+fn Mutate_run_cmd(arena: *Arena, ctx: *MutCtx, bin: string, out: string, env: string) -> string
+    mut outer: i64 = ctx.timeout_s + 5
+    if ctx.mode.eq("test")
+        outer = ctx.timeout_s * (ctx.units.length + 1) + 5
+    end
+    mut sb = StringBuilder.new(arena, 512)
+    sb.append("mkdir -p \"")
+    sb.append(out)
+    sb.append(".tmp\"; ( ulimit -v ")
+    sb.append(String.fromInt(arena, MUTATE_MEM_KB))
+    sb.append(" 2>/dev/null; TMPDIR=\"")
+    sb.append(out)
+    sb.append(".tmp\" BLITZ_TEST_TIMEOUT=")
+    sb.append(String.fromInt(arena, ctx.timeout_s))
+    sb.append(" ")
+    sb.append(env)
+    sb.append(" exec timeout -k 2 ")
+    sb.append(String.fromInt(arena, outer))
+    sb.append(" \"")
+    sb.append(bin)
+    sb.append("\" < /dev/null > \"")
+    sb.append(out)
+    sb.append(".out\" 2> \"")
+    sb.append(out)
+    sb.append(".err\" ); echo \"rc $?\"")
+    return sb.build()
+end
+
+@doc(
+    purpose: "One child's whole job: @field(cmd) run with its status line written to `<out>.status`."
+)
+fn Mutate_job(arena: *Arena, cmd: string, out: string) -> string
+    return f"( {cmd} ) > \"{out}.status\" 2>/dev/null"
+end
+
+@doc(
+    purpose: "Run the job commands @field(cmds) (Mutate_job) as children of one `xargs -P <jobs>`, and wait for all of them."
+    why: "Each child is independent and writes its outcome to files of its own, so they run in whatever order the machine allows while the report is still read in walk order. One waiter for the whole batch: waiting on the oldest child instead kept the other slots idle behind every mutant that ran to its limit."
+)
+fn Mutate_batch(arena: *Arena, ctx: *MutCtx, name: string, cmds: *Vec<string>)
+    if cmds.length == 0 return end
+    mut list = StringBuilder.new(arena, 64 * cmds.length + 16)
+    for i in 0 .. cmds.length
+        const script: string = f"{ctx.work}/{name}{i}.sh"
+        const w: Result<void> = File.write(script, cmds[i].concat(arena, "\n"))
+        if w.ok == false continue end
+        list.append(script)
+        list.append("\n")
+    end
+    const lf: string = f"{ctx.work}/{name}.list"
+    const lw: Result<void> = File.write(lf, list.build())
+    if lw.ok == false return end
+    Mutate_sh(arena, f"xargs -P {ctx.jobs} -n 1 sh < \"{lf}\" > /dev/null 2>&1")
+end
+
+@doc(
+    purpose: "What one finished child left: its status line (`front`, `gcc`, or `rc <n>`), the program's stdout and stderr, and the refusing step's text."
+)
+struct MutRun
+    status: string
+    rc: i64
+    stdout: string
+    stderr: string
+    refusal: string
+end
+
+@doc(
+    purpose: "Read what the finished child that wrote `<bin>.status` left (Mutate_job); those files are removed, the binary is not."
+)
+fn Mutate_collect(arena: *Arena, bin: string) -> MutRun
+    mut status: string = "none"
+    const r: Result<string> = File.read(arena, bin.concat(arena, ".status"))
+    if r.ok status = r.value.trim(arena) end
+    mut run = MutRun { status: status, rc: -1, stdout: "", stderr: "", refusal: "" }
+    if status.eq("front") or status.eq("gcc")
+        const g: Result<string> = File.read(arena, f"{bin}.{status}")
+        if g.ok run.refusal = g.value end
+    elif status.startsWith("rc ")
+        const n: Result<i64> = status.slice(arena, 3, status.length).toInt()
+        if n.ok run.rc = n.value end
+        const o: Result<string> = File.read(arena, bin.concat(arena, ".out"))
+        if o.ok run.stdout = o.value end
+        const e: Result<string> = File.read(arena, bin.concat(arena, ".err"))
+        if e.ok run.stderr = e.value end
+    end
+    Mutate_sh(arena, f"rm -rf \"{bin}.status\" \"{bin}.c\" \"{bin}.front\" \"{bin}.gcc\" \"{bin}.out\" \"{bin}.err\" \"{bin}.tmp\"")
+    return run
+end
+
+// Run the line of shell @cmd and wait for it; what it printed on its output is
+// dropped, and so is how it ended: every caller reads what the line made.
+fn Mutate_sh(arena: *Arena, cmd: string)
+    mut sh: Command = Command.new(arena, "/bin/sh")
+    sh.arg("-c")
+    sh.arg(cmd)
+    sh.stdoutNull()
+    const started: Result<Process> = sh.start(arena)
+    if started.ok _ = started.value.wait() end
+end
+
+// Is @path free of every byte that ends or expands a double-quoted word of
+// shell — " ` $ \ and a line's end? The scripts of a run (Mutate_run_cmd)
+// name their files so.
+fn Mutate_shell_safe(path: string) -> bool
+    for i in 0 .. path.length
+        const c: u8 = path[i]
+        if c == 34 or c == 96 or c == 36 or c == 92 or c == 10 or c == 13
+            return false
+        end
+    end
+    return true
+end
+
+// ── Reading the evidence ───────────────────────────────────────────────────
+
+@doc(
+    purpose: "Record in @field(ctx) the test units of the parsed program @field(ast) — one per plain `test` block, one per row of a table test — with the header the harness prints before each."
+    why: "The harness runs the tests in program order and prints each one's header before its child runs; knowing the names and the order, a report is split at exactly those headers, so a test that prints something of its own cannot be mistaken for another one's verdict."
+    why: "A unit's id keeps the name as its source spells it (TestDef_id); its header holds the name the harness writes (TestDef_name), escapes decoded — the same helper the harness's emitter reads, so the header looked for is the header written."
+)
+fn Mutate_units(ctx: *MutCtx, ast: *ASTNode)
+    const arena: *Arena = ctx.arena
+    for i in 0 .. ast.children.length
+        const n: *ASTNode = ast.children[i]
+        if n == null or n.type != NodeType.TestDef continue end
+        const id: string = TestDef_id(arena, n.lexeme)
+        const printed: string = TestDef_name(arena, n.lexeme)
+        if n.condition != null and n.condition.children.length > 0
+            for r in 0 .. n.condition.children.length
+                ctx.units.push(f"{id} case[{r}]")
+                ctx.unit_labels.push(f"{TestDef_label(arena, n.lexeme)} case[{r}]")
+                ctx.unit_heads.push(f"test {printed}\n")
+                ctx.unit_rows.push(r)
+            end
+        else
+            ctx.units.push(id)
+            ctx.unit_labels.push(TestDef_label(arena, n.lexeme))
+            ctx.unit_heads.push(f"test {printed} ... ")
+            ctx.unit_rows.push(-1)
+        end
+    end
+end
+
+// Where @text begins at the start of a line of @out, at or after @from and
+// before @stop; -1 when it does not.
+fn Mutate_line_find(out: string, text: string, from: i64, stop: i64) -> i64
+    for p in from .. stop - text.length + 1
+        if p == 0 or out[p - 1] == 10
+            mut k: i64 = 0
+            loop
+                if k >= text.length or out[p + k] != text[k] break end
+                k = k + 1
+            end
+            if k == text.length return p end
+        end
+    end
+    return 0 - 1
+end
+
+@doc(
+    purpose: "Split the harness report @field(out) into one verdict per test unit of @field(ctx), in order: `ok`, the `FAILED: …` line, or \"\" when the unit's report is not there (the run was ended first)."
+    why: "A unit's verdict is the LAST line of its section — the child prints its own output first, its verdict last, and a stop's report is printed by the parent after the child is gone. A section runs from its header to the next header the report holds, of any later unit, or to the summary."
+    why: "Each header is looked for in the report as a whole, not line by line, so a name holding a newline is found like any other. A header the report does not hold leaves that unit alone without a verdict: the search for the next unit starts where this one's started, and the unit before it ends at the next header that IS there — one unit's missing report is never another's."
+)
+fn Mutate_verdicts(arena: *Arena, ctx: *MutCtx, out: string) -> Vec<string>
+    const n: i64 = ctx.units.length
+    mut verdicts: Vec<string> = Vec.filled(arena, n, "")
+    // bound[u]: where unit u's report begins, which ends the unit before it;
+    // body[u]: where its section begins, after its header. -1 when absent.
+    mut bound: Vec<i64> = Vec.filled(arena, n, 0 - 1)
+    mut body: Vec<i64> = Vec.filled(arena, n, 0 - 1)
+    // The tests' headers, in order.
+    mut pos: i64 = 0
+    for u in 0 .. n
+        if ctx.unit_rows[u] > 0 continue end
+        const head: string = ctx.unit_heads[u]
+        const at: i64 = Mutate_line_find(out, head, pos, out.length)
+        if at < 0 continue end
+        bound[u] = at
+        pos = at + head.length
+        if ctx.unit_rows[u] < 0 body[u] = pos end
+    end
+    // The summary is the harness's last line; a test that prints one of its
+    // own prints it before.
+    mut summary: i64 = out.length
+    mut s: i64 = Mutate_line_find(out, "test result: ", pos, out.length)
+    loop
+        if s < 0 break end
+        summary = s
+        s = Mutate_line_find(out, "test result: ", s + 1, out.length)
+    end
+    // A table test's rows, each `    case[i] ... ` within its test's section.
+    for u in 0 .. n
+        const row: i64 = ctx.unit_rows[u]
+        if row < 0 continue end
+        const t: i64 = u - row
+        if bound[t] < 0 continue end
+        mut stop: i64 = summary
+        for v in u + 1 .. n
+            if ctx.unit_rows[v] <= 0 and bound[v] >= 0
+                stop = bound[v]
+                break
+            end
+        end
+        mut from: i64 = bound[t] + ctx.unit_heads[t].length
+        for k in t .. u
+            if body[k] >= 0 from = body[k] end
+        end
+        const rh: string = f"    case[{row}] ... "
+        const at: i64 = Mutate_line_find(out, rh, from, stop)
+        if at < 0 continue end
+        if row > 0 bound[u] = at end
+        body[u] = at + rh.length
+    end
+    for u in 0 .. n
+        if body[u] < 0 continue end
+        mut stop: i64 = summary
+        for v in u + 1 .. n
+            if bound[v] >= 0
+                stop = bound[v]
+                break
+            end
+        end
+        if stop < body[u] continue end
+        const lines: Vec<string> = out.slice(arena, body[u], stop).split(arena, "\n")
+        mut last: string = ""
+        for k in 0 .. lines.length
+            const l: string = lines[k].trim(arena)
+            if l.length > 0 last = l end
+        end
+        if last.eq("ok") or last.startsWith("FAILED: ") verdicts[u] = last end
+    end
+    return verdicts
+end
+
+@doc(
+    purpose: "The indices into @field(ctx)'s clause table of the clause the stop report @field(msg) names: `precondition: <pred> …`, `postcondition: <pred> … — <fn> at <file>:<line>`, `invariant: <pred> …`. Empty when it names none."
+    why: "The report is built from the same rendering of the clause the contract verifier records (ContractVerifier_expr_str), so the clause is found by its own text; a postcondition names its function and line too, which tells two functions' identical clauses apart."
+)
+fn Mutate_clauses_of(arena: *Arena, ctx: *MutCtx, msg: string) -> Vec<i64>
+    mut out: Vec<i64> = Vec.new(arena, 2)
+    for i in 0 .. ctx.cl_fns.length
+        mut word: string = ctx.cl_kinds[i]
+        if word.eq("require") word = "precondition" end
+        if word.eq("ensure") word = "postcondition" end
+        const head: string = f"{word}: {ctx.cl_preds[i]}"
+        if msg.startsWith(head) == false continue end
+        const rest: string = msg.slice(arena, head.length, msg.length)
+        if rest.startsWith(" (") == false and rest.startsWith(" —") == false and rest.length > 0 continue end
+        if ctx.cl_kinds[i].eq("ensure")
+            if msg.contains(f" {ctx.cl_fns[i]} at ") == false continue end
+            if msg.endsWith(f":{ctx.cl_lines[i]}") == false continue end
+        end
+        out.push(i)
+    end
+    return out
+end
+
+// The stop report in @text (a line that opens with a contract word), or "".
+fn Mutate_contract_line(arena: *Arena, text: string) -> string
+    const lines: Vec<string> = text.split(arena, "\n")
+    for i in 0 .. lines.length
+        const l: string = lines[i].trim(arena)
+        if l.startsWith("precondition: ") or l.startsWith("postcondition: ") or l.startsWith("invariant: ") return l end
+    end
+    return ""
+end
+
+@doc(
+    purpose: "Judge mutant @field(m) by the run @field(run) of its program against @field(ctx)'s evidence."
+    why: "A test that already fails on the unmutated program is not evidence — it cannot fail BECAUSE of a mutant — so only the passing units are read. The reasons rank how the kill was noticed: a timeout, a clause, a test's own failure, a different output."
+)
+fn Mutate_judge(arena: *Arena, ctx: *MutCtx, m: *Mutant, run: *MutRun)
+    if run.status.eq("gcc")
+        m.outcome = "invalid"
+        m.reason = "gcc"
+        m.detail = Mutate_line1(arena, run.refusal)
+        return
+    end
+    if run.status.eq("front")
+        // `<stage>\t<first diagnostic>`, as Mutate_mutant_main prints it.
+        const l: string = Mutate_line1(arena, run.refusal)
+        const tab: i64 = l.indexOf("\t")
+        m.outcome = "invalid"
+        m.reason = "front"
+        m.detail = l
+        if tab > 0
+            m.reason = l.slice(arena, 0, tab)
+            m.detail = l.slice(arena, tab + 1, l.length)
+        end
+        return
+    end
+    if run.status.startsWith("rc ") == false
+        m.outcome = "invalid"
+        m.reason = "run"
+        m.detail = f"the child that builds and runs the mutant reported '{run.status}'"
+        return
+    end
+    if ctx.mode.eq("test")
+        const vs: Vec<string> = Mutate_verdicts(arena, ctx, run.stdout)
+        mut timed_out_whole: bool = run.rc == 124 or run.rc == 137
+        for u in 0 .. ctx.units.length
+            if ctx.base_verdicts[u].eq("ok") == false continue end
+            const v: string = vs[u]
+            if v.eq("ok") continue end
+            mut reason: string = "test"
+            mut detail: string = v
+            if detail.startsWith("FAILED: ") detail = detail.slice(arena, 8, detail.length) end
+            if v.length == 0
+                if timed_out_whole == false continue end
+                reason = "timeout"
+                detail = f"the run passed {ctx.timeout_s}s per test and was ended"
+                timed_out_whole = false
+            elif v.startsWith("FAILED: timed out after")
+                reason = "timeout"
+            else
+                const cl: Vec<i64> = Mutate_clauses_of(arena, ctx, v.slice(arena, 8, v.length))
+                if cl.length > 0 reason = "contract" end
+                for k in 0 .. cl.length
+                    Mutate_add_by(arena, m, Mutate_clause_id(arena, ctx, cl[k]))
+                end
+            end
+            Mutate_add_by(arena, m, "test:".concat(arena, ctx.units[u]))
+            if m.outcome.length == 0
+                m.outcome = "killed"
+                m.reason = reason
+                m.detail = detail
+            elif reason.eq("timeout") or (reason.eq("contract") and m.reason.eq("test"))
+                m.reason = reason
+            end
+        end
+        if m.outcome.length == 0 m.outcome = "survived" end
+        return
+    end
+    if run.rc == 124 or run.rc == 137
+        m.outcome = "killed"
+        m.reason = "timeout"
+        m.detail = f"main ran past {ctx.timeout_s}s and was ended"
+        Mutate_add_by(arena, m, "main")
+        return
+    end
+    // A stop the unmutated program does not make, naming a clause: the clause noticed.
+    const stop: string = Mutate_contract_line(arena, run.stderr)
+    if stop.length > 0 and stop.eq(ctx.base_stop) == false
+        const cl: Vec<i64> = Mutate_clauses_of(arena, ctx, stop)
+        m.outcome = "killed"
+        m.reason = "output"
+        if cl.length > 0 m.reason = "contract" end
+        m.detail = stop
+        for k in 0 .. cl.length
+            Mutate_add_by(arena, m, Mutate_clause_id(arena, ctx, cl[k]))
+        end
+        Mutate_add_by(arena, m, "main")
+        return
+    end
+    if run.rc != ctx.base_rc or run.stdout.eq(ctx.base_stdout) == false
+        m.outcome = "killed"
+        m.reason = "output"
+        if run.rc != ctx.base_rc
+            m.detail = f"exit status {run.rc}, not {ctx.base_rc}"
+            const l1: string = Mutate_line1(arena, run.stderr)
+            if l1.length > 0 m.detail = m.detail.concat(arena, ": ").concat(arena, l1) end
+        else
+            m.detail = "stdout differs"
+        end
+        Mutate_add_by(arena, m, "main")
+        return
+    end
+    m.outcome = "survived"
+end
+
+// The id a clause of @ctx's table is credited under: `clause:<kind> <predicate> (<fn>)`.
+fn Mutate_clause_id(arena: *Arena, ctx: *MutCtx, i: i64) -> string
+    return f"clause:{ctx.cl_kinds[i]} {ctx.cl_preds[i]} ({ctx.cl_fns[i]})"
+end
+
+// Add @who to @m's killers once.
+fn Mutate_add_by(arena: *Arena, m: *Mutant, who: string)
+    for i in 0 .. m.by.length
+        if m.by[i].eq(who) return end
+    end
+    m.by.push(who.clone(arena))
+end
+
+// The first non-empty line of @text, trimmed.
+fn Mutate_line1(arena: *Arena, text: string) -> string
+    const lines: Vec<string> = text.split(arena, "\n")
+    for i in 0 .. lines.length
+        const l: string = lines[i].trim(arena)
+        if l.length > 0 return l end
+    end
+    return ""
+end
+
+// ── The engine ─────────────────────────────────────────────────────────────
+
+@doc(
+    purpose: "Build and run the unmutated program of @field(ctx) twice, and record what it establishes: the test units' verdicts, or `main`'s output, status and stop; @field(ctx).err when it cannot be the evidence."
+    why: "Twice, because a mutant is judged against it: a program whose own two runs disagree (it reads the clock, races threads, prints an address) would 'kill' mutants that changed nothing. A failing test is kept and read as no evidence, not refused: the measurement is of what the passing ones demand."
+)
+fn Mutate_baseline(ctx: *MutCtx) -> bool
+    const arena: *Arena = ctx.arena
+    // Built once; run twice, the second run timed for the default limit.
+    const bin: string = f"{ctx.work}/base"
+    mut build: Vec<string> = Vec.new(arena, 1)
+    mut cmd: string = Mutate_build_cmd(arena, ctx, -1, -1, -1, bin)
+    // Its C after the preprocessor, for MutSaved_key.
+    if ctx.saves cmd = cmd.concat(arena, f"; gcc {BLZ_CSEM} -I \"{ctx.lib}\" -E - < \"{bin}.c\" > \"{bin}.i\" 2>/dev/null || rm -f \"{bin}.i\"") end
+    build.push(Mutate_job(arena, cmd, bin))
+    Mutate_batch(arena, ctx, "build", &build)
+    const built: MutRun = Mutate_collect(arena, bin)
+    mut runs: Vec<MutRun> = Vec.new(arena, 2)
+    if built.status.eq("front") or built.status.eq("gcc")
+        runs.push(built)
+        runs.push(built)
+    else
+        for k in 0 .. 2
+            const out: string = f"{ctx.work}/base{k}"
+            const t0: i64 = Time.monotonicMillis()
+            mut one: Vec<string> = Vec.new(arena, 1)
+            one.push(Mutate_job(arena, Mutate_run_cmd(arena, ctx, bin, out, ""), out))
+            Mutate_batch(arena, ctx, f"run{k}_", &one)
+            runs.push(Mutate_collect(arena, out))
+            const ms: i64 = Time.monotonicMillis() - t0
+            // The default limit: ten times the unmutated program's run, at least 2s.
+            if k == 1 and ctx.timeout_given == false
+                mut t: i64 = (ms * 10 + 999) / 1000
+                if t < 2 t = 2 end
+                ctx.timeout_s = t
+            end
+        end
+    end
+    if runs[0].status.startsWith("rc ") == false
+        const msg: string = f"E_MUTATE_BASELINE: {ctx.root} does not build ({runs[0].status}): {Mutate_line1(arena, runs[0].refusal)}"
+        if Ablate_drops_msg(arena, "Mutate", msg) == false
+            ctx.err = msg
+            return false
+        end
+    end
+    if ctx.mode.eq("test")
+        ctx.base_verdicts = Mutate_verdicts(arena, ctx, runs[0].stdout)
+        const second: Vec<string> = Mutate_verdicts(arena, ctx, runs[1].stdout)
+        for u in 0 .. ctx.units.length
+            if ctx.base_verdicts[u].eq("ok") != second[u].eq("ok")
+                const msg: string = f"E_MUTATE_BASELINE: {ctx.unit_labels[u]} passed in one run of the unmutated program and failed in the other, so it cannot tell a mutant from the program. Make it deterministic, or move it out of this file."
+                if Ablate_drops_msg(arena, "Mutate", msg) == false
+                    ctx.err = msg
+                    return false
+                end
+            end
+        end
+        return true
+    end
+    ctx.base_stdout = runs[0].stdout
+    ctx.base_rc = runs[0].rc
+    ctx.base_stop = Mutate_contract_line(arena, runs[0].stderr)
+    if runs[0].rc == 124 or runs[0].rc == 137
+        const msg: string = f"E_MUTATE_BASELINE: {ctx.root} ran past {ctx.timeout_s}s unmutated; give a larger --timeout"
+        if Ablate_drops_msg(arena, "Mutate", msg) == false
+            ctx.err = msg
+            return false
+        end
+    end
+    if runs[0].stdout.eq(runs[1].stdout) == false or runs[0].rc != runs[1].rc
+        const msg: string = f"E_MUTATE_BASELINE: two runs of the unmutated {ctx.root} differ (stdout or exit status), so its output cannot tell a mutant from the program. Make main's output deterministic."
+        if Ablate_drops_msg(arena, "Mutate", msg) == false
+            ctx.err = msg
+            return false
+        end
+    end
+    return true
+end
+
+@doc(
+    purpose: "The absolute path of this compiler's executable — the program the `mutant` children run — or \"\" when it cannot be found."
+    why: "The children must be THIS compiler: a mutant judged by another build of Blitz is judged by rules this one may not have."
+)
+fn Mutate_self(arena: *Arena) -> string
+    const a0: string = OS.getArg(arena, 0)
+    // "" when it cannot be found, as the declaration says: an argv[0] that does
+    // not resolve names no executable a child could run.
+    if a0.contains("/") return Path_canonical(arena, a0) ?? "" end
+    return Command.find(arena, a0) ?? ""
+end
+
+@doc(
+    purpose: "Measure the mutants of the program @field(ctx) names: the evidence, the declarations in scope and their mutants, the saved results, and each remaining mutant built and run in a child, at most @field(ctx).jobs at once; the report is in walk order, whatever order the children finished in."
+)
+fn Mutate_run(ctx: *MutCtx) -> MutReport
+    const arena: *Arena = ctx.arena
+    const t_start: i64 = Time.monotonicMillis()
+    mut rep = MutReport { ok: false, err: "", root: ctx.root, mode: "", targets: Vec.new(arena, 1), mutants: Vec.new(arena, 1), seconds: 0, method: "separate", in_schemata: 0, own_builds: 0, notes: Vec.new(arena, 2) }
+    const fr: Result<string> = File.read(arena, ctx.root)
+    if fr.ok == false
+        rep.err = f"E_MUTATE_BASELINE: cannot read {ctx.root}: {fr.error}"
+        return rep
+    end
+    ctx.source = fr.value
+    // The program as parsed: the positions every mutant's parse reproduces.
+    mut p: Parser = Parser_new_program(arena, ctx.source, true, ctx.root)
+    mut ast: *ASTNode = Parser_parseProgram(&p)
+    if p.has_error
+        rep.err = f"E_MUTATE_BASELINE: {ctx.root} does not parse: {Mutate_first(p.errors)}"
+        return rep
+    end
+    mut has_test: bool = false
+    for i in 0 .. ast.children.length
+        if ast.children[i] != null and ast.children[i].type == NodeType.TestDef has_test = true end
+    end
+    if has_test ctx.mode = "test" else ctx.mode = "run" end
+    rep.mode = ctx.mode
+    if ctx.suite and has_test
+        const msg: string = f"E_MUTATE_SUITE: --suite measures a compiler by its test suite, so its root is the compiler's program — a file with `main` — and {ctx.root} has `test` blocks"
+        if Ablate_drops_msg(arena, "Mutate", msg) == false
+            rep.err = msg
+            return rep
+        end
+    end
+    ctx.std_dir = p.prelude.std_dir
+    ctx.program_files = p.parsed_files.items(arena)
+    ctx.program_files.push(ctx.root)
+    Mutate_units(ctx, ast)
+    mut all: Vec<MutTarget> = Mutate_targets(arena, ast, ctx.root)
+    mut targets: Vec<MutTarget> = Mutate_scope(arena, ctx, &all)
+    if ctx.err.length > 0
+        rep.err = ctx.err
+        return rep
+    end
+    if ctx.list_only
+        // --list: the mutants, numbered and described, and nothing built or run.
+        for t in 0 .. targets.length
+            const f: *ASTNode = Mutate_target_fn(ast, &targets[t])
+            if f == null continue end
+            mut w = MutWalk { arena: arena, collect: true, ids: null, marked: 0, target: -1, ordinal: 0, applied: false, out: &rep.mutants, decl: targets[t].id, fname: targets[t].fname, file: targets[t].file, ret_type: null }
+            MutWalk_fn(&w, f)
+        end
+        rep.ok = true
+        rep.targets = targets
+        return rep
+    end
+    const tast: *ASTNode = Mutate_front(ctx)
+    if tast == null
+        rep.err = ctx.err
+        return rep
+    end
+
+    // The scratch directory every C file, binary and output lives in.
+    ctx.self = Mutate_self(arena)
+    ctx.work = Mutate_scratch(arena)
+    const safe: bool = Mutate_shell_safe(ctx.work) and Mutate_shell_safe(ctx.lib) and Mutate_shell_safe(ctx.std_dir) and Mutate_shell_safe(ctx.root) and Mutate_shell_safe(ctx.self)
+    if ctx.work.length == 0 or ctx.self.length == 0 or safe == false
+        rep.err = "E_MUTATE_BASELINE: no scratch directory could be made under $TMPDIR for the mutants' programs, this compiler's own path could not be found, or a path (the file, the scratch directory, BLITZ_HOME, the compiler) holds a shell metacharacter"
+        return rep
+    end
+    // The suite is the evidence of --suite, so the root's own `main` is not
+    // run.
+    if ctx.suite == false and Mutate_baseline(ctx) == false
+        Mutate_sh(arena, f"rm -rf \"{ctx.work}\"")
+        rep.err = ctx.err
+        return rep
+    end
+
+    // Where this program's results are saved, and what they are saved under.
+    mut entry: string = ""
+    mut key: string = ""
+    if ctx.saves entry = MutSaved_entry(arena, ctx.root) end
+    if entry.length > 0
+        key = MutSaved_key(ctx)
+        if key.length == 0 rep.notes.push("no result is saved or reused: a file of the program, of the compiler's installation or of the C compiler could not be read") end
+    end
+    mut saved: *JSONNode = null
+    if key.length > 0 and ctx.fresh == false saved = MutSaved_load(arena, entry, key) end
+
+    // Every mutant, in walk order, each declaration's saved ones when it has any.
+    mut mutants: Vec<Mutant> = Vec.new(arena, 64)
+    for t in 0 .. targets.length
+        const f: *ASTNode = Mutate_target_fn(ast, &targets[t])
+        if f == null continue end
+        mut list: Vec<Mutant> = Vec.new(arena, 16)
+        mut w = MutWalk { arena: arena, collect: true, ids: null, marked: 0, target: -1, ordinal: 0, applied: false, out: &list, decl: targets[t].id, fname: targets[t].fname, file: targets[t].file, ret_type: null }
+        // The collecting walk changes nothing: every offer answers false.
+        MutWalk_fn(&w, f)
+        const hit: bool = Mutate_saved_apply(saved, targets[t].id, &list)
+        targets[t].cached = hit
+        for k in 0 .. list.length
+            list[k].cached = hit
+            mutants.push(list[k])
+        end
+    end
+
+    mut target_of: HashMap<string, i64> = HashMap.new(arena, targets.length * 2 + 4)
+    for t in 0 .. targets.length
+        target_of.insert(targets[t].id, t)
+    end
+    mut todo: Vec<i64> = Vec.new(arena, mutants.length)
+    for i in 0 .. mutants.length
+        if mutants[i].cached == false todo.push(i) end
+    end
+    const todo_n: i64 = todo.length
+    // One schemata build carries what it can (mutate_schemata.blz); the rest,
+    // or every mutant under --separate, gets a child of its own, --jobs at once.
+    if ctx.suite
+        rep.method = "suite"
+        if Mutate_suite(ctx, &targets, &target_of, &mutants, &todo, &rep) == false
+            Mutate_sh(arena, f"rm -rf \"{ctx.work}\"")
+            rep.err = ctx.err
+            return rep
+        end
+        todo = Vec.new(arena, 0)
+    elif ctx.separate == false and todo.length > 0
+        rep.method = "schemata"
+        todo = Mutate_schemata(ctx, &targets, &target_of, &mutants, &todo, &rep)
+    end
+    if ctx.suite == false rep.own_builds = todo.length end
+    mut cmds: Vec<string> = Vec.new(arena, todo.length)
+    mut which: Vec<i64> = Vec.new(arena, todo.length)
+    for k in 0 .. todo.length
+        const i: i64 = todo[k]
+        const ti: i64 = target_of.get(mutants[i].decl) ?? -1
+        if ti < 0 continue end
+        const mb: string = f"{ctx.work}/m{i}"
+        const both: string = Mutate_build_cmd(arena, ctx, targets[ti].index, targets[ti].member, mutants[i].ordinal, mb).concat(arena, "; ").concat(arena, Mutate_run_cmd(arena, ctx, mb, mb, "")).concat(arena, f"; rm -f \"{mb}\"")
+        cmds.push(Mutate_job(arena, both, mb))
+        which.push(i)
+    end
+    Mutate_batch(arena, ctx, "job", &cmds)
+    for k in 0 .. which.length
+        const idx: i64 = which[k]
+        mut run: MutRun = Mutate_collect(arena, f"{ctx.work}/m{idx}")
+        Mutate_judge(arena, ctx, &mutants[idx], &run)
+    end
+
+    // Saved only if the key still is what it was: a file edited while the
+    // children read it may have been measured in part.
+    if key.length > 0 and todo_n > 0 and MutSaved_key(ctx).eq(key)
+        MutSaved_store(ctx, entry, key, Mutate_saved_results(arena, saved, &targets, &mutants))
+    end
+    Mutate_sh(arena, f"rm -rf \"{ctx.work}\"")
+    rep.ok = true
+    rep.targets = targets
+    rep.mutants = mutants
+    rep.seconds = (Time.monotonicMillis() - t_start + 500) / 1000
+    return rep
+end
+
+// ── Saved results ──────────────────────────────────────────────────────────
+
+@doc(
+    purpose: "Fill @field(list), the mutants of the declaration @field(decl) in walk order, from the results @field(saved) (MutSaved_load; null when there are none); false, and nothing filled, when they hold none for it or do not describe the same mutants."
+)
+fn Mutate_saved_apply(saved: *JSONNode, decl: string, list: *Vec<Mutant>) -> bool
+    if saved == null return false end
+    for i in 0 .. JSON_count(saved)
+        const e: *JSONNode = JSON_index(saved, i)
+        if Mutate_json_str(JSON_get(e, "decl")).eq(decl) == false continue end
+        const ms: *JSONNode = JSON_get(e, "mutants")
+        if ms == null or JSON_count(ms) != list.length return false end
+        for k in 0 .. list.length
+            const m: *JSONNode = JSON_index(ms, k)
+            if Mutate_json_str(JSON_get(m, "op")).eq(list[k].op) == false return false end
+            if Mutate_json_str(JSON_get(m, "after")).eq(list[k].after) == false return false end
+        end
+        for k in 0 .. list.length
+            const m: *JSONNode = JSON_index(ms, k)
+            list[k].outcome = Mutate_json_str(JSON_get(m, "outcome"))
+            list[k].reason = Mutate_json_str(JSON_get(m, "reason"))
+            list[k].detail = Mutate_json_str(JSON_get(m, "detail"))
+            const by: *JSONNode = JSON_get(m, "by")
+            if by != null
+                for b in 0 .. JSON_count(by)
+                    list[k].by.push(JSON_getString(JSON_index(by, b)))
+                end
+            end
+        end
+        return true
+    end
+    return false
+end
+
+// A JSON string's value, or "".
+fn Mutate_json_str(n: *JSONNode) -> string
+    if n == null return "" end
+    return JSON_getString(n)
+end
+
+@doc(
+    purpose: "The results to save: every declaration of @field(targets) whose mutants the program judged (MutSaved_decided), and those @field(saved) (null for none) already held under the same key for declarations this run was not asked about."
+)
+fn Mutate_saved_results(arena: *Arena, saved: *JSONNode, targets: *Vec<MutTarget>, mutants: *Vec<Mutant>) -> *JSONNode
+    mut out: *JSONNode = JSON_newArray(arena)
+    mut mine: HashSet<string> = HashSet.new(arena, targets.length * 2 + 4)
+    for t in 0 .. targets.length
+        mine.insert(targets[t].id)
+        mut e: *JSONNode = JSON_newObject(arena)
+        JSON_set(arena, e, "decl", JSON_newString(arena, targets[t].id))
+        mut ms: *JSONNode = JSON_newArray(arena)
+        mut decided: bool = true
+        for i in 0 .. mutants.length
+            if mutants[i].decl.eq(targets[t].id) == false continue end
+            if MutSaved_decided(&mutants[i]) == false decided = false end
+            mut m: *JSONNode = JSON_newObject(arena)
+            JSON_set(arena, m, "op", JSON_newString(arena, mutants[i].op))
+            JSON_set(arena, m, "after", JSON_newString(arena, mutants[i].after))
+            JSON_set(arena, m, "outcome", JSON_newString(arena, mutants[i].outcome))
+            JSON_set(arena, m, "reason", JSON_newString(arena, mutants[i].reason))
+            JSON_set(arena, m, "detail", JSON_newString(arena, mutants[i].detail))
+            mut by: *JSONNode = JSON_newArray(arena)
+            for b in 0 .. mutants[i].by.length
+                JSON_push(arena, by, JSON_newString(arena, mutants[i].by[b]))
+            end
+            JSON_set(arena, m, "by", by)
+            JSON_push(arena, ms, m)
+        end
+        JSON_set(arena, e, "mutants", ms)
+        if decided JSON_push(arena, out, e) end
+    end
+    if saved == null return out end
+    for i in 0 .. JSON_count(saved)
+        const e: *JSONNode = JSON_index(saved, i)
+        if mine.contains(Mutate_json_str(JSON_get(e, "decl"))) == false JSON_push(arena, out, e) end
+    end
+    return out
+end
+
+// ── The report ─────────────────────────────────────────────────────────────
+
+@doc(
+    purpose: "The counts of the mutants of @field(decl) in @field(rep) (every declaration's when @field(decl) is \"\"): [mutants, killed, by timeout, survived, invalid]."
+)
+fn Mutate_counts(rep: *MutReport, decl: string) -> Vec<i64>
+    mut c: Vec<i64> = Vec.filled(rep.mutants.arena, 5, 0)
+    for i in 0 .. rep.mutants.length
+        const m: Mutant = rep.mutants[i]
+        if decl.length > 0 and m.decl.eq(decl) == false continue end
+        c[0] = c[0] + 1
+        if m.outcome.eq("killed")
+            c[1] = c[1] + 1
+            if m.reason.eq("timeout") c[2] = c[2] + 1 end
+        elif m.outcome.eq("survived")
+            c[3] = c[3] + 1
+        else
+            c[4] = c[4] + 1
+        end
+    end
+    return c
+end
+
+@doc(
+    purpose: "The mutation score killed / (killed + survived) of counts @field(c) (Mutate_counts), in ten-thousandths rounded to the nearest, or -1 when no mutant was valid."
+    why: "An invalid mutant is no program at all, so it says nothing about the evidence either way and counts for nothing. Kept in integers so the number the certificate carries is the same digits on every machine."
+)
+fn Mutate_score(c: *Vec<i64>) -> i64
+    const valid: i64 = c[1] + c[3]
+    if valid == 0 return -1 end
+    return (c[1] * 10000 + valid / 2) / valid
+end
+
+@doc(
+    purpose: "A score of Mutate_score as a JSON number: `0.8571`, `1.0`, `0.5` — four decimals at most, trailing zeros dropped."
+)
+fn Mutate_score_json(arena: *Arena, s: i64) -> string
+    mut frac: string = String.fromInt(arena, s % 10000)
+    loop
+        if frac.length >= 4 break end
+        frac = "0".concat(arena, frac)
+    end
+    loop
+        if frac.length <= 1 or frac[frac.length - 1] != 48 break end
+        frac = frac.slice(arena, 0, frac.length - 1)
+    end
+    return f"{s / 10000}.{frac}"
+end
+
+// The id of mutant @m in a report: `<decl>#<ordinal>`.
+fn Mutate_id(arena: *Arena, m: *Mutant) -> string
+    return f"{m.decl}#{m.ordinal}"
+end
+
+// The human line of a surviving mutant: what noticed it — nothing — or that no run reached it.
+fn Mutate_survivor_line(arena: *Arena, m: *Mutant) -> string
+    if m.reason.eq("unreached") return f"survived: {m.file}:{m.line} {m.op} {m.before} → {m.after}; no run of the evidence reaches it" end
+    return f"survived: {m.file}:{m.line} {m.op} {m.before} → {m.after}; no test or clause noticed"
+end
+
+// Print `"key":<score>` — a number, or null when nothing was measured.
+fn Mutate_emit_score(arena: *Arena, key: string, s: i64)
+    print("\"")
+    JSON_printEscaped(key)
+    print("\":")
+    if s < 0
+        print("null")
+    else
+        print(Mutate_score_json(arena, s))
+    end
+end
+
+// Print a JSON array of strings.
+fn Mutate_emit_strs(v: *Vec<string>)
+    print("[")
+    for i in 0 .. v.length
+        if i > 0 print(",") end
+        print("\"")
+        JSON_printEscaped(v[i])
+        print("\"")
+    end
+    print("]")
+end
+
+@doc(
+    purpose: "The clauses the report lists: every clause of the program's own files (std/'s are not the program's specification), and any other clause that killed a mutant — indices into @field(ctx)'s table; none under --suite, which credits units, not clauses."
+)
+fn Mutate_report_clauses(arena: *Arena, ctx: *MutCtx, rep: *MutReport) -> Vec<i64>
+    mut out: Vec<i64> = Vec.new(arena, ctx.cl_fns.length)
+    // Under --suite a stop inside the compiler fails the unit that ran it, and
+    // the unit is what is credited: no clause is, so none is listed.
+    if ctx.suite return out end
+    for i in 0 .. ctx.cl_fns.length
+        mut keep: bool = ctx.cl_files[i].startsWith("std/") == false
+        if keep == false
+            const id: string = Mutate_clause_id(arena, ctx, i)
+            for k in 0 .. rep.mutants.length
+                if Mutate_has_by(&rep.mutants[k], id) keep = true end
+            end
+        end
+        if keep out.push(i) end
+    end
+    return out
+end
+
+// Does mutant @m name @who among its killers?
+fn Mutate_has_by(m: *Mutant, who: string) -> bool
+    for i in 0 .. m.by.length
+        if m.by[i].eq(who) return true end
+    end
+    return false
+end
+
+@doc(
+    purpose: "Print the report @field(rep) of @field(ctx) as one compact JSON document, the tool identity first: the summary, every declaration with its score, every mutant, what each test unit and each clause killed, the `mutation` map the certificate carries, and the human line of each survivor."
+)
+fn Mutate_report_json(arena: *Arena, ctx: *MutCtx, rep: *MutReport)
+    const total: Vec<i64> = Mutate_counts(rep, "")
+    mut reused: i64 = 0
+    for i in 0 .. rep.targets.length
+        if rep.targets[i].cached reused = reused + 1 end
+    end
+    print("{")
+    JSON_emitToolIdent()
+    JSON_emitKeyBool("success", true)
+    print(",")
+    JSON_emitKeyStr("root", ctx.root)
+    print(",")
+    JSON_emitKeyStr("mode", ctx.mode)
+    print(",")
+    JSON_emitKeyInt("timeout", ctx.timeout_s)
+    print(",\"summary\":{")
+    JSON_emitKeyInt("declarations", rep.targets.length)
+    print(",")
+    JSON_emitKeyInt("mutants", total[0])
+    print(",")
+    JSON_emitKeyInt("killed", total[1])
+    print(",")
+    JSON_emitKeyInt("timeout", total[2])
+    print(",")
+    JSON_emitKeyInt("survived", total[3])
+    print(",")
+    JSON_emitKeyInt("invalid", total[4])
+    print(",")
+    JSON_emitKeyInt("reused", reused)
+    print(",")
+    Mutate_emit_score(arena, "score", Mutate_score(&total))
+    print(",")
+    JSON_emitKeyInt("seconds", rep.seconds)
+    print(",")
+    JSON_emitKeyStr("method", rep.method)
+    print(",")
+    JSON_emitKeyInt("schemata", rep.in_schemata)
+    print(",")
+    JSON_emitKeyInt("own_builds", rep.own_builds)
+    print(",")
+    JSON_emitKeyInt("unreached", Mutate_unreached(rep))
+    print(",\"notes\":")
+    Mutate_emit_strs(&rep.notes)
+    print("},\"declarations\":[")
+    for t in 0 .. rep.targets.length
+        const tg: MutTarget = rep.targets[t]
+        const c: Vec<i64> = Mutate_counts(rep, tg.id)
+        if t > 0 print(",") end
+        print("{")
+        JSON_emitKeyStr("id", tg.id)
+        print(",")
+        JSON_emitKeyStr("file", tg.file)
+        print(",")
+        JSON_emitKeyInt("line", tg.line)
+        print(",")
+        JSON_emitKeyStr("hash", tg.hash)
+        print(",")
+        JSON_emitKeyBool("cached", tg.cached)
+        print(",")
+        JSON_emitKeyInt("mutants", c[0])
+        print(",")
+        JSON_emitKeyInt("killed", c[1])
+        print(",")
+        JSON_emitKeyInt("survived", c[3])
+        print(",")
+        JSON_emitKeyInt("invalid", c[4])
+        print(",")
+        Mutate_emit_score(arena, "score", Mutate_score(&c))
+        print("}")
+    end
+    print("],\"mutants\":[")
+    for i in 0 .. rep.mutants.length
+        const m: Mutant = rep.mutants[i]
+        if i > 0 print(",") end
+        print("{")
+        JSON_emitKeyStr("id", Mutate_id(arena, &m))
+        print(",")
+        JSON_emitKeyStr("decl", m.decl)
+        print(",")
+        JSON_emitKeyStr("file", m.file)
+        print(",")
+        JSON_emitKeyInt("line", m.line)
+        print(",")
+        JSON_emitKeyStr("op", m.op)
+        print(",")
+        JSON_emitKeyStr("before", PkgQ_demangle(arena, m.before))
+        print(",")
+        JSON_emitKeyStr("after", PkgQ_demangle(arena, m.after))
+        print(",")
+        JSON_emitKeyStr("outcome", m.outcome)
+        print(",")
+        JSON_emitKeyStr("reason", m.reason)
+        print(",\"by\":")
+        Mutate_emit_strs(&m.by)
+        print(",")
+        JSON_emitKeyStr("detail", m.detail)
+        print("}")
+    end
+    print("],\"tests\":[")
+    for u in 0 .. ctx.units.length
+        if u > 0 print(",") end
+        print("{")
+        JSON_emitKeyStr("name", ctx.units[u])
+        print(",")
+        mut base: string = "not run"
+        if u < ctx.base_verdicts.length
+            base = "ok"
+            if ctx.base_verdicts[u].eq("ok") == false base = "failed" end
+        end
+        JSON_emitKeyStr("baseline", base)
+        print(",\"killed\":")
+        mut ids: Vec<string> = Mutate_killed_by(arena, rep, "test:".concat(arena, ctx.units[u]))
+        Mutate_emit_strs(&ids)
+        print("}")
+    end
+    print("],\"clauses\":[")
+    const cls: Vec<i64> = Mutate_report_clauses(arena, ctx, rep)
+    for k in 0 .. cls.length
+        const i: i64 = cls[k]
+        if k > 0 print(",") end
+        print("{")
+        JSON_emitKeyStr("fn", ctx.cl_fns[i])
+        print(",")
+        JSON_emitKeyStr("clause", ctx.cl_kinds[i])
+        print(",")
+        JSON_emitKeyStr("predicate", ctx.cl_preds[i])
+        print(",")
+        JSON_emitKeyStr("file", ctx.cl_files[i])
+        print(",")
+        JSON_emitKeyInt("line", ctx.cl_lines[i])
+        print(",\"killed\":")
+        mut ids: Vec<string> = Mutate_killed_by(arena, rep, Mutate_clause_id(arena, ctx, i))
+        Mutate_emit_strs(&ids)
+        print("}")
+    end
+    print("],\"mutation\":{")
+    Mutate_emit_mutation_map(arena, rep)
+    print("},\"files\":[")
+    const files: Vec<string> = Mutate_files(arena, rep)
+    for f in 0 .. files.length
+        const c: Vec<i64> = Mutate_file_counts(rep, files[f])
+        if f > 0 print(",") end
+        print("{")
+        JSON_emitKeyStr("file", files[f])
+        print(",")
+        JSON_emitKeyInt("mutants", c[0])
+        print(",")
+        JSON_emitKeyInt("killed", c[1])
+        print(",")
+        JSON_emitKeyInt("timeout", c[2])
+        print(",")
+        JSON_emitKeyInt("survived", c[3])
+        print(",")
+        JSON_emitKeyInt("invalid", c[4])
+        print(",")
+        Mutate_emit_score(arena, "score", Mutate_score(&c))
+        print("}")
+    end
+    print("],\"survivors_by_function\":[")
+    const order: Vec<i64> = Mutate_survivor_order(arena, rep)
+    for k in 0 .. order.length
+        const tg: MutTarget = rep.targets[order[k]]
+        const c: Vec<i64> = Mutate_counts(rep, tg.id)
+        if k > 0 print(",") end
+        print("{")
+        JSON_emitKeyStr("decl", tg.id)
+        print(",")
+        JSON_emitKeyStr("file", tg.file)
+        print(",")
+        JSON_emitKeyInt("line", tg.line)
+        print(",")
+        JSON_emitKeyInt("survived", c[3])
+        print(",")
+        JSON_emitKeyInt("killed", c[1])
+        print(",\"mutants\":")
+        mut items: Vec<string> = Vec.new(arena, 4)
+        for i in 0 .. rep.mutants.length
+            if rep.mutants[i].decl.eq(tg.id) and rep.mutants[i].outcome.eq("survived") items.push(Mutate_survivor_item(arena, &rep.mutants[i])) end
+        end
+        Mutate_emit_strs(&items)
+        print("}")
+    end
+    print("],\"survivors\":")
+    mut lines: Vec<string> = Vec.new(arena, 8)
+    for i in 0 .. rep.mutants.length
+        if rep.mutants[i].outcome.eq("survived") lines.push(Mutate_survivor_line(arena, &rep.mutants[i])) end
+    end
+    Mutate_emit_strs(&lines)
+    println("}")
+end
+
+@doc(
+    purpose: "Print the `mutation` map's members — `\"<fn>\":<score>` for every declaration of @field(rep) with a valid mutant — without the braces."
+    why: "The certificate's key is the function's name, the one `blz cert diff` reports a drop under (`fn:<name>`); a declaration with no valid mutant measured nothing and has no score to drop."
+)
+fn Mutate_emit_mutation_map(arena: *Arena, rep: *MutReport)
+    mut first: bool = true
+    for t in 0 .. rep.targets.length
+        const c: Vec<i64> = Mutate_counts(rep, rep.targets[t].id)
+        const s: i64 = Mutate_score(&c)
+        if s < 0 continue end
+        if first == false print(",") end
+        first = false
+        Mutate_emit_score(arena, PkgQ_display_name(arena, rep.targets[t].fname), s)
+    end
+end
+
+@doc(
+    purpose: "The files of @field(rep)'s declarations, each once, in the order the declarations come."
+)
+fn Mutate_files(arena: *Arena, rep: *MutReport) -> Vec<string>
+    mut out: Vec<string> = Vec.new(arena, 4)
+    mut seen: HashSet<string> = HashSet.new(arena, 16)
+    for t in 0 .. rep.targets.length
+        if seen.contains(rep.targets[t].file) continue end
+        seen.insert(rep.targets[t].file)
+        out.push(rep.targets[t].file)
+    end
+    return out
+end
+
+@doc(
+    purpose: "The counts (Mutate_counts) of the mutants of every declaration of @field(rep) in @field(file)."
+)
+fn Mutate_file_counts(rep: *MutReport, file: string) -> Vec<i64>
+    mut c: Vec<i64> = Vec.filled(rep.mutants.arena, 5, 0)
+    for t in 0 .. rep.targets.length
+        if rep.targets[t].file.eq(file) == false continue end
+        const d: Vec<i64> = Mutate_counts(rep, rep.targets[t].id)
+        for k in 0 .. 5
+            c[k] = c[k] + d[k]
+        end
+    end
+    return c
+end
+
+@doc(
+    purpose: "The indices of @field(rep)'s declarations that have a surviving mutant, the most survivors first (ties in declaration order)."
+    why: "The order to write tests in: a function with many survivors is where the evidence is thinnest, and each group names its file, so the work splits across agents by file."
+)
+fn Mutate_survivor_order(arena: *Arena, rep: *MutReport) -> Vec<i64>
+    mut order: Vec<i64> = Vec.new(arena, rep.targets.length)
+    mut counts: Vec<i64> = Vec.new(arena, rep.targets.length)
+    for t in 0 .. rep.targets.length
+        const c: Vec<i64> = Mutate_counts(rep, rep.targets[t].id)
+        counts.push(c[3])
+        if c[3] > 0 order.push(t) end
+    end
+    for i in 1 .. order.length
+        const x: i64 = order[i]
+        mut j: i64 = i - 1
+        loop
+            if j < 0 break end
+            if counts[order[j]] >= counts[x] break end
+            order[j + 1] = order[j]
+            j = j - 1
+        end
+        order[j + 1] = x
+    end
+    return order
+end
+
+// The line of the survivor report for mutant @m: its site, the change, and whether any unit reached it.
+fn Mutate_survivor_item(arena: *Arena, m: *Mutant) -> string
+    mut how: string = "reached, nothing failed"
+    if m.reason.eq("unreached") how = "unreached" end
+    if m.detail.length > 0 and m.reason.eq("reached") how = m.detail end
+    mut emits: string = ""
+    if Mutate_has_by(m, "self-compile:emits-other-c") emits = "; the self-compile emits other C" end
+    return PkgQ_demangle(arena, f"{m.file}:{m.line} {m.op} {m.before} → {m.after}  [{how}{emits}]")
+end
+
+// How many mutants survived because no run reaches their site.
+fn Mutate_unreached(rep: *MutReport) -> i64
+    mut n: i64 = 0
+    for i in 0 .. rep.mutants.length
+        if rep.mutants[i].outcome.eq("survived") and rep.mutants[i].reason.eq("unreached") n = n + 1 end
+    end
+    return n
+end
+
+// The ids of the mutants @who killed.
+fn Mutate_killed_by(arena: *Arena, rep: *MutReport, who: string) -> Vec<string>
+    mut out: Vec<string> = Vec.new(arena, 4)
+    for i in 0 .. rep.mutants.length
+        if Mutate_has_by(&rep.mutants[i], who) out.push(Mutate_id(arena, &rep.mutants[i])) end
+    end
+    return out
+end
+
+// A score as a reader reads it: two decimals, or `-` for none.
+fn Mutate_score_text(arena: *Arena, s: i64) -> string
+    if s < 0 return "-" end
+    const hundredths: i64 = (s + 50) / 100
+    const frac: i64 = hundredths % 100
+    mut f: string = String.fromInt(arena, frac)
+    if frac < 10 f = "0".concat(arena, f) end
+    return f"{hundredths / 100}.{f}"
+end
+
+@doc(
+    purpose: "Print the report @field(rep) of @field(ctx) for a reader: one summary line, a line per declaration, what each test and each clause killed, then the line of every survivor — the part to act on — last."
+)
+fn Mutate_report_text(arena: *Arena, ctx: *MutCtx, rep: *MutReport)
+    if ctx.list_only
+        println(f"mutate {ctx.root}: {rep.mutants.length} mutants of {Mutate_count_noun(arena, rep.targets.length, "declaration")} (listed; nothing built or run)")
+        for i in 0 .. rep.mutants.length
+            const m: Mutant = rep.mutants[i]
+            println(f"  {Mutate_id(arena, &m)} {m.file}:{m.line} {m.op} {m.before} → {m.after}")
+        end
+        return
+    end
+    const total: Vec<i64> = Mutate_counts(rep, "")
+    const valid: i64 = total[1] + total[3]
+    mut reused: i64 = 0
+    for i in 0 .. rep.targets.length
+        if rep.targets[i].cached reused = reused + 1 end
+    end
+    mut evidence: string = "main's output"
+    if ctx.mode.eq("test") evidence = Mutate_count_noun(arena, ctx.units.length, "test") end
+    if ctx.suite evidence = "the test suite, the self-compile and the module tests" end
+    println(f"mutate {ctx.root} (evidence: {evidence}): {total[0]} mutants of {Mutate_count_noun(arena, rep.targets.length, "declaration")} in {rep.seconds}s — {total[1]} killed ({total[2]} by timeout), {total[3]} survived, {total[4]} invalid; score {Mutate_score_text(arena, Mutate_score(&total))} ({total[1]} of {valid}); {reused} reused from an earlier run")
+    if rep.method.eq("schemata")
+        println(f"  schemata: {rep.in_schemata} mutants carried by one build ({Mutate_unreached(rep)} reached by no run), {rep.own_builds} on builds of their own")
+    end
+    for i in 0 .. rep.notes.length
+        println(f"  note: {rep.notes[i]}")
+    end
+    const files: Vec<string> = Mutate_files(arena, rep)
+    if files.length > 1 or ctx.suite
+        for f in 0 .. files.length
+            const c: Vec<i64> = Mutate_file_counts(rep, files[f])
+            println(f"  file {files[f]}: {c[0]} mutants, {c[1]} killed ({c[2]} by timeout), {c[3]} survived, {c[4]} invalid; score {Mutate_score_text(arena, Mutate_score(&c))}")
+        end
+    end
+    for t in 0 .. rep.targets.length
+        const c: Vec<i64> = Mutate_counts(rep, rep.targets[t].id)
+        println(f"  {rep.targets[t].id}: {c[0]} mutants, {c[1]} killed, {c[3]} survived, {c[4]} invalid; score {Mutate_score_text(arena, Mutate_score(&c))}")
+    end
+    for u in 0 .. ctx.units.length
+        const ids: Vec<string> = Mutate_killed_by(arena, rep, "test:".concat(arena, ctx.units[u]))
+        if ctx.base_verdicts[u].eq("ok")
+            println(f"  {ctx.unit_labels[u]} killed {ids.length} of {valid}")
+        else
+            println(f"  {ctx.unit_labels[u]} fails on the unmutated program: not evidence")
+        end
+    end
+    const cls: Vec<i64> = Mutate_report_clauses(arena, ctx, rep)
+    for k in 0 .. cls.length
+        const i: i64 = cls[k]
+        const ids: Vec<string> = Mutate_killed_by(arena, rep, Mutate_clause_id(arena, ctx, i))
+        println(f"  {ctx.cl_kinds[i]} {ctx.cl_preds[i]} ({ctx.cl_fns[i]}) killed {ids.length} of {valid}")
+    end
+    if ctx.survivors
+        // Grouped by function, the most survivors first.
+        const order: Vec<i64> = Mutate_survivor_order(arena, rep)
+        println(f"survivors by function ({order.length} functions, {total[3]} survivors):")
+        for k in 0 .. order.length
+            const tg: MutTarget = rep.targets[order[k]]
+            const c: Vec<i64> = Mutate_counts(rep, tg.id)
+            println(f"  {c[3]} survived of {c[1] + c[3]}  {tg.id}  {tg.file}:{tg.line}")
+            for i in 0 .. rep.mutants.length
+                if rep.mutants[i].decl.eq(tg.id) and rep.mutants[i].outcome.eq("survived")
+                    println(f"      {Mutate_survivor_item(arena, &rep.mutants[i])}")
+                end
+            end
+        end
+        return
+    end
+    for i in 0 .. rep.mutants.length
+        if rep.mutants[i].outcome.eq("survived") println(Mutate_survivor_line(arena, &rep.mutants[i])) end
+    end
+end
+
+// `1 test`, `3 tests`.
+fn Mutate_count_noun(arena: *Arena, n: i64, noun: string) -> string
+    if n == 1 return f"1 {noun}" end
+    return f"{n} {noun}s"
+end
+
+// ── The command ────────────────────────────────────────────────────────────
+
+@doc(
+    purpose: "A fresh run of `mutate` on @field(root), the defaults in place: the scope is the root's own declarations, the limit is derived from the unmutated run, the jobs are the machine's processors."
+)
+fn Mutate_ctx(arena: *Arena, root: string) -> MutCtx
+    mut lib: string = "lib"
+    const bh: string = OS.getenv(arena, "BLITZ_HOME")
+    if bh.length > 0 lib = bh.concat(arena, "/lib") end
+    return MutCtx {
+        arena: arena, root: root, source: "", lib: lib, self: "", work: "", timeout_s: 2, timeout_given: false,
+        jobs: OS.cpuCount(), fresh: false, list_only: false, mode: "",
+        units: Vec.new(arena, 8), unit_labels: Vec.new(arena, 8), unit_heads: Vec.new(arena, 8), unit_rows: Vec.new(arena, 8), base_verdicts: Vec.new(arena, 8),
+        base_stdout: "", base_rc: 0, base_stop: "",
+        cl_fns: Vec.new(arena, 16), cl_kinds: Vec.new(arena, 16), cl_preds: Vec.new(arena, 16), cl_files: Vec.new(arena, 16), cl_lines: Vec.new(arena, 16),
+        decls: Vec.new(arena, 4), files: Vec.new(arena, 4), err: "", saves: false, std_dir: "", program_files: Vec.new(arena, 8), separate: false, suite: false, survivors: false
+    }
+end
+
+// A new directory under $TMPDIR that only this user may enter, or "" when none
+// can be made.
+fn Mutate_scratch(arena: *Arena) -> string
+    mut tmp: string = OS.getenv(arena, "TMPDIR")
+    if tmp.length == 0 tmp = "/tmp" end
+    // By the clock, and exclusive: a name somebody else took is another try.
+    for i in 0 .. 100
+        const dir: string = f"{tmp}/blitz-mutate.{Time.epochMillis()}.{i}"
+        if Dir.createOwnerOnly(arena, dir).ok return dir end
+    end
+    return ""
+end
+
+// Report the refusal @msg (stderr, or the JSON error envelope) for `mutate`.
+fn Mutate_fail(json: bool, msg: string)
+    if json
+        mut colon: i64 = msg.indexOf(":")
+        if colon < 0 colon = 0 end
+        mut scratch = Arena.new(256)
+        defer scratch.destroy()
+        print("{")
+        JSON_emitToolIdent()
+        JSON_emitKeyBool("success", false)
+        print(",\"error\":{")
+        JSON_emitKeyStr("code", msg.slice(&scratch, 0, colon))
+        print(",")
+        JSON_emitKeyStr("message", msg)
+        println("}}")
+    else
+        eprintln(msg)
+    end
+end
+
+@doc(
+    purpose: "The `mutate` command. Exit 0 when every valid mutant was killed, 1 when one survived, 2 when nothing could be measured (a usage error, a program that does not build, evidence that disagrees with itself)."
+    why: "A survivor is a finding about the program, the same kind of answer a failing test is; a program that cannot be measured is a different one, so the two exit differently and an agent's loop can tell them apart."
+)
+fn Mutate_main(arena: *Arena) -> i64
+    mut json: bool = false
+    mut root: string = ""
+    mut problem: string = ""
+    mut decls: Vec<string> = Vec.new(arena, 4)
+    mut files: Vec<string> = Vec.new(arena, 4)
+    mut timeout_s: i64 = 0
+    mut jobs: i64 = 0
+    mut fresh: bool = false
+    mut list_only: bool = false
+    mut separate: bool = false
+    mut suite: bool = false
+    mut survivors: bool = false
+    const cl: CliArgs = Cli_parse(arena, "mutate", 2)
+    for fi in 0 .. cl.flags.length
+        if problem.length > 0 break end
+        problem = cl.problems[fi]
+        if problem.length > 0 break end
+        const spelling: string = cl.flags[fi]
+        const v: string = cl.values[fi]
+        match spelling
+            case "--json"       => json = true
+            case "--fresh"      => fresh = true
+            case "--list"       => list_only = true
+            case "--separate"   => separate = true
+            case "--suite"      => suite = true
+            case "--survivors"  => survivors = true
+            case "--decl <id>"  => decls.push(v)
+            case "--file <path>" => files.push(v)
+            case "--timeout=<s>" =>
+                const n: Result<i64> = Cli_int_flag(arena, spelling, v, true)
+                match n
+                    case Ok(t)      => timeout_s = t
+                    case Error(msg) => problem = msg
+                end
+            case "--jobs=<n>" =>
+                const n: Result<i64> = Cli_int_flag(arena, spelling, v, true)
+                match n
+                    case Ok(j)      => jobs = j
+                    case Error(msg) => problem = msg
+                end
+            case _ =>
+                problem = f"E_UNKNOWN_FLAG: internal: `mutate` lists '{spelling}' but has no handler for it"
+        end
+    end
+    // A `--json` anywhere selects the JSON refusal, even one after the bad argument.
+    for fi in 0 .. cl.flags.length
+        if cl.flags[fi].eq("--json") json = true end
+    end
+    if problem.length == 0 problem = Cli_extra(arena, &cl, 1, "one program, <file.blz>") end
+    if cl.positionals.length > 0 root = cl.positionals[0] end
+    if Cli_refuses(arena, problem)
+        Mutate_fail(json, problem)
+        return 2
+    end
+    if root.length == 0
+        Mutate_fail(json, "usage: blitzc mutate <file.blz> [--decl <id>]... [--file <path>]... [--json] [--timeout=<s>] [--jobs=<n>] [--fresh] [--list] [--separate] [--suite] [--survivors]")
+        return 2
+    end
+    mut ctx: MutCtx = Mutate_ctx(arena, root)
+    ctx.decls = decls
+    ctx.files = files
+    ctx.fresh = fresh
+    ctx.saves = suite == false
+    ctx.list_only = list_only
+    ctx.separate = separate
+    ctx.suite = suite
+    ctx.survivors = survivors
+    if timeout_s > 0
+        ctx.timeout_s = timeout_s
+        ctx.timeout_given = true
+    end
+    if jobs > 0 ctx.jobs = jobs end
+    mut rep: MutReport = Mutate_run(&ctx)
+    if rep.ok == false
+        Mutate_fail(json, rep.err)
+        return 2
+    end
+    if json
+        Mutate_report_json(arena, &ctx, &rep)
+    else
+        Mutate_report_text(arena, &ctx, &rep)
+    end
+    if ctx.list_only return 0 end
+    const total: Vec<i64> = Mutate_counts(&rep, "")
+    if total[3] > 0 return 1 end
+    return 0
+end

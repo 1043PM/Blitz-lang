@@ -1,0 +1,370 @@
+// =========================================================================
+// tc_marks.blz — parameter marks: written, or inferred on a private function
+// =========================================================================
+// Defines: MarkEdge, TC_marks_slots, TC_check_call_grants, TC_infer_marks, TC_judge_grant_value,
+//          TC_judge_held_grant_value, TC_judge_mark_edge
+// Inbound: TypeChecker_check_call_effects (one call), TC_infer_from_bodies
+//          (the fixpoint), TC_run_held (the checks held until it ran).
+//
+// A parameter mark says what a function does with the argument passed for it:
+// `@path` / `@host` / `@exec` — the argument names a resource a grant
+// constrains — and `@release` — the call releases the handle it is passed.
+// A mark is what moves an obligation to the callers: a literal a caller passes
+// for a `@path` parameter is judged against the CALLER's grants, and a handle
+// a caller passes for a `@release` parameter is released (L016).
+//
+// A `pub` function's marks are its published surface and are WRITTEN on its
+// declaration. A private function's marks are also INFERRED: a parameter its
+// body passes on, as it came in, to a parameter that carries a mark carries
+// that mark — the same obligation, moved to the same callers, as the written
+// mark would move. Inference is a least fixpoint over the call edges the body
+// pass records, as effect rows are, so a chain of wrappers and a recursion
+// settle whatever order the bodies were walked in. An FFI declaration has no
+// body to infer from, so its marks are written whatever its visibility.
+//
+// The checks that read a mark — E003 on a literal a caller passes, and the
+// unmarked-parameter checks on a `pub` function — are held until the marks
+// are final (tc_inferred.blz), since a callee's inferred mark may come from a
+// body walked after the call.
+// =========================================================================
+
+import "src/parser.blz"
+import "src/decl_index.blz"
+import "src/tc_call.blz"
+import "src/tc_effects.blz"
+import "src/tc_hints.blz"
+import "src/tc_inferred.blz"
+import "src/tc_typeresolve.blz"
+import "src/ty.blz"
+import "src/typechecker.blz"
+
+@doc(
+    purpose: "One call edge of the mark inference: the parameter @field(param) (the @field(param_at)-th) of the function @field(fn_def), passed on as it came in at the call @field(call) for the declared slot @field(slot) of the function @field(callee)."
+    why: "The mark a parameter carries is read off the parameter of the callee it reaches, so the edge holds both declarations rather than names: the inference writes the mark onto the parameter node, where every reader of a written mark (the grant check, the lifetime checker, `graph query`, `blz doc`) already looks."
+)
+struct MarkEdge
+    fn_def: *ASTNode
+    param: *ASTNode
+    param_at: i64
+    callee: *ASTNode
+    slot: i64
+    call: *ASTNode
+end
+
+@doc(
+    purpose: "The FunctionDef of the declaration @field(decl) names — a function, a `generic fn`'s body or an `implement` method — or null."
+    why: "A mark sits on the declaration's parameter nodes, so the check reads them there; one lookup for every spelling of a call, since TC_call_declaration has already turned an instance into its template."
+)
+fn TC_marks_callee(tc: *TypeChecker, decl: string) -> *ASTNode
+    const d: *ASTNode = DeclIndex_for(tc).callables.get(decl) ?? null
+    if d == null or d.type != NodeType.FunctionDef return null end
+    return d
+end
+
+@doc(
+    purpose: "Whether the marks of the function @field(fdef) are only ever the written ones: it is `pub`, or it has no body (an FFI declaration)."
+    why: "A `pub` function's marks are its published surface, so they are read off its declaration as written and never widened by its body; an FFI declaration has no body to infer from. Every other function's marks may grow by inference until the fixpoint has run (TC_infer_marks)."
+)
+fn TC_marks_final(fdef: *ASTNode) -> bool
+    if fdef.is_pub return true end
+    return fdef.body == null or fdef.body.children.length == 0
+end
+
+// Whether any parameter of @fdef carries a mark.
+fn TC_marks_any(fdef: *ASTNode) -> bool
+    for i in 0 .. fdef.children.length
+        const p: *ASTNode = fdef.children[i]
+        if p != null and (ASTNode_grant(p).length > 0 or ASTNode_releases(p)) return true end
+    end
+    return false
+end
+
+@doc(
+    purpose: "What each parameter of the function @field(fdef) could carry, one character per declared slot: `s` for a `string` (a grant kind), `r` for a by-value type some declaration releases (`@release`), `.` for neither."
+    why: "Asked before anything that walks a body, so a parameter no mark can sit on — `tc: *TypeChecker`, passed to nearly every call of the compiler — costs one character compare. A grant marks a `string` (E_GRANT_PARAM), and a release mark a by-value handle, whose type is a release type only when a declaration marks one (CapabilityRegistry.release_decls, by declaration name). Read off each parameter's canonical type once per function and kept by its name, so the types are parsed once, not once per call."
+)
+fn TC_marks_slots(tc: *TypeChecker, fdef: *ASTNode) -> string
+    // Kept by name and confirmed by node: two declarations may share a name
+    // (a private one in each of two packages), and the second is computed
+    // afresh rather than read off the first.
+    const known: Result<i64> = tc.capabilities.carry_slots.get(fdef.lexeme)
+    if known.ok and tc.capabilities.carry_fns[known.value] == fdef return tc.capabilities.carry_rows[known.value] end
+    mut sb: StringBuilder = StringBuilder.new(tc.arena, fdef.children.length + 1)
+    for i in 0 .. fdef.children.length
+        const prm: *ASTNode = fdef.children[i]
+        mut c: string = "."
+        if prm != null and prm.condition != null
+            const t: *Ty = TC_denotes(tc, prm.condition)
+            if t != null and t.ptrs == 0 and t.args.length == 0
+                if t.base.eq("string")
+                    c = "s"
+                elif tc.capabilities.release_decls.has(t.base)
+                    c = "r"
+                end
+            end
+        end
+        sb.append(c)
+    end
+    const out: string = sb.build()
+    if known.ok == false
+        tc.capabilities.carry_slots.insert(fdef.lexeme, tc.capabilities.carry_fns.length)
+        tc.capabilities.carry_fns.push(fdef)
+        tc.capabilities.carry_rows.push(out)
+    end
+    return out
+end
+
+// Whether the @at-th parameter of @fdef could carry a mark (TC_marks_slots).
+fn TC_marks_may_carry(tc: *TypeChecker, fdef: *ASTNode, at: i64) -> bool
+    const slots: string = TC_marks_slots(tc, fdef)
+    if at < 0 or at >= slots.length return false end
+    return slots[at] != 46
+end
+
+// The index of the parameter node @prm among @fdef's parameters, or -1.
+fn TC_marks_param_at(fdef: *ASTNode, prm: *ASTNode) -> i64
+    for i in 0 .. fdef.children.length
+        if fdef.children[i] == prm return i end
+    end
+    return 0 - 1
+end
+
+@doc(
+    purpose: "Whether the body of @field(fdef) assigns the name @field(name) anywhere (TC_param_assigned's question), answered off one walk of that body per function."
+    why: "Asked for every argument that is a parameter as it came in, so walking the whole body each time made the question quadratic in a function's size — three million node visits on the self-compile. The calls of one body are met together, so the names it assigns are collected once, when the walk enters a function the last question did not ask about."
+)
+fn TC_marks_assigned(tc: *TypeChecker, fdef: *ASTNode, name: string) -> bool
+    if tc.marks_assigned_in != fdef
+        tc.marks_assigned.clear()
+        TC_marks_collect_assigned(fdef.body, &tc.marks_assigned)
+        tc.marks_assigned_in = fdef
+    end
+    for i in 0 .. tc.marks_assigned.length
+        if tc.marks_assigned[i].eq(name) return true end
+    end
+    return false
+end
+
+// Every name the subtree @node assigns as a bare identifier (`t = ...`), into @out.
+fn TC_marks_collect_assigned(node: *ASTNode, out: *Vec<string>)
+    if node == null return end
+    if node.type == NodeType.Assignment and node.left != null and node.left.type == NodeType.Identifier
+        out.push(node.left.lexeme)
+    end
+    TC_marks_collect_assigned(node.left, out)
+    TC_marks_collect_assigned(node.right, out)
+    TC_marks_collect_assigned(node.condition, out)
+    TC_marks_collect_assigned(node.body, out)
+    TC_marks_collect_assigned(node.alt_body, out)
+    for i in 0 .. node.children.length
+        TC_marks_collect_assigned(node.children[i], out)
+    end
+end
+
+@doc(
+    purpose: "Judge, for one call, every argument whose declared parameter carries a mark or may carry an inferred one: by where its value comes from (TC_mark_operand)."
+    why: "The parameter is read off the callee's DECLARATION and the operand off the slot it fills — the receiver slot recorded for a dot call, the piped value's slot in a pipeline, the written arguments one for one otherwise — so every spelling of a call presents the same argument for the same parameter. Judged in the as-written walk only: a generic body's instances bind types, not values, so a `generic fn`'s marks are those its template body gives it. @field(node) @field(sym)"
+    why: "A callee whose marks are final (TC_marks_final) and carries none is skipped at once — most calls of a program are to std functions that take no path. A private callee may yet gain a mark from its own body, so its arguments are recorded for the inference to judge."
+)
+fn TC_check_call_grants(tc: *TypeChecker, node: *ASTNode, sym: string)
+    if tc.inst != null return end
+    const decl: string = TC_call_declaration(tc, node, sym)
+    if decl.length == 0 return end
+    const callee: *ASTNode = TC_marks_callee(tc, decl)
+    if callee == null return end
+    const final: bool = TC_marks_final(callee)
+    if final and TC_marks_any(callee) == false return end
+    // The slot a receiver fills, recorded on the call where it was resolved
+    // (-1 for a plain call and for the namespace form).
+    const recv: i64 = ASTNode_callee_recv_in(node, tc.inst_key)
+    // The slot a piped value fills, when this call is a pipeline's right side.
+    mut piped: i64 = 0 - 1
+    if node == tc.pipeline_rhs and tc.pipeline_lhs != null
+        piped = TC_pipe_inject_slot(tc, sym, tc.pipeline_lhs, node)
+        if piped < 0 piped = TC_pipe_fallback_slot(node) end
+    end
+    for slot in 0 .. callee.children.length
+        const prm: *ASTNode = callee.children[slot]
+        if prm == null continue end
+        if final and ASTNode_grant(prm).length == 0 and ASTNode_releases(prm) == false continue end
+        if final == false and TC_marks_may_carry(tc, callee, slot) == false continue end
+        mut operand: *ASTNode = null
+        mut k: i64 = slot
+        if recv >= 0
+            if slot == recv
+                operand = node.left
+                k = 0 - 1
+            elif slot > recv
+                k = slot - 1
+            end
+        elif piped >= 0
+            if slot == piped
+                operand = tc.pipeline_lhs
+                k = 0 - 1
+            elif slot > piped
+                k = slot - 1
+            end
+        end
+        if k >= 0 and k < node.children.length operand = node.children[k] end
+        if operand != null TC_mark_operand(tc, node, decl, callee, slot, operand, final) end
+    end
+end
+
+@doc(
+    purpose: "Judge the value @field(operand) passed at the call @field(node) for the declared slot @field(slot) of the function @field(callee) (declared as @field(decl)), whose marks are @field(final) or may still grow: a value known at compile time is judged against the file's grants (TC_judge_grant_value), the enclosing function's own parameter passed on as it came in is an edge of the mark inference (MarkEdge); the running program judges the rest."
+    why: "A grant travels with the call: the value must satisfy every grant of the kind on the call path, and only the running program knows the path. That judgment is the leaf's: the std leaf that takes the path or host checks it against the chain the frames on the stack linked, before its system call, and answers an Error naming the grant (lib/preamble.h, __blitz_leaf_path / __blitz_leaf_host; R73 §3.4, §3.5) — so a value computed at run time needs nothing here, whichever call carries it to the leaf."
+    why: "What is known at compile time is still reported early: a value the file's own grants refuse is E003, by the leaf's own rule (TC_grant_allows), held until the callee's marks are final when they may still be inferred. A parameter passed on as it came in carries its caller's value, so the mark it reaches moves to it — inferred on a private function, written on a `pub` one (TC_judge_mark_edge). A parameter the body assigns no longer carries its caller's value, so it is judged as computed. @field(operand)"
+)
+fn TC_mark_operand(tc: *TypeChecker, node: *ASTNode, decl: string, callee: *ASTNode, slot: i64, operand: *ASTNode, final: bool)
+    const value: Result<string> = TC_compile_time_string(tc, operand)
+    if value.ok
+        if final or tc.inferred
+            const kind: string = ASTNode_grant(callee.children[slot])
+            if kind.length > 0 TC_judge_grant_value(tc, node, decl, slot, kind, value.value) end
+        else
+            TC_hold(tc, HeldKind.GrantValue, node, decl, value.value, "", slot)
+        end
+        return
+    end
+    const param: *ASTNode = TC_operand_param(tc, operand)
+    if param == null return end
+    const at_param: i64 = TC_marks_param_at(tc.current_fn_node, param)
+    if TC_marks_may_carry(tc, tc.current_fn_node, at_param) == false return end
+    if TC_marks_assigned(tc, tc.current_fn_node, param.lexeme) return end
+    tc.mark_edges.push(MarkEdge {
+        fn_def: tc.current_fn_node,
+        param: param,
+        param_at: at_param,
+        callee: callee,
+        slot: slot,
+        call: node
+    })
+    const at: i64 = tc.mark_edges.length - 1
+    if tc.inferred
+        TC_judge_mark_edge(tc, at)
+    else
+        TC_hold(tc, HeldKind.GrantParam, node, decl, "", "", at)
+    end
+end
+
+@doc(
+    purpose: "Judge the value @field(value), known at compile time, passed at the call @field(node) for the slot @field(slot) of @field(sym) marked with grant kind @field(kind): record it (TypeChecker.grant_calls) and report E003 when the file's own grants refuse it."
+    why: "The leaf's own rule (TC_grant_allows), applied where the value is written: a caller's literal is refused at the call the author wrote, not on the run that passes it."
+)
+fn TC_judge_grant_value(tc: *TypeChecker, node: *ASTNode, sym: string, slot: i64, kind: string, value: string)
+    tc.grant_calls.push(node)
+    tc.grant_call_slots.push(slot)
+    tc.grant_call_kinds.push(kind)
+    tc.grant_call_values.push(value)
+    if TC_grant_allows(tc, tc.current_file, kind, value) == false
+        const refusal: string = TC_grant_refusal(tc, tc.current_file, kind, value)
+        TCHint_capability(tc, kind, Cap_effect(kind), value, refusal, TC_grant_pattern(tc.arena, kind, value, false), tc.current_file, node.line)
+    end
+end
+
+@doc(
+    purpose: "Run a held compile-time-value judgment: the value @field(value) passed at @field(node) for the slot @field(slot) of the private function @field(decl), judged against the mark that slot carries once inference has run."
+    why: "The callee's mark at that slot may be inferred from a body walked after the call, so the judgment waits for it; read off the parameter node, where the inference wrote it."
+)
+fn TC_judge_held_grant_value(tc: *TypeChecker, node: *ASTNode, decl: string, slot: i64, value: string)
+    const callee: *ASTNode = TC_marks_callee(tc, decl)
+    if callee == null or slot >= callee.children.length return end
+    const kind: string = ASTNode_grant(callee.children[slot])
+    if kind.length > 0 TC_judge_grant_value(tc, node, decl, slot, kind, value) end
+end
+
+@doc(
+    purpose: "Close the parameter marks under the call edges the body pass recorded (TypeChecker.mark_edges): a private function's parameter that reaches, as it came in, a parameter carrying a mark carries that mark — a grant kind, `@writes` with a `@path`, `@release` — until no mark changes; then re-register the grant rows of the functions that gained one."
+    why: "Marks are transitive — a wrapper over a wrapper needs the inner one settled first, and source order does not supply that — so this is a fixpoint, a worklist over the edges by callee, as the effect and mutation inferences are: an edge is re-read only when its callee gained a mark. A mark only ever goes from absent to present, so the least fixpoint is unique whatever order the work is done in, and recursion, mutual recursion included, settles on the marks the non-recursive paths supply. A `pub` function never gains one (TC_marks_final): its marks are what its callers in other modules read on the page. A parameter that already carries a different grant kind keeps its own; TC_judge_mark_edge reports the conflict."
+)
+fn TC_infer_marks(tc: *TypeChecker)
+    const n: i64 = tc.mark_edges.length
+    if n == 0 return end
+    mut by_callee: HashMap<string, Vec<i64>> = HashMap.new(tc.arena, n * 2 + 16)
+    mut queue: Vec<i64> = Vec.new(tc.arena, n + 1)
+    for e in 0 .. n
+        const name: string = tc.mark_edges[e].callee.lexeme
+        mut list: Vec<i64> = by_callee.get(name) ?? Vec.new(tc.arena, 4)
+        list.push(e)
+        by_callee.insert(name, list)
+        queue.push(e)
+    end
+    mut grown: Vec<*ASTNode> = Vec.new(tc.arena, 16)
+    mut head: i64 = 0
+    loop
+        if head >= queue.length break end
+        const e: i64 = queue[head]
+        head = head + 1
+        mut edge: MarkEdge = tc.mark_edges[e]
+        if TC_mark_edge_propagate(tc, &edge) == false continue end
+        mut seen: bool = false
+        for g in 0 .. grown.length
+            if grown[g] == edge.fn_def seen = true end
+        end
+        if seen == false grown.push(edge.fn_def) end
+        const callers: Result<Vec<i64>> = by_callee.get(edge.fn_def.lexeme)
+        if callers.ok
+            for c in 0 .. callers.value.length
+                queue.push(callers.value[c])
+            end
+        end
+    end
+    for g in 0 .. grown.length
+        TC_register_grants(tc, grown[g])
+    end
+end
+
+@doc(
+    purpose: "Move the marks of the callee's parameter at @field(edge)'s slot onto the parameter the edge passes, when the function passing it is private; true when a mark was added."
+    why: "Each mark is moved on its own terms: a grant kind onto a `string` parameter that carries none (one carrying another kind keeps it — a parameter governs one resource), `@writes` onto a `@path` parameter that reaches a `@writes` one, `@release` onto the handle that reaches a release parameter. Written onto the parameter node, so the grant check, the lifetime checker and every printer read an inferred mark exactly as a written one."
+)
+fn TC_mark_edge_propagate(tc: *TypeChecker, edge: *MarkEdge) -> bool
+    if TC_marks_final(edge.fn_def) return false end
+    if edge.slot >= edge.callee.children.length return false end
+    const cp: *ASTNode = edge.callee.children[edge.slot]
+    if cp == null return false end
+    mut p: *ASTNode = edge.param
+    mut changed: bool = false
+    const kind: string = ASTNode_grant(cp)
+    if kind.length > 0 and ASTNode_grant(p).length == 0 and TC_marks_slots(tc, edge.fn_def)[edge.param_at] == 115
+        mut ann: *ASTAnnex = ASTNode_annex(tc.arena, p)
+        ann.grant = kind
+        changed = true
+    end
+    if ASTNode_writes(cp) and ASTNode_grant(p).eq("path") and ASTNode_writes(p) == false
+        mut wann: *ASTAnnex = ASTNode_annex(tc.arena, p)
+        wann.writes = true
+        changed = true
+    end
+    if ASTNode_releases(cp) and ASTNode_releases(p) == false
+        mut rann: *ASTAnnex = ASTNode_annex(tc.arena, p)
+        rann.releases = true
+        rann.releases_read = true
+        changed = true
+    end
+    return changed
+end
+
+@doc(
+    purpose: "Judge one recorded edge once the marks are final: the parameter it passes must carry every mark the callee's parameter does — E_GRANT_UNMARKED for a grant kind, E_RELEASE_UNMARKED for `@release` — or the obligation the mark carries would stop at this function."
+    why: "On a private function the inference has already moved the marks, so what is left is a parameter that carries ANOTHER grant kind (a parameter governs one resource, and no single mark can say both). On a `pub` function the marks are its published surface, read on the page by callers in other modules, so the diagnostic names the exact mark to write. @field(at)"
+)
+fn TC_judge_mark_edge(tc: *TypeChecker, at: i64)
+    const edge: MarkEdge = tc.mark_edges[at]
+    if edge.slot >= edge.callee.children.length return end
+    const cp: *ASTNode = edge.callee.children[edge.slot]
+    if cp == null return end
+    const p: *ASTNode = edge.param
+    const callee: string = edge.callee.lexeme
+    const kind: string = ASTNode_grant(cp)
+    if kind.length > 0 and ASTNode_grant(p).eq(kind) == false
+        if ASTNode_grant(p).length == 0
+            TCHint_grant_unmarked(tc, p.lexeme, edge.fn_def.lexeme, kind, callee, edge.call.line)
+        else
+            TCHint_grant_conflict(tc, p.lexeme, edge.fn_def.lexeme, ASTNode_grant(p), kind, callee, edge.call.line)
+        end
+    end
+    if ASTNode_releases(cp) and ASTNode_releases(p) == false
+        TCHint_release_unmarked(tc, p.lexeme, edge.fn_def.lexeme, callee, edge.call.line)
+    end
+end

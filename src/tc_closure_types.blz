@@ -1,0 +1,1186 @@
+// =========================================================================
+// tc_closure_types.blz — a call that takes a closure, completed
+// =========================================================================
+// Defines: TC_settle_closures (the one entry point), TC_receiver_call_become_prefix,
+//          TC_names_to_closures, TC_wrap_name, TC_judge_wrap, TC_settle_call,
+//          TC_settle_pipe, TC_settle_chain, TC_closure_body_ty
+// Inbound: TypeChecker_check_expr (before it judges a call) and
+//          TC_resolve_expr_type_raw (before it types one).
+//
+// A closure is written only as the argument of a parameter declared
+// `fn(T) -> R`, so most of what its literal could declare is said already. This
+// file writes that on the tree: the receiver form becomes the prefix call it
+// means, each parameter and return type the literal leaves out is read off the
+// declaration, and the type arguments the call binds are written on the callee.
+// Every later pass then reads the one shape it always read — a prefix call of
+// fully typed literals — and knows no second one.
+// =========================================================================
+
+
+import "src/parser.blz"
+import "src/parser_expr.blz"
+import "src/scope.blz"
+import "src/tc_chain_slots.blz"
+import "src/typechecker.blz"
+import "src/tc_call.blz"
+import "src/tc_callform.blz"
+import "src/tc_failure.blz"
+import "src/tc_generic_call.blz"
+import "src/tc_templates.blz"
+import "src/tc_members.blz"
+import "src/tc_hints.blz"
+import "src/tc_inferred.blz"
+import "src/tc_registries.blz"
+import "src/tc_typeresolve.blz"
+import "src/tc_unknown_fn.blz"
+import "src/ty.blz"
+import "src/chars.blz"
+import "src/decl_index.blz"
+import "src/tc_typenames.blz"
+
+@doc(
+    purpose: "Complete @field(node), when it is a call that takes a closure, before it is judged or typed: the receiver form becomes the prefix call (TC_receiver_call_become_prefix), and each type the literal leaves out is written on it (TC_settle_call, TC_settle_pipe, TC_settle_chain). Any other expression, and one already complete, is left as it is."
+    why: "The question is asked at the two places every reader of a call goes through — its walk and its type — so an operator, a receiver or a slot that asks a call's type before the call is walked reads the completed call, and no position has to announce that it holds one."
+    why: "An instance walk completes nothing: the tree is the template's, shared by every instance, and the template walk completed it in the template's own parameters."
+)
+fn TC_settle_closures(tc: *TypeChecker, node: *ASTNode)
+    if tc.inst != null or node == null return end
+    if node.type == NodeType.Pipeline
+        if node.right != null and node.right.type == NodeType.FunctionCall
+            TC_names_to_closures(tc, node.right)
+            if ASTNode_has_closure_arg(node.right) TC_settle_pipe(tc, node) end
+        end
+        return
+    end
+    if node.type != NodeType.FunctionCall and node.type != NodeType.MethodCall return end
+    TC_names_to_closures(tc, node)
+    if node.type == NodeType.MethodCall
+        // `sum` and `count` end a chain and take no closure of their own; a
+        // link's receiver is the link or the head before it, a call.
+        if node.left != null and (node.left.type == NodeType.MethodCall or node.left.type == NodeType.FunctionCall) and Iter_link_role(node.lexeme) >= 0 and TC_settle_chain(tc, node) return end
+    end
+    if ASTNode_has_closure_arg(node) == false return end
+    if node.type == NodeType.MethodCall
+        if node.annex != null and node.annex.optional_call return end
+        // A NAMESPACE call is the prefix call of the name it flattens to
+        // (`H.make(f)` is `H_make(f)`), and a call on a value the prefix call
+        // of the declaration its receiver names (`v.sort(f)` is
+        // `Vec_sort(&v, f)`).
+        const ns_flat: string = TC_namespace_call_name(tc, node)
+        if ns_flat.length > 0
+            TC_member_become_call(tc, node, ns_flat, node.left.lexeme.concat(tc.arena, ".").concat(tc.arena, node.lexeme))
+        elif TC_receiver_call_become_prefix(tc, node) == false
+            return
+        end
+    end
+    // A pipeline's call is completed with the value piped into it.
+    if node == tc.pipeline_rhs return end
+    TC_settle_call(tc, node, null, 0 - 1)
+end
+
+@doc(
+    purpose: "Turn receiver call @field(node), which takes a closure, into the prefix call it means: `v.sort(fn ...)` becomes `Vec_sort(&v, fn ...)`, its receiver in the slot TC_ufcs_receiver_slot names and by address where the parameter is a pointer. Answers false, and changes nothing, when the receiver names no declaration or the argument count is not the declaration's."
+    why: "A closure is lowered per call site, and every pass that lowers or judges one — codegen's collector, the lifetime checkers, the contract verifier — reads a FunctionCall whose arguments stand in the callee's parameter order. The two spellings are one call, so the checker, which alone knows the receiver's type, makes them one node before anything reads it: no later pass has a second form to know. The dot form used to be refused (E_UFCS_CLOSURE) because the collector never saw it."
+    why: "A receiver typed by a type parameter names a different declaration in each instance, and the node is shared by all of them, so it is left as written."
+)
+fn TC_receiver_call_become_prefix(tc: *TypeChecker, node: *ASTNode) -> bool
+    if node.left == null return false end
+    const recv_ty: *Ty = TC_resolve_expr_type(tc, node.left)
+    if recv_ty == null or TC_ty_is_param_base(tc, recv_ty) return false end
+    const name: string = TC_value_call_name(tc, node, recv_ty)
+    if name.length == 0 return false end
+    mut callee: string = name
+    mut want: i64 = FnSigRegistry_arity(tc.fn_sigs, name)
+    const slot: i64 = TC_ufcs_receiver_slot(tc, node, name)
+    mut declared: *Ty = null
+    if want >= 0
+        declared = FnSigRegistry_param_type(tc.fn_sigs, name, slot)
+    else
+        const gi: i64 = TC_ufcs_generic_index(tc, node, name)
+        if gi < 0 return false end
+        callee = tc.generics.names[gi]
+        want = tc.generics.arities[gi]
+        declared = TC_recv_declared(tc, gi, slot)
+    end
+    mut got: i64 = node.children.length + 1
+    if node == tc.pipeline_rhs got = got + 1 end
+    if got != want return false end
+
+    mut recv: *ASTNode = node.left
+    if TC_passes_by_address(declared, recv_ty)
+        recv = ASTNode.new(tc.arena, NodeType.UnaryOp, "&", node.line)
+        recv.right = node.left
+        if TC_call_is_struct_literal(node.left) == false and TC_has_address(tc, node.left) == false ASTNode_annex(tc.arena, recv).of_temporary = true end
+    end
+    const written: string = TC_receiver_text(tc, node.left, "x").concat(tc.arena, ".").concat(tc.arena, node.lexeme)
+    const args: Vec<*ASTNode> = node.children
+    node.children = ASTNode_no_children(tc.arena)
+    for i in 0 .. args.length + 1
+        if i == slot ASTNode_addChild(node, recv) end
+        if i < args.length ASTNode_addChild(node, args[i]) end
+    end
+    TC_member_become_call(tc, node, callee, written)
+    return true
+end
+
+// ── A function handed over by its name ──────────────────────────────────────
+
+@doc(
+    purpose: "Write each argument of @field(call) that is the name of a function — a declared one, a type's (`Person.age`), a closure parameter — as the closure literal it stands for: `v.map(twice)` becomes `v.map(fn(x) return twice(x) end)`, marked with the name (ASTAnnex.named_fn). Only when @field(call) can name a declaration that takes a closure; a name in any other place stays the value it is not (E_FN_VALUE)."
+    why: "There is no function pointer: a higher-order function is specialized to the closure it is handed, so a function's name can only mean the closure that calls it. Writing that closure here, before the call is completed, is what makes the two spellings one program for every later pass — types, effects, lifetimes, contracts and codegen know one form."
+)
+fn TC_names_to_closures(tc: *TypeChecker, call: *ASTNode)
+    if call.children.length == 0 return end
+    // The index is still the program's in all but the first call after a pass
+    // declares something, which DeclIndex_for reads anew.
+    mut idx: *DeclIndex = tc.decls
+    if idx == null or idx.program != tc.program or idx.count != tc.program.children.length idx = DeclIndex_for(tc) end
+    // A call with written type arguments has its instance's name.
+    const generic_call: bool = call.type == NodeType.FunctionCall and call.left != null and call.left.type == NodeType.Identifier and call.left.left != null
+    mut name: string = call.lexeme
+    if generic_call == false and DeclIndex_may_be_hof(idx, name) == false return end
+    mut any: bool = false
+    for i in 0 .. call.children.length
+        const a: *ASTNode = call.children[i]
+        if a.type == NodeType.Identifier or (a.type == NodeType.BinaryOp and a.lexeme.eq(".")) any = true end
+    end
+    if any == false return end
+    if generic_call
+        if TC_call_is_struct_literal(call) return end
+        const gi: i64 = TC_generic_call_index(tc, call)
+        if gi < 0 return end
+        name = tc.generics.names[gi]
+    end
+    if call.type == NodeType.MethodCall
+        if idx.hof_methods.has(name) == false return end
+    elif idx.hofs.has(name) == false
+        return
+    end
+    for i in 0 .. call.children.length
+        const lit: *ASTNode = TC_named_closure(tc, call.children[i])
+        if lit != null call.children[i] = lit end
+    end
+end
+
+// The closure literal the function name @field(arg) stands for, or null when
+// @field(arg) names no function.
+fn TC_named_closure(tc: *TypeChecker, arg: *ASTNode) -> *ASTNode
+    mut callee: string = arg.lexeme
+    mut written: string = ""
+    mut params: i64 = 0 - 1
+    mut returns: bool = false
+    if arg.type == NodeType.Identifier
+        // A generic function binds no symbol: its template is what it names.
+        const sym: *Symbol = Scope_lookup(tc.current_scope, arg.lexeme)
+        if sym == null and TC_generic_index_by_name(tc, arg.lexeme) < 0 return null end
+        if sym != null and TC_names_fn_value(tc, sym, arg.lexeme) == false return null end
+        written = AST_written_name(tc.arena, arg.lexeme)
+        if sym != null and Ty_names_fn_phantom(sym.ty)
+            params = sym.ty.args.length - 1
+            returns = Ty_is_named(sym.ty.args[params], "void") == false
+        end
+    elif arg.type == NodeType.BinaryOp and arg.lexeme.eq(".") and arg.right != null and TC_ident_is_namespace(tc, arg.left)
+        if TC_is_type_param(tc, arg.left.lexeme) return null end
+        callee = TC_module_member(tc, arg.left.lexeme.concat(tc.arena, "_").concat(tc.arena, arg.right.lexeme))
+        written = arg.left.lexeme.concat(tc.arena, ".").concat(tc.arena, arg.right.lexeme)
+        if TC_callee_decl(tc, callee) == null return null end
+    else
+        return null
+    end
+    mut decl: *ASTNode = null
+    if params < 0
+        // The print family is declared without the one value it takes.
+        decl = TC_callee_decl(tc, callee)
+        if TC_is_print_family(callee)
+            params = 1
+        elif decl == null
+            return null
+        else
+            params = decl.children.length
+            // (With no return type it is a `Result<void>`, whose Error the closure hands on;
+            // where nothing takes one, TC_give_return makes the call a statement.)
+            returns = TC_noreturn_kind(tc, decl.lexeme) == TC_NORET_RESULT or (decl.condition != null and ASTNode_condition_name(decl).eq("void") == false)
+        end
+    end
+
+    mut call: *ASTNode = ASTNode.new(tc.arena, NodeType.FunctionCall, callee, arg.line)
+    if arg.type == NodeType.Identifier
+        call.left = arg
+    else
+        TC_member_become_call(tc, call, callee, written)
+    end
+    mut lit: *ASTNode = ASTNode.new(tc.arena, NodeType.FunctionLiteral, "__closure__", arg.line)
+    // Its parameters go by the names the function gives them, so a report of the
+    // call reads as one written there; one named as the function is would hide it.
+    for i in 0 .. params
+        mut p: string = "x"
+        if params > 1 p = p.concat(tc.arena, String.fromInt(tc.arena, i + 1)) end
+        if decl != null and i < decl.children.length p = decl.children[i].lexeme end
+        if p.eq(callee) p = p.concat(tc.arena, "_") end
+        ASTNode_addChild(lit, ASTNode.new(tc.arena, NodeType.Identifier, p, arg.line))
+        ASTNode_addChild(call, ASTNode.new(tc.arena, NodeType.Identifier, p, arg.line))
+    end
+    lit.body = ASTNode.new(tc.arena, NodeType.Block, "body", arg.line)
+    if returns
+        mut ret: *ASTNode = ASTNode.new(tc.arena, NodeType.ReturnStmt, "return", arg.line)
+        ret.right = call
+        ASTNode_addChild(lit.body, ret)
+    else
+        ASTNode_addChild(lit.body, call)
+    end
+    ASTNode_annex(tc.arena, lit).named_fn = written
+    return lit
+end
+
+// The one call the body of closure literal @field(lit) is, returned or run as a
+// statement, or null for any other body.
+fn TC_closure_only_call(lit: *ASTNode) -> *ASTNode
+    if lit.body == null or lit.body.children.length != 1 or lit.left != null or lit.alt_body != null return null end
+    mut e: *ASTNode = lit.body.children[0]
+    if e != null and e.type == NodeType.ReturnStmt e = e.right end
+    if e == null or (e.type != NodeType.FunctionCall and e.type != NodeType.MethodCall) return null end
+    return e
+end
+
+// The callee of the call that closure literal @field(lit), written for a
+// function's name (ASTAnnex.named_fn), makes: `Person.age` as written, else the
+// name the scope binds.
+fn TC_named_callee(lit: *ASTNode) -> string
+    const e: *ASTNode = TC_closure_only_call(lit)
+    if ASTNode_member(e).length > 0 return ASTNode_member(e) end
+    return e.lexeme
+end
+
+@doc(
+    purpose: "The function closure literal @field(lit), written by the author, calls by its name with exactly the closure's own parameters, all of them and in their order, and does nothing else — `twice` of `fn(x) return twice(x) end`, as written — or \"\"."
+    why: "A call with the dot on a parameter (`fn(a, b) return a.cmp(b) end`) names a method its receiver picks, not a function, so it is no such literal; nor is one that drops the value the function returns."
+)
+fn TC_wrap_name(tc: *TypeChecker, lit: *ASTNode) -> string
+    if ASTNode_named_fn(lit).length > 0 return "" end
+    const e: *ASTNode = TC_closure_only_call(lit)
+    if e == null or e.children.length != lit.children.length or ASTNode_displaces(e) return "" end
+    for i in 0 .. e.children.length
+        const a: *ASTNode = e.children[i]
+        if a.type != NodeType.Identifier or a.lexeme.eq(lit.children[i].lexeme) == false return "" end
+    end
+    mut name: string = e.lexeme
+    mut written: string = ASTNode_member(e)
+    if e.type == NodeType.MethodCall
+        name = TC_namespace_call_name(tc, e)
+        if name.length == 0 return "" end
+        written = e.left.lexeme.concat(tc.arena, ".").concat(tc.arena, e.lexeme)
+    elif TC_call_is_struct_literal(e)
+        return ""
+    elif TC_generic_call_targs(e) != null
+        const gi: i64 = TC_generic_call_index(tc, e)
+        if gi < 0 return "" end
+        name = tc.generics.names[gi]
+    end
+    if written.length == 0 written = AST_written_name(tc.arena, name) end
+    const drops: bool = lit.body.children[0].type != NodeType.ReturnStmt
+    const sym: *Symbol = Scope_lookup(tc.current_scope, name)
+    if sym != null and Ty_names_fn_phantom(sym.ty)
+        if drops and Ty_is_named(sym.ty.args[sym.ty.args.length - 1], "void") == false return "" end
+        return written
+    end
+    if TC_is_print_family(name) return written end
+    const decl: *ASTNode = TC_callee_decl(tc, name)
+    if decl == null or decl.children.length != e.children.length return "" end
+    if drops and decl.condition != null and ASTNode_condition_name(decl).eq("void") == false return "" end
+    return written
+end
+
+// Is closure literal @field(lit) one that only calls a function by its name,
+// and not yet judged (TC_judge_wrap)?
+fn TC_wrap_unasked(tc: *TypeChecker, lit: *ASTNode) -> bool
+    if ASTNode_named_fn(lit).length > 0 or ASTNode_wrap(lit) != ClosureWrap.Unasked return false end
+    if TC_wrap_name(tc, lit).length > 0 return true end
+    ASTNode_annex(tc.arena, lit).wrap = ClosureWrap.Own
+    return false
+end
+
+fn TC_call_wraps_names(tc: *TypeChecker, call: *ASTNode) -> bool
+    mut any: bool = false
+    for i in 0 .. call.children.length
+        if call.children[i].type == NodeType.FunctionLiteral and TC_wrap_unasked(tc, call.children[i]) any = true end
+    end
+    return any
+end
+
+@doc(
+    purpose: "Record on closure literal @field(lit), whose types are complete, whether the name of the function it calls says all it says (ASTAnnex.wrap): it only calls that function (TC_wrap_name), and @field(by_name), the type its parameter has when the name is the argument, is the type the literal has."
+    why: "A closure may write a type its call has no other source for, or the type argument of a generic function that what it is handed does not give; the name alone would be another program, or none. So the refusal (E_FN_WRAPPED) is of a literal the name can replace, and never sends an author to a form that does not compile."
+)
+fn TC_judge_wrap(tc: *TypeChecker, lit: *ASTNode, by_name: *Ty)
+    if TC_wrap_unasked(tc, lit) == false or by_name == null or by_name.args.length != lit.children.length + 1 return end
+    mut same: bool = true
+    mut handed: Vec<*Ty> = Vec.new(tc.arena, lit.children.length)
+    for k in 0 .. lit.children.length
+        const t: *Ty = TC_denotes(tc, lit.children[k].condition)
+        if t == null return end
+        handed.push(t)
+        if Ty_eq(t, by_name.args[k]) == false same = false end
+    end
+    const ret: *Ty = TC_denotes(tc, lit.condition)
+    const want: *Ty = by_name.args[lit.children.length]
+    if ret != null and Ty_eq(ret, want) == false same = false end
+    // The type arguments it writes are the ones the name would take.
+    const e: *ASTNode = TC_closure_only_call(lit)
+    mut w: *ASTNode = TC_generic_call_targs(e)
+    if w != null
+        const gi: i64 = TC_generic_call_index(tc, e)
+        const b: TyBindings = TC_named_bindings(tc, gi, &handed, want)
+        for i in 0 .. b.names.length
+            if b.types[i] == null or w == null or Ty_eq(b.types[i], TC_denotes(tc, w)) == false
+                same = false
+                break
+            end
+            w = w.right
+        end
+    end
+    mut verdict: ClosureWrap = ClosureWrap.Own
+    if same verdict = ClosureWrap.Name end
+    ASTNode_annex(tc.arena, lit).wrap = verdict
+end
+
+@doc(
+    purpose: "E_FN_WRAPPED for closure literal @field(lit), judged to say no more than a name."
+    why: "One that runs a function with no return type as a statement drops its Error, which is refused at that call; its name alone hands the Error on, or is refused too. So whether the name says as much is known with what the function's Error can report, and it is held until then."
+)
+fn TC_judge_wrapped(tc: *TypeChecker, lit: *ASTNode)
+    const name: string = TC_wrap_name(tc, lit)
+    const e: *ASTNode = TC_closure_only_call(lit)
+    if e != null and lit.body.children[0] == e
+        const callee: string = TC_only_callee(tc, e)
+        if TC_noreturn_kind(tc, callee) == TC_NORET_RESULT
+            TC_hold(tc, HeldKind.Wrapped, lit, callee, name, "", 0)
+            return
+        end
+    end
+    TC_report_wrap(tc, lit, name)
+end
+
+// E_FN_WRAPPED for closure literal @field(lit): the function @field(name) says it all.
+fn TC_report_wrap(tc: *TypeChecker, lit: *ASTNode, name: string)
+    mut m: string = "E_FN_WRAPPED: this closure only calls `".concat(tc.arena, name)
+    m = m.concat(tc.arena, "` with its own parameters, which is what the name alone says: pass `").concat(tc.arena, name).concat(tc.arena, "`.")
+    mut fix: string = "Write `".concat(tc.arena, name).concat(tc.arena, "` as the argument, in place of the whole `fn(")
+    for i in 0 .. lit.children.length
+        if i > 0 fix = fix.concat(tc.arena, ", ") end
+        fix = fix.concat(tc.arena, lit.children[i].lexeme)
+    end
+    fix = fix.concat(tc.arena, ") ... end`.")
+    TypeChecker_error_with_fix(tc, m, lit.line, TCHintAction_hint(), lit.line, "", "", fix)
+end
+
+// The bindings of generic function @field(gi) called with values of the types
+// @field(handed) for a result of type @field(ret), each null where unknown.
+fn TC_named_bindings(tc: *TypeChecker, gi: i64, handed: *Vec<*Ty>, ret: *Ty) -> TyBindings
+    mut b: TyBindings = ClosureCall_bindings(tc, gi)
+    if gi < 0 return b end
+    const decl: *ASTNode = TC_callee_decl(tc, tc.generics.names[gi])
+    for k in 0 .. handed.length
+        if k < decl.children.length ClosureCall_bind(tc, &b, TC_denotes(tc, decl.children[k].condition), handed[k]) end
+    end
+    ClosureCall_bind(tc, &b, TC_denotes(tc, decl.condition), ret)
+    return b
+end
+
+// The type `fn(first, second) -> ret` — `fn(second) -> ret` with no
+// @field(first) — or null when @field(ret) is not known.
+fn TC_fn_ty(tc: *TypeChecker, first: *Ty, second: *Ty, ret: *Ty) -> *Ty
+    if ret == null return null end
+    mut sig: Vec<*Ty> = Vec.new(tc.arena, 3)
+    if first != null sig.push(first) end
+    sig.push(second)
+    return Ty_fn_signature(tc.arena, sig, ret)
+end
+
+// The name of the declaration that @field(e), the one call of a closure, calls: a
+// generic function's is its template's.
+fn TC_only_callee(tc: *TypeChecker, e: *ASTNode) -> string
+    if e.type == NodeType.MethodCall return TC_namespace_call_name(tc, e) end
+    return TC_written_template_name(tc, e)
+end
+
+@doc(
+    purpose: "The type, as `fn(...) -> R`, of the function closure literal @field(lit) calls by its name (ASTAnnex.named_fn, TC_wrap_name), or null when it has none to read. A generic function's is the one it has when it is handed values of the types @field(handed) for a result of type @field(ret), and null when they leave a type argument open."
+)
+fn TC_named_sig(tc: *TypeChecker, lit: *ASTNode, handed: *Vec<*Ty>, ret: *Ty) -> *Ty
+    const e: *ASTNode = TC_closure_only_call(lit)
+    if e == null return null end
+    const name: string = TC_only_callee(tc, e)
+    const sym: *Symbol = Scope_lookup(tc.current_scope, name)
+    if sym != null and Ty_names_fn_phantom(sym.ty) return sym.ty end
+    const gi: i64 = TC_generic_index_by_name(tc, name)
+    const decl: *ASTNode = TC_callee_decl(tc, name)
+    if decl == null or TC_is_print_family(name) return null end
+    const b: TyBindings = TC_named_bindings(tc, gi, handed, ret)
+    mut sig: Vec<*Ty> = Vec.new(tc.arena, decl.children.length + 1)
+    for i in 0 .. decl.children.length
+        sig.push(ClosureCall_known(tc, &b, TC_denotes(tc, decl.children[i].condition)))
+    end
+    mut out: *Ty = TC_ty(tc, "void")
+    if decl.condition != null
+        out = ClosureCall_known(tc, &b, TC_denotes(tc, decl.condition))
+    elif TC_noreturn_kind(tc, name) == TC_NORET_RESULT
+        out = TC_implicit_ret_node(tc).denotes
+    end
+    if out == null return null end
+    return Ty_fn_signature(tc.arena, sig, out)
+end
+
+// The type the function closure literal @field(lit) calls by its name returns,
+// handed values of the types @field(first) (when not null) and @field(second).
+fn TC_named_ret(tc: *TypeChecker, lit: *ASTNode, first: *Ty, second: *Ty) -> *Ty
+    mut handed: Vec<*Ty> = Vec.new(tc.arena, 2)
+    if first != null or lit.children.length > 1 handed.push(first) end
+    handed.push(second)
+    const sig: *Ty = TC_named_sig(tc, lit, &handed, null)
+    if sig == null or Ty_is_named(sig.args[sig.args.length - 1], "void") return null end
+    return sig.args[sig.args.length - 1]
+end
+
+// The name @field(name) of the function that the call @field(e) stands for, as a call
+// that is written out needs it: with the type arguments the slot gave it.
+fn TC_named_spelled(tc: *TypeChecker, e: *ASTNode, name: string) -> string
+    if e == null or e.type != NodeType.FunctionCall return name end
+    if TC_generic_call_template(tc, e) < 0 return name end
+    return name.concat(tc.arena, TC_generic_call_targs_shown(tc, e))
+end
+
+@doc(
+    purpose: "Write on the call that closure literal @field(lit) makes for a generic function's name the type arguments the literal's parameters give it, with a result of type @field(ret) where that is known: `v.map(same)` over a `Vec<i64>` calls `same<i64>`."
+    why: "A name has no place for a type argument, and needs none: the parameter it fills declares what the function is handed and what it returns."
+)
+fn TC_give_named_targs(tc: *TypeChecker, lit: *ASTNode, ret: *Ty)
+    if ASTNode_named_fn(lit).length == 0 return end
+    const e: *ASTNode = TC_closure_only_call(lit)
+    if e == null or e.type != NodeType.FunctionCall or TC_generic_call_targs(e) != null return end
+    const gi: i64 = TC_generic_index_by_name(tc, e.lexeme)
+    if gi < 0 return end
+    mut handed: Vec<*Ty> = Vec.new(tc.arena, lit.children.length)
+    for i in 0 .. lit.children.length
+        handed.push(TC_denotes(tc, lit.children[i].condition))
+    end
+    const b: TyBindings = TC_named_bindings(tc, gi, &handed, ret)
+    if ClosureCall_complete(&b) TC_write_targs(tc, e, &b) end
+end
+
+// ── The types a call binds ──────────────────────────────────────────────────
+
+// The type parameters a closure-taking call binds, by name, each with the type
+// bound to it: a parameter nothing binds yet has none. An empty `names` is a
+// callee that is no template.
+fn ClosureCall_bindings(tc: *TypeChecker, gi: i64) -> TyBindings
+    mut b: TyBindings = TyBindings.new(tc.arena, 4)
+    if gi < 0 return b end
+    mut k: i64 = 0
+    loop
+        const p: string = Parser_name_at(tc.arena, tc.generics.type_params[gi], k)
+        if p.length == 0 break end
+        TyBindings_add(&b, p, null)
+        k = k + 1
+    end
+    return b
+end
+
+// Does @field(call) name no declaration — an unknown function, or a method its
+// receiver's type has none of?
+fn TC_call_names_nothing(tc: *TypeChecker, call: *ASTNode) -> bool
+    if call == null return false end
+    if call.type == NodeType.FunctionCall return TC_call_is_struct_literal(call) == false and TC_generic_call_targs(call) == null and TC_callee_unresolved(tc, call.lexeme) end
+    if call.type != NodeType.MethodCall return false end
+    mut name: string = TC_namespace_call_name(tc, call)
+    if name.length == 0
+        const recv_ty: *Ty = TC_resolve_expr_type(tc, call.left)
+        if recv_ty == null or TC_ty_is_param_base(tc, recv_ty) return false end
+        name = TC_value_call_name(tc, call, recv_ty)
+        if name.length == 0 return true end
+        if TC_ufcs_generic_index(tc, call, name) >= 0 return false end
+    end
+    return TC_callee_unresolved(tc, name)
+end
+
+// Is every parameter of @field(b) bound?
+fn ClosureCall_complete(b: *TyBindings) -> bool
+    for i in 0 .. b.names.length
+        if b.types[i] == null return false end
+    end
+    return true
+end
+
+@doc(
+    purpose: "Bind the type parameters the declared type @field(declared) names to what they are in the type @field(actual), leaving one that is bound already as it is. Binds nothing where the two shapes do not match."
+    why: "The sources of a binding are read from the one that knows most to the one that knows least, so the first to name a parameter decides it, and a later source that disagrees is the argument check's to report, at the argument."
+)
+fn ClosureCall_bind(tc: *TypeChecker, b: *TyBindings, declared: *Ty, actual: *Ty)
+    if declared == null or actual == null or b.names.length == 0 return end
+    if actual.base.eq("null") or actual.base.startsWith("__") return end
+    mut m: TyMatch = TyMatch { ok: true, pr: tc.ty_print, names: b.names, bound: Vec.new(tc.arena, b.names.length + 1), bound_ty: Vec.new(tc.arena, b.names.length + 1) }
+    for i in 0 .. b.names.length
+        m.bound.push("")
+        m.bound_ty.push(null)
+    end
+    if Ty_match_at(tc.arena, &m, declared, actual) == false return end
+    for i in 0 .. b.names.length
+        if b.types[i] == null and m.bound_ty[i] != null b.types[i] = m.bound_ty[i] end
+    end
+end
+
+// The declared type @field(t) under the bindings @field(b), or null while it
+// names a parameter nothing binds yet.
+fn ClosureCall_known(tc: *TypeChecker, b: *TyBindings, t: *Ty) -> *Ty
+    if t == null return null end
+    mut open: Vec<string> = Vec.new(tc.arena, 4)
+    for i in 0 .. b.names.length
+        if b.types[i] == null open.push(b.names[i]) end
+    end
+    if Ty_names_any(t, &open) return null end
+    if b.names.length == 0 return t end
+    return Ty_subst(tc.arena, t, b)
+end
+
+@doc(
+    purpose: "The type node an author would write for @field(t), at @field(line): its base and stars as the lexeme, its arguments the chain that hangs off it, each node keeping the type it denotes. Null for a type with no spelling — a part of a type parameter's value (Ty.dep)."
+    why: "A type read off a declaration is written on the closure literal as its author could have written it, so every reader of an annotation reads this one. It is marked as left out (ASTAnnex.left_out): the file spells no such name, so it owes no import for it, as a binding with no annotation owes none for its value's type."
+)
+fn Ty_write_node(arena: *Arena, t: *Ty, line: i64) -> *ASTNode
+    if t == null or t.dep > 0 return null end
+    mut lexeme: string = t.base
+    for i in 0 .. t.ptrs
+        lexeme = lexeme.concat(arena, "*")
+    end
+    mut out: *ASTNode = ASTNode.new(arena, NodeType.Identifier, lexeme, line)
+    out.denotes = t
+    ASTNode_annex(arena, out).left_out = true
+    mut last: *ASTNode = null
+    for i in 0 .. t.args.length
+        const a: *ASTNode = Ty_write_node(arena, t.args[i], line)
+        if a == null return null end
+        if last == null
+            out.left = a
+        else
+            last.right = a
+        end
+        last = a
+    end
+    return out
+end
+
+@doc(
+    purpose: "Complete the prefix call @field(call), which takes a closure: bind its callee's type parameters from what the call says, write on each closure literal the parameter and return types it leaves out, and write the type arguments on the callee when no written argument carries them (TC_call_targs). @field(piped), when not null, fills parameter @field(piped_slot)."
+    why: "The sources, in order of how much each knows: the type arguments written, the typed arguments, the types the closures write, the slot the result flows into, a literal argument (an i64 only because nothing said otherwise), and last the type a closure's body returns, which is read once its parameters have theirs. So `const t: f64 = v.fold(0, fn(acc, x) ...)` folds an f64 and `v.map(fn(p) return p.name end)` maps to strings."
+    why: "What nothing says is left out, and is reported where it is missing: E_DECL_TYPE at a parameter, E_RETURN_VALUE at a `return`, E_TARG_CTX at the call."
+)
+fn TC_settle_call(tc: *TypeChecker, call: *ASTNode, piped: *ASTNode, piped_slot: i64)
+    if TC_call_is_struct_literal(call) or TC_call_through_binding(tc, call) return end
+    const wrote: *ASTNode = TC_generic_call_targs(call)
+    mut gi: i64 = 0 - 1
+    if wrote != null
+        gi = TC_generic_call_index(tc, call)
+        if gi < 0 return end
+    else
+        gi = TC_generic_index_by_name(tc, call.lexeme)
+    end
+    mut decl_name: string = call.lexeme
+    if gi >= 0 decl_name = tc.generics.names[gi] end
+    const decl: *ASTNode = TC_callee_decl(tc, decl_name)
+    if decl == null return end
+    mut given: i64 = call.children.length
+    if piped != null given = given + 1 end
+    if given != decl.children.length return end
+
+    mut b: TyBindings = ClosureCall_bindings(tc, gi)
+    if wrote != null
+        mut w: *ASTNode = wrote
+        for i in 0 .. b.names.length
+            if w == null break end
+            b.types[i] = TC_denotes(tc, w)
+            w = w.right
+        end
+    end
+    const wraps: bool = TC_call_wraps_names(tc, call)
+    if wraps == false and TC_call_is_settled(call, &b, wrote) return end
+    // What the call would bind with each of those closures written as the name
+    // it calls: its answer is the other's when nothing the closure writes was
+    // needed (TC_judge_wrap).
+    mut by_name: TyBindings = b
+    if wraps
+        by_name = TyBindings.new(tc.arena, b.names.length + 1)
+        for i in 0 .. b.names.length
+            TyBindings_add(&by_name, b.names[i], b.types[i])
+        end
+        ClosureCall_read(tc, &by_name, call, decl, piped, piped_slot, true)
+    end
+    ClosureCall_read(tc, &b, call, decl, piped, piped_slot, false)
+
+    for i in 0 .. call.children.length
+        const lit: *ASTNode = call.children[i]
+        if lit.type != NodeType.FunctionLiteral continue end
+        const sig: *Ty = TC_denotes(tc, decl.children[Call_written_param(i, piped_slot)].condition)
+        if Ty_names_fn_phantom(sig) == false continue end
+        for k in 0 .. lit.children.length
+            if k + 1 < sig.args.length TC_give_type(tc, lit.children[k], ClosureCall_known(tc, &b, sig.args[k])) end
+        end
+        TC_give_named_targs(tc, lit, ClosureCall_known(tc, &b, sig.args[sig.args.length - 1]))
+        const ret: *Ty = sig.args[sig.args.length - 1]
+        if lit.condition == null and ClosureCall_known(tc, &b, ret) == null ClosureCall_bind(tc, &b, ret, TC_closure_body_ty(tc, lit)) end
+        TC_give_return(tc, lit, ClosureCall_known(tc, &b, ret))
+        if wraps TC_judge_wrap(tc, lit, ClosureCall_known(tc, &by_name, sig)) end
+    end
+
+    if gi < 0 or wrote != null or ClosureCall_complete(&b) == false return end
+    // Left unwritten where every reader of the call deduces the same ones.
+    const deduced: Vec<*Ty> = TC_call_targs(tc, call, call.lexeme)
+    mut agree: bool = piped == null and deduced.length == b.types.length
+    if agree
+        for i in 0 .. deduced.length
+            if Ty_eq(deduced[i], b.types[i]) == false agree = false end
+        end
+    end
+    if agree == false TC_write_targs(tc, call, &b) end
+end
+
+@doc(
+    purpose: "Bind the type parameters @field(b) of the template @field(decl) that @field(call) names from what the call says, in order: its typed arguments, the types its closures write, the slot its result flows into, the types of a function handed over by its name, and a literal argument's default. @field(as_names) reads a closure that only calls a function (TC_wrap_name) as if the call had been written with that function's name."
+    why: "A function's declared types come after the slot, as the type a closure's body returns does: `const w: Vec<i64> = v.map(narrow)` holds i64s, whichever way `narrow`'s closure is written. They come before a literal's, which is an i64 only because nothing said otherwise."
+)
+fn ClosureCall_read(tc: *TypeChecker, b: *TyBindings, call: *ASTNode, decl: *ASTNode, piped: *ASTNode, piped_slot: i64, as_names: bool)
+    if piped != null ClosureCall_bind(tc, b, TC_denotes(tc, decl.children[piped_slot].condition), TC_canonical_value_type(tc, piped)) end
+    for i in 0 .. call.children.length
+        const arg: *ASTNode = call.children[i]
+        if arg.type == NodeType.FunctionLiteral or TC_is_literal_value(arg) continue end
+        const declared: *Ty = TC_denotes(tc, decl.children[Call_written_param(i, piped_slot)].condition)
+        if b.names.length > 0 and Ty_names_any(declared, &b.names) ClosureCall_bind(tc, b, declared, TC_canonical_value_type(tc, arg)) end
+    end
+    for i in 0 .. call.children.length
+        const lit: *ASTNode = call.children[i]
+        if lit.type != NodeType.FunctionLiteral or (as_names and TC_wrap_name(tc, lit).length > 0) continue end
+        const sig: *Ty = TC_denotes(tc, decl.children[Call_written_param(i, piped_slot)].condition)
+        if Ty_names_fn_phantom(sig) == false continue end
+        for k in 0 .. lit.children.length
+            if k + 1 < sig.args.length and lit.children[k].condition != null ClosureCall_bind(tc, b, sig.args[k], TC_denotes(tc, lit.children[k].condition)) end
+        end
+        if lit.condition != null ClosureCall_bind(tc, b, sig.args[sig.args.length - 1], TC_denotes(tc, lit.condition)) end
+    end
+    if call.slot_fixed == false ClosureCall_bind(tc, b, TC_denotes(tc, decl.condition), call.slot_ty) end
+    ClosureCall_read_names(tc, b, call, decl, piped_slot, as_names)
+    for i in 0 .. call.children.length
+        const arg: *ASTNode = call.children[i]
+        if TC_is_literal_value(arg) ClosureCall_bind(tc, b, TC_denotes(tc, decl.children[Call_written_param(i, piped_slot)].condition), TC_canonical_value_type(tc, arg)) end
+    end
+    // A generic function's own type arguments come from what it is handed, which
+    // the literals may only now have said.
+    ClosureCall_read_names(tc, b, call, decl, piped_slot, as_names)
+end
+
+// Bind @field(b) from the declared types of each function @field(call) is
+// handed by its name — or, with @field(as_names), through a closure that only
+// calls it.
+fn ClosureCall_read_names(tc: *TypeChecker, b: *TyBindings, call: *ASTNode, decl: *ASTNode, piped_slot: i64, as_names: bool)
+    for i in 0 .. call.children.length
+        const lit: *ASTNode = call.children[i]
+        if lit.type != NodeType.FunctionLiteral continue end
+        if ASTNode_named_fn(lit).length == 0 and (as_names == false or TC_wrap_name(tc, lit).length == 0) continue end
+        const sig: *Ty = TC_denotes(tc, decl.children[Call_written_param(i, piped_slot)].condition)
+        if Ty_names_fn_phantom(sig) == false continue end
+        mut handed: Vec<*Ty> = Vec.new(tc.arena, sig.args.length)
+        for k in 0 .. sig.args.length - 1
+            handed.push(ClosureCall_known(tc, b, sig.args[k]))
+        end
+        const own: *Ty = TC_named_sig(tc, lit, &handed, ClosureCall_known(tc, b, sig.args[sig.args.length - 1]))
+        if own == null continue end
+        for k in 0 .. own.args.length - 1
+            if k + 1 < sig.args.length ClosureCall_bind(tc, b, sig.args[k], own.args[k]) end
+        end
+        const ret: *Ty = own.args[own.args.length - 1]
+        if Ty_is_named(ret, "void") == false ClosureCall_bind(tc, b, sig.args[sig.args.length - 1], ret) end
+    end
+end
+
+// Has @field(call) nothing left to complete: its literals write every type, and
+// so does the callee, or it takes none?
+fn TC_call_is_settled(call: *ASTNode, b: *TyBindings, wrote: *ASTNode) -> bool
+    if b.names.length > 0 and wrote == null return false end
+    for i in 0 .. call.children.length
+        const lit: *ASTNode = call.children[i]
+        if lit.type != NodeType.FunctionLiteral continue end
+        if lit.condition == null return false end
+        for k in 0 .. lit.children.length
+            if lit.children[k].condition == null return false end
+        end
+    end
+    return true
+end
+
+// Is @field(e) a literal, whose type is only its default (ASTNode_literal_type_name)
+// — a signed number included?
+fn TC_is_literal_value(e: *ASTNode) -> bool
+    return ASTNode_literal_type_name(e).length > 0
+end
+
+// Write type @field(t) on closure parameter @field(param), when it declares none.
+fn TC_give_type(tc: *TypeChecker, param: *ASTNode, t: *Ty)
+    if param == null or param.condition != null or t == null return end
+    param.condition = Ty_write_node(tc.arena, t, param.line)
+end
+
+// Write return type @field(t) on closure literal @field(lit), when it declares
+// none; `void` is what a literal that declares none returns. One written for the
+// name of a function with no return type then runs it as a statement, whose Error
+// is asked for as any statement's is (TC_check_dropped_result).
+fn TC_give_return(tc: *TypeChecker, lit: *ASTNode, t: *Ty)
+    if lit.condition != null or t == null return end
+    if Ty_is_named(t, "void")
+        if ASTNode_named_fn(lit).length == 0 return end
+        const e: *ASTNode = TC_closure_only_call(lit)
+        if e != null and TC_noreturn_kind(tc, TC_only_callee(tc, e)) == TC_NORET_RESULT lit.body.children[0] = e end
+        return
+    end
+    lit.condition = Ty_write_node(tc.arena, t, lit.line)
+end
+
+@doc(
+    purpose: "Write the bindings @field(b) on the callee of @field(call) as the type arguments an author would write — `Vec_map(&v, f)` becomes `Vec_map<i64, string>(&v, f)` — in the shape the parser gives them: the chain on the callee, and the instance's name (Ty_instance_name), a generic struct's member taking them after the struct's name."
+    why: "Which instance the call performs is decided here, from sources codegen has no scope to read again (a closure's body, a bare parameter's binding), so it is written where every pass reads it."
+)
+fn TC_write_targs(tc: *TypeChecker, call: *ASTNode, b: *TyBindings)
+    mut first: *ASTNode = null
+    mut last: *ASTNode = null
+    for i in 0 .. b.types.length
+        const a: *ASTNode = Ty_write_node(tc.arena, b.types[i], call.line)
+        if a == null return end
+        if last == null
+            first = a
+        else
+            last.right = a
+        end
+        last = a
+    end
+    const tmpl: string = call.lexeme
+    mut head: string = tmpl
+    mut tail: string = ""
+    if GenericTemplateRegistry_struct(tc.generics, tmpl) < 0
+        for i in 1 .. tmpl.length - 1
+            if tmpl[i] == CH_UNDERSCORE and GenericTemplateRegistry_struct(tc.generics, tmpl.slice(tc.arena, 0, i)) >= 0
+                head = tmpl.slice(tc.arena, 0, i)
+                tail = tmpl.slice(tc.arena, i + 1, tmpl.length)
+            end
+        end
+    end
+    call.left.left = first
+    call.left.lexeme = Ty_instance_name(tc.arena, head, Mangle_targ_block(tc.arena, first), tail)
+    call.lexeme = call.left.lexeme
+    mut ann: *ASTAnnex = ASTNode_annex(tc.arena, call.left)
+    ann.targ_at = Ty_segment_length(head, 0, head.length)
+end
+
+@doc(
+    purpose: "Complete the right-hand call of pipeline @field(pipe), which takes a closure (TC_settle_call): the piped value fills the first parameter its type matches that leaves each closure a parameter declared `fn(...)`."
+)
+fn TC_settle_pipe(tc: *TypeChecker, pipe: *ASTNode)
+    const call: *ASTNode = pipe.right
+    mut name: string = call.lexeme
+    if TC_generic_call_targs(call) != null
+        const gi: i64 = TC_generic_call_index(tc, call)
+        if gi < 0 return end
+        name = tc.generics.names[gi]
+    end
+    const decl: *ASTNode = TC_callee_decl(tc, name)
+    if decl == null or decl.children.length != call.children.length + 1 return end
+    const piped_t: *Ty = TC_canonical_value_type(tc, pipe.left)
+    if piped_t == null return end
+    for slot in 0 .. decl.children.length
+        mut fits: bool = true
+        for i in 0 .. call.children.length
+            const p: *ASTNode = decl.children[Call_written_param(i, slot)]
+            if ASTNode_is_fn_type(p.condition) != (call.children[i].type == NodeType.FunctionLiteral) fits = false end
+        end
+        const declared: *Ty = TC_denotes(tc, decl.children[slot].condition)
+        if fits and declared != null and declared.ptrs <= piped_t.ptrs and (declared.args.length == 0 or Ty_same_shape(piped_t, declared))
+            TC_settle_call(tc, call, pipe.left, slot)
+            return
+        end
+    end
+end
+
+@doc(
+    purpose: "Write the types the closures of the fused chain ending at @field(node) leave out, from the source to @field(node): each link's literal takes the elements the link before it hands on. Answers whether @field(node) is a link of a chain."
+    why: "A chain's links have no declaration to read (TC_iter_terminal_type): a `map`'s literal returns the next link's element, `filter`, `any` and `all` a bool, and `fold`'s literal the accumulator — the type it writes, else the chain's slot's, else its initial value's."
+)
+fn TC_settle_chain(tc: *TypeChecker, node: *ASTNode) -> bool
+    mut links: Vec<*ASTNode> = Vec.new(tc.arena, 4)
+    const head: *ASTNode = Iter_links(node, &links)
+    if head == null return false end
+    mut elem: *Ty = null
+    if Iter_is_receiver_head(head)
+        if TC_is_vec_receiver(tc, head) == false return false end
+        elem = TC_first_targ(tc, head.left)
+    elif Iter_is_prefix_head(head)
+        if head.left != null and head.left.left != null
+            elem = TC_denotes(tc, head.left.left)
+        elif head.children.length > 0
+            elem = TC_first_targ(tc, TC_addr_operand(head.children[0]))
+        end
+    else
+        return false
+    end
+    for back in 0 .. links.length
+        const link: *ASTNode = links[links.length - 1 - back]
+        // The last link is settled first, and each one before it says what the
+        // next is handed.
+        TC_names_to_closures(tc, link)
+        const role: i64 = Iter_link_role(link.lexeme)
+        if role == ITER_L_COLLECT
+            TC_collect_to_fold(tc, link, elem)
+            continue
+        end
+        const lit: *ASTNode = Iter_closure_of(link)
+        if lit == null or lit.type != NodeType.FunctionLiteral continue end
+        if role == ITER_L_FOLD
+            mut acc: *Ty = TC_closure_ret_type(tc, lit)
+            if acc == null and lit.children.length > 0 acc = TC_denotes(tc, lit.children[0].condition) end
+            const init: *ASTNode = link.children[0]
+            const told: bool = acc != null
+            if acc == null and TC_is_literal_value(init) == false acc = TC_canonical_value_type(tc, init) end
+            if told == false and acc != null link.scope = ITER_ACC_OF_FIRST end
+            if acc == null and link.slot_fixed == false acc = link.slot_ty end
+            if acc == null and ASTNode_named_fn(lit).length > 0 acc = TC_named_ret(tc, lit, acc, elem) end
+            if acc == null acc = TC_canonical_value_type(tc, init) end
+            if lit.children.length > 0 TC_give_type(tc, lit.children[0], acc) end
+            if lit.children.length > 1 TC_give_type(tc, lit.children[1], elem) end
+            TC_give_named_targs(tc, lit, acc)
+            TC_give_return(tc, lit, acc)
+            if TC_wrap_unasked(tc, lit)
+                mut by_name: *Ty = null
+                if TC_is_literal_value(init) == false by_name = TC_canonical_value_type(tc, init) end
+                if by_name == null and link.slot_fixed == false by_name = link.slot_ty end
+                if by_name == null by_name = TC_named_ret(tc, lit, null, elem) end
+                if by_name == null by_name = TC_canonical_value_type(tc, init) end
+                TC_judge_wrap(tc, lit, TC_fn_ty(tc, by_name, elem, by_name))
+            end
+            continue
+        end
+        if lit.children.length > 0 TC_give_type(tc, lit.children[0], elem) end
+        TC_give_named_targs(tc, lit, null)
+        const wraps: bool = TC_wrap_unasked(tc, lit)
+        if role == ITER_L_MAP
+            if lit.condition == null TC_give_return(tc, lit, TC_closure_body_ty(tc, lit)) end
+            if wraps TC_judge_wrap(tc, lit, TC_fn_ty(tc, null, elem, TC_named_ret(tc, lit, null, elem))) end
+            elem = TC_closure_ret_type(tc, lit)
+        elif role != ITER_L_EACH
+            TC_give_return(tc, lit, TC_ty(tc, "bool"))
+            if wraps TC_judge_wrap(tc, lit, TC_fn_ty(tc, null, elem, TC_ty(tc, "bool"))) end
+        else
+            TC_give_return(tc, lit, TC_ty(tc, "void"))
+            if wraps TC_judge_wrap(tc, lit, TC_fn_ty(tc, null, elem, TC_ty(tc, "void"))) end
+        end
+    end
+    return true
+end
+
+@doc(
+    purpose: "Write out the `collect()` that ends the lazy chain at @field(call), whose elements are of the type @field(elem), as the `fold` it stands for: a new Vec in this site's arena, and a closure that pushes each element on it."
+    why: "A chain is one loop with no intermediate, and a Vec is one more thing it can be reduced to. Written as the fold, every later pass — effects, the lifetime model, the contract verifier, codegen — reads a form it knows, and what is stored in which arena is judged as it is for the loop an author would write."
+    why: "The arena is the one an f-string takes at the same place: the ambient one, else the arena in scope (TC_arena_in_scope). The source Vec's own, which the eager `v.map(f)` allocates in, would make a chain over a caller's Vec grow the caller's arena without a word at the call."
+)
+fn TC_collect_to_fold(tc: *TypeChecker, call: *ASTNode, elem: *Ty)
+    // Left as written, it is reported once, where it is checked
+    // (TC_report_collect); an element no type is known of, where it is made.
+    const here: string = TC_arena_in_scope(tc)
+    if call.children.length > 0 or here.length == 0 or elem == null or Ty_is_named(elem, "void") return end
+    const line: i64 = call.line
+    mut into: *ASTNode = ASTNode.new(tc.arena, NodeType.Identifier, here, line)
+    if here.startsWith("&")
+        into = ASTNode.new(tc.arena, NodeType.UnaryOp, "&", line)
+        into.right = ASTNode.new(tc.arena, NodeType.Identifier, here.slice(tc.arena, 1, here.length), line)
+    end
+    mut init: *ASTNode = ASTNode.new(tc.arena, NodeType.FunctionCall, "Vec_new", line)
+    init.left = ASTNode.new(tc.arena, NodeType.Identifier, "Vec_new", line)
+    ASTNode_addChild(init, into)
+    ASTNode_addChild(init, ASTNode.new(tc.arena, NodeType.NumberLiteral, "8", line))
+    mut of: TyBindings = TyBindings.new(tc.arena, 1)
+    TyBindings_add(&of, "T", elem)
+    TC_write_targs(tc, init, &of)
+
+    // fn(sofar: Vec<T>, x: T) -> Vec<T>  mut out = sofar  out.push(x)  return out  end
+    mut elems: Vec<*Ty> = Vec.new(tc.arena, 1)
+    elems.push(elem)
+    const vec_ty: *Ty = Ty_generic(tc.arena, "Vec", elems, 0)
+    mut lit: *ASTNode = ASTNode.new(tc.arena, NodeType.FunctionLiteral, "__closure__", line)
+    ASTNode_addChild(lit, ASTNode.new(tc.arena, NodeType.Identifier, "sofar", line))
+    ASTNode_addChild(lit, ASTNode.new(tc.arena, NodeType.Identifier, "x", line))
+    TC_give_type(tc, lit.children[0], vec_ty)
+    TC_give_type(tc, lit.children[1], elem)
+    TC_give_return(tc, lit, vec_ty)
+    lit.body = ASTNode.new(tc.arena, NodeType.Block, "body", line)
+    mut out: *ASTNode = ASTNode.new(tc.arena, NodeType.VariableDecl, "out", line)
+    out.right = ASTNode.new(tc.arena, NodeType.Identifier, "sofar", line)
+    out.scope = "mut"
+    ASTNode_addChild(lit.body, out)
+    mut push: *ASTNode = ASTNode.new(tc.arena, NodeType.MethodCall, "push", line)
+    push.left = ASTNode.new(tc.arena, NodeType.Identifier, "out", line)
+    ASTNode_addChild(push, ASTNode.new(tc.arena, NodeType.Identifier, "x", line))
+    ASTNode_addChild(lit.body, push)
+    mut ret: *ASTNode = ASTNode.new(tc.arena, NodeType.ReturnStmt, "return", line)
+    ret.right = ASTNode.new(tc.arena, NodeType.Identifier, "out", line)
+    ASTNode_addChild(lit.body, ret)
+
+    ASTNode_addChild(call, init)
+    ASTNode_addChild(call, lit)
+    ASTNode_annex(tc.arena, call).named_fn = call.lexeme
+    call.lexeme = "fold"
+end
+
+// Report the `collect()` at @field(call), the end of a chain, that
+// TC_collect_to_fold left as written.
+fn TC_report_collect(tc: *TypeChecker, call: *ASTNode)
+    if call.children.length > 0
+        TypeChecker_error_with_fix(tc, "E_ARITY: `collect` takes no argument.", call.line, TCHintAction_hint(), call.line, "", "", "It ends a chain in a new Vec, in the ambient arena: `v.iter().map(f).collect()`.")
+    elif TC_arena_in_scope(tc).length == 0
+        TypeChecker_error(tc, "L013: `collect()` allocates the Vec it returns, and there is no arena here to allocate it in. Fix: ".concat(tc.arena, TC_arena_take_here(tc)).concat(tc.arena, "."), call.line)
+    else
+        mut links: Vec<*ASTNode> = Vec.new(tc.arena, 4)
+        Iter_links(call, &links)
+        for i in 0 .. links.length
+            if Iter_link_role(links[i].lexeme) != ITER_L_MAP continue end
+            // The last `map` makes the elements.
+            const lit: *ASTNode = Iter_closure_of(links[i])
+            if lit == null or lit.type != NodeType.FunctionLiteral or lit.condition != null or TC_returns_value(lit.body) return end
+            mut m: string = "E_TARG_CTX: `collect()` makes a Vec of what the last `map` returns, and "
+            if ASTNode_named_fn(lit).length > 0
+                m = m.concat(tc.arena, "`").concat(tc.arena, ASTNode_named_fn(lit)).concat(tc.arena, "` returns no value.")
+            else
+                m = m.concat(tc.arena, "this closure returns no value.")
+            end
+            TypeChecker_error_with_fix(tc, m, lit.line, TCHintAction_hint(), lit.line, "", "", "To run it for its effects only, end the chain in it: `.for_each(f)`, in place of `.map(f).collect()`. Else `return` a value on every path.")
+            return
+        end
+    end
+end
+
+// Does any `return` in @field(n) give a value? A closure written inside
+// returns from itself.
+fn TC_returns_value(n: *ASTNode) -> bool
+    if n == null or n.type == NodeType.FunctionLiteral return false end
+    if n.type == NodeType.ReturnStmt return n.right != null end
+    if TC_returns_value(n.body) or TC_returns_value(n.alt_body) return true end
+    for i in 0 .. n.children.length
+        if TC_returns_value(n.children[i]) return true end
+    end
+    return false
+end
+
+@doc(
+    purpose: "Is closure literal @field(lit), an argument of the call being walked, not to be judged on its own because it does not fit the call, or the call is refused? One that takes another number of parameters than its slot calls it with is reported here (E_ARITY), and so is a function handed over by its name that returns a value where the slot takes none (E_RETURN_VALUE)."
+    why: "A type the literal leaves out is the declaration's, and where the callee names nothing or takes another number of arguments there is no declaration to read it from: the one mistake is the call's, which reports it (E_UNKNOWN_FN, E_UFCS_RECV, E_ARITY). Asked for the annotation instead, the author writes a type and meets the real mistake one attempt later."
+    why: "A chain's link has no declaration, so nothing else counts what its literal takes: one too many or too few reached C as a call of a function with other parameters."
+)
+fn TC_closure_awaits_call(tc: *TypeChecker, lit: *ASTNode) -> bool
+    const call: *ASTNode = tc.arg_call
+    if tc.arg_node != lit or call == null or call == tc.pipeline_rhs return false end
+    const open: bool = TC_closure_leaves_param_out(lit)
+    if call.type == NodeType.MethodCall
+        // One still in the dot form names no declaration, or is miscounted
+        // (TC_receiver_call_become_prefix), unless it is a chain's link.
+        mut links: Vec<*ASTNode> = Vec.new(tc.arena, 4)
+        const below: *ASTNode = Iter_links(call, &links)
+        if Iter_is_receiver_head(below) == false and Iter_is_prefix_head(below) == false return open end
+        const role: i64 = Iter_link_role(call.lexeme)
+        if TC_chain_call_fault(tc, call, false) return true end
+        if Iter_closure_of(call) != lit return false end
+        return TC_closure_misfits(tc, lit, call.lexeme, Iter_link_inits(role) + 1, role == ITER_L_EACH, "")
+    end
+    if open == false and ASTNode_named_fn(lit).length == 0 return false end
+    if call.type != NodeType.FunctionCall or TC_call_is_struct_literal(call) return false end
+    const decl: *ASTNode = TC_settled_decl(tc, call)
+    if decl == null return open and TC_callee_unresolved(tc, call.lexeme) end
+    if decl.children.length != call.children.length return open end
+    const sig: *Ty = TC_denotes(tc, decl.children[tc.arg_index].condition)
+    if Ty_names_fn_phantom(sig) == false return false end
+    return TC_closure_misfits(tc, lit, decl.lexeme, sig.args.length - 1, Ty_is_named(sig.args[sig.args.length - 1], "void"), "The parameter it fills is declared `".concat(tc.arena, Ty_source(tc.arena, sig)).concat(tc.arena, "`."))
+end
+
+// Report closure literal @field(lit) where @field(callee), which calls it with
+// @field(count) values and takes no result when @field(no_result), cannot: it
+// takes another number of parameters, or stands for a function that returns one.
+fn TC_closure_misfits(tc: *TypeChecker, lit: *ASTNode, callee: string, count: i64, no_result: bool, declared: string) -> bool
+    const name: string = ASTNode_named_fn(lit)
+    mut what: string = "this closure"
+    if name.length > 0 what = "`".concat(tc.arena, name).concat(tc.arena, "`") end
+    if lit.children.length != count
+        mut m: string = "E_ARITY: ".concat(tc.arena, what).concat(tc.arena, " takes ").concat(tc.arena, String.fromInt(tc.arena, lit.children.length)).concat(tc.arena, TC_plural(lit.children.length, " parameter", " parameters"))
+        m = m.concat(tc.arena, ", and '").concat(tc.arena, callee).concat(tc.arena, "' calls it with ").concat(tc.arena, String.fromInt(tc.arena, count)).concat(tc.arena, ".")
+        TypeChecker_error_with_fix(tc, m, lit.line, TCHintAction_hint(), lit.line, "", "", declared)
+        return true
+    end
+    if name.length == 0 or no_result == false or lit.body.children[0].type != NodeType.ReturnStmt return false end
+    mut r: string = "E_RETURN_VALUE: ".concat(tc.arena, what).concat(tc.arena, " returns a value, and '").concat(tc.arena, callee).concat(tc.arena, "' takes a function that returns none.")
+    mut args: string = ""
+    for i in 0 .. count
+        if i > 0 args = args.concat(tc.arena, ", ") end
+        args = args.concat(tc.arena, "x")
+        if count > 1 args = args.concat(tc.arena, String.fromInt(tc.arena, i + 1)) end
+    end
+    mut drop: string = ") "
+    // (A Result is dropped with `_ =`, or its Error is: E_UNUSED_RESULT.)
+    const e: *ASTNode = TC_closure_only_call(lit)
+    const decl: *ASTNode = TC_callee_decl(tc, TC_only_callee(tc, e))
+    const sig: *ASTNode = TC_closure_param_sig(tc, e.lexeme)
+    mut gives: bool = TC_ty_is_result(tc, TC_inst_ty(tc, e.value_ty))
+    if sig != null
+        gives = TC_ty_is_result(tc, TC_denotes(tc, sig.condition))
+    elif decl != null and TC_fail_returns_result(tc, decl)
+        gives = true
+    end
+    if gives drop = ") _ = " end
+    mut fix: string = "To drop the value, write the closure that does: `fn(".concat(tc.arena, args).concat(tc.arena, drop).concat(tc.arena, TC_named_spelled(tc, e, name))
+    fix = fix.concat(tc.arena, "(").concat(tc.arena, args).concat(tc.arena, ") end`.")
+    TypeChecker_error_with_fix(tc, r, lit.line, TCHintAction_hint(), lit.line, "", "", fix)
+    return true
+end
+
+@doc(
+    purpose: "E_TARG_CTX for the call @field(call), whose closure decides a type argument and says nothing of it: it writes no return type and returns no value whose type is known. False, and nothing reported, when every closure of the call says what it returns."
+)
+fn TC_report_closure_unbound(tc: *TypeChecker, call: *ASTNode) -> bool
+    const decl: *ASTNode = TC_settled_decl(tc, call)
+    if decl == null or decl.children.length != call.children.length return false end
+    for i in 0 .. call.children.length
+        const lit: *ASTNode = call.children[i]
+        const sig: *Ty = TC_denotes(tc, decl.children[i].condition)
+        if lit.type != NodeType.FunctionLiteral or lit.condition != null or Ty_names_fn_phantom(sig) == false continue end
+        const ret: string = Ty_source(tc.arena, sig.args[sig.args.length - 1])
+        if ret.eq("void") continue end
+        mut m: string = "E_TARG_CTX: '".concat(tc.arena, decl.lexeme).concat(tc.arena, "' takes its `").concat(tc.arena, ret)
+        if ASTNode_named_fn(lit).length > 0
+            m = m.concat(tc.arena, "` from what `").concat(tc.arena, ASTNode_named_fn(lit)).concat(tc.arena, "` returns, and it returns no value whose type is known here.")
+        else
+            m = m.concat(tc.arena, "` from what this closure returns, and it returns no value whose type is known.")
+        end
+        mut fix: string = "To run it for its effects only, write a loop: `for i in 0 .. v.length`."
+        if ASTNode_named_fn(lit).length == 0 fix = "`return` a value on every path, or write the closure's return type: `fn(x) -> i64`. ".concat(tc.arena, fix) end
+        TypeChecker_error_with_fix(tc, m, lit.line, TCHintAction_hint(), lit.line, "", "", fix)
+        return true
+    end
+    return false
+end
+
+// Does closure literal @field(lit) leave out a parameter's type?
+fn TC_closure_leaves_param_out(lit: *ASTNode) -> bool
+    for i in 0 .. lit.children.length
+        if lit.children[i].condition == null return true end
+    end
+    return false
+end
+
+// Does closure literal @field(lit) leave out a parameter's type or its return type?
+fn TC_closure_leaves_type_out(lit: *ASTNode) -> bool
+    return lit.condition == null or TC_closure_leaves_param_out(lit)
+end
+
+// @field(one) for a count of 1, else @field(many).
+fn TC_plural(n: i64, one: string, many: string) -> string
+    if n == 1 return one end
+    return many
+end
+
+// The declaration prefix call @field(call) names — a template's, when it is
+// written with type arguments — or null.
+fn TC_settled_decl(tc: *TypeChecker, call: *ASTNode) -> *ASTNode
+    if TC_generic_call_targs(call) == null return TC_callee_decl(tc, call.lexeme) end
+    const gi: i64 = TC_generic_call_index(tc, call)
+    if gi < 0 return null end
+    return TC_callee_decl(tc, tc.generics.names[gi])
+end
+
+// What the `return`s of a closure's body say of its type: the first value whose
+// type is known, and the first literal, whose type is only its default.
+struct ReturnScan
+    typed: *Ty
+    literal: *Ty
+end
+
+@doc(
+    purpose: "The type of the value the body of closure literal @field(lit) returns — its first `return` whose value has a type, a literal's only when no other has one — or null when none says."
+    why: "Where the higher-order function leaves its result to the closure (`Vec_map`'s `U`), the body is the one place that says what it is. It is read before the body is walked, in a scope of its own that holds the parameters and the locals each `return` can see, and nothing is reported: the walk judges every `return` against the answer, as it does against a written one."
+)
+fn TC_closure_body_ty(tc: *TypeChecker, lit: *ASTNode) -> *Ty
+    const outer: *Scope = tc.current_scope
+    tc.current_scope = Scope.new(tc.arena, outer)
+    for i in 0 .. lit.children.length
+        const p: *ASTNode = lit.children[i]
+        Scope_define(tc.arena, tc.current_scope, p.lexeme, SymbolKind.Variable, TC_denotes(tc, p.condition), p.line)
+    end
+    mut scan: ReturnScan = ReturnScan { typed: null, literal: null }
+    TC_scan_returns(tc, lit.body, &scan)
+    tc.current_scope = outer
+    if scan.typed != null return scan.typed end
+    return scan.literal
+end
+
+fn TC_scan_returns(tc: *TypeChecker, n: *ASTNode, scan: *ReturnScan)
+    if n == null or scan.typed != null return end
+    if n.type == NodeType.ReturnStmt
+        if n.right == null return end
+        const t: *Ty = TC_canonical_value_type(tc, n.right)
+        if t == null or t.base.eq("null") return end
+        if TC_is_literal_value(n.right)
+            if scan.literal == null scan.literal = t end
+        else
+            scan.typed = t
+        end
+        return
+    end
+    if n.type == NodeType.VariableDecl
+        mut t: *Ty = null
+        if n.condition != null
+            t = TC_denotes(tc, n.condition)
+        else
+            t = TC_canonical_value_type(tc, n.right)
+        end
+        Scope_define(tc.arena, tc.current_scope, n.lexeme, SymbolKind.Variable, t, n.line)
+        return
+    end
+    if n.type != NodeType.Block and n.type != NodeType.IfStmt and n.type != NodeType.ForStmt and n.type != NodeType.LoopStmt and n.type != NodeType.MatchStmt and n.type != NodeType.WithArenaStmt return end
+    const outer: *Scope = tc.current_scope
+    tc.current_scope = Scope.new(tc.arena, outer)
+    if n.type == NodeType.ForStmt Scope_define(tc.arena, tc.current_scope, n.lexeme, SymbolKind.Variable, TC_ty(tc, "i64"), n.line) end
+    if n.type == NodeType.WithArenaStmt Scope_define(tc.arena, tc.current_scope, n.lexeme, SymbolKind.Variable, TC_ty(tc, "Arena"), n.line) end
+    for i in 0 .. n.children.length
+        if n.type == NodeType.MatchStmt TC_scan_arm(tc, n.children[i], n.condition, scan) else TC_scan_returns(tc, n.children[i], scan) end
+    end
+    TC_scan_returns(tc, n.body, scan)
+    TC_scan_returns(tc, n.alt_body, scan)
+    tc.current_scope = outer
+end
+
+// TC_scan_returns of @field(arm), one `case` of a `match` on @field(scrutinee), in a
+// scope of its own: two arms may bind one name to two types. A payload binding has the
+// type its variant declares; what a struct pattern names hides an outer name, and is
+// read as no type.
+fn TC_scan_arm(tc: *TypeChecker, arm: *ASTNode, scrutinee: *ASTNode, scan: *ReturnScan)
+    if arm == null or arm.condition == null return end
+    const outer: *Scope = tc.current_scope
+    tc.current_scope = Scope.new(tc.arena, outer)
+    if arm.left != null and arm.left.type == NodeType.Identifier
+        Scope_define(tc.arena, tc.current_scope, arm.left.lexeme, SymbolKind.Variable, TC_pattern_binding_type(tc, ASTNode_condition_name(arm), scrutinee), arm.line)
+    elif arm.condition.type == NodeType.FunctionCall
+        TC_scan_hide(tc, arm.condition)
+    end
+    TC_scan_returns(tc, arm, scan)
+    tc.current_scope = outer
+end
+
+// Bind every name the pattern @field(p) spells to no type.
+fn TC_scan_hide(tc: *TypeChecker, p: *ASTNode)
+    if p == null return end
+    if p.type == NodeType.Identifier Scope_define(tc.arena, tc.current_scope, p.lexeme, SymbolKind.Variable, null, p.line) end
+    TC_scan_hide(tc, p.left)
+    TC_scan_hide(tc, p.right)
+    TC_scan_hide(tc, p.condition)
+    for i in 0 .. p.children.length
+        TC_scan_hide(tc, p.children[i])
+    end
+end

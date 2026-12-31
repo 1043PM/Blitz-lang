@@ -1,0 +1,779 @@
+// =========================================================================
+// emitted_body.blz — what the emitted program runs, as declarations
+// =========================================================================
+// A pass that reads what a call does off its callee's body has to read the
+// body the emitted program runs, which is more than any one declaration
+// spells:
+//
+//   - a function's own contract runs in its body: each `require` and each
+//     `old(...)` an `ensure` captures, at entry; each `ensure`, at its exits.
+//     The body is read as the emitted one (Emitted_run): those clauses first,
+//     then the `ensure`s as a `defer` of the body — what runs at every exit
+//     after the value it returns is computed — then the statements written;
+//   - a machine event is a function of its machine (`d.close(&ar)` calls
+//     `Door_close(&d, &ar)`) whose body is its arm's `require` and `ensure`
+//     clauses, its parameters the event's after `self` (TC_event_units names
+//     the same units);
+//   - a struct's invariant checker `<S>__check_invariants(self: *S)` is a
+//     function whose body is the struct's `invariant` predicates, each bare
+//     field name read through `self` (AST_self_fields, the rewrite codegen
+//     emits the checker by);
+//   - a derived `Show`, `Equal` or `Hash` helper is a function whose body
+//     calls the helper of the same trait of each value it holds (a field's,
+//     an element's) — the calls TC_generated_units names as its edges, with
+//     the operands codegen hands them (`Inner_toString(&self->inner, arena)`) —
+//     and a `Show`'s result is the text its builder makes in `arena`;
+//   - a cleanup function `<T>__destroy_deep(self: *T)` (destroy_parts.blz) — of a
+//     `@derive(Destroy)` struct, which an arena's free runs on each object
+//     registered on it, and of each type that such a cleanup goes on to — is a
+//     function whose body calls its author's `<S>_destroy(self)`, for a struct that
+//     derives, then the cleanup function of each part of the value;
+//   - a container's key intrinsic (`__key_hash(k)`, `__key_eq(a, b)`, read by
+//     a generic container's body for any key type) dispatches on the key's
+//     type to that type's `_hash` / `_equal`: its body calls each struct's
+//     helper on the key (the edges TC_generated_units gives the intrinsic).
+//
+// A callee name is answered with that declaration: a callable of the program
+// as it runs (Emitted_run), or one of these units (Emitted_unit), built once
+// per index. Where a
+// call no call node spells is made, the typechecker records it as a call node
+// with the operands the site hands it (ASTAnnex.emit_calls, tc_emitted.blz);
+// with both, a call the compiler emits is read as a call like any other.
+//
+// Defines: Emitted_callable, Emitted_run, Emitted_unit, Emitted_unit_reading
+// Inbound: vir_lower.blz (every body of the lowered form), lc_local.blz
+//          (LcLocal_decl), arena_hint.blz (ArenaHint_call_frees, ArenaHint_frees_callees).
+// =========================================================================
+
+import "src/compose.blz"
+import "src/decl_index.blz"
+import "src/destroy_parts.blz"
+import "src/parser.blz"
+import "src/tc_emitted.blz"
+import "src/tc_generated.blz"
+import "src/ty.blz"
+
+// The declaration a call naming @field(name) exactly (DeclIndex.callables)
+// runs, as the emitted program runs it (Emitted_run), or the unit the compiler
+// emits under that name (Emitted_unit); null for neither. The lifetime
+// checker's resolvers read a generic's instance through
+// DeclIndex_resolve_callable the same way (LcLocal_decl).
+fn Emitted_callable(decls: *DeclIndex, name: string) -> *ASTNode
+    if decls == null or name.length == 0 return null end
+    const d: *ASTNode = decls.callables.get(name) ?? null
+    if d == null return Emitted_unit(decls, name) end
+    if d.left == null and d.alt_body == null return d end
+    return Emitted_run(decls, d)
+end
+
+// The clauses a `require` or `ensure` chain starting at @field(c) holds, in order.
+fn Emitted_clauses(c: *ASTNode, out: *Vec<*ASTNode>)
+    mut at: *ASTNode = c
+    loop
+        if at == null break end
+        if (at.type == NodeType.RequireClause or at.type == NodeType.EnsureClause) and at.condition != null out.push(at.condition) end
+        at = at.right
+    end
+end
+
+// The expressions every `old(...)` under @field(n) captures.
+fn Emitted_olds(n: *ASTNode, out: *Vec<*ASTNode>)
+    if n == null return end
+    if n.type == NodeType.OldExpr
+        if n.condition != null out.push(n.condition) end
+        return
+    end
+    Emitted_olds(n.left, out)
+    Emitted_olds(n.right, out)
+    Emitted_olds(n.condition, out)
+    for i in 0 .. n.children.length
+        Emitted_olds(n.children[i], out)
+    end
+end
+
+@doc(
+    purpose: "The body the emitted program runs for a function whose `require` chain is @field(req), whose `ensure` chain is @field(ens) and whose written body is @field(body): the `require` predicates and the `old(...)` captures, then the `ensure` predicates as one `defer` of the body (a DeferStmt whose lexeme is `ensure`), then the statements written; null when the function has no clause."
+    why: "Codegen emits the entry checks and the `old` snapshots before the body and the `ensure` checks at every exit, after the returned value is computed (CodeGen_post_exit_end) — what a `defer` of the body is, run at the exits the walk already knows. A free inside a clause is then a free at the point it runs, a read inside one a read there, and a call's summary is that body's."
+)
+fn Emitted_fold(arena: *Arena, req: *ASTNode, ens: *ASTNode, body: *ASTNode, line: i64) -> *ASTNode
+    mut pre: Vec<*ASTNode> = Vec.new(arena, 4)
+    Emitted_clauses(req, &pre)
+    mut post: Vec<*ASTNode> = Vec.new(arena, 4)
+    Emitted_clauses(ens, &post)
+    if pre.length == 0 and post.length == 0 return null end
+    for i in 0 .. post.length
+        Emitted_olds(post[i], &pre)
+    end
+    mut n: i64 = pre.length + 1
+    if body != null n = n + body.children.length end
+    mut b: *ASTNode = ASTNode_new(arena, NodeType.Block, "body", line)
+    b.children = Vec.new(arena, n)
+    for i in 0 .. pre.length
+        b.children.push(pre[i])
+    end
+    if post.length > 0
+        mut d: *ASTNode = ASTNode_new(arena, NodeType.DeferStmt, "ensure", post[0].line)
+        mut eb: *ASTNode = ASTNode_new(arena, NodeType.Block, "body", post[0].line)
+        eb.children = Vec.new(arena, post.length)
+        for i in 0 .. post.length
+            eb.children.push(post[i])
+        end
+        d.right = eb
+        b.children.push(d)
+    end
+    if body != null
+        for i in 0 .. body.children.length
+            b.children.push(body.children[i])
+        end
+    end
+    return b
+end
+
+@doc(
+    purpose: "The function-like declaration @field(d) as the emitted program runs it: @field(d) itself when it has no contract, else a copy of it whose body is the emitted one (Emitted_fold) and whose chains are read into it — built once per declaration, by its name."
+    why: "Every reader of a declaration's body (a summary, the walk of the function, the arena hint's frees) reads one body, and it is the one that runs: a `require wipe(a)` is a free of `a` at entry, an `ensure` one at every exit. The copy keeps the name, the parameters and every record, so a reader that keys anything by the declaration's name reads the same entry."
+)
+fn Emitted_run(decls: *DeclIndex, d: *ASTNode) -> *ASTNode
+    if d == null or decls == null or d.type != NodeType.FunctionDef return d end
+    if d.left == null and d.alt_body == null return d end
+    const have: Result<*ASTNode> = decls.emitted.get(d.lexeme)
+    if have.ok and have.value != null and have.value.condition == d.condition and have.value.children.length == d.children.length return have.value end
+    const arena: *Arena = decls.emitted.arena
+    const b: *ASTNode = Emitted_fold(arena, d.left, d.alt_body, d.body, d.line)
+    if b == null return d end
+    mut c: *ASTNode = ASTNode_new(arena, d.type, d.lexeme, d.line)
+    raw(c[0]) = raw(d[0])
+    c.left = null
+    c.alt_body = null
+    c.body = b
+    c.kinds = 0   // its body is not d's
+    decls.emitted.insert(d.lexeme, c)
+    return c
+end
+
+// A pointer type node, written `<name>*`, with the type parameters @field(params) (a
+// comma-joined list, "" for none) as its arguments.
+fn Emitted_ptr_type(arena: *Arena, name: string, params: string, line: i64) -> *ASTNode
+    // A written pointer type is spelled as the parser spells it: the base,
+    // then a star per level (`H*`), which is what Ty_written reads.
+    mut t: *ASTNode = ASTNode_new(arena, NodeType.Identifier, name.concat(arena, "*"), line)
+    if params.length == 0 return t end
+    mut last: *ASTNode = null
+    mut i: i64 = 0
+    loop
+        const p: string = Parser_name_at(arena, params, i)
+        if p.length == 0 break end
+        const a: *ASTNode = ASTNode_new(arena, NodeType.Identifier, p, line)
+        if last == null
+            t.left = a
+        else
+            last.right = a
+        end
+        last = a
+        i = i + 1
+    end
+    return t
+end
+
+// The parameter `self: *<name>` of a unit.
+fn Emitted_self(arena: *Arena, name: string, params: string, line: i64) -> *ASTNode
+    mut p: *ASTNode = ASTNode_new(arena, NodeType.Identifier, "self", line)
+    p.condition = Emitted_ptr_type(arena, name, params, line)
+    return p
+end
+
+@doc(
+    purpose: "Index, once, every unit the program's declarations emit under a name of their own: `<S>__check_invariants` for a struct (or a generic struct) with an `invariant`, `<M>_<event>` for a machine event whose arm has a clause."
+    why: "Read off the declarations by the names their calls use — the name TC_emit_invariant_write records at a write and TC_event_units gives an event — so a call to one finds its body by one lookup, and a name that is no unit costs one lookup too."
+)
+fn Emitted_index_units(decls: *DeclIndex)
+    if decls.units_built return end
+    decls.units_built = true
+    const a: *Arena = decls.units.arena
+    const prog: *ASTNode = decls.program
+    if prog == null return end
+    // The cleanup functions, which an arena's free runs on each object registered
+    // on it (lc_model.blz, Lcm_run_cleanups): the owner has the type.
+    const cleaned: Vec<*Ty> = Destroy_types(decls, a)
+    for i in 0 .. cleaned.length
+        mut o: *ASTNode = ASTNode_new(a, NodeType.Identifier, DESTROY_DEEP, 0)
+        o.value_ty = cleaned[i]
+        // (A type of std/ or a generic's instance has no declaration that says this one.)
+        mut root: *ASTNode = null
+        if cleaned[i].args.length == 0 root = decls.struct_defs.get(cleaned[i].base) ?? null end
+        if root == null root = ASTNode_new(a, NodeType.Block, "cleanup", 0) end
+        decls.units.insert(Destroy_fn(a, cleaned[i]), root)
+        decls.unit_owner.insert(Destroy_fn(a, cleaned[i]), o)
+    end
+    // A key intrinsic is one unit for every key type: its owner names the
+    // helper it dispatches to.
+    decls.units.insert(KEY_HASH_OP, prog)
+    decls.unit_owner.insert(KEY_HASH_OP, ASTNode_new(a, NodeType.Identifier, "_hash", 0))
+    decls.units.insert(KEY_EQ_OP, prog)
+    decls.unit_owner.insert(KEY_EQ_OP, ASTNode_new(a, NodeType.Identifier, "_equal", 0))
+    for i in 0 .. prog.children.length
+        const c: *ASTNode = prog.children[i]
+        if c == null continue end
+        mut sd: *ASTNode = c
+        if c.type == NodeType.GenericDef sd = c.body end
+        if sd != null and sd.type == NodeType.StructDef and sd.alt_body != null
+            DeclIndex_first(&decls.units, sd.lexeme.concat(a, "__check_invariants"), c)
+        end
+        // A derived helper of a struct (a generic struct derives none).
+        if c.type == NodeType.StructDef and c.scope.length > 0
+            const traits: Vec<string> = c.scope.split(a, ",")
+            for t in 0 .. traits.length
+                const suffix: string = TC_trait_helper_suffix(traits[t].trim(a))
+                if suffix.length == 0 or suffix.eq("_clone") continue end
+                const hname: string = c.lexeme.concat(a, suffix)
+                if decls.units.has(hname) continue end
+                decls.units.insert(hname, c)
+                decls.unit_owner.insert(hname, ASTNode_new(a, NodeType.Identifier, suffix, c.line))
+            end
+        end
+        if c.type == NodeType.MachineDef
+            for k in 0 .. c.children.length
+                const t: *ASTNode = c.children[k]
+                if t == null or (t.type != NodeType.TransitionDef and t.type != NodeType.BinaryOp) continue end
+                const name: string = c.lexeme.concat(a, "_").concat(a, t.lexeme)
+                if decls.units.has(name) continue end
+                decls.units.insert(name, t)
+                decls.unit_owner.insert(name, c)
+            end
+        end
+        // An event that a composition guards is a function of its own, which the composition's calls go to.
+        if c.type == NodeType.ComposeDef
+            mut g: *ASTNode = c.body
+            loop
+                if g == null break end
+                const name: string = Compose_event_unit(a, c, g.scope, g.lexeme)
+                if decls.units.has(name) == false and Compose_event_arm(Compose_member_machine(a, decls, c, g.scope), g.lexeme) != null
+                    decls.units.insert(name, g)
+                    decls.unit_owner.insert(name, c)
+                end
+                g = g.left
+            end
+        end
+    end
+end
+
+// A parameter @field(name) of the type written @field(spelling).
+fn Emitted_param(arena: *Arena, name: string, spelling: string, line: i64) -> *ASTNode
+    mut p: *ASTNode = ASTNode_new(arena, NodeType.Identifier, name, line)
+    p.condition = ASTNode_new(arena, NodeType.Identifier, spelling, line)
+    return p
+end
+
+// The identifier @field(name), recorded as of the type @field(t).
+fn Emitted_ident(arena: *Arena, name: string, t: *Ty, line: i64) -> *ASTNode
+    mut n: *ASTNode = ASTNode_new(arena, NodeType.Identifier, name, line)
+    n.value_ty = t
+    return n
+end
+
+// A call of @field(callee) on @field(ops), its result of type @field(t): the
+// shape a written call has, its callee recorded as the typechecker records it.
+fn Emitted_call(arena: *Arena, callee: string, ops: Vec<*ASTNode>, t: *Ty, line: i64) -> *ASTNode
+    mut c: *ASTNode = ASTNode_new(arena, NodeType.FunctionCall, callee, line)
+    c.children = ops
+    c.value_ty = t
+    ASTNode_annex(arena, c).callee = callee
+    return c
+end
+
+// `&e`, recorded as one pointer deeper than @field(e).
+fn Emitted_addr(arena: *Arena, e: *ASTNode) -> *ASTNode
+    mut a: *ASTNode = ASTNode_new(arena, NodeType.UnaryOp, "&", e.line)
+    a.right = e
+    if e.value_ty != null a.value_ty = Ty_with_ptrs(arena, e.value_ty, e.value_ty.ptrs + 1) end
+    return a
+end
+
+// Does the struct @field(base) have a helper @field(suffix): its own (a
+// stand-in the program declares), or one its `@derive` list makes?
+fn Emitted_has_helper(decls: *DeclIndex, base: string, suffix: string) -> bool
+    const a: *Arena = decls.emitted.arena
+    if decls.callables.has(base.concat(a, suffix)) return true end
+    Emitted_index_units(decls)
+    return decls.units.has(base.concat(a, suffix))
+end
+
+@doc(
+    purpose: "Fill @field(f), the derived helper @field(suffix) (`_toString`, `_equal`, `_hash`) of the struct @field(sd): its parameters as codegen emits them, and a body that calls the helper of that trait on each value the struct holds whose type has one — the field itself (`&self.f`), or an element of a container field (`&self.f[0]`, every element is one place) — and, for `_toString`, returns the text a builder makes in `arena`. With @field(reads), each value with no helper is read where the generated body reads it: a string's bytes, any other value itself; and what is done to a container's elements is in a loop, as the generated body has it: an element is read after the helper of the one before it ran. An `Equal` is then the `&&` of its fields, in order, and a statement the generated body runs whenever it is entered is marked (Emitted_always)."
+    why: "The generated body calls exactly these (TC_generated_units names them as its edges, TC_emit_value_bases the values): a field's helper may be the program's own, and what it frees or keeps through the field it is handed, the derived helper does through `self`. A `Show`'s result is fresh text of the arena it is handed (StringBuilder_new, StringBuilder_build), as the deriver builds it; an `Equal`'s and a `Hash`'s is a scalar, which holds nothing."
+)
+fn Emitted_derived(decls: *DeclIndex, f: *ASTNode, sd: *ASTNode, suffix: string, reads: bool)
+    const a: *Arena = decls.emitted.arena
+    const line: i64 = sd.line
+    const self_ty: *Ty = Ty_with_ptrs(a, Ty_named(a, sd.lexeme), 1)
+    const arena_ty: *Ty = Ty_with_ptrs(a, Ty_named(a, "Arena"), 1)
+    const two: bool = suffix.eq("_equal")
+    if two
+        f.children.push(Emitted_param(a, "a", sd.lexeme.concat(a, "*"), line))
+        f.children.push(Emitted_param(a, "b", sd.lexeme.concat(a, "*"), line))
+        f.condition = ASTNode_new(a, NodeType.Identifier, "bool", line)
+    else
+        f.children.push(Emitted_param(a, "self", sd.lexeme.concat(a, "*"), line))
+        if suffix.eq("_toString")
+            f.children.push(Emitted_param(a, "arena", "Arena*", line))
+            f.condition = ASTNode_new(a, NodeType.Identifier, "string", line)
+        else
+            f.condition = ASTNode_new(a, NodeType.Identifier, "u64", line)
+        end
+    end
+    mut b: *ASTNode = ASTNode_new(a, NodeType.Block, "body", line)
+    b.children = Vec.new(a, sd.children.length + 2)
+    // A derived `Equal` is one `&&` of its fields, in order: a field after one
+    // that differs is not compared.
+    mut chain: *ASTNode = null
+    const sb_ty: *Ty = Ty_named(a, "StringBuilder")
+    if suffix.eq("_toString")
+        mut ops: Vec<*ASTNode> = Vec.new(a, 2)
+        ops.push(Emitted_ident(a, "arena", arena_ty, line))
+        mut n64: *ASTNode = ASTNode_new(a, NodeType.NumberLiteral, "64", line)
+        n64.value_ty = Ty_named(a, "i64")
+        ops.push(n64)
+        mut d: *ASTNode = ASTNode_new(a, NodeType.VariableDecl, "__sb", line)
+        d.scope = "mut"
+        d.condition = ASTNode_new(a, NodeType.Identifier, "StringBuilder", line)
+        d.value_ty = sb_ty
+        d.right = Emitted_call(a, "StringBuilder_new", ops, sb_ty, line)
+        b.children.push(Emitted_always(a, d))
+    end
+    for i in 0 .. sd.children.length
+        const fld: *ASTNode = sd.children[i]
+        if fld == null or fld.condition == null continue end
+        const ft: *Ty = Ty_of_written(a, fld.condition)
+        mut bases: Vec<*Ty> = Vec.new(a, 2)
+        Emitted_value_tys(ft, &bases)
+        // A pointer is read for its own value: no helper follows it.
+        const pointer: bool = bases.length == 0
+        if pointer bases.push(ft) end
+        // Where the statements about an element go: the body of the field's loop.
+        mut into: *ASTNode = b
+        for k in 0 .. bases.length
+            const bt: *Ty = bases[k]
+            if reads and k == 1
+                into = ASTNode_new(a, NodeType.Block, "body", line)
+                into.children = Vec.new(a, 2 * bases.length)
+                b.children.push(Emitted_always(a, Emitted_each(a, into, line)))
+            end
+            if pointer or Emitted_has_helper(decls, bt.base, suffix) == false
+                if reads
+                    if two
+                        chain = Emitted_and(a, chain, Emitted_same(a, Emitted_part(a, "a", self_ty, fld.lexeme, ft, bt, k > 0, line), Emitted_part(a, "b", self_ty, fld.lexeme, ft, bt, k > 0, line)))
+                    else
+                        const one: *ASTNode = Emitted_part(a, "self", self_ty, fld.lexeme, ft, bt, k > 0, line)
+                        const read: *ASTNode = Emitted_read(a, one)
+                        if into == b Emitted_always(a, read) end
+                        into.children.push(read)
+                    end
+                end
+                continue
+            end
+            mut ops: Vec<*ASTNode> = Vec.new(a, 2)
+            if two
+                ops.push(Emitted_addr(a, Emitted_part(a, "a", self_ty, fld.lexeme, ft, bt, k > 0, line)))
+                ops.push(Emitted_addr(a, Emitted_part(a, "b", self_ty, fld.lexeme, ft, bt, k > 0, line)))
+            else
+                ops.push(Emitted_addr(a, Emitted_part(a, "self", self_ty, fld.lexeme, ft, bt, k > 0, line)))
+                if suffix.eq("_toString") ops.push(Emitted_ident(a, "arena", arena_ty, line)) end
+            end
+            const call: *ASTNode = Emitted_call(a, bt.base.concat(a, suffix), ops, Ty_of_written(a, f.condition), line)
+            if two and reads
+                chain = Emitted_and(a, chain, call)
+            elif into == b
+                b.children.push(Emitted_always(a, call))
+            else
+                into.children.push(call)
+            end
+        end
+    end
+    if chain != null
+        mut r: *ASTNode = ASTNode_new(a, NodeType.ReturnStmt, "return", line)
+        r.right = chain
+        b.children.push(Emitted_always(a, r))
+    end
+    if suffix.eq("_toString")
+        mut ops: Vec<*ASTNode> = Vec.new(a, 1)
+        ops.push(Emitted_addr(a, Emitted_ident(a, "__sb", sb_ty, line)))
+        mut r: *ASTNode = ASTNode_new(a, NodeType.ReturnStmt, "return", line)
+        r.right = Emitted_call(a, "StringBuilder_build", ops, Ty_named(a, "string"), line)
+        b.children.push(Emitted_always(a, r))
+    end
+    f.body = b
+end
+
+@doc(
+    purpose: "Fill @field(f), the cleanup function of the type @field(t): the parameter `self: *T`, and a body that calls the author's `<S>_destroy(self)` of a struct that derives Destroy, then the cleanup function of each part (Destroy_parts) on its address — a field's (`&self.f`), an ok Result's value, the payload of the variant a union holds, each element of a container. With @field(reads), what is done to a container's elements is in a loop."
+    why: "The parts are the ones codegen writes the function from (CodeGen_emit_destroy_fn), in its order. A field's cleanup runs whenever the function does; that of a Result's value, a variant's payload or an element may not."
+)
+fn Emitted_destroy(decls: *DeclIndex, f: *ASTNode, t: *Ty, line: i64, reads: bool)
+    const a: *Arena = decls.emitted.arena
+    const self_ty: *Ty = Ty_with_ptrs(a, t, 1)
+    mut p: *ASTNode = ASTNode_new(a, NodeType.Identifier, "self", line)
+    p.condition = ASTNode_new(a, NodeType.Identifier, Ty_source(a, self_ty), line)
+    p.condition.denotes = self_ty
+    f.children.push(p)
+    f.condition = ASTNode_new(a, NodeType.Identifier, TY_RESULT_VOID_C, line)
+    const ret: *Ty = Ty_of_written(a, f.condition)
+    mut b: *ASTNode = ASTNode_new(a, NodeType.Block, "body", line)
+    b.children = Vec.new(a, 4)
+    const own: string = Destroy_own(decls, a, t)
+    if own.length > 0
+        // The author's runs first, on the object itself.
+        b.children.push(Emitted_always(a, Emitted_call(a, own, Emitted_ops1(a, Emitted_ident(a, "self", self_ty, line)), ret, line)))
+    end
+    const ps: Vec<DestroyPart> = Destroy_parts(decls, a, t)
+    for i in 0 .. ps.length
+        const at: *ASTNode = Emitted_destroy_place(a, self_ty, ps[i], line)
+        const call: *ASTNode = Emitted_call(a, Destroy_fn(a, ps[i].ty), Emitted_ops1(a, Emitted_addr(a, at)), ret, line)
+        if ps[i].kind == DestroyPartKind.Field
+            b.children.push(Emitted_always(a, call))
+        elif reads and Destroy_is_element(ps[i].kind)
+            mut into: *ASTNode = ASTNode_new(a, NodeType.Block, "body", line)
+            into.children = Emitted_ops1(a, call)
+            b.children.push(Emitted_always(a, Emitted_each(a, into, line)))
+        else
+            b.children.push(call)
+        end
+    end
+    f.body = b
+end
+
+fn Emitted_ops1(arena: *Arena, x: *ASTNode) -> Vec<*ASTNode>
+    mut v: Vec<*ASTNode> = Vec.new(arena, 1)
+    v.push(x)
+    return v
+end
+
+// The place of the part @field(p) of the value of type @field(t) that `self` points at. An element is one
+// of the container's buffer, `self.data[0]`, read with no check as the function reads it: an element is one place to a
+// reader of the body, whichever it is. (`.#V`, the payload of variant V, is written in no program: Vir_place reads it.)
+fn Emitted_destroy_place(arena: *Arena, self_ty: *Ty, p: DestroyPart, line: i64) -> *ASTNode
+    mut name: string = p.name
+    match p.kind
+        case DestroyPartKind.Ok => name = "value"
+        case DestroyPartKind.Variant => name = "#".concat(arena, p.name)
+        case DestroyPartKind.VecElem | DestroyPartKind.DequeElem => name = "data"
+        case DestroyPartKind.PoolElem => name = "slots"
+        case DestroyPartKind.MapKey => name = "keys"
+        case DestroyPartKind.MapValue => name = "values"
+        case DestroyPartKind.Field => name = p.name
+    end
+    mut n: *ASTNode = ASTNode_new(arena, NodeType.BinaryOp, ".", line)
+    n.left = Emitted_ident(arena, "self", self_ty, line)
+    n.right = ASTNode_new(arena, NodeType.Identifier, name, line)
+    n.value_ty = p.ty
+    if Destroy_is_element(p.kind) == false return n end
+    n.value_ty = Ty_with_ptrs(arena, p.ty, p.ty.ptrs + 1)
+    mut el: *ASTNode = ASTNode_new(arena, NodeType.BinaryOp, "[]", line)
+    el.left = n
+    el.right = ASTNode_new(arena, NodeType.NumberLiteral, "0", line)
+    el.right.value_ty = Ty_named(arena, "i64")
+    el.in_raw = true
+    el.value_ty = p.ty
+    return el
+end
+
+@doc(
+    purpose: "Fill @field(f), a key intrinsic dispatching to the helper @field(suffix) (`_hash` for `__key_hash(k)`, `_equal` for `__key_eq(a, b)`): a body that calls that helper of every struct of the program that has one on the key it is handed."
+    why: "The intrinsic is read in a generic container's body, whose summary is one for every key type, so the body that runs is any of the dispatches: a key of another type holds none of the parts a struct's helper reaches, and a part it does not hold frees and keeps nothing (the edges TC_generated_units gives the intrinsic, KEY_HASH_OP, KEY_EQ_OP)."
+)
+fn Emitted_key_dispatch(decls: *DeclIndex, f: *ASTNode, suffix: string)
+    const a: *Arena = decls.emitted.arena
+    const two: bool = suffix.eq("_equal")
+    mut ka: *ASTNode = ASTNode_new(a, NodeType.Identifier, "a", 0)
+    mut kb: *ASTNode = ASTNode_new(a, NodeType.Identifier, "b", 0)
+    f.children.push(ka)
+    if two
+        f.children.push(kb)
+        f.condition = ASTNode_new(a, NodeType.Identifier, "bool", 0)
+    else
+        f.condition = ASTNode_new(a, NodeType.Identifier, "i64", 0)
+    end
+    mut b: *ASTNode = ASTNode_new(a, NodeType.Block, "body", 0)
+    b.children = Vec.new(a, 4)
+    const prog: *ASTNode = decls.program
+    for i in 0 .. prog.children.length
+        const c: *ASTNode = prog.children[i]
+        if c == null or c.type != NodeType.StructDef continue end
+        if Emitted_has_helper(decls, c.lexeme, suffix) == false continue end
+        mut ops: Vec<*ASTNode> = Vec.new(a, 2)
+        ops.push(Emitted_addr(a, Emitted_ident(a, "a", null, 0)))
+        if two ops.push(Emitted_addr(a, Emitted_ident(a, "b", null, 0))) end
+        b.children.push(Emitted_call(a, c.lexeme.concat(a, suffix), ops, Ty_of_written(a, f.condition), c.line))
+    end
+    f.body = b
+end
+
+// @field(n), a statement of a unit, marked as one the emitted body runs whenever
+// it is entered (ASTAnnex.emit_always). The lowering takes any other for one that
+// may run (Vir_block_stmt), so a unit is marked where its emission was read.
+fn Emitted_always(arena: *Arena, n: *ASTNode) -> *ASTNode
+    ASTNode_annex(arena, n).emit_always = true
+    return n
+end
+
+// What the field @field(x) of one value and @field(y) of the other are compared
+// by where their type has no `_equal`: a string's bytes, any other value itself.
+fn Emitted_same(arena: *Arena, x: *ASTNode, y: *ASTNode) -> *ASTNode
+    const t: *Ty = Ty_named(arena, "bool")
+    if x.value_ty != null and Ty_is_named(x.value_ty, "string")
+        mut ops: Vec<*ASTNode> = Vec.new(arena, 2)
+        ops.push(x)
+        ops.push(y)
+        return Emitted_call(arena, "String_eq", ops, t, x.line)
+    end
+    return Emitted_infix(arena, "==", x, y)
+end
+
+// `x and y`, or @field(y) alone where there is no @field(x).
+fn Emitted_and(arena: *Arena, x: *ASTNode, y: *ASTNode) -> *ASTNode
+    if x == null return y end
+    return Emitted_infix(arena, "and", x, y)
+end
+
+// The bool `x <op> y`.
+fn Emitted_infix(arena: *Arena, op: string, x: *ASTNode, y: *ASTNode) -> *ASTNode
+    mut n: *ASTNode = ASTNode_new(arena, NodeType.BinaryOp, op, x.line)
+    n.left = x
+    n.right = y
+    n.value_ty = Ty_named(arena, "bool")
+    return n
+end
+
+// The statement that reads the value @field(x): a string's bytes; any other
+// value itself, `_ = x`.
+fn Emitted_read(arena: *Arena, x: *ASTNode) -> *ASTNode
+    if x.value_ty != null and Ty_is_named(x.value_ty, "string") return Emitted_same(arena, x, x) end
+    mut d: *ASTNode = ASTNode_new(arena, NodeType.Assignment, "=", x.line)
+    d.left = ASTNode_new(arena, NodeType.Identifier, "_", x.line)
+    d.right = x
+    return d
+end
+
+// `for __i in 0 .. __count`, around @field(body): a loop over a container's elements, none or any number of
+// them. The name is no binding's, so no reader of the lowered form knows how many: a number would say it.
+fn Emitted_each(arena: *Arena, body: *ASTNode, line: i64) -> *ASTNode
+    mut f: *ASTNode = ASTNode_new(arena, NodeType.ForStmt, "__i", line)
+    f.value_ty = Ty_named(arena, "i64")
+    f.left = ASTNode_new(arena, NodeType.NumberLiteral, "0", line)
+    f.left.value_ty = f.value_ty
+    f.right = Emitted_ident(arena, "__count", f.value_ty, line)
+    f.body = body
+    return f
+end
+
+// The types a value of @field(t) holds by value, itself first, then the
+// arguments of a container it is (TC_emit_value_bases): a pointer holds none.
+fn Emitted_value_tys(t: *Ty, out: *Vec<*Ty>)
+    if t == null or t.ptrs > 0 return end
+    out.push(t)
+    for i in 0 .. t.args.length
+        Emitted_value_tys(t.args[i], out)
+    end
+end
+
+// The place of a value of type @field(bt) in field @field(field) (of type
+// @field(ft)) of the struct @field(owner) points to: the field itself, or an
+// element of it when @field(element).
+fn Emitted_part(arena: *Arena, owner: string, owner_ty: *Ty, field: string, ft: *Ty, bt: *Ty, element: bool, line: i64) -> *ASTNode
+    mut fa: *ASTNode = ASTNode_new(arena, NodeType.BinaryOp, ".", line)
+    fa.left = Emitted_ident(arena, owner, owner_ty, line)
+    fa.right = ASTNode_new(arena, NodeType.Identifier, field, line)
+    fa.value_ty = ft
+    if element == false return fa end
+    mut el: *ASTNode = ASTNode_new(arena, NodeType.BinaryOp, "[]", line)
+    el.left = fa
+    el.right = Emitted_ident(arena, "__i", Ty_named(arena, "i64"), line)
+    el.value_ty = bt
+    return el
+end
+
+@doc(
+    purpose: "The unit the compiler emits under @field(name) as a FunctionDef (Emitted_index_units), built once: a machine event `<M>_<e>(self: *M, <the event's parameters>)` whose body is its clauses (Emitted_fold), none for an arm with none: what it tests and stores is the lowering's to state (Vir_lower_body); an event that a composition guards (Emitted_guarded); an invariant checker `<S>__check_invariants(self: *S)` whose body is each predicate, a copy read through `self` (AST_self_fields). Null for a name that is neither."
+)
+fn Emitted_unit(decls: *DeclIndex, name: string) -> *ASTNode
+    Emitted_index_units(decls)
+    const root: *ASTNode = decls.units.get(name) ?? null
+    if root == null return null end
+    const have: Result<*ASTNode> = decls.emitted.get(name)
+    if have.ok return have.value end
+    const a: *Arena = decls.emitted.arena
+    mut f: *ASTNode = ASTNode_new(a, NodeType.FunctionDef, name, root.line)
+    f.children = Vec.new(a, root.children.length + 1)
+    // What the unit is: a derived helper (its owner names the helper's
+    // suffix), a machine event (its owner is the machine), an invariant
+    // checker (no owner).
+    const owner: *ASTNode = decls.unit_owner.get(name) ?? null
+    if root == decls.program
+        Emitted_key_dispatch(decls, f, owner.lexeme)
+    elif owner != null and owner.type == NodeType.Identifier and owner.value_ty != null
+        Emitted_destroy(decls, f, owner.value_ty, root.line, false)
+    elif owner != null and owner.type == NodeType.Identifier
+        Emitted_derived(decls, f, root, owner.lexeme, false)
+    elif root.type == NodeType.TransitionDef or root.type == NodeType.BinaryOp
+        // (The children of an arm with no clause and no parameter are the states it fires from.)
+        const m: *ASTNode = owner
+        // The clauses name `self` by the binding the checker gave the arm for it.
+        mut me: *ASTNode = Emitted_self(a, m.lexeme, "", root.line)
+        if root.type == NodeType.TransitionDef me.binding_id = root.binding_id end
+        f.children.push(me)
+        f.condition = ASTNode_new(a, NodeType.Identifier, TY_RESULT_VOID_C, root.line)
+        if root.type == NodeType.TransitionDef
+            for i in 0 .. root.children.length
+                f.children.push(root.children[i])
+            end
+            f.body = Emitted_fold(a, root.left, root.alt_body, null, root.line)
+        end
+        if f.body == null f.body = Emitted_block(a, root.line) end
+    elif root.type == NodeType.ComposeGuard
+        Emitted_guarded(decls, f, owner, root)
+    else
+        Emitted_invariant_body(a, f, root)
+    end
+    decls.emitted.insert(name, f)
+    return f
+end
+
+fn Emitted_block(arena: *Arena, line: i64) -> *ASTNode
+    mut b: *ASTNode = ASTNode_new(arena, NodeType.Block, "body", line)
+    b.children = Vec.new(arena, 2)
+    return b
+end
+
+// `self.<member>.state == <Machine>.<State>` of composition @field(cdef).
+fn Emitted_member_in(decls: *DeclIndex, cdef: *ASTNode, member: string, state: string, line: i64) -> *ASTNode
+    const a: *Arena = decls.emitted.arena
+    const m: *ASTNode = Compose_member_machine(a, decls, cdef, member)
+    if m == null return null end
+    const ct: *Ty = Ty_named(a, cdef.lexeme)
+    const mt: *Ty = Ty_named(a, m.lexeme)
+    const of_member: *ASTNode = Emitted_part(a, "self", Ty_with_ptrs(a, ct, 1), member, mt, mt, false, line)
+    mut st: *ASTNode = ASTNode_new(a, NodeType.BinaryOp, ".", line)
+    st.left = of_member
+    st.right = ASTNode_new(a, NodeType.Identifier, "state", line)
+    return Emitted_infix(a, "==", st, Emitted_ident(a, m.lexeme.concat(a, "_").concat(a, state), null, line))
+end
+
+// The guard expression @field(e) of composition @field(cdef) over `self`: `not`, `and`, `or` and a member in a
+// state, which is all V004 lets a guard say.
+fn Emitted_guard_expr(decls: *DeclIndex, cdef: *ASTNode, e: *ASTNode) -> *ASTNode
+    if e == null return null end
+    const a: *Arena = decls.emitted.arena
+    if e.type == NodeType.UnaryOp
+        mut n: *ASTNode = ASTNode_new(a, NodeType.UnaryOp, "not", e.line)
+        n.right = Emitted_guard_expr(decls, cdef, e.right)
+        n.value_ty = Ty_named(a, "bool")
+        return n
+    end
+    if e.type == NodeType.BinaryOp and e.lexeme.eq(".") and e.left != null and e.right != null
+        return Emitted_member_in(decls, cdef, e.left.lexeme, e.right.lexeme, e.line)
+    end
+    if e.type == NodeType.BinaryOp return Emitted_infix(a, e.lexeme, Emitted_guard_expr(decls, cdef, e.left), Emitted_guard_expr(decls, cdef, e.right)) end
+    return e
+end
+
+@doc(
+    purpose: "Give @field(f) the parameters and the body of the event that composition @field(cdef) guards, one of whose guards is @field(root): `self`, a pointer to the composition, and the event's own parameters; for each guard an Error where the member is in the guard's source state and the guard is false; then the member's own event."
+    why: "What the emitted program runs for `X.m.e(args)` (CodeGen_emit_compose_event_body): the guard reads the other members, so the call goes to a function of the composition. A form that has the member's event called in its place says that it runs where the guard refuses it."
+)
+fn Emitted_guarded(decls: *DeclIndex, f: *ASTNode, cdef: *ASTNode, root: *ASTNode)
+    const a: *Arena = decls.emitted.arena
+    const m: *ASTNode = Compose_member_machine(a, decls, cdef, root.scope)
+    const arm: *ASTNode = Compose_event_arm(m, root.lexeme)
+    const rt: *Ty = Ty_of_written(a, ASTNode_new(a, NodeType.Identifier, TY_RESULT_VOID_C, root.line))
+    f.children.push(Emitted_self(a, cdef.lexeme, "", root.line))
+    f.condition = ASTNode_new(a, NodeType.Identifier, TY_RESULT_VOID_C, root.line)
+    f.body = Emitted_block(a, root.line)
+    const guards: Vec<*ASTNode> = Compose_guards(a, cdef, root.scope, root.lexeme)
+    for i in 0 .. guards.length
+        const g: *ASTNode = guards[i]
+        mut refused: *ASTNode = ASTNode_new(a, NodeType.UnaryOp, "not", g.line)
+        refused.right = Emitted_guard_expr(decls, cdef, g.body)
+        refused.value_ty = Ty_named(a, "bool")
+        mut said: *ASTNode = ASTNode_new(a, NodeType.StringLiteral, "\"the guard is false\"", g.line)
+        said.value_ty = Ty_named(a, "string")
+        mut ops: Vec<*ASTNode> = Vec.new(a, 1)
+        ops.push(said)
+        mut out: *ASTNode = ASTNode_new(a, NodeType.ReturnStmt, "return", g.line)
+        out.right = Emitted_call(a, "Error", ops, rt, g.line)
+        mut check: *ASTNode = ASTNode_new(a, NodeType.IfStmt, "if", g.line)
+        check.condition = Emitted_infix(a, "and", Emitted_member_in(decls, cdef, g.scope, g.right.lexeme, g.line), refused)
+        check.body = Emitted_block(a, g.line)
+        check.body.children.push(Emitted_always(a, out))
+        f.body.children.push(Emitted_always(a, check))
+    end
+    const mt: *Ty = Ty_named(a, m.lexeme)
+    mut ops: Vec<*ASTNode> = Vec.new(a, arm.children.length + 1)
+    ops.push(Emitted_addr(a, Emitted_part(a, "self", Ty_with_ptrs(a, Ty_named(a, cdef.lexeme), 1), root.scope, mt, mt, false, root.line)))
+    if arm.type == NodeType.TransitionDef
+        for i in 0 .. arm.children.length
+            f.children.push(arm.children[i])
+            mut given: *ASTNode = Emitted_ident(a, arm.children[i].lexeme, null, root.line)
+            given.binding_id = arm.children[i].binding_id
+            ops.push(given)
+        end
+    end
+    mut r: *ASTNode = ASTNode_new(a, NodeType.ReturnStmt, "return", root.line)
+    r.right = Emitted_call(a, m.lexeme.concat(a, "_").concat(a, root.lexeme), ops, rt, root.line)
+    f.body.children.push(Emitted_always(a, r))
+end
+
+@doc(
+    purpose: "Give @field(f) the parameter and body of the invariant checker of the struct @field(root) declares (a StructDef, or the GenericDef of one): `self`, a pointer to the struct, and each `invariant` predicate, a copy with its bare field names read through `self`."
+    why: "The copy takes each node's records as they are when it is made (AST_clone_expr). A pass that reads the checker of one instance of a generic struct makes its copy while that instance's records are on the nodes (Emitted_invariant_checker)."
+)
+fn Emitted_invariant_body(a: *Arena, f: *ASTNode, root: *ASTNode)
+    mut sd: *ASTNode = root
+    mut params: string = ""
+    if root.type == NodeType.GenericDef
+        sd = root.body
+        params = root.lexeme
+    end
+    f.children.push(Emitted_self(a, sd.lexeme, params, sd.line))
+    mut b: *ASTNode = ASTNode_new(a, NodeType.Block, "body", sd.line)
+    b.children = Vec.new(a, 2)
+    mut inv: *ASTNode = sd.alt_body
+    loop
+        if inv == null break end
+        if inv.type == NodeType.InvariantDecl and inv.condition != null
+            const cond: *ASTNode = AST_clone_expr(a, inv.condition)
+            AST_self_fields(a, cond, sd, ".")
+            b.children.push(cond)
+        end
+        inv = inv.right
+    end
+    f.body = b
+end
+
+// A new copy of the invariant checker of the generic struct @field(root)
+// declares, named @field(name): one instance's, made while that instance's
+// records are on the predicate's nodes. It is no one's but its caller's.
+fn Emitted_invariant_checker(decls: *DeclIndex, root: *ASTNode, name: string) -> *ASTNode
+    const a: *Arena = decls.emitted.arena
+    mut f: *ASTNode = ASTNode_new(a, NodeType.FunctionDef, name, root.line)
+    f.children = Vec.new(a, 2)
+    Emitted_invariant_body(a, f, root)
+    return f
+end
+
+// The unit @field(name) as the lifetime model lowers it: Emitted_unit's, and a
+// derived helper's with every read its generated body makes (Emitted_derived),
+// not only its calls.
+fn Emitted_unit_reading(decls: *DeclIndex, name: string) -> *ASTNode
+    const u: *ASTNode = Emitted_unit(decls, name)
+    const owner: *ASTNode = decls.unit_owner.get(name) ?? null
+    const root: *ASTNode = decls.units.get(name) ?? null
+    if u == null or owner == null or root == decls.program or owner.type != NodeType.Identifier return u end
+    const a: *Arena = decls.emitted.arena
+    mut f: *ASTNode = ASTNode_new(a, NodeType.FunctionDef, name, root.line)
+    f.children = Vec.new(a, 2)
+    if owner.value_ty != null
+        Emitted_destroy(decls, f, owner.value_ty, root.line, true)
+        return f
+    end
+    Emitted_derived(decls, f, root, owner.lexeme, true)
+    return f
+end

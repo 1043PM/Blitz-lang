@@ -1,0 +1,373 @@
+// =========================================================================
+// tc_inst_effects.blz — the effect row of each instance of a generic
+// =========================================================================
+// A generic's row (tc_effects.blz) is by name, so it is one for every type it is
+// instantiated with: `HashMap_insert` performs what the `_hash` of any key type
+// of the program does. A call makes ONE instance. Where some generic's inferred
+// row performs anything, the call graph is read a second time with a unit per
+// instance, and a call is held to the row of the instance it makes
+// (TC_call_row); a function that calls it has the row that follows. The checker of
+// a generic struct's invariant is one such: a call of it checks one instance. The row by
+// name stays what a question about the generic itself is answered with (`graph
+// query`, the certificate): everything it performs in this program.
+//
+// Most programs have no such generic, and pay one look at each instance.
+//
+// Defines: TC_infer_instance_effects, TC_call_row, TC_reach_row, TC_edge_callee,
+//          TC_is_instance_check,
+//          TC_graph_callees, TC_unit_name, TC_collect_inst_callees,
+//          TC_inst_unit_of
+// Inbound: tc_effects.blz (inference, E001, E002, the witnesses),
+//          tc_call.blz (E_UNUSED_RESULT), grant.blz (an entry's effects, and the
+//          calls a grant follows).
+// =========================================================================
+
+import "src/parser.blz"
+import "src/tc_effects.blz"
+import "src/tc_emitted.blz"
+import "src/tc_immutability.blz"
+import "src/tc_registries.blz"
+import "src/tc_templates.blz"
+import "src/tc_typeresolve.blz"
+import "src/ty.blz"
+import "src/typechecker.blz"
+
+// How a call graph read per instance names the unit of instance @field(k), and
+// back: -1 for any other name. (No declaration's name begins with `#`.)
+fn TC_inst_unit(arena: *Arena, k: i64) -> string
+    return "#".concat(arena, String.fromInt(arena, k))
+end
+
+fn TC_inst_unit_of(name: string) -> i64
+    if name.length < 2 or name[0] != 35 return -1 end
+    return name.view(1, name.length - 1).toInt() ?? -1
+end
+
+// The function that instance @field(k) is one of: the generic, or the checker of the
+// generic struct's invariant.
+fn TC_inst_fn(tc: *TypeChecker, k: i64) -> string
+    if tc.instances.inst_is_struct[k] return tc.instances.inst_names[k].concat(tc.arena, CHECKER) end
+    return tc.instances.inst_names[k]
+end
+
+// What the name of a struct's invariant checker ends with.
+const CHECKER: string = "__check_invariants"
+
+// Is @field(callee) the checker of a generic struct's invariant?
+fn TC_is_instance_check(tc: *TypeChecker, callee: string) -> bool
+    if callee.endsWith(CHECKER) == false return false end
+    return TC_generic_struct_def(tc, callee.slice(tc.arena, 0, callee.length - CHECKER.length)) != null
+end
+
+// The unit of the instance of the generic struct whose checker is @field(callee) at the type arguments that
+// @field(args) spells (Ty_tys_ident), or @field(callee) where no such instance was walked.
+fn TC_check_unit(tc: *TypeChecker, callee: string, args: string) -> string
+    const k: i64 = tc.instances.check_of.get(callee.concat(tc.arena, ":").concat(tc.arena, args)) ?? -1
+    if k < 0 return callee end
+    return TC_inst_unit(tc.arena, k)
+end
+
+@doc(
+    purpose: "What @field(edge), one of the calls of a generated body (TC_zero_checks), is an edge to: the name its callee's row is under, and with @field(by_inst) the unit of the instance it checks."
+    why: "An allocator of a struct that holds a `Hold<Calm>` checks that instance's zero, not every one's. @field(tc)"
+)
+fn TC_edge_callee(tc: *TypeChecker, edge: string, by_inst: bool) -> string
+    const name: string = TC_edge_name(edge)
+    if by_inst and name.length < edge.length return TC_check_unit(tc, name, edge.slice(tc.arena, name.length + 1, edge.length)) end
+    return TC_effect_key(tc, name)
+end
+
+@doc(
+    purpose: "Append to @field(out) the units of the instances whose checker @field(callee) the emitted calls at @field(node) run, in the body of the instance @field(key) bound to @field(bind), or as written where @field(key) is \"\"."
+    why: "Which one a call checks is its operand's type, read in the body's own terms. One that names no instance walked, in a template read as written, is told by the name of every instance's. @field(tc)"
+)
+fn TC_push_checks(tc: *TypeChecker, node: *ASTNode, callee: string, key: string, bind: *TyBindings, out: *Vec<string>)
+    mut calls: Vec<*ASTNode> = Vec.new(tc.arena, 2)
+    for i in 0 .. ASTNode_emit_count(node)
+        calls.push(ASTNode_emit_call(node, i))
+    end
+    mut of: string = key
+    if key.length == 0 of = AS_WRITTEN_EMITS end
+    const entries: Vec<i64> = ASTNode_inst_emit_entries(tc.arena, node, of)
+    for i in 0 .. entries.length
+        if entries[i] < 0 calls.push(node.annex.own_calls[0 - 1 - entries[i]]) end
+    end
+    mut told: bool = false
+    for i in 0 .. calls.length
+        if ASTNode_callee_in(calls[i], key).eq(callee) == false or calls[i].children.length == 0 continue end
+        mut t: *Ty = calls[i].children[0].value_ty
+        if t != null and bind != null t = Ty_subst(tc.arena, t, bind) end
+        mut args: Vec<*Ty> = Vec.new(tc.arena, 1)
+        if t != null and t.ptrs == 1 args = Ty_args_list(tc.arena, t) end
+        out.push(TC_check_unit(tc, callee, Ty_tys_ident(tc.arena, &args)))
+        told = true
+    end
+    if told == false out.push(callee) end
+end
+
+@doc(
+    purpose: "Append to @field(idx) what the node @field(node) calls in the one body @field(idx) reads: the instance it makes there (ASTAnnex.makes_inst, marked for the walk being read), else the declaration it names in that body, and the calls the emission makes that no node spells."
+    why: "The same edges TypeChecker_collect_callees reads for every instance at once, each asked of one. A key intrinsic is the helper of that instance's key (KeyCallee): its unit, which has the helper of every key, is not followed. @field(tc)"
+)
+fn TC_collect_inst_callees(tc: *TypeChecker, node: *ASTNode, idx: *CalleeIndex)
+    if node.type == NodeType.FunctionCall or node.type == NodeType.MethodCall
+        if node.annex != null and node.annex.makes_inst > 0
+            idx.names.push(TC_inst_unit(tc.arena, node.annex.makes_inst - 1))
+        elif node.lexeme.eq(KEY_HASH_OP) or node.lexeme.eq(KEY_EQ_OP)
+            for i in 0 .. tc.instances.key_callees.length
+                const c: KeyCallee = tc.instances.key_callees[i]
+                if idx.key.length > 0 and c.walk == idx.walk and c.op.eq(node.lexeme) idx.names.push(c.callee) end
+            end
+        else
+            const callee: string = ASTNode_callee_in(node, idx.key)
+            if callee.length > 0 idx.names.push(callee) end
+        end
+    end
+    mut made: Vec<string> = Vec.new(tc.arena, 2)
+    for e in 0 .. ASTNode_emits_count(node)
+        made.push(ASTNode_emits_nth(tc.arena, node, e))
+    end
+    if idx.key.length > 0 ASTNode_push_inst_emits(tc.arena, node, idx.key, &made) end
+    for e in 0 .. made.length
+        if TC_is_instance_check(tc, made[e])
+            // (All that the node makes, at the first one's place.)
+            mut before: bool = false
+            for b in 0 .. e
+                if made[b].eq(made[e]) before = true end
+            end
+            if before == false TC_push_checks(tc, node, made[e], idx.key, idx.bind, &idx.names) end
+        else
+            idx.names.push(TC_effect_key(tc, made[e]))
+        end
+    end
+end
+
+@doc(
+    purpose: "Give each instance of a generic its own effect row, and each inferred function the row that follows from the instances it calls, where some generic's inferred row performs an effect. @field(names), @field(roots), @field(edges) are the inference units, @field(own) the first of each name, @field(seeds) their rows before any call was read."
+    why: "By name, a string map beside a map keyed by a struct whose `_hash` prints was held to that hash, and std/http.blz, which has a string map, did not compile (#1586). The rows by name are an upper bound of these, so a program where none performs anything has nothing to narrow, and is not read again."
+    why: "A generic is two things here: its body as written, whose own row is what it performs whatever its types are, and its instances. The row its name keeps is both together."
+)
+fn TC_infer_instance_effects(tc: *TypeChecker, names: *Vec<string>, roots: *Vec<*ASTNode>, edges: *Vec<string>, own: *Vec<i64>, seeds: *Vec<string>)
+    if tc.instances == null return end
+    const arena: *Arena = tc.arena
+    const count: i64 = tc.instances.inst_tmpl.length
+    const units: i64 = names.length
+    mut wanted: bool = false
+    for k in 0 .. count
+        if wanted or tc.instances.inst_tmpl[k] < 0 continue end
+        if TypeChecker_get_effects(tc, TC_inst_fn(tc, k)).length > 0 wanted = true end
+    end
+    if wanted == false return end
+    // (Each cleanup is to be taken here: by name, what an instance does was every instance's.)
+    for i in 0 .. tc.cleanup_runs.length
+        tc.cleanup_runs[i].edge = false
+    end
+
+    // The generics, each with a unit for a call of it that names no one instance.
+    for k in 0 .. count
+        if tc.instances.inst_tmpl[k] < 0 continue end
+        const name: string = TC_inst_fn(tc, k)
+        if tc.instances.inst_is_struct[k] _ = tc.instances.check_of.insert(name.concat(arena, ":").concat(arena, Ty_tys_ident(arena, &tc.instances.inst_arg_tys[k])), k) end
+        if tc.instances.whole_of.has(name) continue end
+        tc.instances.whole_of.insert(name, tc.instances.wholes.length)
+        tc.instances.wholes.push(name)
+    end
+    const wholes: i64 = tc.instances.wholes.length
+
+    mut idx: CalleeIndex = CalleeIndex { names: Vec.new(arena, 256), starts: Vec.new(arena, units + count + wholes + 1), by_inst: true, takes: true }
+    mut mine: Vec<i64> = Vec.new(arena, units + count + wholes)
+    mut rows: Vec<string> = Vec.new(arena, units + count + wholes + 64)
+    mut made: i64 = TC_mark_inst_calls(tc, 0, 0)
+    for u in 0 .. units
+        mine.push(own[u])
+        rows.push(seeds[u])
+        idx.starts.push(idx.names.length)
+        // (What the key intrinsics call is each instance's: TC_collect_inst_callees.)
+        if names[u].eq(KEY_HASH_OP) or names[u].eq(KEY_EQ_OP) continue end
+        const from: i64 = idx.names.length
+        TC_unit_callees(tc, names[u], roots[u], edges[u], &idx)
+        // A generic's own body, as written, makes no instance where it hands
+        // its type parameter on; any other body that names a generic and no
+        // instance of it may make each.
+        if tc.instances.whole_of.has(names[u]) == false TC_whole_callees(tc, &idx.names, from) end
+    end
+    TC_unmark_inst_calls(tc, 0, made)
+    for k in 0 .. count
+        mine.push(units + k)
+        idx.starts.push(idx.names.length)
+        const t: i64 = tc.instances.inst_tmpl[k]
+        mut seed: string = ""
+        if t >= 0
+            const g: *ASTNode = tc.instances.tmpl_nodes[t]
+            // A row the generic declares is each instance's; its calls are held to it.
+            if g.body.type == NodeType.FunctionDef and g.body.is_store seed = TypeChecker_get_effects(tc, g.body.lexeme) end
+            const from: i64 = idx.names.length
+            idx.key = TC_instance_key(arena, g.lexeme, &tc.instances.inst_arg_tys[k])
+            idx.walk = tc.instances.inst_walk_ids[k]
+            idx.bind = TC_instance_bindings(tc, g.lexeme, &tc.instances.inst_arg_tys[k])
+            idx.bind.deps = tc.instances.deps.get(idx.key) ?? null
+            const first: i64 = made
+            made = TC_mark_inst_calls(tc, idx.walk, first)
+            // (A checker's body is the struct's predicates, as TC_generated_units has it.)
+            mut body: *ASTNode = g.body
+            if tc.instances.inst_is_struct[k] body = g.body.alt_body end
+            TC_unit_callees(tc, TC_inst_fn(tc, k), body, "", &idx)
+            TC_unmark_inst_calls(tc, first, made)
+            TC_whole_callees(tc, &idx.names, from)
+        end
+        rows.push(seed)
+    end
+    for w in 0 .. wholes
+        mine.push(units + count + w)
+        rows.push("")
+        idx.starts.push(idx.names.length)
+        idx.names.push(tc.instances.wholes[w])
+        for k in 0 .. count
+            if tc.instances.inst_tmpl[k] >= 0 and TC_inst_fn(tc, k).eq(tc.instances.wholes[w])
+                idx.names.push(TC_inst_unit(arena, k))
+            end
+        end
+    end
+    idx.starts.push(idx.names.length)
+    const to: Vec<i64> = TC_effect_targets(tc, &idx.names, &tc.effects_reg.unit_index, units, &rows)
+    TC_effect_solve(tc, &mine, &idx.starts, &to, &rows)
+    tc.instances.graph_edges = idx.names
+    tc.instances.graph_starts = idx.starts
+
+    for k in 0 .. count
+        tc.instances.inst_rows.push(rows[units + k])
+    end
+    // The row a name keeps: a function's, and for a generic what its body and
+    // every instance of it perform.
+    for u in 0 .. units
+        const w: i64 = tc.instances.whole_of.get(names[u]) ?? -1
+        if own[u] != u or names[u].eq(KEY_HASH_OP) or names[u].eq(KEY_EQ_OP) continue end
+        if w >= 0
+            _ = tc.instances.own_rows.insert(names[u], rows[u])
+            EffectRegistry_set(tc.effects_reg, names[u], rows[units + count + w])
+        else
+            EffectRegistry_set(tc.effects_reg, names[u], rows[u])
+        end
+    end
+end
+
+// Name, in @field(names) from @field(from) on, each generic with instances by the
+// unit that is all of them (TemplateInstances.wholes).
+fn TC_whole_callees(tc: *TypeChecker, names: *Vec<string>, from: i64)
+    for k in from .. names.length
+        const w: i64 = tc.instances.whole_of.get(names[k]) ?? -1
+        if w >= 0 names[k] = TC_inst_unit(tc.arena, tc.instances.inst_names.length + w) end
+    end
+end
+
+// The rows of the instances are to be inferred anew (TC_judge_cleanups).
+fn TC_forget_instance_effects(tc: *TypeChecker)
+    if tc.instances == null return end
+    tc.instances.inst_rows = Vec.new(tc.arena, 1)
+    tc.instances.own_rows = HashMap.new(tc.arena, 1)
+    tc.instances.graph_edges = Vec.new(tc.arena, 1)
+    tc.instances.graph_starts = Vec.new(tc.arena, 1)
+    tc.instances.wholes = Vec.new(tc.arena, 1)
+    tc.instances.whole_of = HashMap.new(tc.arena, 1)
+    tc.instances.check_of = HashMap.new(tc.arena, 1)
+end
+
+// The function a unit of the graph read per instance is of: the generic's name
+// for an instance's unit, or a generic's (TC_inst_unit), any other name itself.
+fn TC_unit_name(tc: *TypeChecker, name: string) -> string
+    const k: i64 = TC_inst_unit_of(name)
+    if k < 0 or tc.instances == null return name end
+    if k < tc.instances.inst_names.length return TC_inst_fn(tc, k) end
+    return tc.instances.wholes[k - tc.instances.inst_names.length]
+end
+
+@doc(
+    purpose: "Append to @field(out) what the body @field(body) calls, of the function or unit named @field(name), in the graph read per instance: its unit's calls, read already, else the calls under @field(body) as written, with those of @field(edges)."
+    why: "The grant follows the calls a program makes, and `show<i64>` is no path to what `show<In>` writes. False where no graph was read per instance: the graph by name is the same then. @field(tc)"
+)
+fn TC_graph_callees(tc: *TypeChecker, name: string, body: *ASTNode, edges: string, out: *Vec<string>) -> bool
+    if tc.instances == null or tc.instances.inst_rows.length == 0 return false end
+    const units: i64 = tc.instances.graph_starts.length - 1 - tc.instances.inst_names.length - tc.instances.wholes.length
+    mut u: i64 = TC_inst_unit_of(name)
+    if u >= 0
+        u = u + units
+    elif name.length > 0
+        const declared_row: bool = body != null and body.type == NodeType.FunctionDef and body.is_store
+        if declared_row == false u = tc.effects_reg.unit_index.get(name) ?? -1 end
+    end
+    if u >= 0
+        for k in tc.instances.graph_starts[u] .. tc.instances.graph_starts[u + 1]
+            out.push(tc.instances.graph_edges[k])
+        end
+        return true
+    end
+    mut idx: CalleeIndex = CalleeIndex { names: Vec.new(tc.arena, 16), starts: Vec.new(tc.arena, 1), by_inst: true, takes: true }
+    const made: i64 = TC_mark_inst_calls(tc, 0, 0)
+    TC_unit_callees(tc, name, body, edges, &idx)
+    TC_unmark_inst_calls(tc, 0, made)
+    TC_whole_callees(tc, &idx.names, 0)
+    for k in 0 .. idx.names.length
+        out.push(idx.names[k])
+    end
+    return true
+end
+
+@doc(
+    purpose: "What the call @field(node) of the function registered as @field(key) performs, in the walk being checked: the row of the instance it makes, where it makes one of a generic whose instances have rows of their own, else the row by name."
+    why: "In the walk of a generic body as written, a call that hands its type parameter on makes no instance: what it performs whatever the type is, is said there, and the rest is said of each instance, by that instance's walk. @field(tc)"
+)
+fn TC_call_row(tc: *TypeChecker, node: *ASTNode, key: string) -> string
+    const row: string = TypeChecker_get_effects(tc, key)
+    if row.length == 0 or tc.instances == null or tc.instances.inst_rows.length == 0 return row end
+    if TC_is_instance_check(tc, key) return TC_checks_row(tc, node, key, row) end
+    for i in 0 .. tc.instances.inst_calls.length
+        const c: InstCall = tc.instances.inst_calls[i]
+        if c.walk > tc.inst_walk break end
+        if c.walk == tc.inst_walk and c.call == node and tc.instances.inst_names[c.inst].eq(key) return tc.instances.inst_rows[c.inst] end
+    end
+    if tc.inst == null and tc.generic_params.length > 0 return tc.instances.own_rows.get(key) ?? row end
+    return row
+end
+
+// What the checks that the emission makes at @field(node) of the generic struct whose checker is @field(key)
+// perform, in the walk being checked; @field(row) is the row of every instance's.
+fn TC_checks_row(tc: *TypeChecker, node: *ASTNode, key: string, row: string) -> string
+    mut units: Vec<string> = Vec.new(tc.arena, 2)
+    TC_push_checks(tc, node, key, tc.inst_key, tc.inst, &units)
+    mut all: string = ""
+    for i in 0 .. units.length
+        const k: i64 = TC_inst_unit_of(units[i])
+        if k >= 0
+            all = TypeChecker_union_effects(tc, all, tc.instances.inst_rows[k])
+        elif tc.inst == null and tc.generic_params.length > 0
+            all = TypeChecker_union_effects(tc, all, tc.instances.own_rows.get(key) ?? row)
+        else
+            return row
+        end
+    end
+    return all
+end
+
+@doc(
+    purpose: "The union of what the calls under @field(root), a body as written, perform: a `test` block's effects, or those a declared row is a claim about."
+    why: "An entry point's reach, read where no inferred row says it. @field(tc)"
+)
+fn TC_reach_row(tc: *TypeChecker, root: *ASTNode) -> string
+    const arena: *Arena = tc.arena
+    mut calls: Vec<string> = Vec.new(arena, 16)
+    if TC_graph_callees(tc, "", root, "", &calls) == false
+        mut idx: CalleeIndex = CalleeIndex { names: calls, starts: Vec.new(arena, 1), takes: true }
+        TC_unit_callees(tc, "", root, "", &idx)
+        calls = idx.names
+    end
+    mut row: string = ""
+    for k in 0 .. calls.length
+        const inst: i64 = TC_inst_unit_of(calls[k])
+        if inst >= 0 and inst < tc.instances.inst_rows.length
+            row = TypeChecker_union_effects(tc, row, tc.instances.inst_rows[inst])
+        else
+            row = TypeChecker_union_effects(tc, row, TypeChecker_get_effects(tc, TC_unit_name(tc, calls[k])))
+        end
+    end
+    return row
+end

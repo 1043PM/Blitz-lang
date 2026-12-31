@@ -1,0 +1,173 @@
+name: Weekly dangling-pointer scan
+
+# The dangling-pointer scan (tools/dangle_scan.sh): the compiler built with
+# -DBLITZ_DANGLE_SCAN compiles its own source and every .blz of the repo's
+# corpus. In that build a chunk an arena frees is never reused, so each arena's
+# memory can be read once, when it is freed and at exit, for a pointer into an
+# arena freed before it. L015 does not check what a callee allocates through an
+# arena it is handed (#511), and the compiler's own passes have that shape;
+# ASan sees a freed byte READ, never a pointer kept and not yet read. This is
+# the check that does. Each input is run under two address-space layouts and
+# only a word both agree on counts: an integer that spells an address under
+# one does not under the other.
+#
+# A word kept opens (or updates) one issue with the table of who freed and who
+# held. So does a run that fails or is cancelled before it has a verdict: a run
+# that measured nothing is reported with the step that stopped it, never left
+# as a red run nobody reads.
+#
+# Weekly, not nightly, and not in `blz check`: it is the compiler over ~1,400
+# programs, twice where a look-alike shows, and what it finds is a pointer
+# nothing reads yet. A scan wanted sooner is one dispatch away:
+# `gh workflow run weekly-dangle-scan.yml`.
+#
+# Every run starts with the scan's own self-test, so a run that passes has
+# shown, on that runner, that it keeps a planted dangling pointer.
+#
+# Cost control: a scheduled run of a week, or on a commit, already scanned ends
+# after the checkout.
+
+on:
+  schedule:
+    # From Sunday to Wednesday, and one of them measures: a run gives way to the merge train, at the most three
+    # times, and one of a week already measured ends after its checkout (.github/scripts/gives_way.sh).
+    - cron: "17 9 * * 0-3" # 03:17 at UTC-6, before the ablation
+  workflow_dispatch:
+
+concurrency:
+  group: weekly-dangle-scan
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read
+  issues: write
+  pull-requests: read # gives_way.sh: is a pull request ready to merge?
+
+jobs:
+  scan:
+    runs-on: ${{ fromJSON(vars.BLITZ_RUNS_ON || '["ubuntu-latest"]') }}
+    # 7,830 s measured on this runner under load at #958's head, against 541 s
+    # for master: the handle read (DEBT(dangle-handle-read-per-free)). The
+    # timeout holds twice that; each input's own limit is in dangle_scan.sh.
+    timeout-minutes: 300
+    steps:
+      - id: checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      # Asked for by hand, it measures whatever waits.
+      - name: Is this week's measurement due?
+        id: way
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/gives_way.sh weekly-dangle-scan.yml "Measured" week same >> "$GITHUB_OUTPUT"
+
+      - name: Gate setup (git identity + wasm32-wasip1 toolchain)
+        id: setup
+        if: steps.way.outputs.answer == 'yes'
+        uses: ./.github/actions/blitz-gate-setup
+
+      # HEAD's own compiler and its own C, a fixpoint
+      # (.github/scripts/head_compiler.sh): build/output.c, what HEAD's
+      # compiler emits for its own source, is the C the scan is built from.
+      - name: Build master's compiler
+        id: build
+        if: steps.way.outputs.answer == 'yes'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/head_compiler.sh
+
+      - name: Scan
+        id: scan
+        if: steps.way.outputs.answer == 'yes'
+        env:
+          WAY_TOKEN: ${{ github.token }}      # gives_way.sh asks with it what waits; the work has none
+        run: |
+          set +e -uo pipefail     # the exit is read below, and a step begins under `bash -e`
+          # EVIDENCE(memint-weekly): runs the corpus scan
+          .github/scripts/gives_way.sh weekly-dangle-scan.yml "Measured" while tools/dangle_scan.sh --corpus 2>&1 | tee dangle_said.txt
+          code=${PIPESTATUS[0]}
+          [ $code -ne 75 ] || exit 0      # it gave way to the merge train, and measured nothing
+          echo "found=$([ $code -eq 3 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+          [ $code -eq 0 ] || [ $code -eq 3 ] || exit 1
+          [ -s build/dangle/summary.md ] || { echo "::error::the scan exited $code and wrote no build/dangle/summary.md"; exit 1; }
+          cat build/dangle/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the report
+        id: keep
+        if: always() && (steps.scan.outcome == 'success' || steps.scan.outcome == 'failure') && env.GAVE_WAY != 'yes'
+        uses: actions/upload-artifact@v4
+        with:
+          name: dangle-scan
+          path: |
+            build/dangle/kept.tsv
+            build/dangle/summary.md
+            build/dangle/*.report.a
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Report a pointer into a freed arena
+        id: verdict
+        if: steps.scan.outputs.found == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          body="$(cat build/dangle/summary.md)
+
+          Reproduce: \`blz rebuild && tools/dangle_scan.sh --corpus\` on \`${GITHUB_SHA::8}\`.
+          Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          num=$(gh issue list --label bug --state open --search "in:title dangling-pointer scan" \
+                  --json number --jq '.[0].number // empty')
+          if [ -n "$num" ]; then
+            gh issue comment "$num" --body "$body"
+          else
+            gh issue create --title "Weekly dangling-pointer scan: an arena was freed while something pointed into it" --label bug --label area:runtime --body "$body"
+          fi
+
+      # The step whose success says that this run measured: gives_way.sh reads the week by it.
+      - name: Measured
+        id: measured
+        if: steps.scan.outcome == 'success' && env.GAVE_WAY != 'yes'
+        run: echo "measured on ${GITHUB_SHA::8}"
+
+      - name: Gave way to the merge train
+        id: busy
+        if: steps.way.outputs.answer == 'busy' || env.GAVE_WAY == 'yes'
+        run: echo "This run gave the machine to the merge train and measured nothing; tomorrow's asks again." | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # Any step that failed, or a cancellation (the job's timeout), reaches
+      # the same issue, naming the step. The names come from the `steps`
+      # context, which lists only steps with an `id` — so every step above has
+      # one.
+      - name: Report a run that measured nothing
+        if: failure() || cancelled()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STEPS: ${{ toJSON(steps) }}
+        run: |
+          set -euo pipefail
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          steps=$(jq -r 'to_entries[] | select(.value.outcome == "failure" or .value.outcome == "cancelled")
+                         | "- `\(.key)` (\(.value.outcome))"' <<< "$STEPS")
+          said=$(grep -a '✗' dangle_said.txt 2> /dev/null | tail -n 3 | cut -c1-500 || true)
+          [ -n "$steps" ] || steps="- no step with an \`id\` failed — a step without one did; read the run log"
+          body="**The weekly dangling-pointer scan did not finish** on \`${GITHUB_SHA::8}\` (${{ github.event_name }}, attempt $GITHUB_RUN_ATTEMPT).
+
+          Stopped at:
+          $steps
+          ${said:+
+          What the scan said last:
+          $said
+          }
+          Run: $run_url"
+          num=$(gh issue list --label bug --state open --search "in:title dangling-pointer scan" \
+                  --json number --jq '.[0].number // empty')
+          if [ -n "$num" ]; then
+            gh issue comment "$num" --body "$body"
+          else
+            gh issue create --title "Weekly dangling-pointer scan: a run measured nothing" --label bug --label area:runtime --body "$body"
+          fi

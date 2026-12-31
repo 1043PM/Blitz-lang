@@ -1,0 +1,1659 @@
+// What a call, or a write the contract model does not name, may change.
+//
+// THE PROBLEM. The contract prover models a body as a map from each flat name
+// it tracks (`n`, `c.value`) to the value that name holds at exit, and treats
+// a name nothing in the map writes as unchanged. Memory is also changed through
+// names the map never sees. `zero(q)` resets `v.n` when `q` and `v` point at one
+// Counter; `set(&v.n)` writes it through a pointer to the field; and a Vec
+// whose header was copied into its own element buffer has its length
+// overwritten by its own `push`. In each case the prover certified C001 for an
+// ensure the program then violated (#423).
+//
+// THE RULE. A writer may change every object of a type it can reach, and every
+// location a pointer it holds points at. A writer is a call (through what its
+// arguments reach) or a write through a pointer or a subscript. Reach is read
+// off the types. A pointer reaches its pointee. An object reaches what it embeds
+// by value and what its pointer fields reach. A type parameter, a function
+// value, or a type the program does not declare reaches every type: generics
+// are instantiated, not parametric (`g<*Counter>` writes `x.n` through a `T`),
+// and the runtime's untyped fields (`Arena.memory`) can hold any object. A
+// tracked field `r.f`, where `r` points at an R, is unknown after a writer that
+// reaches an R object or holds a pointer to the type of `f`.
+//
+// ONE INSTANCE OF A TEMPLATE. In a template's own check a type parameter stands
+// for any type. In an instance's (CVWrites.inst) each is the type bound
+// to it, and the same rule answers for that type: a `Node` written into the
+// buffer of a `Vec<Node>` may be its header where a Node embeds a `Vec<Node>`,
+// and a `string` written into a `Vec<string>`'s may not (#1234).
+//
+// A POINTER TO A SCALAR is a pointer to a scalar FIELD only where somebody took a
+// field's address: `&v.n`, or a call that takes the field as its receiver by
+// address. Read off the whole program (CVTypes_take_all).
+//
+// A POINTER INTO AN OBJECT, to a field of any type, reaches that field alone where
+// all that is done with it is to read and write there (CVTypes_stays). One that is
+// kept, handed on or indexed may be moved, and then lands on any field of the object
+// it was taken in, whatever type lies there: `p[1]` on `p = &s.i` is the number after
+// the struct `s.i` (#1921). So each such address is recorded with its type and the
+// object (CVTypes.moves), and a writer with a pointer of that type reaches every
+// object that may share memory with that one (CVTypes_kin). An address that is kept
+// and that nobody moves lands where it was taken, which its type says: one counts only
+// where the program steps a pointer of its type somewhere (CVTypes.steps).
+//
+// C WRITES WHAT IT KEPT. A binding that does not say `@writes(none)` may write
+// through any pointer that an earlier call gave its library, and one that it handed
+// out (IDIOMS, "Calling a C library"). So a call that may run one writes that memory
+// (CVWrites_c, #1920), and a pointer C hands out may lead anywhere in the objects it
+// was given (CVTypes_foreign).
+//
+// Defines: CVTypeDecl, CVTypes, CVTypes_new, CVTypes_declare, CVTypes_checks_call, CVTypes_function, CVWrites, CVWrites_new, CVWrites_value, CVWrites_pointee, CVWrites_object, CVWrites_bind, CVWrites_is_bound, CVWrites_takes_pointer, CVWrites_every, CVWrites_type, CVWrites_is_pointer, CVWrites_checks_call, CVWrites_renders_by_address, CVWrites_any, CVWrites_hits, CVWrites_set_name
+
+import "src/parser.blz"
+import "src/preamble_fields.blz"
+import "src/tc_call.blz"
+import "src/tc_failure.blz"
+import "src/tc_registries.blz"
+import "src/tc_templates.blz"
+import "src/ty.blz"
+
+@doc(
+    purpose: "One declared type the alias model can open: its name, its type parameters, and each field (or union payload) with its type spelling."
+    why: "A struct's fields say what a pointer to it reaches. A union is the same shape, with each variant's payload as an unnamed field, because a union value holds whichever payload it was built with. An enum or machine is a declaration with no fields: its value holds no pointer."
+)
+struct CVTypeDecl
+    name: string
+    tparams: Vec<string>
+    fields: Vec<string>
+    ftypes: Vec<string>
+    // A struct field's declared default (`port: i64 = 8080`), or null: what a
+    // literal that omits the field holds.
+    defaults: Vec<*ASTNode>
+end
+
+// An address of type `*ty` that was taken in an object of the type named @field(within)
+// and may be moved in it.
+struct CVMove
+    ty: *Ty
+    within: string
+    // It may lead there with nothing moved: one that C hands out (CVTypes_c_moves).
+    sure: bool
+end
+
+@doc(
+    purpose: "Every type the program declares, by name: the field tables the alias model reads reachability from."
+    why: "Collected once per program from the tree the verifier is given, std/ included, so a field table is the declaration itself and never a list kept beside it. A name absent from the table is not guessed at: it reaches every type."
+)
+struct CVTypes
+    // Where what is worked out once for the program is kept (a caller's arena may be one declaration's).
+    arena: *Arena
+    decls: Vec<CVTypeDecl>
+    index: HashMap<string, i64>
+    fns: HashMap<string, i64>
+    params: Vec<Vec<string>>
+    // The type each returns, as text.
+    rets: Vec<string>
+    checks_call: HashMap<string, i64>
+    // The fields whose address the program takes somewhere, as `<struct>.<field>`.
+    taken: HashMap<string, bool>
+    // The types of the addresses taken in an object that may be moved there, each with
+    // the name of the object's type ("?" where it is not known).
+    moves: Vec<CVMove>
+    // Every address of a field that is taken, moved or not, by its type and the object's.
+    takes: Vec<CVMove>
+    // Every field whose address the program takes, as `<struct>.<field>`, and the types
+    // whose values are handed by address to a helper their author wrote.
+    addressed: HashMap<string, bool>
+    helped: HashMap<string, bool>
+    // The types whose pointers something moves: arithmetic, an index that is not 0, code
+    // that is not read (CVTypes_step). None is noted in std/ (@field(in_std)), which steps
+    // the buffers it allocated: an address of the program's own gets there by a call.
+    steps: Vec<*Ty>
+    in_std: bool
+    // The template being read, by its name and its parameters, and the instances the
+    // program makes: what its body does with a T is done with each of the types it is
+    // made for (CVTypes_per_instance).
+    tmpl: string
+    tmpl_params: Vec<string>
+    instances: *TemplateInstances
+    // The generic structs that hold a value of a parameter's type, and each instance of
+    // one that the program has (CVTypes_note_app).
+    open: HashMap<string, bool>
+    apps: Vec<*Ty>
+    // The types that share memory with one, by its name (CVTypes_kin).
+    kin: HashMap<string, *HashMap<string, bool>>
+    // The struct whose invariant is being read: a bare name in it is a field.
+    self_of: string
+    // The body of the function that is being read (CVTypes_take_all).
+    body: *ASTNode
+    // What was asked of a callee's parameter, by `name#slot` (CVTypes_stays).
+    stay: HashMap<string, bool>
+    // The types of what C is handed or hands back: all of them; those that a binding
+    // keeps or hands back; and those it hands back. And whether a binding may write
+    // what an earlier call kept.
+    c_sees: Vec<*Ty>
+    c_holds: Vec<*Ty>
+    c_gives: Vec<*Ty>
+    c_writes: bool
+    // What each function performs, once inferred (CVWrites_runs_c).
+    effects: *EffectRegistry
+    // Each function's declaration, by its number in @field(fns).
+    fn_nodes: Vec<*ASTNode>
+    // The program's functions whose body is empty: they do nothing. (One of std/ with no
+    // statement is the runtime's, and its body is C.)
+    idle: HashMap<string, bool>
+    // The functions that std/ declares.
+    std_fns: HashMap<string, bool>
+    // The runtime's functions that write no object of the program but the arena
+    // they are handed (CVTypes_takes_memory).
+    memory: HashMap<string, bool>
+    // The functions that write slots of what they are handed and nothing else
+    // (CVTypes_fills_slots): one character per parameter, '1' where it does.
+    slots: HashMap<string, string>
+end
+
+fn CVTypes_new(arena: *Arena) -> CVTypes
+    return CVTypes { arena: arena, decls: Vec.new(arena, 64), index: HashMap.new(arena, 256), fns: HashMap.new(arena, 256), params: Vec.new(arena, 256), rets: Vec.new(arena, 256), checks_call: HashMap.new(arena, 16), taken: HashMap.new(arena, 32), moves: Vec.new(arena, 8), takes: Vec.new(arena, 16), addressed: HashMap.new(arena, 32), helped: HashMap.new(arena, 4), steps: Vec.new(arena, 8), in_std: false, tmpl: "", tmpl_params: Vec.new(arena, 1), instances: null, open: HashMap.new(arena, 4), apps: Vec.new(arena, 4), kin: HashMap.new(arena, 16), self_of: "", body: null, stay: HashMap.new(arena, 64), c_sees: Vec.new(arena, 2), c_holds: Vec.new(arena, 2), c_gives: Vec.new(arena, 2), c_writes: false, effects: null, fn_nodes: Vec.new(arena, 256), idle: HashMap.new(arena, 4), std_fns: HashMap.new(arena, 256), memory: HashMap.new(arena, 64), slots: HashMap.new(arena, 16) }
+end
+
+@doc(
+    purpose: "Add one declared type: @field(tparams) its type parameters as the GenericDef spells them (`K,V`, or \"\"), @field(fields) and @field(ftypes) each field (or union payload, named \"\") with its type text."
+    why: "An unannotated field has the type text \"\", which no reader can open, so it reaches every type."
+)
+fn CVTypes_declare(arena: *Arena, ts: *CVTypes, name: string, tparams: string, fields: Vec<string>, ftypes: Vec<string>, defaults: Vec<*ASTNode>)
+    mut ps: Vec<string> = Vec.new(arena, 2)
+    if tparams.length > 0
+        const names: Vec<string> = tparams.split(arena, ",")
+        for i in 0 .. names.length
+            ps.push(names[i])
+        end
+    end
+    ts.index.insert(name, ts.decls.length)
+    ts.decls.push(CVTypeDecl { name: name, tparams: ps, fields: fields, ftypes: ftypes, defaults: defaults })
+end
+
+@doc(
+    purpose: "Record that a value of the declared struct @field(name) runs code when it is checked: its invariant calls a function. Then close the set over embedding: a struct that embeds one by value has its check run too."
+    why: "An invariant is checked at every literal of its struct and every write to one of its fields, at any depth (src/codegen_invariant.blz), so a body that builds or writes such a value runs the invariant's calls. Those calls see the value and what it reaches, nothing more, so they write like a writer that holds the value."
+)
+fn CVTypes_checks_call(arena: *Arena, ts: *CVTypes, tys: *TySpellings, name: string)
+    ts.checks_call.insert(name, 1)
+    mut grew: bool = true
+    loop
+        if grew == false break end
+        grew = false
+        for i in 0 .. ts.decls.length
+            const d: CVTypeDecl = ts.decls[i]
+            if ts.checks_call.has(d.name) == false
+                for f in 0 .. d.ftypes.length
+                    const ft: *Ty = TySpellings_parse(tys, d.ftypes[f])
+                    if ft != null and ft.ptrs == 0 and ts.checks_call.has(ft.base) and ts.checks_call.has(d.name) == false
+                        ts.checks_call.insert(d.name, 1)
+                        grew = true
+                    end
+                end
+            end
+        end
+    end
+end
+
+// Record a function the program declares, with each parameter's type text, which
+// says the arguments it receives by pointer.
+fn CVTypes_function(ts: *CVTypes, f: *ASTNode, params: Vec<string>, ret: string)
+    const name: string = f.lexeme
+    ts.fns.insert(name, ts.params.length)
+    ts.params.push(params)
+    ts.rets.push(ret)
+    ts.fn_nodes.push(f)
+end
+
+@doc(
+    purpose: "Record @field(f) when it is a function of the runtime that writes no object of the program but the arena it is handed: it takes memory from it, or sets something of it."
+    why: "Read off its declaration in std/: no body, `@frees(none)`, no function value, and no pointer but an arena's. What it writes is the arena's record and memory that no object is in. One that frees may run a cleanup, which is the program's own code, and one of a C library (`@extern`) may do what it likes with an arena."
+)
+fn CVTypes_takes_memory(ts: *CVTypes, tys: *TySpellings, f: *ASTNode, params: Vec<string>)
+    // (The declaration of a function of the runtime has an empty body.)
+    if (f.body != null and f.body.children.length > 0) or f.annex == null or f.annex.is_extern or f.annex.frees_said == false return end
+    mut arenas: i64 = 0
+    for i in 0 .. params.length
+        const p: *ASTNode = f.children[i]
+        if p.annex != null and p.annex.frees return end
+        const t: *Ty = TySpellings_parse(tys, params[i])
+        if t == null or Ty_is_fn_phantom(t.base) return end
+        if t.ptrs > 0
+            if t.ptrs != 1 or t.base.eq("Arena") == false return end
+            arenas = arenas + 1
+        elif CVWrites_scalar(t.base) == false and t.base.eq("string") == false
+            return
+        end
+    end
+    if arenas > 0 ts.memory.insert(f.lexeme, true) end
+end
+
+@doc(
+    purpose: "Record @field(f) when all its body writes outside its own frame is slots `p[i] = e` of pointers it was handed: which parameters those are."
+    why: "What any callee may write is read off the types it is handed, following every pointer in them, since its body may. This one's does not: it calls nothing, takes no address, and stores through a parameter's own subscript alone. So a run of elements moved by it changes slots of the element's type, and nothing that an element points at. A growing `push` moves its elements so, and one of `Vec<i64>`s was taken to write whatever their arenas reach."
+)
+fn CVTypes_fills_slots(arena: *Arena, ts: *CVTypes, tys: *TySpellings, f: *ASTNode, params: Vec<string>)
+    if f.body == null or f.body.children.length == 0 or f.left != null or f.alt_body != null return end
+    if f.children.length != params.length return end
+    mut mask: Vec<bool> = Vec.new(arena, params.length + 1)
+    for i in 0 .. params.length
+        mask.push(false)
+    end
+    if CVTypes_only_slots(arena, tys, f, params, f.body, &mask) == false return end
+    mut sb: StringBuilder = StringBuilder.new(arena, params.length + 1)
+    for i in 0 .. mask.length
+        if mask[i] sb.append("1") else sb.append("0") end
+    end
+    ts.slots.insert(f.lexeme, sb.build())
+end
+
+// The parameter of @field(f) that the place @field(l), `p[i]`, is a slot of, or -1.
+fn CVTypes_slot_param(arena: *Arena, tys: *TySpellings, f: *ASTNode, params: Vec<string>, l: *ASTNode) -> i64
+    if l == null or l.type != NodeType.BinaryOp or l.lexeme.eq("[]") == false return -1 end
+    if l.left == null or l.left.type != NodeType.Identifier or l.value_ty == null return -1 end
+    for i in 0 .. params.length
+        const p: *ASTNode = f.children[i]
+        if p.lexeme.eq(l.left.lexeme) == false or p.binding_id != l.left.binding_id continue end
+        const t: *Ty = TySpellings_parse(tys, params[i])
+        // (`v[i]` of a `*Vec<T>` is no slot of what `v` points at.)
+        if t != null and t.ptrs == 1 and Ty_eq(Ty_with_ptrs(arena, t, 0), l.value_ty) return i end
+    end
+    return -1
+end
+
+// Is everything under @field(n) in the shape CVTypes_fills_slots asks for? The
+// parameters stored through are set in @field(mask).
+fn CVTypes_only_slots(arena: *Arena, tys: *TySpellings, f: *ASTNode, params: Vec<string>, n: *ASTNode, mask: *Vec<bool>) -> bool
+    if n == null return true end
+    const k: NodeType = n.type
+    if k == NodeType.Assignment
+        // A pointer that is bound anew is no longer the one it was handed.
+        const l: *ASTNode = n.left
+        if l == null return false end
+        if l.type == NodeType.Identifier
+            if l.value_ty == null or l.value_ty.ptrs > 0 or CVWrites_scalar(l.value_ty.base) == false return false end
+        else
+            const at: i64 = CVTypes_slot_param(arena, tys, f, params, l)
+            if at < 0 return false end
+            mask[at] = true
+        end
+    elif k == NodeType.UnaryOp
+        if n.lexeme.eq("&") or n.lexeme.eq("?") return false end
+    elif k != NodeType.Block and k != NodeType.IfStmt and k != NodeType.ForStmt and k != NodeType.LoopStmt and k != NodeType.VariableDecl and k != NodeType.ReturnStmt and k != NodeType.BinaryOp and k != NodeType.Identifier and k != NodeType.NumberLiteral
+        return false
+    end
+    if CVTypes_only_slots(arena, tys, f, params, n.left, mask) == false return false end
+    if CVTypes_only_slots(arena, tys, f, params, n.right, mask) == false return false end
+    if CVTypes_only_slots(arena, tys, f, params, n.condition, mask) == false return false end
+    if CVTypes_only_slots(arena, tys, f, params, n.body, mask) == false return false end
+    if CVTypes_only_slots(arena, tys, f, params, n.alt_body, mask) == false return false end
+    for i in 0 .. n.children.length
+        if CVTypes_only_slots(arena, tys, f, params, n.children[i], mask) == false return false end
+    end
+    return true
+end
+
+@doc(
+    purpose: "Record what the call @field(call) writes when its callee only fills slots of what it is handed (CVTypes_fills_slots); answers whether it is such a call."
+    why: "Not where a value's check runs code (CVTypes.checks_call): a store in the callee runs it too."
+)
+fn CVWrites_slots_of_call(arena: *Arena, w: *CVWrites, call: *ASTNode) -> bool
+    if call.type != NodeType.FunctionCall or ASTNode_callees_n(call) != 1 or CVWrites_is_bound(w, call.lexeme) return false end
+    if w.decls.checks_call.length > 0 return false end
+    const mask: string = w.decls.slots.get(ASTNode_callees_at(call, 0)) ?? ""
+    if mask.length == 0 or mask.length != call.children.length return false end
+    for i in 0 .. mask.length
+        if mask[i] == 49
+            const t: *Ty = call.children[i].value_ty
+            if t == null or t.ptrs < 1 return false end
+        end
+    end
+    for i in 0 .. mask.length
+        if mask[i] == 49
+            const t: *Ty = call.children[i].value_ty
+            CVWrites_slot(arena, w, Ty_with_ptrs(arena, t, t.ptrs - 1))
+        end
+    end
+    return true
+end
+
+// Does the call @field(call) only take memory from an arena, in every
+// declaration it names? An allocating intrinsic of the language does.
+fn CVWrites_takes_memory(w: *CVWrites, call: *ASTNode) -> bool
+    if CVWrites_is_bound(w, call.lexeme) return false end
+    if Ty_type_intrinsic_named(call.lexeme).params.startsWith("Arena*,") return true end
+    const n: i64 = ASTNode_callees_n(call)
+    if n == 0 return false end
+    for i in 0 .. n
+        if w.decls.memory.has(ASTNode_callees_at(call, i)) == false return false end
+    end
+    return true
+end
+
+@doc(
+    purpose: "The place @field(e) has its address taken. A scalar field: a pointer to its type may be to it (CVWrites_hits). A field of any type, unless the address stays where it is (@field(stays)): it may be moved to anywhere in the object (CVTypes.moves)."
+    why: "The last field alone is what such a pointer points at, and the object a longer path goes through is reached by its own type. But `raw(p[1])` on `p = &q.m` is the field after `m`, and what a kept address is indexed by is not asked here."
+)
+fn CVTypes_take(arena: *Arena, ts: *CVTypes, tys: *TySpellings, e: *ASTNode, stays: bool)
+    if CVTypes_is_field(ts, e) == false return end
+    // An owner that is no declared type: the field of this name, of any struct.
+    mut owner: string = "?"
+    if e.type == NodeType.Identifier owner = ts.self_of
+    elif e.left.value_ty != null and CVTypes_find(ts, e.left.value_ty.base) >= 0 owner = e.left.value_ty.base end
+    const each: Vec<*Ty> = CVTypes_per_instance(ts, e.value_ty)
+    for i in 0 .. each.length
+        if stays == false CVTypes_move(ts, each[i], owner, false) end
+        CVTypes_note(&ts.takes, each[i], owner, false)
+    end
+    mut field: string = e.lexeme
+    if e.type != NodeType.Identifier field = e.right.lexeme end
+    ts.addressed.insert(owner.concat(arena, ".").concat(arena, field), true)
+    if CVTypes_is_scalar_field(ts, e) == false return end
+    ts.taken.insert(owner.concat(arena, ".").concat(arena, field), true)
+end
+
+// Record that an address of type @field(t) taken in a @field(within) may be moved.
+fn CVTypes_move(ts: *CVTypes, t: *Ty, within: string, sure: bool)
+    CVTypes_note(&ts.moves, t, within, sure)
+end
+
+fn CVTypes_note(list: *Vec<CVMove>, t: *Ty, within: string, sure: bool)
+    for i in 0 .. list.length
+        const m: CVMove = list[i]
+        if m.within.eq(within) and m.sure == sure and CVTypes_same(m.ty, t) return end
+    end
+    list.push(CVMove { ty: t, within: within, sure: sure })
+end
+
+fn CVTypes_same(a: *Ty, b: *Ty) -> bool
+    if a == null or b == null return a == null and b == null end
+    return Ty_eq(a, b)
+end
+
+// Note that a pointer of the type @field(p) may be moved.
+fn CVTypes_step(arena: *Arena, ts: *CVTypes, p: *Ty)
+    if ts.in_std or (p != null and p.ptrs == 0) return end
+    mut to: *Ty = null
+    if p != null to = Ty_with_ptrs(arena, p, p.ptrs - 1) end
+    const each: Vec<*Ty> = CVTypes_per_instance(ts, to)
+    for k in 0 .. each.length
+        mut has: bool = false
+        for i in 0 .. ts.steps.length
+            if CVTypes_same(ts.steps[i], each[k]) has = true end
+        end
+        if has == false ts.steps.push(each[k]) end
+    end
+end
+
+@doc(
+    purpose: "Note the pointers that the node @field(n) may move: an operand of arithmetic, what is indexed by anything but 0, and one handed to code that isn't read or to a function of std/ that does not leave it in place."
+    why: "What moves none is the closed list: a comparison, a field, `p[0]`, an element of a Vec, and a call of a function of the program's own, whose body is read as this one is."
+)
+fn CVTypes_note_steps(arena: *Arena, ts: *CVTypes, tys: *TySpellings, n: *ASTNode)
+    if ts.in_std return end
+    if n.type == NodeType.BinaryOp and n.left != null and n.right != null
+        if CVTypes_is_field(ts, n) or n.lexeme.eq("==") or n.lexeme.eq("!=") or CVTypes_is_element(n, 0) return end
+        if n.lexeme.eq("[]") and n.right.type == NodeType.NumberLiteral and n.right.lexeme.eq("0") return end
+        if n.left.value_ty != null CVTypes_step(arena, ts, n.left.value_ty) end
+        if n.right.value_ty != null CVTypes_step(arena, ts, n.right.value_ty) end
+        return
+    end
+    if n.type != NodeType.FunctionCall and n.type != NodeType.MethodCall return end
+    // (Memory taken by the language's own allocators, whose operands name a type.)
+    if Ty_type_intrinsic_named(n.lexeme).params.startsWith("Arena*,") return end
+    if TC_fail_is_any_ctor(n) return end
+    // (A struct literal: it stores the address, and no code runs.)
+    if n.children.length > 0 and n.children[0] != null and n.children[0].type == NodeType.FieldInit return end
+    mut seen: bool = ASTNode_callees_n(n) > 0
+    for i in 0 .. ASTNode_callees_n(n)
+        const k: i64 = ts.fns.get(ASTNode_callees_at(n, i)) ?? -1
+        if k < 0 or ts.std_fns.has(ASTNode_callees_at(n, i)) or ASTNode_is_extern(ts.fn_nodes[k]) seen = false end
+    end
+    if seen return end
+    for s in 0 .. ASTNode_call_slots(n)
+        const o: *ASTNode = ASTNode_call_operand(n, s)
+        if o == null or o.type == NodeType.StringLiteral or o.type == NodeType.NumberLiteral continue end
+        mut open: Vec<string> = Vec.new(arena, 4)
+        // (A receiver or an operand handed by its address: a pointer to it.)
+        mut address: bool = o.slot_ty != null and o.slot_ty.ptrs > 0
+        if n.type == NodeType.MethodCall and o == n.left address = CVTypes_recv_by_address(ts, tys, n) end
+        if o.value_ty != null and o.value_ty.ptrs > 0 address = false end
+        if o.value_ty != null and o.value_ty.ptrs == 0 and address == false continue end
+        if CVTypes_call_stays(arena, ts, n, s, &open) continue end
+        if address CVTypes_step(arena, ts, Ty_with_ptrs(arena, o.value_ty, 1)) else CVTypes_step(arena, ts, o.value_ty) end
+    end
+end
+
+@doc(
+    purpose: "Leave out each move of an address that nothing in the program steps, and add those of the parts of what is stepped: a field's address, taken off a pointer that may have been moved, leads where that one does."
+    why: "`&raw(p[1]).n` is taken as the field `n` of a C (CVTypes_take), wherever `p` lies by then. Only a field whose address is taken somewhere has one, or whose value is handed to a helper by its address."
+)
+fn CVTypes_settle(arena: *Arena, ts: *CVTypes, tys: *TySpellings)
+    const none: Vec<string> = Vec.new(arena, 1)
+    const all: Vec<CVMove> = ts.moves
+    ts.moves = Vec.new(ts.arena, all.length)
+    for i in 0 .. all.length
+        mut steps: bool = false
+        for k in 0 .. ts.steps.length
+            if CVTypes_may_be(ts, &none, ts.steps[k], all[i].ty) steps = true end
+        end
+        if steps or all[i].sure CVTypes_move(ts, all[i].ty, all[i].within, true) end
+        if steps CVTypes_parts(arena, ts, tys, all[i].ty, all[i].within) end
+    end
+end
+
+fn CVTypes_parts(arena: *Arena, ts: *CVTypes, tys: *TySpellings, t: *Ty, within: string)
+    if t == null or t.ptrs > 0 return end
+    const k: i64 = CVTypes_find(ts, t.base)
+    if k < 0 return end
+    const d: CVTypeDecl = ts.decls[k]
+    mut b: TyBindings = TyBindings.new(arena, d.tparams.length)
+    for i in 0 .. d.tparams.length
+        if i < t.args.length TyBindings_add(&b, d.tparams[i], t.args[i]) end
+    end
+    for i in 0 .. d.ftypes.length
+        const ft: *Ty = Ty_subst(arena, TySpellings_parse(tys, d.ftypes[i]), &b)
+        const field: string = ".".concat(arena, d.fields[i])
+        const helped: bool = ft != null and ts.helped.has(ft.base)
+        if helped == false and ts.addressed.has(t.base.concat(arena, field)) == false and ts.addressed.has("?".concat(arena, field)) == false continue end
+        CVTypes_move(ts, ft, within, true)
+        CVTypes_parts(arena, ts, tys, ft, within)
+    end
+end
+
+// Is the place @field(e) a field: of a value, or, in an invariant, of the struct it is of?
+fn CVTypes_is_field(ts: *CVTypes, e: *ASTNode) -> bool
+    if e == null return false end
+    if e.type == NodeType.Identifier return ts.self_of.length > 0 end
+    if e.type != NodeType.BinaryOp or e.left == null or e.right == null return false end
+    return e.lexeme.eq(".") or e.lexeme.eq("->") or e.lexeme.eq("?.")
+end
+
+// Is the field @field(e), or may it be, a scalar? Any other is asked of by its type,
+// taken or not (CVWrites_hits).
+fn CVTypes_is_scalar_field(ts: *CVTypes, e: *ASTNode) -> bool
+    if e.value_ty == null return true end
+    if e.value_ty.ptrs > 0 or e.value_ty.base.eq("string") return false end
+    return CVWrites_scalar(e.value_ty.base) or CVTypes_find(ts, e.value_ty.base) < 0
+end
+
+// The names of the types that the declared type @field(name) embeds by value; `*` for any.
+fn CVTypes_embeds(arena: *Arena, ts: *CVTypes, tys: *TySpellings, name: string) -> Vec<string>
+    mut out: Vec<string> = Vec.new(arena, 4)
+    const k: i64 = CVTypes_find(ts, name)
+    if k < 0 return out end
+    const d: CVTypeDecl = ts.decls[k]
+    if ts.open.has(name) == false
+        for i in 0 .. d.ftypes.length
+            CVTypes_embeds_ty(ts, TySpellings_parse(tys, d.ftypes[i]), &out)
+        end
+        return out
+    end
+    // One that holds a value of its parameter's type embeds what its instances do.
+    for a in 0 .. ts.apps.length
+        if ts.apps[a].base.eq(name) == false continue end
+        const fs: Vec<*Ty> = CVTypes_fields_of(arena, ts, tys, ts.apps[a])
+        for i in 0 .. fs.length
+            CVTypes_embeds_ty(ts, fs[i], &out)
+        end
+    end
+    return out
+end
+
+// The types of the fields of @field(t), a declared struct with its arguments.
+fn CVTypes_fields_of(arena: *Arena, ts: *CVTypes, tys: *TySpellings, t: *Ty) -> Vec<*Ty>
+    mut out: Vec<*Ty> = Vec.new(arena, 4)
+    const k: i64 = CVTypes_find(ts, t.base)
+    if k < 0 return out end
+    const d: CVTypeDecl = ts.decls[k]
+    mut b: TyBindings = TyBindings.new(arena, d.tparams.length)
+    for i in 0 .. d.tparams.length
+        if i < t.args.length TyBindings_add(&b, d.tparams[i], t.args[i]) end
+    end
+    for i in 0 .. d.ftypes.length
+        out.push(Ty_subst(arena, TySpellings_parse(tys, d.ftypes[i]), &b))
+    end
+    return out
+end
+
+@doc(
+    purpose: "Note each instance of an open generic struct (CVTypes.open) in the type @field(t), and those that its fields then have."
+    why: "Every struct that a program has is the type of a value, a field, a parameter or a result of it. The typechecker lists the instances of those structs alone that a rule of its own asks about."
+)
+fn CVTypes_note_app(ts: *CVTypes, tys: *TySpellings, t: *Ty)
+    if t == null or t.args.length == 0 or ts.open.length == 0 return end
+    for i in 0 .. t.args.length
+        CVTypes_note_app(ts, tys, t.args[i])
+    end
+    if ts.open.has(t.base) == false return end
+    const v: *Ty = Ty_with_ptrs(ts.arena, t, 0)
+    for i in 0 .. ts.apps.length
+        if Ty_eq(ts.apps[i], v) return end
+    end
+    ts.apps.push(v)
+    const fs: Vec<*Ty> = CVTypes_fields_of(ts.arena, ts, tys, v)
+    for i in 0 .. fs.length
+        CVTypes_note_app(ts, tys, fs[i])
+    end
+end
+
+// CVTypes_note_app of a type written or recorded where the walk stands.
+fn CVTypes_note_type(ts: *CVTypes, tys: *TySpellings, t: *Ty)
+    if t == null or t.args.length == 0 or ts.open.length == 0 return end
+    const each: Vec<*Ty> = CVTypes_per_instance(ts, t)
+    for i in 0 .. each.length
+        CVTypes_note_app(ts, tys, each[i])
+    end
+end
+
+@doc(
+    purpose: "The types that @field(t), spelled where the walk stands, is in the program: itself, and in a template (CVTypes.tmpl) what it is in each of the instances made of it."
+    why: "`raw(p[i]) = e` in `fill<T>` steps a pointer to whatever `fill` is made for, and to nothing where nobody makes one. Read as a pointer to any type, one such template in a program moved every address in it."
+)
+fn CVTypes_per_instance(ts: *CVTypes, t: *Ty) -> Vec<*Ty>
+    const arena: *Arena = ts.arena
+    mut out: Vec<*Ty> = Vec.new(arena, 2)
+    if t == null or ts.tmpl.length == 0 or CVTypes_names_param(ts, t) == false or ts.instances == null
+        out.push(t)
+        return out
+    end
+    for k in 0 .. ts.instances.inst_names.length
+        if ts.instances.inst_is_struct[k] or ts.instances.inst_names[k].eq(ts.tmpl) == false continue end
+        const args: *Vec<*Ty> = &ts.instances.inst_arg_tys[k]
+        mut b: TyBindings = TyBindings.new(arena, args.length)
+        for i in 0 .. ts.tmpl_params.length
+            if i < args.length TyBindings_add(&b, ts.tmpl_params[i], args[i]) end
+        end
+        const u: *Ty = Ty_subst(arena, t, &b)
+        mut has: bool = false
+        for i in 0 .. out.length
+            if CVTypes_same(out[i], u) has = true end
+        end
+        if has == false out.push(u) end
+    end
+    return out
+end
+
+fn CVTypes_names_param(ts: *CVTypes, t: *Ty) -> bool
+    for i in 0 .. ts.tmpl_params.length
+        if ts.tmpl_params[i].eq(t.base) return true end
+    end
+    for i in 0 .. t.args.length
+        if CVTypes_names_param(ts, t.args[i]) return true end
+    end
+    return false
+end
+
+fn CVTypes_embeds_ty(ts: *CVTypes, t: *Ty, out: *Vec<string>)
+    if t == null
+        out.push("*")
+        return
+    end
+    if t.ptrs > 0 or CVWrites_scalar(t.base) or t.base.eq("string") return end
+    if CVTypes_find(ts, t.base) >= 0
+        out.push(t.base)
+        return
+    end
+    // A type parameter is any type; `Result<T>` holds its argument.
+    if t.args.length == 0
+        if PreambleFields_names(t.base).length > 0 out.push(t.base) else out.push("*") end
+        return
+    end
+    out.push(t.base)
+    for i in 0 .. t.args.length
+        CVTypes_embeds_ty(ts, t.args[i], out)
+    end
+end
+
+@doc(
+    purpose: "May an object of the type named @field(b) share memory with one of the type named @field(a): is there one object that embeds both by value, or is one of them it?"
+    why: "A pointer moved in an object leaves it for the object around it: from `&c.m`, where `c` is a field of `s`, `p[3]` is a field of `s`. Every type that embeds @field(a), and every type that one of those embeds."
+)
+fn CVTypes_kin(ts: *CVTypes, tys: *TySpellings, a: string, b: string) -> bool
+    if a.eq("?") or a.eq(b) return true end
+    if ts.kin.has(a) == false
+        const own: *Arena = ts.arena
+        mut up: Vec<string> = Vec.new(own, 4)
+        mut seen: *HashMap<string, bool> = arenaAllocTyped(own, 1, HashMap<string, bool>)
+        raw(seen[0]) = HashMap.new(own, 16)
+        // (@field(a) is the name of a type as an address was recorded: of the program's own.)
+        up.push(a)
+        seen.insert(a, true)
+        mut q: i64 = 0
+        loop
+            if q >= up.length break end
+            for i in 0 .. ts.decls.length
+                const o: string = ts.decls[i].name
+                if seen.has(o) continue end
+                const has: Vec<string> = CVTypes_embeds(own, ts, tys, o)
+                for k in 0 .. has.length
+                    if (has[k].eq(up[q]) or has[k].eq("*")) and seen.has(o) == false
+                        seen.insert(o, true)
+                        up.push(o)
+                    end
+                end
+            end
+            q = q + 1
+        end
+        // And down from each of them.
+        q = 0
+        loop
+            if q >= up.length break end
+            const has: Vec<string> = CVTypes_embeds(own, ts, tys, up[q])
+            for k in 0 .. has.length
+                if seen.has(has[k]) == false
+                    seen.insert(has[k], true)
+                    up.push(has[k])
+                end
+            end
+            q = q + 1
+        end
+        ts.kin.insert(a, seen)
+    end
+    const all: *HashMap<string, bool> = ts.kin.get(a) ?? null
+    return all == null or all.has(b) or all.has("*")
+end
+
+@doc(
+    purpose: "Does the declaration named @field(name) leave the pointer in its parameter @field(slot) where it is: read and written at `p[0]`, `*p` or a field `p.f`, compared, or handed to one that does the same, and nothing else? @field(open) are the declarations being asked."
+    why: "The out-parameter every caller writes `&x.n` for, and the receiver `s.i.set(4)`. One with no body to read is answered no. One that asks itself is taken to, since a use that moves the address is found where it is written, by the walk that is asking; so a yes holds, and is kept, only once the first one asked has it (CVTypes.stay)."
+)
+fn CVTypes_stays(arena: *Arena, ts: *CVTypes, name: string, slot: i64, open: *Vec<string>) -> bool
+    const k: i64 = ts.fns.get(name) ?? -1
+    if k < 0 or slot < 0 return false end
+    if ts.idle.has(name) return true end
+    const f: *ASTNode = ts.fn_nodes[k]
+    if f.body == null or f.body.children.length == 0 or slot >= f.children.length or f.children[slot] == null return false end
+    const key: string = name.concat(arena, "#").concat(arena, String.fromInt(arena, slot))
+    if ts.stay.has(key) return ts.stay.get(key) ?? false end
+    for i in 0 .. open.length
+        if open[i].eq(key) return true end
+    end
+    const first: bool = open.length == 0
+    open.push(key)
+    const p: string = f.children[slot].lexeme
+    const ok: bool = CVTypes_stays_in(arena, ts, p, f.body, open) and CVTypes_stays_in(arena, ts, p, f.left, open) and CVTypes_stays_in(arena, ts, p, f.alt_body, open)
+    if ok == false
+        ts.stay.insert(key, false)
+    elif first
+        for i in 0 .. open.length
+            if ts.stay.has(open[i]) == false ts.stay.insert(open[i], true) end
+        end
+    end
+    return ok
+end
+
+fn CVTypes_stays_in(arena: *Arena, ts: *CVTypes, p: string, n: *ASTNode, open: *Vec<string>) -> bool
+    if n == null return true end
+    // The pointer itself, or what it leads to, with nothing around that is known
+    // to leave it there.
+    if CVTypes_names(n, p) or CVTypes_is_cell(n, p) return false end
+    if CVTypes_stays_under(arena, ts, p, n, n.left, 0, open) == false or CVTypes_stays_under(arena, ts, p, n, n.right, 1, open) == false return false end
+    if CVTypes_stays_under(arena, ts, p, n, n.condition, 2, open) == false or CVTypes_stays_under(arena, ts, p, n, n.body, 3, open) == false return false end
+    if CVTypes_stays_under(arena, ts, p, n, n.alt_body, 3, open) == false return false end
+    for i in 0 .. n.children.length
+        if CVTypes_stays_under(arena, ts, p, n, n.children[i], 4, open) == false return false end
+    end
+    return true
+end
+
+@doc(
+    purpose: "CVTypes_stays_in of @field(c), which stands under @field(n): in its `left` (@field(at) 0), its `right` (1), its condition (2), a body (3) or its children (4)."
+    why: "What leaves the address where it is, is a closed list: the pointer compared, a field named through it (whose own address, taken, is a place of its own: CVTypes_take), or handed to a callee that leaves it; what it leads to stored into, or read in a place that takes a value. Everything else hands it on, an `&` around the read first of all (`&raw(p[0])` is `p` again), and so does a form the language gains later."
+)
+fn CVTypes_stays_under(arena: *Arena, ts: *CVTypes, p: string, n: *ASTNode, c: *ASTNode, at: i64, open: *Vec<string>) -> bool
+    if CVTypes_names(c, p)
+        // (Bound anew, the name no longer has the address.)
+        if n.type == NodeType.Assignment return at == 0 end
+        if n.type == NodeType.BinaryOp
+            if CVTypes_is_field(ts, n) return at == 0 end
+            return n.lexeme.eq("==") or n.lexeme.eq("!=") or CVTypes_is_element(n, at)
+        end
+        if n.type == NodeType.MethodCall and at == 0 return CVTypes_recv_stays(arena, ts, n, open) end
+        if n.type != NodeType.FunctionCall or at != 4 return false end
+        for s in 0 .. ASTNode_call_slots(n)
+            if ASTNode_call_operand(n, s) == c return CVTypes_call_stays(arena, ts, n, s, open) end
+        end
+        return false
+    end
+    if CVTypes_is_cell(c, p)
+        if n.type == NodeType.Assignment and at == 0 return true end
+        if CVTypes_is_field(ts, n) return at == 0 end
+        if c.value_ty == null return false end
+        if c.value_ty.ptrs > 0 or CVWrites_scalar(c.value_ty.base) == false return CVTypes_takes_copy(n, c, at) end
+        return CVTypes_takes_number(n, c, at)
+    end
+    return CVTypes_stays_in(arena, ts, p, c, open)
+end
+
+// Is @field(n) `v[i]`, the checked access to an element of the Vec that the name at
+// its left, @field(at) 0, points at?
+fn CVTypes_is_element(n: *ASTNode, at: i64) -> bool
+    if at != 0 or n.lexeme.eq("[]") == false or n.left.value_ty == null or n.value_ty == null return false end
+    const t: *Ty = n.left.value_ty
+    return t.ptrs == 1 and t.base.eq("Vec") and t.args.length == 1 and Ty_eq(t.args[0], n.value_ty)
+end
+
+// Does the node @field(n) copy the value @field(c), which stands at @field(at) under
+// it (CVTypes_stays_under)?
+fn CVTypes_takes_copy(n: *ASTNode, c: *ASTNode, at: i64) -> bool
+    match n.type
+        case NodeType.Assignment | NodeType.VariableDecl | NodeType.ReturnStmt => return at == 1
+        case NodeType.FieldInit => return at == 0
+        case NodeType.FunctionCall | NodeType.MethodCall => return at == 4 and c.slot_ty != null and Ty_eq(c.slot_ty, c.value_ty)
+        case _ => return false
+    end
+end
+
+// Does the node @field(n) take the number @field(c), which stands at @field(at)
+// under it (CVTypes_stays_under), by value?
+fn CVTypes_takes_number(n: *ASTNode, c: *ASTNode, at: i64) -> bool
+    match n.type
+        case NodeType.BinaryOp =>
+            if n.lexeme.eq("[]") return at == 1 end
+            return n.lexeme.eq(".") == false and n.lexeme.eq("->") == false and n.lexeme.eq("?.") == false
+        case NodeType.UnaryOp => return n.lexeme.eq("-") or n.lexeme.eq("not") or n.lexeme.eq("!") or n.lexeme.eq("~")
+        case NodeType.Assignment | NodeType.VariableDecl | NodeType.ReturnStmt => return at == 1
+        case NodeType.FieldInit | NodeType.FormatSpec => return at == 0
+        case NodeType.InterpolatedString => return at == 4
+        case NodeType.IfStmt | NodeType.MatchStmt => return at == 2
+        case NodeType.ForStmt => return at == 0 or at == 1
+        case NodeType.FunctionCall | NodeType.MethodCall =>
+            // An argument whose parameter is no pointer.
+            return at == 4 and (c.slot_ty == null or c.slot_ty.ptrs == 0)
+        case _ => return false
+    end
+end
+
+// Is @field(e) what the pointer @field(p) leads to, `*p` or `p[0]`?
+fn CVTypes_is_cell(e: *ASTNode, p: string) -> bool
+    if e == null return false end
+    if e.type == NodeType.UnaryOp return e.lexeme.eq("*") and CVTypes_names(e.right, p) end
+    if e.type != NodeType.BinaryOp or e.lexeme.eq("[]") == false or CVTypes_names(e.left, p) == false return false end
+    return e.right != null and e.right.type == NodeType.NumberLiteral and e.right.lexeme.eq("0")
+end
+
+fn CVTypes_names(e: *ASTNode, p: string) -> bool
+    return e != null and e.type == NodeType.Identifier and e.lexeme.eq(p)
+end
+
+// Does each declaration the call @field(call) names leave the pointer in slot
+// @field(slot) where it is? `displace(place, v)`, which is handed `&place`, does.
+fn CVTypes_call_stays(arena: *Arena, ts: *CVTypes, call: *ASTNode, slot: i64, open: *Vec<string>) -> bool
+    if ASTNode_displaces(call) return true end
+    const n: i64 = ASTNode_callees_n(call)
+    if n == 0 return false end
+    for i in 0 .. n
+        if CVTypes_stays(arena, ts, ASTNode_callees_at(call, i), slot, open) == false return false end
+    end
+    return true
+end
+
+// Does each declaration the method call @field(call) names leave the address of its
+// receiver where it is?
+fn CVTypes_recv_stays(arena: *Arena, ts: *CVTypes, call: *ASTNode, open: *Vec<string>) -> bool
+    const n: i64 = ASTNode_callees_n(call)
+    if n == 0 return false end
+    for i in 0 .. n
+        if CVTypes_stays(arena, ts, ASTNode_callees_at(call, i), ASTNode_callees_recv_at(call, i), open) == false return false end
+    end
+    return true
+end
+
+@doc(
+    purpose: "Record every field whose address the code under @field(n) takes, by `&` or by a call that takes it as its receiver or an operand by address, and whether that address may move (CVTypes_take)."
+    why: "A call's receiver is passed by address where the parameter it fills is a pointer and it is none (TC_passes_by_address), so that is read off each declaration the call names, in every instance (ASTNode_callees_at). One the program does not declare is taken to do so."
+)
+fn CVTypes_take_all(arena: *Arena, ts: *CVTypes, tys: *TySpellings, n: *ASTNode)
+    if n == null return end
+    if n.type == NodeType.GenericDef and n.body != null and n.body.type == NodeType.FunctionDef
+        ts.tmpl = n.body.lexeme
+        ts.tmpl_params = n.lexeme.split(ts.arena, ",")
+        CVTypes_take_all(arena, ts, tys, n.body)
+        ts.tmpl = ""
+        ts.tmpl_params = Vec.new(ts.arena, 1)
+        return
+    end
+    CVTypes_note_type(ts, tys, n.value_ty)
+    if n.type == NodeType.FunctionDef and ts.open.length > 0
+        const at: i64 = ts.fns.get(n.lexeme) ?? -1
+        if at >= 0
+            for i in 0 .. ts.params[at].length
+                CVTypes_note_type(ts, tys, TySpellings_parse(tys, ts.params[at][i]))
+            end
+            if ts.rets[at].length > 0 CVTypes_note_type(ts, tys, TySpellings_parse(tys, ts.rets[at])) end
+        end
+    end
+    if n.type == NodeType.UnaryOp and n.lexeme.eq("&") CVTypes_take(arena, ts, tys, n.right, false) end
+    CVTypes_note_steps(arena, ts, tys, n)
+    // `const p = &x.f`, `p = &x.f`: the address stays where each use of the name leaves it.
+    const bound: string = CVTypes_binds(ts, n)
+    if bound.length > 0
+        mut open: Vec<string> = Vec.new(arena, 4)
+        CVTypes_take(arena, ts, tys, n.right.right, CVTypes_stays_in(arena, ts, bound, ts.body, &open))
+        CVTypes_take_all(arena, ts, tys, n.right.right)
+        return
+    end
+    const outer: *ASTNode = ts.body
+    if n.type == NodeType.FunctionDef or n.type == NodeType.TestDef ts.body = n.body end
+    if n.type == NodeType.MethodCall and CVTypes_is_field(ts, n.left) and CVTypes_recv_by_address(ts, tys, n)
+        mut open: Vec<string> = Vec.new(arena, 4)
+        CVTypes_take(arena, ts, tys, n.left, CVTypes_recv_stays(arena, ts, n, &open))
+    end
+    if n.type == NodeType.StructDef or n.type == NodeType.ResourceDef ts.self_of = n.lexeme end
+    if n.left != null CVTypes_take_all(arena, ts, tys, n.left) end
+    if n.right != null CVTypes_take_all(arena, ts, tys, n.right) end
+    if n.condition != null CVTypes_take_all(arena, ts, tys, n.condition) end
+    if n.body != null CVTypes_take_all(arena, ts, tys, n.body) end
+    if n.alt_body != null CVTypes_take_all(arena, ts, tys, n.alt_body) end
+    for i in 0 .. n.children.length
+        const c: *ASTNode = n.children[i]
+        // `f(&x.n)`, and `f(x.n)` where `f` takes a pointer: whether the address stays
+        // is what `f` does with it.
+        mut place: *ASTNode = null
+        if c != null and n.type == NodeType.FunctionCall
+            if c.type == NodeType.UnaryOp and c.lexeme.eq("&") place = c.right
+            elif c.slot_ty != null and c.slot_ty.ptrs > 0 and c.value_ty != null and c.value_ty.ptrs < c.slot_ty.ptrs place = c end
+        end
+        if place != null and CVTypes_is_field(ts, place)
+            mut open: Vec<string> = Vec.new(arena, 4)
+            mut stays: bool = false
+            for s in 0 .. ASTNode_call_slots(n)
+                if ASTNode_call_operand(n, s) == c stays = CVTypes_call_stays(arena, ts, n, s, &open) end
+            end
+            CVTypes_take(arena, ts, tys, place, stays)
+            CVTypes_take_all(arena, ts, tys, place)
+        else
+            CVTypes_take_all(arena, ts, tys, c)
+        end
+    end
+    if n.type == NodeType.StructDef or n.type == NodeType.ResourceDef ts.self_of = "" end
+    ts.body = outer
+end
+
+// The local that the statement @field(n) binds to the address of a field, or "".
+fn CVTypes_binds(ts: *CVTypes, n: *ASTNode) -> string
+    const v: *ASTNode = n.right
+    if ts.body == null or v == null or v.type != NodeType.UnaryOp or v.lexeme.eq("&") == false or CVTypes_is_field(ts, v.right) == false return "" end
+    if n.type == NodeType.VariableDecl return n.lexeme end
+    if n.type == NodeType.Assignment and n.left != null and n.left.type == NodeType.Identifier return n.left.lexeme end
+    return ""
+end
+
+// Which generic structs hold a value of a parameter's type (CVTypes.open), and the
+// instances that the declarations' own fields have.
+fn CVTypes_open_structs(ts: *CVTypes, tys: *TySpellings)
+    for i in 0 .. ts.decls.length
+        const d: CVTypeDecl = ts.decls[i]
+        if d.tparams.length == 0 continue end
+        for f in 0 .. d.ftypes.length
+            const t: *Ty = TySpellings_parse(tys, d.ftypes[f])
+            if t != null and t.ptrs > 0 continue end
+            for k in 0 .. d.tparams.length
+                if t == null or CVTypes_mentions(t, d.tparams[k]) ts.open.insert(d.name, true) end
+            end
+        end
+    end
+    for i in 0 .. ts.decls.length
+        if ts.decls[i].tparams.length > 0 continue end
+        for f in 0 .. ts.decls[i].ftypes.length
+            CVTypes_note_app(ts, tys, TySpellings_parse(tys, ts.decls[i].ftypes[f]))
+        end
+    end
+end
+
+fn CVTypes_mentions(t: *Ty, name: string) -> bool
+    if t.base.eq(name) return true end
+    for i in 0 .. t.args.length
+        if CVTypes_mentions(t.args[i], name) return true end
+    end
+    return false
+end
+
+@doc(
+    purpose: "Record the addresses that no expression takes: a `_toString`, `_equal`, `_hash` or `_destroy` that the author of a type wrote is handed the address of each value of it, by the helpers the compiler derives for what embeds one."
+    why: "`@derive(Show) struct S i: C end` calls `C_toString(&self->i, arena)`. Where one of them does more with that address than read and write there, it may be moved in whatever holds a C."
+)
+fn CVTypes_take_helpers(arena: *Arena, ts: *CVTypes, tys: *TySpellings)
+    const suffixes: Vec<string> = "_toString,_equal,_hash,_destroy".split(arena, ",")
+    for i in 0 .. ts.decls.length
+        const name: string = ts.decls[i].name
+        for k in 0 .. suffixes.length
+            const f: string = name.concat(arena, suffixes[k])
+            const at: i64 = ts.fns.get(f) ?? -1
+            if at < 0 continue end
+            for s in 0 .. ts.fn_nodes[at].children.length
+                const t: *Ty = TySpellings_parse(tys, ts.params[at][s])
+                if t == null or t.ptrs != 1 or t.base.eq(name) == false continue end
+                ts.helped.insert(name, true)
+                mut open: Vec<string> = Vec.new(arena, 4)
+                if CVTypes_stays(arena, ts, f, s, &open) == false CVTypes_move(ts, Ty_with_ptrs(arena, t, 0), name, false) end
+            end
+        end
+    end
+end
+
+@doc(
+    purpose: "Note what a function of a C library is handed, and what it hands back: the types that C sees, those its library may hold after the call, and whether a call of it may write what the library holds."
+    why: "`@keeps` says which operands it holds from then on, and one that says nothing of it holds each. Without `@writes(none)` it may write what an earlier call kept, whatever it names in `@writes`."
+)
+fn CVTypes_foreign(ts: *CVTypes, tys: *TySpellings, f: *ASTNode, params: Vec<string>, ret: string)
+    if f.annex == null or f.annex.is_extern == false return end
+    if ASTNode_writes_none(f) == false ts.c_writes = true end
+    for i in 0 .. params.length
+        const t: *Ty = TySpellings_parse(tys, params[i])
+        if CVTypes_holds_none(t) continue end
+        ts.c_sees.push(t)
+        if ASTNode_keeps_said(f) == false or ASTNode_keeps(f.children[i]) ts.c_holds.push(t) end
+    end
+    if ret.length == 0 return end
+    const r: *Ty = TySpellings_parse(tys, ret)
+    if CVTypes_holds_none(r) return end
+    ts.c_sees.push(r)
+    ts.c_holds.push(r)
+    ts.c_gives.push(r)
+end
+
+// Is @field(t) a type whose value leads to no object: a number, a text, `void`?
+fn CVTypes_holds_none(t: *Ty) -> bool
+    return t != null and t.ptrs == 0 and (t.base.eq("string") or CVWrites_scalar(t.base))
+end
+
+fn CVTypes_recv_by_address(ts: *CVTypes, tys: *TySpellings, call: *ASTNode) -> bool
+    if call.left.value_ty != null and call.left.value_ty.ptrs > 0 return false end
+    const n: i64 = ASTNode_callees_n(call)
+    if n == 0 return true end
+    for i in 0 .. n
+        const k: i64 = ts.fns.get(ASTNode_callees_at(call, i)) ?? -1
+        const slot: i64 = ASTNode_callees_recv_at(call, i)
+        if k < 0 or slot < 0 or slot >= ts.params[k].length return true end
+        const t: *Ty = TySpellings_parse(tys, ts.params[k][slot])
+        if t == null or t.ptrs > 0 return true end
+    end
+    return false
+end
+
+// Is the address of field @field(f) of the struct @field(r) taken anywhere?
+fn CVTypes_is_taken(arena: *Arena, ts: *CVTypes, r: string, f: string) -> bool
+    if ts.taken.length == 0 return false end
+    return ts.taken.has(r.concat(arena, ".").concat(arena, f)) or ts.taken.has("?.".concat(arena, f))
+end
+
+@doc(
+    purpose: "Record as moves what C may hand out: a pointer of any type that it gives back, or may store in memory it is handed, into any object that it was led to."
+    why: "`@extern fn count_of(c: *C) -> *i64` returns `&c->n`, and no `&` in the program says so. Asked once every type is declared, since what C is led to is read through their fields. A program whose C sees only bytes and text has none."
+)
+fn CVTypes_c_moves(arena: *Arena, ts: *CVTypes, tys: *TySpellings)
+    mut objects: bool = false
+    for i in 0 .. ts.c_sees.length
+        const t: *Ty = ts.c_sees[i]
+        if t == null or t.ptrs != 1 or t.base.eq("u8") == false objects = true end
+    end
+    if objects == false return end
+    const none: Vec<string> = Vec.new(arena, 1)
+    mut sees: CVWrites = CVWrites.new(arena, ts, tys, none)
+    mut gives: CVWrites = CVWrites.new(arena, ts, tys, none)
+    for i in 0 .. ts.c_sees.length
+        const t: *Ty = ts.c_sees[i]
+        CVWrites_type(arena, &sees, t, 0)
+        if t != null and t.ptrs > 0 CVWrites_type(arena, &gives, Ty_with_ptrs(arena, t, t.ptrs - 1), 0) end
+        if t == null or t.ptrs == 0 CVWrites_type(arena, &gives, t, 0) end
+    end
+    for i in 0 .. ts.c_gives.length
+        CVWrites_type(arena, &gives, ts.c_gives[i], 0)
+    end
+    mut tos: Vec<*Ty> = gives.pointees
+    if gives.every
+        tos = Vec.new(arena, 1)
+        tos.push(null)
+    end
+    // And it may move each pointer that it is led to.
+    ts.in_std = false
+    for i in 0 .. tos.length
+        if tos[i] == null CVTypes_step(arena, ts, null) else CVTypes_step(arena, ts, Ty_with_ptrs(arena, tos[i], tos[i].ptrs + 1)) end
+    end
+    for i in 0 .. tos.length
+        if sees.every CVTypes_move(ts, tos[i], "?", true) end
+        for k in 0 .. sees.obj.length
+            const o: *Ty = sees.obj[k]
+            if sees.every == false and o.ptrs == 0 and CVTypes_find(ts, o.base) >= 0 CVTypes_move(ts, tos[i], o.base, true) end
+        end
+    end
+end
+
+fn CVTypes_find(ts: *CVTypes, name: string) -> i64
+    return ts.index.get(name) ?? -1
+end
+
+@doc(
+    purpose: "What one function body's writers may change: whether they reach every type, the types a pointer they hold may point at, and the types of the objects they may overwrite."
+    why: "@field(pointees) and @field(obj) are kept apart because they endanger different locations. A pointer to an `i64` may be `&v.n`, so it endangers every `i64` field. An overwritten object endangers the fields of its own type, but not every scalar field of every type, because a Tag's `k` and a Counter's `n` are never one location. @field(seen) stops the walk at a type it has already opened. @field(tparams) are the enclosing function's type parameters, each of which may stand for any type. @field(names) and @field(types) give the declared type of each name an ensure can read: the parameters and `result`."
+)
+struct CVWrites
+    every: bool
+    pointees: Vec<*Ty>
+    // The types of the objects written by a field's name, `q.f = x`: that they are
+    // overwritten is in the name (CV_mark_written), and where `q` may lie is not.
+    named: Vec<*Ty>
+    // And the parameter that each was written through, "" where it is no parameter's name.
+    named_by: Vec<string>
+    obj: Vec<*Ty>
+    seen: Vec<string>
+    tparams: Vec<string>
+    names: Vec<string>
+    types: Vec<string>
+    bound: Vec<string>
+    decls: *CVTypes
+    tys: *TySpellings
+    // What the keys print types through (TyPrinter).
+    ty_print: *TyPrinter
+    // The type each parameter of the template has in the instance being asked
+    // about; null in the check of the declaration as written.
+    inst: *TyBindings
+    // What is asked is what a task is handed (CV_mark_shared), not a callee: what
+    // goes over a channel is copied, so a channel shares nothing.
+    tasks: bool
+end
+
+fn CVWrites_new(arena: *Arena, decls: *CVTypes, tys: *TySpellings, tparams: Vec<string>) -> CVWrites
+    return CVWrites {
+        every: false,
+        pointees: Vec.new(arena, 4),
+        named: Vec.new(arena, 2),
+        named_by: Vec.new(arena, 2),
+        obj: Vec.new(arena, 4),
+        seen: Vec.new(arena, 8),
+        tparams: tparams,
+        names: Vec.new(arena, 4),
+        types: Vec.new(arena, 4),
+        bound: Vec.new(arena, 8),
+        decls: decls,
+        tys: tys,
+        ty_print: TyPrinter_new(arena),
+        inst: null,
+        tasks: false
+    }
+end
+
+// Is @field(name) a parameter whose type is a pointer (in the instance asked about)?
+fn CVWrites_is_pointer_param(w: *CVWrites, name: string) -> bool
+    for i in 0 .. w.names.length
+        if w.names[i].eq(name) return CVWrites_is_pointer(w, w.types[i]) end
+    end
+    return false
+end
+
+// Record the declared type of a name an ensure can read (a parameter, `result`).
+fn CVWrites_set_name(w: *CVWrites, name: string, type_text: string)
+    w.names.push(name)
+    w.types.push(type_text)
+end
+
+@doc(
+    purpose: "Does the callee @field(callee) take the parameter in @field(slot) by pointer? 1 yes, 0 no, -1 when the program declares no such function (the model cannot tell)."
+)
+fn CVWrites_takes_pointer(w: *CVWrites, callee: string, slot: i64) -> i64
+    const k: i64 = w.decls.fns.get(callee) ?? -1
+    if k < 0 return 0 - 1 end
+    const ps: Vec<string> = w.decls.params[k]
+    if slot < 0 or slot >= ps.length return 0 - 1 end
+    if CVWrites_is_pointer(w, ps[slot]) return 1 end
+    return 0
+end
+
+// Record a name the body binds to a value (a parameter or a local): a call
+// spelled with it calls a function VALUE, which may write whatever it captured.
+fn CVWrites_bind(w: *CVWrites, name: string)
+    w.bound.push(name)
+end
+
+fn CVWrites_is_bound(w: *CVWrites, name: string) -> bool
+    for i in 0 .. w.bound.length
+        if String.eq(w.bound[i], name) return true end
+    end
+    return false
+end
+
+fn CVWrites_every(w: *CVWrites)
+    w.every = true
+end
+
+@doc(
+    purpose: "The type a writer reaches through, as the typechecker recorded it: @field(written) is the type, and @field(how) says whether the writer holds a VALUE of it (0), a POINTER to it (1), overwrites an OBJECT of it (2), or writes a field of the object @field(written) names or points at (3)."
+    why: "The entry point every recording site uses, so an unresolved type (null) and a function value are judged once: neither can be opened, so each reaches every type."
+)
+fn CVWrites_type(arena: *Arena, w: *CVWrites, written: *Ty, how: i64)
+    const t: *Ty = CVWrites_in_instance(arena, w, written)
+    // (A part of a parameter's value whose type the instance does not say.)
+    if t != null and w.inst != null and t.dep > 0
+        w.every = true
+        return
+    end
+    if t == null or Ty_is_fn_phantom(t.base)
+        w.every = true
+        return
+    end
+    if how == 0 CVWrites_value(arena, w, t) end
+    if how == 1 CVWrites_pointee(arena, w, t) end
+    if how == 2 CVWrites_object(arena, w, t) end
+    if how == 3
+        if t.ptrs > 0
+            CVWrites_pointee(arena, w, Ty_with_ptrs(arena, t, t.ptrs - 1))
+        else
+            CVWrites_pointee(arena, w, t)
+        end
+    end
+end
+
+// @field(t), spelled in the template's parameters, as the instance has it.
+fn CVWrites_in_instance(arena: *Arena, w: *CVWrites, t: *Ty) -> *Ty
+    if w.inst == null or t == null return t end
+    return Ty_subst(arena, t, w.inst)
+end
+
+// Does @field(text) — a declared parameter type, as text — spell a pointer?
+// Asked of the parsed type, at any depth.
+fn CVWrites_is_pointer(w: *CVWrites, text: string) -> bool
+    const t: *Ty = TySpellings_parse(w.tys, text)
+    return t != null and t.ptrs > 0
+end
+
+// Does checking a value of the type @field(t) (its invariant, or the
+// invariant of a struct it embeds) run a call? Asked of the object the type
+// names or points at.
+fn CVWrites_checks_call(w: *CVWrites, t: *Ty) -> bool
+    if w.decls.checks_call.length == 0 return false end
+    return t != null and w.decls.checks_call.has(t.base)
+end
+
+// Is a value of the type @field(t) rendered by calling its `_toString`, which
+// takes the value's address? Every type the program declares is: a struct, a
+// union, an enum or a machine. A scalar, a string or a pointer is not.
+fn CVWrites_renders_by_address(w: *CVWrites, t: *Ty) -> bool
+    return t != null and t.ptrs == 0 and CVTypes_find(w.decls, t.base) >= 0
+end
+
+// The body writes a field of what the name @field(by), of type @field(t), points at. In a
+// closure (@field(plain) false), or where a local of the body has the name too, it may be
+// another than the parameter's.
+fn CVWrites_by_name(arena: *Arena, w: *CVWrites, t: *Ty, by: string, plain: bool)
+    const at: *Ty = CVWrites_in_instance(arena, w, t)
+    mut bound: i64 = 0
+    for i in 0 .. w.bound.length
+        if w.bound[i].eq(by) bound = bound + 1 end
+    end
+    mut param: bool = false
+    for i in 0 .. w.names.length
+        if w.names[i].eq(by) param = true end
+    end
+    if at != null and at.ptrs > 0 w.named.push(Ty_with_ptrs(arena, at, at.ptrs - 1)) else w.named.push(at) end
+    if plain and param and bound == 1 w.named_by.push(by) else w.named_by.push("") end
+end
+
+// Has any writer been recorded at all?
+fn CVWrites_any(w: *CVWrites) -> bool
+    return w.every or w.pointees.length > 0 or w.obj.length > 0 or w.named.length > 0
+end
+
+fn CVWrites_is_tparam(w: *CVWrites, base: string) -> bool
+    for i in 0 .. w.tparams.length
+        if String.eq(w.tparams[i], base) return true end
+    end
+    return false
+end
+
+// A value of this base type holds no pointer: an integer, a float, a bool.
+fn CVWrites_scalar(base: string) -> bool
+    return Ty_is_scalar(base) or base.eq("void")
+end
+
+// May calling @field(name) run C that writes what its library holds? A binding's own
+// marks say; any other function performs `unsafe` where it reaches one, whatever
+// closure, cleanup or helper the way goes through.
+fn CVWrites_runs_c(w: *CVWrites, name: string) -> bool
+    const k: i64 = w.decls.fns.get(name) ?? -1
+    if k >= 0 and ASTNode_is_extern(w.decls.fn_nodes[k]) return ASTNode_writes_none(w.decls.fn_nodes[k]) == false end
+    const reg: *EffectRegistry = w.decls.effects
+    if reg == null or EffectRegistry_has(reg, name) == false return k >= 0 end
+    return EffectRegistry_get(reg, name).contains("unsafe")
+end
+
+@doc(
+    purpose: "Record what C may write at the node @field(n), where that calls something: everything its library may hold by then (CVTypes.c_holds)."
+    why: "Which call kept what is not asked: the library is one, and a hold ends only where a binding says so."
+)
+fn CVWrites_c(arena: *Arena, w: *CVWrites, n: *ASTNode)
+    if w.decls.c_writes == false or w.decls.c_holds.length == 0 or w.every return end
+    mut runs: bool = false
+    if n.type == NodeType.FunctionCall or n.type == NodeType.MethodCall
+        for i in 0 .. ASTNode_callees_n(n)
+            if CVWrites_runs_c(w, ASTNode_callees_at(n, i)) runs = true end
+        end
+        // (A receiver typed by a type parameter names no declaration here.)
+        if n.type == NodeType.MethodCall and ASTNode_callees_n(n) == 0 runs = true end
+    end
+    for i in 0 .. ASTNode_emitted_n(n)
+        if CVWrites_runs_c(w, ASTNode_emitted_at(arena, n, i)) runs = true end
+    end
+    for i in 0 .. ASTNode_emit_count(n)
+        // (Each declaration that it names: one for each instance, in a generic's body.)
+        const call: *ASTNode = ASTNode_emit_call(n, i)
+        for k in 0 .. ASTNode_callees_n(call)
+            if CVWrites_runs_c(w, ASTNode_callees_at(call, k)) runs = true end
+        end
+    end
+    if n.value_ty != null and CVWrites_checks_call(w, n.value_ty) runs = true end
+    if runs == false return end
+    for i in 0 .. w.decls.c_holds.length
+        CVWrites_type(arena, w, w.decls.c_holds[i], 0)
+    end
+end
+
+// May a pointer to a @field(p) be one to a @field(t), as an address was recorded? A name
+// that is no type of the program is a type parameter, which is any.
+fn CVTypes_may_be(ts: *CVTypes, tparams: *Vec<string>, p: *Ty, t: *Ty) -> bool
+    if CVTypes_is_open(ts, tparams, p) or CVTypes_is_open(ts, tparams, t) return true end
+    if p.ptrs != t.ptrs or p.base.eq(t.base) == false or p.args.length != t.args.length return false end
+    for i in 0 .. p.args.length
+        if CVTypes_may_be(ts, tparams, p.args[i], t.args[i]) == false return false end
+    end
+    return true
+end
+
+fn CVTypes_is_open(ts: *CVTypes, tparams: *Vec<string>, t: *Ty) -> bool
+    if t == null or TC_is_fn_phantom_type(t.base) return true end
+    for i in 0 .. tparams.length
+        if tparams[i].eq(t.base) return true end
+    end
+    if CVWrites_scalar(t.base) or t.base.eq("string") or CVTypes_find(ts, t.base) >= 0 return false end
+    return t.args.length == 0 and PreambleFields_names(t.base).length == 0
+end
+
+// A place that a clause or a write names, as the pointers on its way say where it lies
+// (CVWrites_place). Two of them are apart only where neither may have been moved into the
+// other's object (CVWrites_crossed).
+struct CVPlace
+    // Its first name.
+    root: string
+    // The types of the objects that the pointers on the way lead to, in order; null for
+    // one that isn't known.
+    objects: Vec<*Ty>
+end
+
+// The place that the flat name @field(name) is, `r.a.b`. One whose root is no parameter
+// leads anywhere.
+fn CVWrites_place(arena: *Arena, w: *CVWrites, name: string) -> CVPlace
+    const segs: Vec<string> = name.split(arena, ".")
+    mut out: CVPlace = CVPlace { root: segs[0], objects: Vec.new(arena, 2) }
+    mut t: *Ty = null
+    mut bound: i64 = 0
+    for i in 0 .. w.bound.length
+        if w.bound[i].eq(segs[0]) bound = bound + 1 end
+    end
+    for i in 0 .. w.names.length
+        if w.names[i].eq(segs[0]) and bound <= 1 t = CVWrites_in_instance(arena, w, TySpellings_parse(w.tys, w.types[i])) end
+    end
+    // A name bound twice in the body is not one place's.
+    if bound > 1 out.root = "" end
+    if t == null out.objects.push(null) end
+    for k in 1 .. segs.length
+        if t == null break end
+        if t.ptrs > 0
+            t = Ty_with_ptrs(arena, t, t.ptrs - 1)
+            out.objects.push(t)
+        end
+        t = CVWrites_field_type(arena, w, t, segs[k])
+        if t == null and k < segs.length - 1 out.objects.push(null) end
+    end
+    return out
+end
+
+// May a pointer to a @field(o), which is no struct, lead into an object that shares memory
+// with a @field(within)? One does where the address of a field of its type was taken in
+// such an object, or moved there. An element of a buffer is in none.
+fn CVWrites_field_in(w: *CVWrites, o: *Ty, within: string) -> bool
+    const ts: *CVTypes = w.decls
+    for i in 0 .. ts.takes.length
+        if CVTypes_may_be(ts, &w.tparams, o, ts.takes[i].ty) and (ts.takes[i].within.eq("?") or CVTypes_kin(ts, w.tys, within, ts.takes[i].within)) return true end
+    end
+    for i in 0 .. ts.moves.length
+        if CVTypes_may_be(ts, &w.tparams, o, ts.moves[i].ty) and (ts.moves[i].within.eq("?") or CVTypes_kin(ts, w.tys, within, ts.moves[i].within)) return true end
+    end
+    return false
+end
+
+// May a pointer on the way to the place @field(a) have been moved to where an object of
+// the type @field(o) lies? (Null: any object.)
+fn CVWrites_moved_to(arena: *Arena, w: *CVWrites, a: *CVPlace, o: *Ty) -> bool
+    for i in 0 .. a.objects.length
+        const at: *Ty = a.objects[i]
+        for m in 0 .. w.decls.moves.length
+            const mv: CVMove = w.decls.moves[m]
+            if at != null and CVTypes_may_be(w.decls, &w.tparams, at, mv.ty) == false continue end
+            if o == null or CVTypes_is_open(w.decls, &w.tparams, o) return true end
+            if o.ptrs > 0 or CVWrites_scalar(o.base) or o.base.eq("string")
+                if CVWrites_field_in(w, o, mv.within) return true end
+            elif CVTypes_kin(w.decls, w.tys, mv.within, o.base) return true end
+        end
+    end
+    return false
+end
+
+@doc(
+    purpose: "May the places @field(a) and @field(b) be one though their names say otherwise, because a pointer on the way to either was moved into the object that the other lies in?"
+    why: "The question is one of two places and is asked of both alike: a write through `w` changes what the clause calls `q.a` where `q` is `&w.p` moved on, as a write through a moved `q` changes `w.k1`. Two paths straight off one parameter are at two offsets from one address, wherever that is."
+)
+fn CVWrites_crossed(arena: *Arena, w: *CVWrites, a: *CVPlace, b: *CVPlace) -> bool
+    if w.decls.moves.length == 0 return false end
+    if a.root.length > 0 and a.root.eq(b.root) and a.objects.length == 1 and b.objects.length == 1 return false end
+    for i in 0 .. b.objects.length
+        if CVWrites_moved_to(arena, w, a, b.objects[i]) return true end
+    end
+    for i in 0 .. a.objects.length
+        if CVWrites_moved_to(arena, w, b, a.objects[i]) return true end
+    end
+    return false
+end
+
+// May a recorded writer change the place @field(at) by a pointer that was moved, its own
+// or one on the way to the place?
+fn CVWrites_crosses(arena: *Arena, w: *CVWrites, at: *CVPlace) -> bool
+    if w.decls.moves.length == 0 return false end
+    for i in 0 .. w.named.length
+        mut by: CVPlace = CVPlace { root: w.named_by[i], objects: Vec.new(arena, 1) }
+        by.objects.push(w.named[i])
+        if CVWrites_crossed(arena, w, at, &by) return true end
+    end
+    for i in 0 .. w.pointees.length
+        mut by: CVPlace = CVPlace { root: "", objects: Vec.new(arena, 1) }
+        by.objects.push(w.pointees[i])
+        if CVWrites_crossed(arena, w, at, &by) return true end
+    end
+    return false
+end
+
+@doc(
+    purpose: "A store `p[i] = x` writes ONE location of type @field(written), somewhere a pointer reaches: that location and what is embedded in it, and it may be a field of type @field(written) that somebody pointed at."
+    why: "It follows no pointer: `x` is copied, and what its pointers reach is as it was. Taken as a pointer the body holds, a `Vec<i64>` stored in a buffer led through its arena to every type there is, so no `push` of a value with an arena in it was ever proven."
+)
+fn CVWrites_slot(arena: *Arena, w: *CVWrites, written: *Ty)
+    const t: *Ty = CVWrites_in_instance(arena, w, written)
+    if w.every return end
+    if t == null or t.base.length == 0 or t.base.eq("?") or TC_is_fn_phantom_type(t.base) or (w.inst != null and t.dep > 0)
+        w.every = true
+        return
+    end
+    if CVWrites_first(w, "s:".concat(arena, Ty_canonical(w.ty_print, arena, t))) == false return end
+    w.pointees.push(t)
+    CVWrites_object(arena, w, t)
+end
+
+// Has @field(key) been opened already? Marks it opened if not.
+fn CVWrites_first(w: *CVWrites, key: string) -> bool
+    for i in 0 .. w.seen.length
+        if String.eq(w.seen[i], key) return false end
+    end
+    w.seen.push(key)
+    return true
+end
+
+@doc(
+    purpose: "A writer is handed a VALUE of type @field(t): it can write through every pointer that value holds."
+    why: "The value itself is a copy, so overwriting it changes nothing the caller sees. What it reaches is what its pointers, and the pointers of the values it embeds, point at."
+)
+fn CVWrites_value(arena: *Arena, w: *CVWrites, t: *Ty)
+    if w.every return end
+    if t == null
+        w.every = true
+        return
+    end
+    if t.ptrs > 0
+        CVWrites_pointee(arena, w, Ty_with_ptrs(arena, t, t.ptrs - 1))
+        return
+    end
+    if CVWrites_first(w, "v:".concat(arena, Ty_canonical(w.ty_print, arena, t))) == false return end
+    CVWrites_contents(arena, w, t, 0)
+end
+
+@doc(
+    purpose: "A writer holds a POINTER to a @field(t): it can overwrite that object, follow its pointer fields, and the pointer may be the address of a field of type @field(t) inside another object."
+)
+fn CVWrites_pointee(arena: *Arena, w: *CVWrites, t: *Ty)
+    if w.every return end
+    if t == null
+        w.every = true
+        return
+    end
+    if CVWrites_first(w, "p:".concat(arena, Ty_canonical(w.ty_print, arena, t))) == false return end
+    w.pointees.push(t)
+    w.obj.push(t)
+    if t.ptrs > 0
+        CVWrites_pointee(arena, w, Ty_with_ptrs(arena, t, t.ptrs - 1))
+        return
+    end
+    CVWrites_contents(arena, w, t, 1)
+end
+
+@doc(
+    purpose: "One assignment OVERWRITES a location of type @field(t): the location and every value embedded in it change."
+    why: "An overwrite replaces a pointer field but does not write through it, so it follows no pointer. That is the difference from CVWrites_pointee, where the writer keeps the object and can read its pointers."
+)
+fn CVWrites_object(arena: *Arena, w: *CVWrites, t: *Ty)
+    if w.every return end
+    if t == null
+        w.every = true
+        return
+    end
+    if CVWrites_first(w, "o:".concat(arena, Ty_canonical(w.ty_print, arena, t))) == false return end
+    w.obj.push(t)
+    if t.ptrs > 0 return end
+    CVWrites_contents(arena, w, t, 2)
+end
+
+@doc(
+    purpose: "Walk the fields of a @field(t). @field(how) is 0 for a copy the writer holds (follow pointers only), 1 for an object the writer holds (overwrite what it embeds, follow its pointers), 2 for an overwrite (overwrite what it embeds, follow nothing)."
+    why: "An overwrite of a type parameter or an undeclared type is recorded as an object of that type, and the wildcard in CVWrites_may_equal makes it endanger every receiver. Holding or copying such a value reaches every type."
+)
+fn CVWrites_contents(arena: *Arena, w: *CVWrites, t: *Ty, how: i64)
+    const base: string = t.base
+    if CVWrites_scalar(base) return end
+    if w.tasks and base.eq("Channel") return end
+    const opaque: bool = CVWrites_is_tparam(w, base) or TC_is_fn_phantom_type(base) or base.eq("?") or base.length == 0
+    if opaque
+        if how != 2 w.every = true end
+        return
+    end
+    const k: i64 = CVTypes_find(w.decls, base)
+    if k >= 0
+        const d: CVTypeDecl = w.decls.decls[k]
+        mut b: TyBindings = TyBindings.new(arena, d.tparams.length)
+        for i in 0 .. d.tparams.length
+            if i < t.args.length
+                TyBindings_add(&b, d.tparams[i], t.args[i])
+            end
+        end
+        for i in 0 .. d.ftypes.length
+            CVWrites_field(arena, w, Ty_subst(arena, TySpellings_parse(w.tys, d.ftypes[i]), &b), how)
+        end
+        return
+    end
+    const names: string = PreambleFields_names(base)
+    if names.length > 0
+        const fs: Vec<string> = names.split(arena, ",")
+        for i in 0 .. fs.length
+            CVWrites_field(arena, w, TySpellings_parse(w.tys, PreambleFields_type_of(base, fs[i])), how)
+        end
+        return
+    end
+    // A type with arguments that the program does not declare (`Result<T>`,
+    // `Channel<T>`) holds its arguments, by value or behind its own pointers;
+    // one with none is a name the model cannot open.
+    if t.args.length == 0
+        w.every = true
+        return
+    end
+    for i in 0 .. t.args.length
+        if how == 2
+            CVWrites_object(arena, w, t.args[i])
+        else
+            CVWrites_pointee(arena, w, t.args[i])
+        end
+    end
+end
+
+fn CVWrites_field(arena: *Arena, w: *CVWrites, ft: *Ty, how: i64)
+    if ft == null
+        if how != 2 w.every = true end
+        return
+    end
+    if ft.ptrs > 0
+        if how != 2 CVWrites_pointee(arena, w, Ty_with_ptrs(arena, ft, ft.ptrs - 1)) end
+        return
+    end
+    if how == 0
+        CVWrites_value(arena, w, ft)
+        return
+    end
+    if how == 2
+        CVWrites_object(arena, w, ft)
+        return
+    end
+    // An object the writer holds: an embedded value is part of it.
+    if CVWrites_first(w, "h:".concat(arena, Ty_canonical(w.ty_print, arena, ft))) == false return end
+    w.obj.push(ft)
+    CVWrites_contents(arena, w, ft, 1)
+end
+
+@doc(
+    purpose: "May the types @field(a) and @field(b) be one type? They may if they are equal, or if either holds a type parameter of the enclosing function where the other has anything."
+    why: "A parameter stands for whatever type the instantiation chooses, so `Vec<T>` may be `Vec<i64>`."
+)
+fn CVWrites_may_equal(w: *CVWrites, a: *Ty, b: *Ty) -> bool
+    if a == null or b == null return true end
+    if CVWrites_is_tparam(w, a.base) or CVWrites_is_tparam(w, b.base) return true end
+    if a.ptrs != b.ptrs return false end
+    if String.eq(a.base, b.base) == false return false end
+    if a.args.length != b.args.length return false end
+    for i in 0 .. a.args.length
+        if CVWrites_may_equal(w, a.args[i], b.args[i]) == false return false end
+    end
+    return true
+end
+
+// The declared type of field @field(f) of the object type @field(r), or null
+// when the model cannot name it.
+fn CVWrites_field_type(arena: *Arena, w: *CVWrites, r: *Ty, f: string) -> *Ty
+    const k: i64 = CVTypes_find(w.decls, r.base)
+    if k >= 0
+        const d: CVTypeDecl = w.decls.decls[k]
+        mut b: TyBindings = TyBindings.new(arena, d.tparams.length)
+        for i in 0 .. d.tparams.length
+            if i < r.args.length TyBindings_add(&b, d.tparams[i], r.args[i]) end
+        end
+        for i in 0 .. d.fields.length
+            if String.eq(d.fields[i], f) return Ty_subst(arena, TySpellings_parse(w.tys, d.ftypes[i]), &b) end
+        end
+        return null
+    end
+    const pf: string = PreambleFields_type_of(r.base, f)
+    if pf.length == 0 or pf.eq("?") return null end
+    return TySpellings_parse(w.tys, pf)
+end
+
+@doc(
+    purpose: "Is the tracked flat name @field(name) (`r.f`, `r.a.b`, any depth) a location some recorded writer may have changed?"
+    why: "Only a field reached through a pointer is asked here, at whichever hop of the path the pointer is. A plain name, or a field of a struct held by value, is a location of this function's own frame, which a writer reaches only through its address, and taking an address marks the name unknown where it is taken. A field of a name whose type the model does not record (a local, in an expression substituted into a goal) is endangered by any writer at all."
+    why: "The path is walked hop by hop because each hop may change the answer: in `c.inner.value` with `c: Outer` held by value and `inner: *Inner`, the frame owns `c.inner` but not the Inner it points at, so a writer of an Inner reaches `c.inner.value`. Past the first pointer a hop by value is asked too: with `c: *Outer` and `inner: Inner`, a writer of an Inner may have been handed `&c.inner` (#1897). A hop whose field type the model cannot name ends the walk: at the last hop that type is no longer needed, anywhere earlier the rest of the path is unknown ground and the answer is yes."
+)
+fn CVWrites_hits(arena: *Arena, w: *CVWrites, name: string) -> bool
+    if CVWrites_any(w) == false return false end
+    if name.indexOf(".") < 0 return false end
+    const segs: Vec<string> = name.split(arena, ".")
+    const recv: string = segs[0]
+    if w.every return true end
+    mut rt: *Ty = null
+    mut known: bool = false
+    for i in 0 .. w.names.length
+        if known == false and String.eq(w.names[i], recv)
+            rt = CVWrites_in_instance(arena, w, TySpellings_parse(w.tys, w.types[i]))
+            known = true
+        end
+    end
+    if known == false or rt == null return true end
+    const place: CVPlace = CVWrites_place(arena, w, name)
+    if place.objects.length > 0 and CVWrites_crosses(arena, w, &place) return true end
+    mut t: *Ty = rt
+    // Whether the path has gone through a pointer: from there on every step, one
+    // by value too, is in memory that a writer may reach.
+    mut out: bool = false
+    for k in 1 .. segs.length
+        const last: bool = k == segs.length - 1
+        mut r: *Ty = t
+        if t.ptrs > 0
+            out = true
+            r = Ty_with_ptrs(arena, t, t.ptrs - 1)
+            if r.ptrs > 0 return true end
+        end
+        const ft: *Ty = CVWrites_field_type(arena, w, r, segs[k])
+        if out == false
+            if ft == null return last == false end
+        else
+            for i in 0 .. w.obj.length
+                if CVWrites_may_equal(w, w.obj[i], r) return true end
+            end
+            if ft == null return true end
+            if ft.ptrs > 0 or CVWrites_scalar(ft.base) == false or CVTypes_is_taken(arena, w.decls, r.base, segs[k])
+                for i in 0 .. w.pointees.length
+                    if CVWrites_may_equal(w, w.pointees[i], ft) return true end
+                end
+            end
+        end
+        t = ft
+    end
+    return false
+end
+
+@doc(
+    purpose: "Where the place the field path @field(n) names lies, by the types on its steps: 0 in the frame of the function that reads it, 1 past a pointer, 2 past one and where a task may write, by what @field(w) records of what the program's tasks are handed."
+    why: "Every step past the first pointer is asked, as CVWrites_hits asks it of a body's own writers. A step whose type is not recorded is taken to be shared."
+)
+fn CVWrites_task_step(w: *CVWrites, n: *ASTNode) -> i64
+    if n == null or n.type != NodeType.BinaryOp or n.lexeme.eq(".") == false
+        if n != null and n.type == NodeType.Identifier return 0 end
+        return 1
+    end
+    mut at: i64 = CVWrites_task_step(w, n.left)
+    if at == 2 or n.left == null return 2 end
+    const t: *Ty = n.left.value_ty
+    if t == null return 2 end
+    if t.ptrs > 1 return 2 end
+    if t.ptrs == 1 at = 1 end
+    if at == 0 return 0 end
+    if w.every or n.value_ty == null return 2 end
+    for i in 0 .. w.obj.length
+        if CVWrites_may_equal(w, w.obj[i], t) or CVWrites_points_at(w, t, w.obj[i]) return 2 end
+    end
+    for i in 0 .. w.pointees.length
+        if CVWrites_may_equal(w, w.pointees[i], n.value_ty) return 2 end
+    end
+    // One that a task is handed may have been moved into this object, or the pointer to
+    // this one into the task's.
+    if w.decls.moves.length > 0
+        mut place: CVPlace = CVPlace { root: "", objects: Vec.new(w.decls.arena, 1) }
+        place.objects.push(Ty_with_ptrs(w.decls.arena, t, 0))
+        if CVWrites_crosses(w.decls.arena, w, &place) return 2 end
+    end
+    return at
+end
+
+// May the pointer type @field(p) point at an object of the type @field(o)?
+fn CVWrites_points_at(w: *CVWrites, p: *Ty, o: *Ty) -> bool
+    if p.ptrs != o.ptrs + 1 return false end
+    if CVWrites_is_tparam(w, p.base) or CVWrites_is_tparam(w, o.base) return true end
+    if p.base.eq(o.base) == false or p.args.length != o.args.length return false end
+    for i in 0 .. p.args.length
+        if CVWrites_may_equal(w, p.args[i], o.args[i]) == false return false end
+    end
+    return true
+end

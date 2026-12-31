@@ -1,0 +1,176 @@
+// `@doc` reference validation — does what the prose points AT exist?
+//
+// One concept, and a deliberately narrow one: `@doc` carries no predicates, so
+// there is nothing here that judges what the prose SAYS. What is checkable is
+// whether each `@`-reference addresses something real — `@field(x)` naming a
+// field or parameter of this declaration, `@field(p.f)` resolving one hop through
+// a parameter's struct type, and `@require` / `@ensure` only where the
+// declaration actually carries a contract clause. A mis-addressed reference is
+// E_DOC_DANGLING_REF; the prose itself stays unverified, by design.
+//
+// Defines: TC_doc_match_at, TC_doc_validate_field_ref, TypeChecker_check_doc_refs
+//
+// Inbound: TypeChecker_check_doc_refs from `check` — a single edge, run as a
+// whole-tree pass after the registries are populated.
+
+import "src/decl_index.blz"
+import "src/chars.blz"
+import "src/parser.blz"
+import "src/typechecker.blz"
+import "src/ty.blz"
+import "src/tc_typeresolve.blz"
+
+// Does `word` appear in `doc` starting at index i? (char-wise, no allocation)
+fn TC_doc_match_at(doc: string, i: i64, word: string) -> bool
+    const wlen: i64 = word.length
+    if i + wlen > doc.length return false end
+    for k in 0 .. wlen
+        if doc[i + k] != word[k] return false end
+    end
+    return true
+end
+
+@doc(
+    purpose: "Validate one doc field-reference: a bare own field/param, or a qualified `param.field` reaching into a parameter's struct type."
+    why: "The bare form checks the annotated decl's own surface. The qualified form resolves ONE hop — a parameter to its struct type (pointer/generic stripped to the base name), then the member against that struct's fields — so a doc can point at the field it explains INSIDE the struct a fn operates on, the reference authors most often want. Resolution is deliberately in-file and one-hop only (no cross-file, no deep chains — the same within-scope stance as the rest of the doc-ref checker). When the base type is NOT an in-file struct (imported or generic), the member is left UNVERIFIED rather than rejected: a false positive here would block the self-compile, so silence beats an unsound reject. @field(decl)"
+)
+fn TC_doc_validate_field_ref(tc: *TypeChecker, tree: *ASTNode, decl: *ASTNode, fname: string)
+    mut dot: i64 = 0 - 1
+    for k in 0 .. fname.length
+        if fname[k] == CH_DOT dot = k end
+    end
+    if dot < 0
+        // Bare form: a field/parameter of the annotated decl itself.
+        mut found: bool = false
+        for fi in 0 .. decl.children.length
+            if AST_is_written(decl.children[fi], fname) found = true end
+        end
+        if found == false
+            mut msg: string = "E_DOC_DANGLING_REF: @doc references @field(".concat(tc.arena, fname)
+            msg = msg.concat(tc.arena, ") but '")
+            msg = msg.concat(tc.arena, decl.lexeme)
+            msg = msg.concat(tc.arena, "' has no field/parameter with that name")
+            TypeChecker_error(tc, msg, decl.line)
+        end
+        return
+    end
+    // Qualified form: `owner` must be a parameter; `member` a field of its struct type.
+    const owner: string = fname.slice(tc.arena, 0, dot)
+    const member: string = fname.slice(tc.arena, dot + 1, fname.length)
+    mut ptype: *Ty = null
+    mut owner_found: bool = false
+    for fi in 0 .. decl.children.length
+        if AST_is_written(decl.children[fi], owner)
+            owner_found = true
+            if decl.children[fi].condition != null
+                ptype = TC_denotes(tc, decl.children[fi].condition)
+            end
+        end
+    end
+    if owner_found == false
+        mut msg: string = "E_DOC_DANGLING_REF: @doc references @field(".concat(tc.arena, fname)
+        msg = msg.concat(tc.arena, ") but '")
+        msg = msg.concat(tc.arena, decl.lexeme)
+        msg = msg.concat(tc.arena, "' has no parameter '")
+        msg = msg.concat(tc.arena, owner)
+        msg = msg.concat(tc.arena, "'")
+        TypeChecker_error(tc, msg, decl.line)
+        return
+    end
+    // The parameter's type with its pointer stars and arguments aside.
+    const base: string = Ty_base_name(ptype)
+    tc.decls = DeclIndex_of(tc.arena, tc.decls, tree)
+    mut struct_node: *ASTNode = tc.decls.struct_defs_last.get(base) ?? null
+    // Base type not an in-file struct → leave the member unverified (no false positive).
+    if struct_node == null return end
+    mut mfound: bool = false
+    for mi in 0 .. struct_node.children.length
+        if String.eq(struct_node.children[mi].lexeme, member) mfound = true end
+    end
+    if mfound == false
+        mut msg: string = "E_DOC_DANGLING_REF: @doc references @field(".concat(tc.arena, fname)
+        msg = msg.concat(tc.arena, ") but struct '")
+        msg = msg.concat(tc.arena, base)
+        msg = msg.concat(tc.arena, "' has no field '")
+        msg = msg.concat(tc.arena, member)
+        msg = msg.concat(tc.arena, "'")
+        TypeChecker_error(tc, msg, decl.line)
+    end
+end
+
+// Validate @doc `@`-references against the annotated decl.
+// Checks ADDRESS EXISTENCE only — "mis-addressing is caught; mis-description
+// is not" (the prose content stays unverified by design). v1 closed ref set:
+//   @field(NAME) -> a struct field / fn parameter named NAME must exist
+//   @require     -> the decl must carry at least one require clause
+//   @ensure      -> the decl must carry at least one ensure clause
+@doc(
+    purpose: "Validate @doc `@`-references against their annotated decl (E_DOC_DANGLING_REF)."
+    why: "Checks ADDRESS EXISTENCE only — a field-reference must name a real field/param, and a require/ensure reference needs the decl to actually carry that clause. Mis-addressing is caught; the prose content itself stays unverified by design (a @doc is inert intent, not a checked spec). Runs before visit so a dangling ref fails fast, independent of body checking."
+)
+fn TypeChecker_check_doc_refs(tc: *TypeChecker, tree: *ASTNode)
+    if tree == null return end
+    // A `@doc` of std/ was good when the compiler was built. A program can make one name a field that isn't there by
+    // declaring its struct again, which is told by now, and then std/'s are read.
+    if tc.has_error and tc.named.unread != null Parser_readDocs(tc.named.unread) end
+    for di in 0 .. tree.children.length
+        mut decl: *ASTNode = tree.children[di]
+        if TC_enter_file(tc, decl) continue end
+        if ASTNode_doc(decl).length == 0 continue end
+        // A GenericDef is a WRAPPER: its children are the TYPE parameters and
+        // its body is the declaration carrying the real fields, value params and
+        // contract clauses. Resolve every reference against that body, or
+        // `@field(a)` on a `generic struct GPair<T>` is checked against 'T' and
+        // reported dangling — a false positive on a field in plain sight. Same
+        // unwrap the parser already does for is_pub, and for the same reason.
+        if decl.type == NodeType.GenericDef and decl.body != null
+            decl = decl.body
+        end
+        const doc: string = ASTNode_doc(decl)
+        const dlen: i64 = doc.length
+        mut i: i64 = 0
+        loop
+            if i >= dlen break end
+            if doc[i] == 64 // '@'
+                if TC_doc_match_at(doc, i, "@field(")
+                    mut j: i64 = i + 7
+                    mut fname: string = ""
+                    loop
+                        if j >= dlen break end
+                        if doc[j] == CH_RPAREN break end
+                        fname = fname.concat(tc.arena, String.fromChar(tc.arena, doc[j]))
+                        j = j + 1
+                    end
+                    TC_doc_validate_field_ref(tc, tree, decl, fname)
+                elif TC_doc_match_at(doc, i, "@require")
+                    mut has_req: bool = false
+                    mut req: *ASTNode = decl.left
+                    loop
+                        if req == null break end
+                        if req.type == NodeType.RequireClause has_req = true end
+                        req = req.right
+                    end
+                    if has_req == false
+                        mut msg: string = "E_DOC_DANGLING_REF: @doc references @require but '".concat(tc.arena, decl.lexeme)
+                        msg = msg.concat(tc.arena, "' has no require clause")
+                        TypeChecker_error(tc, msg, decl.line)
+                    end
+                elif TC_doc_match_at(doc, i, "@ensure")
+                    mut has_ens: bool = false
+                    mut ens: *ASTNode = decl.alt_body
+                    loop
+                        if ens == null break end
+                        if ens.type == NodeType.EnsureClause has_ens = true end
+                        ens = ens.right
+                    end
+                    if has_ens == false
+                        mut msg: string = "E_DOC_DANGLING_REF: @doc references @ensure but '".concat(tc.arena, decl.lexeme)
+                        msg = msg.concat(tc.arena, "' has no ensure clause")
+                        TypeChecker_error(tc, msg, decl.line)
+                    end
+                end
+            end
+            i = i + 1
+        end
+    end
+end

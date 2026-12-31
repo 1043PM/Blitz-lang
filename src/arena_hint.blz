@@ -1,0 +1,970 @@
+// src/arena_hint.blz — where an arena comes from, at the site that needs one.
+//
+// Several diagnostics end in the same advice: an allocation needs an arena and
+// none is in scope (E_FSTRING_ARENA, E_ARENA_ARG, the arena-first E_ARITY), a
+// value outlives the arena it was allocated in (L015), an arena is created and
+// never destroyed (L004). Which arena is RIGHT is a property of the enclosing
+// function, not of the diagnostic: a function that returns what it allocates
+// must take its caller's arena, because one it creates dies at its return; a
+// function that returns nothing an allocation could be in can create its own.
+// Each message used to answer on its own, and they disagreed — the local arena
+// E_FSTRING_ARENA offered first led to L004, then L015, then back (R67
+// run 4, 09_test_block: six rounds, never solved). The text lives here once.
+//
+// Imported by the typechecker (tc_callform.blz), codegen (codegen.blz,
+// codegen_fstring.blz) and the lifetime checker.
+
+import "src/parser.blz"
+import "src/ty.blz"
+import "src/decl_index.blz"
+import "src/emitted_body.blz"
+import "src/contract_verifier.blz"
+import "src/tc_cnames.blz"
+
+@doc(
+    purpose: "Can a function whose declared return type is @field(ret) return something an arena allocated — a string, a pointer, a struct, a container, a Result (whose Error message is text)?"
+    why: "No return type (null), `void` and a scalar cannot, so a local arena is a correct owner there. Everything else can, so the arena has to be the caller's — the one fact that decides which advice is right. Asked of the declaration, never of what the body happens to return."
+)
+fn ArenaHint_ret_can_carry(ret: *Ty) -> bool
+    if ret == null return false end
+    const plain: string = Ty_plain_name(ret)
+    if plain.eq("void") or Ty_is_scalar(plain) return false end
+    return true
+end
+
+@doc(
+    purpose: "Why a function whose declared return type is @field(ret) takes an `*Arena`, as a clause a message completes with `, so it takes an arena FIRST`: it allocates its result, it keeps only its Error's text there (a `Result` whose success value is `void` or a scalar), or it works in one."
+    why: "Read off the declaration's return type, so a callee is never told it allocates a result it does not have: `File.writeStr` returns `Result<void>`, and its arena holds an Error's text and nothing else."
+)
+fn ArenaHint_why_arena(ret: *Ty) -> string
+    if Ty_value_base(ret).eq("Result") and ret.args.length == 1 and ArenaHint_ret_can_carry(ret.args[0]) == false
+        return "keeps its Error's text in an arena"
+    end
+    if ArenaHint_ret_can_carry(ret) return "allocates its result" end
+    return "works in an arena"
+end
+
+@doc(
+    purpose: "How a function whose results cannot carry an allocation takes an arena of its own: create it, destroy it, pass its address."
+)
+pub fn ArenaHint_local() -> string
+    return "create one in this function — `mut arena = Arena.new(64 * 1024)` followed by `defer arena.destroy()` on the next line — and pass `&arena` where an `*Arena` is asked for"
+end
+
+@doc(
+    purpose: "How a function @field(fn_name) that returns what it allocates takes its CALLER's arena, and how each kind of caller supplies one."
+    why: "The caller is where the missing fact was measured: in run 4 the helper's callers were `test` blocks, and no message said a `test` block supplies an arena as `ambient`. So the text names every kind of caller — a `test` block, an `allocs` function, `main` — with the form it writes."
+)
+pub fn ArenaHint_from_caller(arena: *Arena, fn_name: string) -> string
+    mut m: string = "'".concat(arena, fn_name)
+    m = m.concat(arena, "' returns what it allocates, so the arena must outlive it — one it creates is destroyed at its return (L015). Take the caller's: add `allocs` after its return type and write `ambient` where an `*Arena` is asked for (an f-string needs nothing more) — a `test` block and every `allocs` function supply theirs with no argument, and `main` calls it inside `with arena(64 * 1024) as a` … `end`; or give it an `arena: *Arena` parameter, which a caller fills with `ambient` in a `test` block or an `allocs` function, or `&arena` from its own `Arena.new`")
+    return m
+end
+
+@doc(
+    purpose: "The advice for a function @field(fn_name) with declared return base @field(ret) that has no arena in scope: the caller's arena when its results can carry an allocation, else its own."
+)
+fn ArenaHint_take_one(arena: *Arena, fn_name: string, ret: *Ty) -> string
+    if ArenaHint_needs_caller(fn_name, ret) return ArenaHint_from_caller(arena, fn_name) end
+    return ArenaHint_local()
+end
+
+@doc(
+    purpose: "Must a function @field(fn_name) with declared return type @field(ret) allocate in its CALLER's arena — can what it returns carry an allocation? `main` has no caller and returns nothing an allocation could be in."
+)
+fn ArenaHint_needs_caller(fn_name: string, ret: *Ty) -> bool
+    return fn_name.eq("main") == false and ArenaHint_ret_can_carry(ret)
+end
+
+// The builtins whose runtime bodies (lib/preamble.h Arena_destroy /
+// Arena_reset) free an arena's memory, and run the cleanups tracked allocations
+// registered on it. They are the only calls of the runtime that free an arena
+// they are handed, so every other free is a body that calls one of them. A
+// `with arena` block's end is a parser-made call of the first.
+const ARENA_CLEANUP_OPS: string = "Arena_destroy,Arena_reset"
+
+// The one of ARENA_CLEANUP_OPS that also ends the arena: its runtime body
+// gives the first chunk back and nulls the handle's chunks, so after it the
+// handle is dead — an allocation, a reset or another destroy through it reads
+// the arena's freed bookkeeping. A reset leaves
+// the handle valid. The two have one signature; only the runtime says which
+// ends the arena.
+const ARENA_KILL_OP: string = "Arena_destroy"
+
+// Is @name one of the ARENA_CLEANUP_OPS — a call that frees the arena it is
+// handed in its first slot? The list is read in place, so a walk that asks of
+// every call it meets allocates nothing.
+fn ArenaHint_is_free_op(name: string) -> bool
+    const ops: string = ARENA_CLEANUP_OPS
+    mut start: i64 = 0
+    for i in 0 .. ops.length + 1
+        if i == ops.length or ops[i] == 44
+            if i - start == name.length
+                mut same: bool = true
+                for k in 0 .. name.length
+                    if ops[start + k] != name[k] same = false end
+                end
+                if same return true end
+            end
+            start = i + 1
+        end
+    end
+    return false
+end
+
+@doc(
+    purpose: "May the deferred expression @field(e), in the function-like declaration @field(frame), free the arena bound to @field(name)? It does when it FREES a binding that may hold that arena (ArenaHint_reach): it performs an arena free on one — `name.reset()`, `h.arena.reset()` where `h` was built from it, `b.destroy()` where `b` was bound to it, in any spelling (ArenaHint_frees_in) — or hands one to a callee whose body may free the parameter it fills (ArenaHint_fn_frees), or to a callee it cannot read (a closure binding). In an `allocs` body the injected `__blitz_arena` is written `ambient`, and so is the `__blitz_ambient` a closure inherits."
+    why: "An Error's text leaving a scope is moved into an arena that outlives it WHILE the exit's defers run, so an arena one of those defers can free is no destination: the move would land in memory the next defer frees. Asked by the lifetime checker (does the function have an arena to hold the text? is a borrowed arena gone at its exit?) and by codegen (which arena does the runtime move it into?) from this one definition, so the two cannot disagree about a destination. Asked of the bindings, not of the spelling: a defer that frees the arena through an alias the frame made reaches it as surely as one that names it. Two parameters (or captures) are two arenas here — whether a caller passed one arena for both is the caller's to answer, at the call."
+    why: "What a defer does to an arena is what its CALL does, read off the callee's declaration: a parameter typed `*Arena` is a borrow, and being handed to one frees nothing unless the callee's body frees it. Reading `defer note(arena, \"done\")` as a free because it mentions `arena` made every value a function returned in its caller's arena L015, naming a `arena.destroy()` nobody wrote (#273)."
+)
+fn ArenaHint_defer_may_free(arena: *Arena, decls: *DeclIndex, e: *ASTNode, name: string, frame: *ASTNode) -> bool
+    // Two bindings the frame did not create — parameters, captures — are two
+    // arenas here; that a caller passes them apart is checked at the call
+    // (lc_model.blz, Lcm_apart).
+    if e == null return false end
+    mut mentioned: Vec<*ASTNode> = Vec.new(arena, 8)
+    ArenaHint_mentions(&mentioned, e)
+    if mentioned.length == 0 return false end
+    const reach: Vec<string> = ArenaHint_reach(arena, decls, frame, name)
+    mut any: bool = false
+    for i in 0 .. mentioned.length
+        if ArenaHint_name_in(&reach, mentioned[i].lexeme) any = true end
+    end
+    if any == false return false end
+    mut types: ArenaHintTypes = ArenaHintTypes { frame: frame, built: false, map: HashMap.new(arena, 1), tys: ArenaHint_tys(arena, decls) }
+    return ArenaHint_frees_in(arena, decls, &types, e, &reach)
+end
+
+@doc(
+    purpose: "Does @field(node) — an expression or a body of the frame whose binding types @field(types) reads — free an arena one of the bindings @field(reach) may hold? A call frees what it is handed when it is an arena free (ARENA_CLEANUP_OPS) given one of them in its first slot, when its callee's body may free the parameter one of them fills (ArenaHint_fn_frees; for an `allocs` callee, the ambient arena it is handed with no argument), or when its callee cannot be read — a closure binding, a call nothing resolved — and it is handed one of them at all. A function the compiler provides with no declaration (a runtime builtin, a derived helper) frees nothing but through ARENA_CLEANUP_OPS."
+    why: "The free is read where it happens: on the call, off the slot the operand fills (ASTNode_call_operand) and the callee's own body, so the next helper that frees an arena it is given is a free without being named, and the next one that only allocates in it (`note(arena, s)`, `s.concat(arena, x)`) is not. A callee that cannot be read is the one over-answer: it is presumed to do anything with what it is handed."
+)
+fn ArenaHint_frees_in(arena: *Arena, decls: *DeclIndex, types: *ArenaHintTypes, node: *ASTNode, reach: *Vec<string>) -> bool
+    if node == null return false end
+    if node.type == NodeType.FunctionCall or node.type == NodeType.MethodCall
+        if ArenaHint_call_frees(arena, decls, types, node, reach) return true end
+    end
+    // A call the emitted program makes here, with the operands the node hands it.
+    if node.annex != null and node.annex.emit_calls.length > 0
+        for i in 0 .. node.annex.emit_calls.length
+            if ArenaHint_call_frees(arena, decls, types, ASTNode_emit_call(node, i), reach) return true end
+        end
+    end
+    // And the calls only an instance of the generic body holding the node
+    // makes (`f"{x}"` of a `T` calls the Show helper of each type `T` is): the
+    // ones kept as call nodes, with their operands, and the ones an instance
+    // recorded by name alone, which hand the callee what this node reaches —
+    // so a callee that frees any arena it is handed is a free here.
+    if node.annex != null and node.annex.inst_emits.length > 0
+        for i in 0 .. node.annex.own_calls.length
+            if ArenaHint_call_frees(arena, decls, types, node.annex.own_calls[i], reach) return true end
+        end
+        const first: i64 = ASTNode_emits_count(node) + node.annex.own_calls.length
+        for i in first .. ASTNode_emitted_n(node)
+            if ArenaHint_name_frees(arena, decls, ASTNode_emitted_at(arena, node, i)) return true end
+        end
+    end
+    if ArenaHint_frees_in(arena, decls, types, node.left, reach) return true end
+    if ArenaHint_frees_in(arena, decls, types, node.right, reach) return true end
+    if ArenaHint_frees_in(arena, decls, types, node.condition, reach) return true end
+    if ArenaHint_frees_in(arena, decls, types, node.body, reach) return true end
+    if ArenaHint_frees_in(arena, decls, types, node.alt_body, reach) return true end
+    for i in 0 .. node.children.length
+        if ArenaHint_frees_in(arena, decls, types, node.children[i], reach) return true end
+    end
+    return false
+end
+
+// May a call of @field(name), of which only the name is known, free an arena
+// it is handed: a free op, or a declaration or emitted unit that frees any of
+// its parameters or its ambient arena (ArenaHint_fn_frees)?
+fn ArenaHint_name_frees(arena: *Arena, decls: *DeclIndex, name: string) -> bool
+    if name.length == 0 or ArenaHint_is_free_op(name) return true end
+    if decls == null return false end
+    const decl: *ASTNode = Emitted_callable(decls, name)
+    if decl == null return false end
+    for k in 0 .. decl.children.length + 1
+        if ArenaHint_fn_frees(arena, decls, decl, k) return true end
+    end
+    return false
+end
+
+// ArenaHint_frees_in for the one call @field(call), not its operands' own calls:
+// whether any declaration it names may free (one per instance of a generic
+// body whose receiver is typed by a type parameter); a call that names none
+// is asked as one nothing resolved.
+fn ArenaHint_call_frees(arena: *Arena, decls: *DeclIndex, types: *ArenaHintTypes, call: *ASTNode, reach: *Vec<string>) -> bool
+    const nc: i64 = ASTNode_callees_n(call)
+    if nc == 0 return ArenaHint_call_frees_as(arena, decls, types, call, reach, "") end
+    for c in 0 .. nc
+        if ArenaHint_call_frees_as(arena, decls, types, call, reach, ASTNode_callees_at(call, c)) return true end
+    end
+    return false
+end
+
+// ArenaHint_call_frees for ONE declaration @field(callee) the call names.
+fn ArenaHint_call_frees_as(arena: *Arena, decls: *DeclIndex, types: *ArenaHintTypes, call: *ASTNode, reach: *Vec<string>, callee: string) -> bool
+    if ArenaHint_is_free_op(callee)
+        return ArenaHint_expr_mentions_any(arena, ASTNode_call_operand(call, 0), reach)
+    end
+    // A call nothing resolved, or one through a binding of the frame (a closure
+    // parameter, a local function value), calls whatever it is handed: nothing
+    // says what that does. Any other name is a declaration of the program, or a
+    // function the compiler provides — a runtime builtin, a derived helper —
+    // whose only frees are ARENA_CLEANUP_OPS.
+    const unknown: bool = callee.length == 0 or ArenaHint_type_of(arena, types, callee) != null
+    mut decl: *ASTNode = null
+    // A declaration as the emitted program runs it, or a body the compiler
+    // emits under the name (Emitted_callable): an invariant checker, an event.
+    if unknown == false and decls != null decl = Emitted_callable(decls, callee) end
+    const slots: i64 = ASTNode_call_slots(call)
+    for k in 0 .. slots
+        if ArenaHint_expr_mentions_any(arena, ASTNode_call_operand(call, k), reach) == false continue end
+        if unknown return true end
+        if decl != null and ArenaHint_fn_frees(arena, decls, decl, k) return true end
+    end
+    // An `allocs` callee is handed the caller's ambient arena with no argument.
+    if decl != null and decl.is_allocs and ArenaHint_name_in(reach, "ambient")
+        if ArenaHint_fn_frees(arena, decls, decl, decl.children.length) return true end
+    end
+    return false
+end
+
+@doc(
+    purpose: "May a call of the declaration @field(decl) free the arena handed to it in slot @field(slot) — one of its parameters, or, at slot `decl.children.length`, the ambient arena an `allocs` callee is handed with no argument? It may when its body frees a binding that may hold that parameter's arena (ArenaHint_frees_in over ArenaHint_reach of the parameter). A declaration with no body is a runtime builtin, which frees nothing it is handed unless it is an arena free itself (ARENA_CLEANUP_OPS, never looked up here)."
+    why: "Answered for the declaration, once, and kept on the program's index (DeclIndex.frees) for every later question. Solved to the least fixpoint over the callees the declaration can reach, the first time one of them is asked: each starts at frees nothing and is recomputed against the others' current answers until none grows, so a recursive helper that takes an arena answers what its body does, not \"anything\" — and since an answer only grows, over finitely many slots, the iteration ends. A parameter whose type cannot hold an arena (ArenaHint_type_may_hold_arena) has none to free."
+)
+fn ArenaHint_fn_frees(arena: *Arena, decls: *DeclIndex, decl: *ASTNode, slot: i64) -> bool
+    if decl == null or decls == null return true end
+    // The body that runs (Emitted_run): a contract's clauses are in it.
+    mut run: *ASTNode = decl
+    if decl.left != null or decl.alt_body != null run = Emitted_run(decls, decl) end
+    if run.body == null or run.body.children.length == 0 return false end
+    const known: Result<string> = decls.frees.get(run.lexeme)
+    if known.ok == false ArenaHint_solve_frees(arena, decls, run) end
+    const f: string = decls.frees.get(run.lexeme) ?? ""
+    if slot >= f.length return false end
+    return f[slot] == 49
+end
+
+// The callees, by declaration, a body can reach that have no answer yet in
+// DeclIndex.frees — @field(decl) and every declared callee of the ones found,
+// transitively — each solved once, together.
+struct ArenaHintFreesFn
+    decl: *ASTNode
+    types: ArenaHintTypes
+    // The reach of each slot (ArenaHint_fn_frees); empty for one that cannot
+    // hold an arena.
+    reach: Vec<Vec<string>>
+end
+
+fn ArenaHint_solve_frees(arena: *Arena, decls: *DeclIndex, decl: *ASTNode)
+    // The answers outlive this question — every later one reads them — so they
+    // live in the arena of the table that keeps them, not in `arena`, which a
+    // caller may reset once its question is answered (the lifetime checker's
+    // walk arena is).
+    const keep: *Arena = decls.frees.arena
+    mut todo: Vec<*ArenaHintFreesFn> = Vec.new(arena, 16)
+    mut seen: HashMap<string, bool> = HashMap.new(arena, 64)
+    ArenaHint_frees_enqueue(arena, decls, decl, &todo, &seen)
+    mut at: i64 = 0
+    loop
+        if at >= todo.length break end
+        ArenaHint_frees_callees(arena, decls, todo[at].decl.body, &todo, &seen)
+        at = at + 1
+    end
+    // Every member starts at frees nothing: the least fixpoint grows from there.
+    for i in 0 .. todo.length
+        mut none: string = ""
+        for k in 0 .. todo[i].reach.length
+            none = none.concat(arena, "0")
+        end
+        decls.frees.insert(todo[i].decl.lexeme, none.clone(keep))
+    end
+    loop
+        mut grew: bool = false
+        for i in 0 .. todo.length
+            const before: string = decls.frees.get(todo[i].decl.lexeme) ?? ""
+            const after: string = ArenaHint_frees_once(arena, decls, todo[i])
+            if after.eq(before) == false
+                decls.frees.insert(todo[i].decl.lexeme, after.clone(keep))
+                grew = true
+            end
+        end
+        if grew == false break end
+    end
+end
+
+fn ArenaHint_frees_enqueue(arena: *Arena, decls: *DeclIndex, decl: *ASTNode, todo: *Vec<*ArenaHintFreesFn>, seen: *HashMap<string, bool>)
+    if decl == null or decl.body == null or decl.body.children.length == 0 return end
+    if seen.has(decl.lexeme) or decls.frees.has(decl.lexeme) return end
+    seen.insert(decl.lexeme, true)
+    mut f: *ArenaHintFreesFn = ArenaHintFreesFn.alloc(arena)
+    f.decl = decl
+    f.types = ArenaHintTypes { frame: decl, built: false, map: HashMap.new(arena, 1), tys: ArenaHint_tys(arena, decls) }
+    f.reach = Vec.new(arena, decl.children.length + 1)
+    for p in 0 .. decl.children.length
+        const pn: *ASTNode = decl.children[p]
+        if pn == null or ArenaHint_type_may_hold_arena(arena, decls, ArenaHint_type_of(arena, &f.types, pn.lexeme)) == false
+            f.reach.push(Vec.new(arena, 1))
+        else
+            f.reach.push(ArenaHint_reach(arena, decls, decl, pn.lexeme))
+        end
+    end
+    if decl.is_allocs
+        f.reach.push(ArenaHint_reach(arena, decls, decl, "__blitz_arena"))
+    else
+        f.reach.push(Vec.new(arena, 1))
+    end
+    todo.push(f)
+end
+
+// Enqueue the declared callee of every call under @field(node).
+fn ArenaHint_frees_callees(arena: *Arena, decls: *DeclIndex, node: *ASTNode, todo: *Vec<*ArenaHintFreesFn>, seen: *HashMap<string, bool>)
+    if node == null return end
+    if node.type == NodeType.FunctionCall or node.type == NodeType.MethodCall
+        for c in 0 .. ASTNode_callees_n(node)
+            const callee: string = ASTNode_callees_at(node, c)
+            if callee.length > 0 and ArenaHint_is_free_op(callee) == false
+                const d: *ASTNode = Emitted_callable(decls, callee)
+                if d != null ArenaHint_frees_enqueue(arena, decls, d, todo, seen) end
+            end
+        end
+    end
+    if node.annex != null and node.annex.emit_calls.length > 0
+        for i in 0 .. node.annex.emit_calls.length
+            const ec: *ASTNode = ASTNode_emit_call(node, i)
+            for c in 0 .. ASTNode_callees_n(ec)
+                const d: *ASTNode = Emitted_callable(decls, ASTNode_callees_at(ec, c))
+                if d != null ArenaHint_frees_enqueue(arena, decls, d, todo, seen) end
+            end
+        end
+    end
+    ArenaHint_frees_callees(arena, decls, node.left, todo, seen)
+    ArenaHint_frees_callees(arena, decls, node.right, todo, seen)
+    ArenaHint_frees_callees(arena, decls, node.condition, todo, seen)
+    ArenaHint_frees_callees(arena, decls, node.body, todo, seen)
+    ArenaHint_frees_callees(arena, decls, node.alt_body, todo, seen)
+    for i in 0 .. node.children.length
+        ArenaHint_frees_callees(arena, decls, node.children[i], todo, seen)
+    end
+end
+
+// One round of ArenaHint_solve_frees for @field(f): a `1` per slot its body
+// may free, reading its callees' current answers.
+fn ArenaHint_frees_once(arena: *Arena, decls: *DeclIndex, f: *ArenaHintFreesFn) -> string
+    mut out: string = ""
+    for k in 0 .. f.reach.length
+        mut r: Vec<string> = f.reach[k]
+        if r.length > 0 and ArenaHint_frees_in(arena, decls, &f.types, f.decl.body, &r)
+            out = out.concat(arena, "1")
+        else
+            out = out.concat(arena, "0")
+        end
+    end
+    return out
+end
+
+@doc(
+    purpose: "The bindings of @field(frame) whose value may hold the arena bound to @field(name): the binding itself, every binding initialized or assigned from one of them, every binding a `match` pattern takes out of one of them, and every non-arena value handed to a call together with one of them — closed until nothing is added."
+    why: "An arena reaches a binding by being stored in it, and the four ways a value is stored are an initializer, an assignment, a pattern that binds part of a matched value (a union payload, a struct pattern's field), and a call that receives both (an out-parameter, a container push). Flow-insensitive and closed by iteration, so the order the statements are written in cannot hide an alias. A binding whose type cannot hold a pointer to an arena (a scalar, a string) is never added: it can be handed to a defer without freeing anything. An arena handle is added only by an initializer or assignment (`const b: *Arena = a`): handed to a call beside the arena, `s.toLower(&scratch)`, it stays the arena it was."
+)
+fn ArenaHint_reach(arena: *Arena, decls: *DeclIndex, frame: *ASTNode, name: string) -> Vec<string>
+    mut reach: Vec<string> = Vec.new(arena, 4)
+    reach.push(name)
+    if name.eq("__blitz_arena") or name.eq(ARENA_HINT_CLOSURE_AMBIENT) reach.push("ambient") end
+    if frame == null return reach end
+    mut types: ArenaHintTypes = ArenaHintTypes { frame: frame, built: false, map: HashMap.new(arena, 1), tys: ArenaHint_tys(arena, decls) }
+    loop
+        const before: i64 = reach.length
+        ArenaHint_reach_walk(arena, decls, &types, frame.body, &reach)
+        if reach.length == before break end
+    end
+    return reach
+end
+
+// The declared types of a frame's bindings, read off the frame in one walk the
+// first time a reach needs one (ArenaHint_binding_types), then by name; a type
+// written with no record is built in @field(tys)'s arena (Ty_of_written).
+struct ArenaHintTypes
+    frame: *ASTNode
+    built: bool
+    map: HashMap<string, *Ty>
+    tys: *TySpellings
+end
+
+fn ArenaHint_type_of(arena: *Arena, types: *ArenaHintTypes, name: string) -> *Ty
+    if types.built == false
+        types.map = ArenaHint_binding_types(arena, types.tys, types.frame)
+        types.built = true
+    end
+    return types.map.get(name) ?? null
+end
+
+// The table a written type is parsed through: the program's (DeclIndex.tys),
+// or, before a pass has built its index, one of the hint's own.
+fn ArenaHint_tys(arena: *Arena, decls: *DeclIndex) -> *TySpellings
+    if decls != null return &decls.tys end
+    return TySpellings_new_ptr(arena, 8)
+end
+
+fn ArenaHint_reach_walk(arena: *Arena, decls: *DeclIndex, types: *ArenaHintTypes, node: *ASTNode, reach: *Vec<string>)
+    if node == null return end
+    if node.type == NodeType.VariableDecl and node.right != null
+        if ArenaHint_expr_mentions_any(arena, node.right, reach)
+            if ArenaHint_type_may_hold_arena(arena, decls, ArenaHint_bound_type(types.tys, node)) ArenaHint_add(reach, node.lexeme) end
+        end
+    end
+    if node.type == NodeType.Assignment and node.left != null
+        if ArenaHint_expr_mentions_any(arena, node.right, reach)
+            const root: *ASTNode = ArenaHint_root(node.left)
+            // Written whole (`n = …`), the binding takes the value's type: an
+            // integer holds no arena whatever it was computed from. Written
+            // through (`h.arena = a`), the binding holds what it points at.
+            if root != null
+                mut holds: bool = true
+                if node.left.type == NodeType.Identifier holds = ArenaHint_type_may_hold_arena(arena, decls, ArenaHint_type_of(arena, types, root.lexeme)) end
+                if holds ArenaHint_add(reach, root.lexeme) end
+            end
+        end
+    end
+    // A pattern binds out of the value it is matched against: `case
+    // Slot.Live(h)` on a scrutinee that holds the arena makes `h` hold it, as
+    // `const h = s.payload` would.
+    if node.type == NodeType.MatchStmt and node.condition != null and ArenaHint_expr_mentions_any(arena, node.condition, reach)
+        for i in 0 .. node.children.length
+            const arm: *ASTNode = node.children[i]
+            if arm == null continue end
+            ArenaHint_add_bound(arena, decls, types.tys, arm.left, reach)
+            // A struct pattern (`Point { x, y: py }`) binds a field per
+            // identifier it writes in a field's place.
+            if arm.condition != null and arm.condition.type == NodeType.FunctionCall
+                for k in 0 .. arm.condition.children.length
+                    const fp: *ASTNode = arm.condition.children[k]
+                    if fp != null and fp.type == NodeType.FieldInit ArenaHint_add_bound(arena, decls, types.tys, fp.left, reach) end
+                end
+            end
+        end
+    end
+    // A call the emitted program makes here receives what the node hands it,
+    // together: read as the call it is (its operands are the node's own,
+    // walked with it).
+    if node.annex != null and node.annex.emit_calls.length > 0
+        for i in 0 .. node.annex.emit_calls.length
+            ArenaHint_reach_call(arena, decls, ASTNode_emit_call(node, i), reach)
+        end
+    end
+    if node.type == NodeType.FunctionCall or node.type == NodeType.MethodCall ArenaHint_reach_call(arena, decls, node, reach) end
+    ArenaHint_reach_walk(arena, decls, types, node.left, reach)
+    ArenaHint_reach_walk(arena, decls, types, node.right, reach)
+    ArenaHint_reach_walk(arena, decls, types, node.condition, reach)
+    ArenaHint_reach_walk(arena, decls, types, node.body, reach)
+    ArenaHint_reach_walk(arena, decls, types, node.alt_body, reach)
+    for i in 0 .. node.children.length
+        ArenaHint_reach_walk(arena, decls, types, node.children[i], reach)
+    end
+end
+
+// What the call @field(node) does to the reach: every value handed to it
+// together with one that may hold the arena may hold it too.
+fn ArenaHint_reach_call(arena: *Arena, decls: *DeclIndex, node: *ASTNode, reach: *Vec<string>)
+    mut ops: Vec<*ASTNode> = Vec.new(arena, 8)
+    if node.type == NodeType.MethodCall ArenaHint_mentions(&ops, node.left) end
+    for i in 0 .. node.children.length
+        ArenaHint_mentions(&ops, node.children[i])
+    end
+    mut touches: bool = false
+    for i in 0 .. ops.length
+        if ArenaHint_name_in(reach, ops[i].lexeme) touches = true end
+    end
+    if touches
+        for i in 0 .. ops.length
+            // A name with no recorded type is not a value — `Dir` in
+            // `Dir.open(arena, p)` names a namespace — and holds nothing.
+            // An arena handle handed to a call is the arena it already
+            // was: a callee can fill an arena, never make it another one.
+            const vt: *Ty = ops[i].value_ty
+            if vt != null and ArenaHint_ty_is_arena_handle(vt) == false and ArenaHint_type_may_hold_arena(arena, decls, vt)
+                ArenaHint_add(reach, ops[i].lexeme)
+            end
+        end
+    end
+end
+
+// Add the binding a pattern's Identifier @field(b) introduces, when its type
+// (the payload's or the field's, as the typechecker recorded it on the binding)
+// may hold an arena; `_` binds nothing.
+fn ArenaHint_add_bound(arena: *Arena, decls: *DeclIndex, tys: *TySpellings, b: *ASTNode, reach: *Vec<string>)
+    if b == null or b.type != NodeType.Identifier or b.lexeme.eq("_") return end
+    if ArenaHint_type_may_hold_arena(arena, decls, ArenaHint_bound_type(tys, b)) ArenaHint_add(reach, b.lexeme) end
+end
+
+// The type of the binding the node @field(b) introduces — a local, a pattern's
+// binding — as the typechecker recorded it, else as written (Ty_of_written,
+// built in @field(tys)'s arena); null when neither.
+fn ArenaHint_bound_type(tys: *TySpellings, b: *ASTNode) -> *Ty
+    if b.value_ty != null return b.value_ty end
+    return Ty_of_written(tys.arena, b.condition)
+end
+
+@doc(
+    purpose: "Collect into @field(out) every Identifier in @field(e) that reads a binding: not a callee's name, not a field name after `.`/`?.`, not a struct literal's field name, not a type argument."
+    why: "A field named like an arena binding (`h.arena` beside a parameter `arena`) is not a mention of the binding; the owner `h` is, and it is what may hold the arena."
+)
+fn ArenaHint_mentions(out: *Vec<*ASTNode>, e: *ASTNode)
+    if e == null return end
+    if e.type == NodeType.Identifier
+        out.push(e)
+        return
+    end
+    if e.type == NodeType.BinaryOp and (e.lexeme.eq(".") or e.lexeme.eq("?."))
+        ArenaHint_mentions(out, e.left)
+        if e.right != null and e.right.type != NodeType.Identifier ArenaHint_mentions(out, e.right) end
+        return
+    end
+    if e.type == NodeType.FunctionCall
+        if e.left != null and e.left.type != NodeType.Identifier ArenaHint_mentions(out, e.left) end
+        for i in 0 .. e.children.length
+            ArenaHint_mentions(out, e.children[i])
+        end
+        return
+    end
+    ArenaHint_mentions(out, e.left)
+    ArenaHint_mentions(out, e.right)
+    ArenaHint_mentions(out, e.condition)
+    ArenaHint_mentions(out, e.body)
+    ArenaHint_mentions(out, e.alt_body)
+    for i in 0 .. e.children.length
+        ArenaHint_mentions(out, e.children[i])
+    end
+end
+
+fn ArenaHint_expr_mentions_any(arena: *Arena, e: *ASTNode, names: *Vec<string>) -> bool
+    mut ms: Vec<*ASTNode> = Vec.new(arena, 8)
+    ArenaHint_mentions(&ms, e)
+    for i in 0 .. ms.length
+        if ArenaHint_name_in(names, ms[i].lexeme) return true end
+    end
+    return false
+end
+
+// The binding an assignment target writes through: `h` in `h.arena = a`,
+// `v[i] = a`, `h.inner.arena = a`.
+fn ArenaHint_root(t: *ASTNode) -> *ASTNode
+    mut n: *ASTNode = t
+    loop
+        if n == null return null end
+        if n.type == NodeType.Identifier return n end
+        if n.type == NodeType.UnaryOp
+            n = n.right
+        else
+            n = n.left
+        end
+    end
+end
+
+@doc(
+    purpose: "The type each binding of @field(frame) is declared with — a parameter's annotation, a local's recorded type (its annotation when nothing was recorded), a match arm's payload binding's recorded type — by name, read off the frame in one walk."
+    why: "Built once per question and then read by name: asked one binding at a time, it walked the whole body per binding. The first declaration of a name in walk order wins, parameters before locals, which is the order a reader of the frame resolves the name in."
+)
+fn ArenaHint_binding_types(arena: *Arena, tys: *TySpellings, frame: *ASTNode) -> HashMap<string, *Ty>
+    mut out: HashMap<string, *Ty> = ArenaHint_param_types(arena, tys, frame)
+    if frame == null return out end
+    ArenaHint_local_types(tys, frame.body, &out)
+    return out
+end
+
+// The declared type of each parameter of the function-like @field(frame), by
+// name — the part of ArenaHint_binding_types a question about what a call can
+// be handed needs, read without walking the body.
+fn ArenaHint_param_types(arena: *Arena, tys: *TySpellings, frame: *ASTNode) -> HashMap<string, *Ty>
+    mut out: HashMap<string, *Ty> = HashMap.new(arena, 32)
+    if frame == null return out end
+    for i in 0 .. frame.children.length
+        const pn: *ASTNode = frame.children[i]
+        if pn != null and pn.condition != null and out.has(pn.lexeme) == false out.insert(pn.lexeme, Ty_of_written(tys.arena, pn.condition)) end
+    end
+    return out
+end
+
+fn ArenaHint_local_types(tys: *TySpellings, node: *ASTNode, out: *HashMap<string, *Ty>)
+    if node == null return end
+    // A local, and a match arm's payload binding.
+    mut b: *ASTNode = null
+    if node.type == NodeType.VariableDecl b = node end
+    if node.type == NodeType.Block and node.lexeme.eq("case") and node.left != null and node.left.type == NodeType.Identifier b = node.left end
+    if b != null and out.has(b.lexeme) == false
+        const t: *Ty = ArenaHint_bound_type(tys, b)
+        if t != null out.insert(b.lexeme, t) end
+    end
+    ArenaHint_local_types(tys, node.left, out)
+    ArenaHint_local_types(tys, node.right, out)
+    ArenaHint_local_types(tys, node.condition, out)
+    ArenaHint_local_types(tys, node.body, out)
+    ArenaHint_local_types(tys, node.alt_body, out)
+    for i in 0 .. node.children.length
+        ArenaHint_local_types(tys, node.children[i], out)
+    end
+end
+
+// Is @field(t) the arena VALUE type — `Arena` itself, behind no pointer? The
+// one place the question is decided, for this file and for the lifetime
+// checker (LC_ty_is_arena_value is this).
+fn ArenaHint_ty_is_arena_value(t: *Ty) -> bool
+    return Ty_is_named(t, "Arena")
+end
+
+// An arena itself, by value or through one pointer: an `Arena` or a `*Arena`.
+fn ArenaHint_ty_is_arena_handle(t: *Ty) -> bool
+    return t != null and t.base.eq("Arena") and t.args.length == 0 and t.ptrs <= 1
+end
+
+fn ArenaHint_name_in(names: *Vec<string>, name: string) -> bool
+    for i in 0 .. names.length
+        if names[i].eq(name) return true end
+    end
+    return false
+end
+
+fn ArenaHint_add(names: *Vec<string>, name: string)
+    if ArenaHint_name_in(names, name) == false names.push(name) end
+end
+
+@doc(
+    purpose: "May a value of the type @field(t) hold a pointer to an arena? Not a scalar, a `bool`, a `char`, a `string` or an enum, nor a pointer to one; not an aggregate the program declares whose members all cannot — a struct or union (`File`, holding one i64), or a generic aggregate's instance once its type arguments are substituted (`Pair<i64>`); anything else may — an `Arena`, a `*Arena`, an aggregate with such a member (`Vec<i64>`, through `arena: *Arena`), and a type whose members cannot be read here: a type nobody recorded (null), a type @field(decls) does not hold, a type parameter left unbound."
+    why: "A string points INTO an arena but is not a handle through which one can be freed, and a scalar holds nothing. An aggregate holds what its members hold, so its declaration is read (ArenaHint_member_tys) rather than answered yes for being an aggregate: `const f: File = File.openWrite(arena, path)?` followed by `defer f.close()` presumed the close could free `arena`, and the function was L015 for the Error text of its own open (#228); a `Pair<i64>` handed to a defer was the same L015, the generic's members never read (#237). A type that cannot be read is answered yes: an over-answer only means a defer is presumed to reach an arena it does not."
+    why: "A pointer holds what its pointee holds, so the pointee is asked: the base is read with every star dropped, wherever the spelling wrote them — the record's `i64*`, a written `*i64`. Dropping only LEADING stars answered yes for every pointer the typechecker records (`v.data` is `i64*`), so `defer bump(p)` on one was presumed to free the arena, and a correct function returning what it allocated in its caller's arena was L015."
+)
+fn ArenaHint_type_may_hold_arena(arena: *Arena, decls: *DeclIndex, t: *Ty) -> bool
+    if decls == null return ArenaHint_is_plain(Ty_plain_name(t)) == false end
+    if t == null or t.base.length == 0 return true end
+    if ArenaHint_is_plain(t.base) or DeclIndex_is_tag(decls, t.base) return false end
+    if DeclIndex_aggregate(decls, t) == null return true end
+    // An aggregate's answer is a property of its instance and the program's
+    // declarations alone — the walk starts from no instance visited — so it
+    // is answered once per instance and kept on the index.
+    const key: string = ArenaHint_instance_key(decls, arena, t)
+    const known: Result<bool> = decls.holds_arena.get(key)
+    if known.ok return known.value end
+    mut visiting: Vec<string> = Vec.new(arena, 4)
+    const holds: bool = ArenaHint_ty_may_hold(arena, decls, t, &visiting)
+    decls.holds_arena.insert(key.clone(decls.tys.arena), holds)
+    return holds
+end
+
+@doc(
+    purpose: "One instantiation the program performs whose type argument holds an `Arena` by value (ArenaHint_holds_arena_value): a call that makes an instance of a generic function, or a written type that applies a generic — where it is (@field(file), @field(line)), the instantiation as its author would write it (@field(inst): `dupa<Arena>`, `Vec<Arena>`), the argument that holds one (@field(arg)), whether it is a call (@field(is_call)) and, for a call whose arguments that hold one are each `Arena` itself, the instantiation to write instead, every such argument as `*Arena` (@field(fix): `dupa<*Arena>`; \"\" for a written type and where an argument holds one inside another type, which no respelling of the call fixes)."
+    why: "The typechecker is the one stage that knows which instance a call makes — written, deduced from an argument or from the slot — and where every type is written (ASTNode.denotes); the lifetime checker, which owns the rule (L020, lc_local.blz), is handed the record rather than deriving either again."
+)
+struct ArenaArg
+    file: string
+    line: i64
+    inst: string
+    arg: string
+    is_call: bool
+    fix: string
+end
+
+@doc(
+    purpose: "Does a value of the type @field(t) hold an `Arena` BY VALUE — is it one, or a value of a declared type one of whose members is, at any depth, with a generic's members read as this instance substitutes them (ArenaHint_members_in)?"
+    why: "Read off the type and the program's declarations, member by member, so no type is named: what a declared type holds by value is decided by the KIND of its declaration (ArenaHint_value_decl) — a struct's and a resource's fields, a union's variant payloads, a generic's as its arguments fill them, so `Pair<i64, Arena>` holds one and `Vec<i64>` does not — and a type argument that is such a type is the argument of an instantiation the lifetime passes cannot follow (L020, LcLocal_check_arena_args)."
+    why: "A pointer holds none by value — `*Arena`, and a struct whose only arena is a `*Arena` member, are borrows, the form L020's rewrite names — and neither does a scalar, a `string`, an enum, a machine, or a type the program does not declare. A `Result`, which no program declares, holds what its payload does."
+)
+fn ArenaHint_holds_arena_value(arena: *Arena, decls: *DeclIndex, t: *Ty) -> bool
+    if t == null or t.ptrs > 0 or t.base.length == 0 return false end
+    if ArenaHint_ty_is_arena_value(t) return true end
+    if t.args.length == 0 and ArenaHint_is_plain(t.base) return false end
+    // Answered once per instance and kept on the index, as
+    // ArenaHint_type_may_hold_arena is: the walk starts from no instance
+    // visited, so the answer is the instance's alone.
+    const key: string = ArenaHint_instance_key(decls, arena, t)
+    const known: Result<bool> = decls.holds_arena_value.get(key)
+    if known.ok return known.value end
+    mut visiting: Vec<string> = Vec.new(arena, 4)
+    const holds: bool = ArenaHint_ty_holds_value(arena, decls, t, &visiting)
+    decls.holds_arena_value.insert(key.clone(decls.tys.arena), holds)
+    return holds
+end
+
+// ArenaHint_holds_arena_value for the type @field(t), inside the walk of the
+// instances named in @field(visiting). An instance met again inside its own
+// walk — a type that holds itself by value, which the typechecker refuses
+// (E_VALUE_CYCLE) after this is asked — adds nothing its other members do not,
+// so it answers no there and the walk ends.
+fn ArenaHint_ty_holds_value(arena: *Arena, decls: *DeclIndex, t: *Ty, visiting: *Vec<string>) -> bool
+    // The members still to ask, the next one last: an instance holds others
+    // as deep as the program declares, so the way there is in the arena (#1832).
+    mut todo: Vec<*Ty> = Vec.new(arena, 4)
+    todo.push(t)
+    loop
+        if todo.length == 0 return false end
+        const u: *Ty = todo[todo.length - 1]
+        todo.truncate(todo.length - 1)
+        if u == null or u.ptrs > 0 or u.base.length == 0 continue end
+        if ArenaHint_ty_is_arena_value(u) return true end
+        if u.args.length == 0 and ArenaHint_is_plain(u.base) continue end
+        if Ty_is_result(u)
+            if u.args.length == 1 todo.push(u.args[0]) end
+            continue
+        end
+        const def: *ASTNode = ArenaHint_value_decl(decls, u)
+        if def == null continue end
+        // A declaration of a kind this walk has not been told the members of is
+        // taken to hold one: a new kind of type is refused as a type argument
+        // until its members are read here, never accepted unread.
+        if ArenaHint_unread_kind(def) return true end
+        if ArenaHint_holds_nothing(def) continue end
+        const key: string = ArenaHint_instance_key(decls, arena, u)
+        if ArenaHint_name_in(visiting, key) continue end
+        visiting.push(key)
+        const members: Vec<*Ty> = ArenaHint_members_in(decls, u, key, def)
+        for i in 0 .. members.length
+            todo.push(members[members.length - 1 - i])
+        end
+    end
+end
+
+@doc(
+    purpose: "The declaration that says what a value of the type @field(t) holds BY VALUE: a generic aggregate's body, or the first declaration of a type kind under that name (DeclIndex.kinded — a struct, a resource, a union, an enum, a machine; a `compose` is the struct the parser declares for it). Null for a type the program does not declare."
+    why: "DeclIndex_aggregate answers for the question `may it hold a POINTER to an arena`, where a declaration it does not read is answered yes; here an unread declaration would be answered no, and a `resource` — fields, as a struct has — was one (`dupa<R>` over a resource holding a union with an `Arena` payload was accepted, a use-after-free). So this reads every declaration the index knows as a type, and the walk decides by its kind."
+)
+fn ArenaHint_value_decl(decls: *DeclIndex, t: *Ty) -> *ASTNode
+    if decls == null or t == null or t.base.length == 0 return null end
+    const gdef: *ASTNode = decls.generic_aggregate_defs.get(t.base) ?? null
+    if gdef != null return gdef.body end
+    return decls.kinded.get(t.base) ?? null
+end
+
+// Are the children of the declaration @field(def) the members a value of it
+// holds — a struct's or a resource's fields, a union's variants?
+fn ArenaHint_has_value_members(def: *ASTNode) -> bool
+    return def.type == NodeType.StructDef or def.type == NodeType.ResourceDef or def.type == NodeType.UnionDef
+end
+
+// Does a value of the declaration @field(def) hold nothing but itself — an
+// enum's tag, a machine's state?
+fn ArenaHint_holds_nothing(def: *ASTNode) -> bool
+    return def.type == NodeType.EnumDef or def.type == NodeType.MachineDef
+end
+
+// Is the type declaration @field(def) of a kind neither question above has
+// been told about? Every reader of what a declaration holds by value asks
+// this before it reads or skips one, and takes a yes as "holds an `Arena`".
+fn ArenaHint_unread_kind(def: *ASTNode) -> bool
+    return ArenaHint_has_value_members(def) == false and ArenaHint_holds_nothing(def) == false
+end
+
+@doc(
+    purpose: "The declaration that says what a value of the type the top-level declaration @field(c) declares holds by value — a generic's body, or @field(c) itself — and null when @field(c) declares no type: a function, a generic function, a constant, a test, a protocol and its implementations."
+    why: "Whether a declaration declares a type is the typechecker's answer (TC_node_type_kind, which the index of type names is built from), not a list kept here: a rule that walks the declarations for what they hold by value reads every one this returns, and ArenaHint_unread_kind tells it which of them it has no reading for. A generic is known by its body, and its body is a type unless it is a function."
+)
+fn ArenaHint_type_decl(c: *ASTNode) -> *ASTNode
+    if c == null return null end
+    if c.type == NodeType.GenericDef
+        if c.body == null or c.body.type == NodeType.FunctionDef return null end
+        return c.body
+    end
+    if TC_node_type_kind(c).length == 0 return null end
+    return c
+end
+
+// The canonical spelling of the aggregate instance @field(t) names, its stars
+// dropped: what an instance is known by in DeclIndex.members and
+// DeclIndex.holds_arena, and in a walk's set of instances visited.
+fn ArenaHint_instance_key(decls: *DeclIndex, arena: *Arena, t: *Ty) -> string
+    if t.args.length == 0 return t.base end
+    return Ty_canonical(decls.ty_print, arena, Ty_with_ptrs(arena, t, 0))
+end
+
+// A type that is a value with nothing behind it, or a string: text in an arena,
+// never a handle one is freed through.
+fn ArenaHint_is_plain(base: string) -> bool
+    return Ty_is_scalar(base) or base.eq("string") or base.eq("void")
+end
+
+@doc(
+    purpose: "ArenaHint_type_may_hold_arena for the type @field(t), inside the walk of the aggregate instances named in @field(visiting)."
+    why: "An aggregate is its members: it holds an arena exactly when one of its fields or variant payloads does, at any depth, by value or behind a pointer — for a generic aggregate, the members as this instance substitutes them, so `Keep<*Arena>` holds one through `held: T` and `Keep<i64>` does not. An instance met again inside its own walk (a list node pointing at the next) adds nothing its other members do not, so it answers no there and the members still to be read decide; the instance, not the base, is what is met again, since `Node<i64>` and `Node<*Arena>` hold different things."
+)
+fn ArenaHint_ty_may_hold(arena: *Arena, decls: *DeclIndex, t: *Ty, visiting: *Vec<string>) -> bool
+    // The members still to ask, the next one last: an instance holds others
+    // as deep as the program declares, so the way there is in the arena (#1832).
+    mut todo: Vec<*Ty> = Vec.new(arena, 4)
+    todo.push(t)
+    loop
+        if todo.length == 0 return false end
+        const u: *Ty = todo[todo.length - 1]
+        todo.truncate(todo.length - 1)
+        if u == null or u.base.length == 0 return true end
+        if ArenaHint_is_plain(u.base) continue end
+        if DeclIndex_is_tag(decls, u.base) continue end
+        if DeclIndex_aggregate(decls, u) == null return true end
+        const key: string = ArenaHint_instance_key(decls, arena, u)
+        if ArenaHint_name_in(visiting, key) continue end
+        visiting.push(key)
+        const members: Vec<*Ty> = ArenaHint_members_keyed(decls, u, key)
+        for i in 0 .. members.length
+            // A union variant with no payload has no type to hold anything.
+            const m: *Ty = members[members.length - 1 - i]
+            if m != null todo.push(m) end
+        end
+    end
+end
+
+@doc(
+    purpose: "The type of each member of the aggregate @field(t) names (DeclIndex_aggregate) — a struct's fields, a union's variant payloads, null where a variant carries none — as @field(t) instantiates it; empty when it names none the program declares."
+    why: "A generic's arguments count only where its declaration stores them, so its members are read with the instance's arguments bound to its type parameters (Ty_subst): `Vec<Channel<i64>>` reaches a channel through `data: *T`, `PoolKey<Conn>` — index, generation, pool_id — holds nothing of `Conn`, and a phantom `Tag<T>` with no member of type T holds what its other members hold. Every reader that asks what an aggregate holds — an arena (ArenaHint_ty_may_hold), a pointer, a channel (LC_type_reaches_channel) — reads the members here, so none of them answers for an instance without reading it."
+)
+fn ArenaHint_member_tys(arena: *Arena, decls: *DeclIndex, t: *Ty) -> Vec<*Ty>
+    const def: *ASTNode = DeclIndex_aggregate(decls, t)
+    if def == null return Vec.new(arena, 1) end
+    return ArenaHint_members_keyed(decls, t, ArenaHint_instance_key(decls, arena, t))
+end
+
+@doc(
+    purpose: "ArenaHint_member_tys of the aggregate instance @field(t), known as @field(key) (ArenaHint_instance_key): read once per instance and kept on the index (DeclIndex.members), in the index's arena."
+    why: "The member types are a property of the instance and the program's declarations alone, and every reader asks them again for every value of the type it meets — twenty thousand asks of a few hundred instances in a self-compile, each re-reading every member's written type. Every reader shares the one kept list, so a reader reads it and never writes it — as a Ty, it is shared."
+)
+fn ArenaHint_members_keyed(decls: *DeclIndex, t: *Ty, key: string) -> Vec<*Ty>
+    return ArenaHint_members_in(decls, t, key, DeclIndex_aggregate(decls, t))
+end
+
+// ArenaHint_members_keyed where the declaration is the caller's to name
+// (@field(def), whose children are the members): the by-value walk reads a
+// resource's fields too (ArenaHint_value_decl). One record per instance either
+// way, since an instance has one declaration.
+fn ArenaHint_members_in(decls: *DeclIndex, t: *Ty, key: string, def: *ASTNode) -> Vec<*Ty>
+    const known: Result<Vec<*Ty>> = decls.members.get(key)
+    if known.ok return known.value end
+    const keep: *Arena = decls.tys.arena
+    mut out: Vec<*Ty> = Vec.new(keep, def.children.length)
+    const gdef: *ASTNode = decls.generic_aggregate_defs.get(t.base) ?? null
+    mut b: TyBindings = TyBindings_new(keep, t.args.length)
+    if gdef != null
+        for i in 0 .. t.args.length
+            const pname: string = Parser_name_at(keep, gdef.lexeme, i)
+            if pname.length == 0 break end
+            TyBindings_add(&b, pname, t.args[i])
+        end
+    end
+    for i in 0 .. def.children.length
+        const member: *ASTNode = def.children[i]
+        mut mt: *Ty = null
+        if member != null and member.condition != null
+            mt = ArenaHint_node_ty(keep, &decls.tys, member.condition)
+            if gdef != null mt = Ty_subst(keep, mt, &b) end
+        end
+        out.push(mt)
+    end
+    decls.members.insert(key.clone(keep), out)
+    return out
+end
+
+// The type a written type node @field(t) spells, parsed through @field(tys) —
+// a union payload's `*Foo` is a UnaryOp `*` holding the pointee.
+fn ArenaHint_node_ty(arena: *Arena, tys: *TySpellings, t: *ASTNode) -> *Ty
+    if t == null return null end
+    if t.lexeme.eq("*") and t.right != null
+        const inner: *Ty = ArenaHint_node_ty(arena, tys, t.right)
+        if inner == null return null end
+        return Ty_with_ptrs(arena, inner, inner.ptrs + 1)
+    end
+    return TySpellings_parse(tys, ContractVerifier_type_str(arena, t))
+end
+
+// The name a closure helper gives the ambient arena it inherits: a hidden
+// parameter, filled at the call site with that site's ambient arena.
+const ARENA_HINT_CLOSURE_AMBIENT: string = "__blitz_ambient"
+
+@doc(
+    purpose: "The ambient arena in scope at @field(target) inside the declaration @field(root): the innermost `with arena` block whose body holds it, else the injected `__blitz_arena` of an `allocs` function or `test`; \"\" when there is none. A closure literal on the way is transparent — a closure written where an ambient arena is in scope inherits it — and a `spawn` task body is not, since a task has no ambient arena (L011)."
+    why: "A closure's captures are hidden parameters, and the ambient arena of the scope a closure is written in is one of them: `ambient` in its body — written, or implied by an f-string, an `allocs` call or `alloc` — means that arena, not one the closure declares. Codegen asks this to decide the closure's hidden `__blitz_ambient` parameter, and the lifetime checker asks it to decide the arena the closure's frame owns and what the closure argument carries, so the arena one allocates in is the arena the other reasons about."
+)
+fn ArenaHint_ambient_at(root: *ASTNode, target: *ASTNode) -> string
+    return ArenaHint_ambient_found(root, target).name
+end
+
+// ArenaHint_ambient_at, with the `with arena` statement that binds the arena
+// (AmbientAt.binder; null for the injected `__blitz_arena`, or none).
+fn ArenaHint_ambient_found(root: *ASTNode, target: *ASTNode) -> AmbientAt
+    if root == null or target == null return AmbientAt { found: false, name: "", binder: null, root: null } end
+    if target.annex != null and target.annex.ambient_at != null and target.annex.ambient_at.root == root return *target.annex.ambient_at end
+    return ArenaHint_ambient_walk(root.body, target, ArenaHint_ambient_start(root))
+end
+
+fn ArenaHint_ambient_start(root: *ASTNode) -> AmbientAt
+    mut start: string = ""
+    if root.is_allocs start = "__blitz_arena" end
+    return AmbientAt { found: false, name: start, binder: null, root: root }
+end
+
+@doc(
+    purpose: "Leave on every closure literal of the program @field(tree) the ambient arena in scope where it is written (ASTAnnex.ambient_at). ArenaHint_ambient_found reads it, and walks only for a node that has none or is asked about in another declaration."
+    why: "Every closure of a declaration is asked about, and more than once, and a walk of the whole declaration for each made n closures n squared (#1833). Made once, when the typechecker accepts the program, in @field(arena), which lives as long as the tree: an asker's own arena may be gone when the next one reads."
+)
+fn ArenaHint_note_ambients(arena: *Arena, tree: *ASTNode)
+    mut walk: ASTWalk = ASTWalk.new(arena, AST_kind_bit(NodeType.FunctionDef) | AST_kind_bit(NodeType.TransitionDef) | AST_kind_bit(NodeType.TestDef))
+    walk.from(tree)
+    loop
+        const f: *ASTNode = walk.next()
+        if f == null return end
+        walk.skip()
+        ArenaHint_note_walk(arena, f.body, ArenaHint_ambient_start(f))
+    end
+end
+
+fn ArenaHint_note_walk(arena: *Arena, node: *ASTNode, cur: AmbientAt)
+    if node == null return end
+    if node.type == NodeType.FunctionLiteral
+        mut note: *AmbientAt = AmbientAt.alloc(arena)
+        *note = cur
+        note.found = true
+        mut annex: *ASTAnnex = ASTNode_annex(arena, node)
+        annex.ambient_at = note
+    end
+    if node.left != null ArenaHint_note_walk(arena, node.left, cur) end
+    if node.type == NodeType.SpawnExpr
+        ArenaHint_note_walk(arena, node.right, AmbientAt { found: false, name: "", binder: null, root: cur.root })
+        return
+    end
+    if node.right != null ArenaHint_note_walk(arena, node.right, cur) end
+    if node.condition != null ArenaHint_note_walk(arena, node.condition, cur) end
+    if node.type == NodeType.WithArenaStmt
+        ArenaHint_note_walk(arena, node.body, AmbientAt { found: false, name: node.lexeme, binder: node, root: cur.root })
+    elif node.body != null
+        ArenaHint_note_walk(arena, node.body, cur)
+    end
+    if node.alt_body != null ArenaHint_note_walk(arena, node.alt_body, cur) end
+    for i in 0 .. node.children.length
+        ArenaHint_note_walk(arena, node.children[i], cur)
+    end
+end
+
+fn ArenaHint_ambient_walk(node: *ASTNode, target: *ASTNode, cur: AmbientAt) -> AmbientAt
+    mut r: AmbientAt = AmbientAt { found: false, name: "", binder: null, root: null }
+    if node == null return r end
+    if node == target return AmbientAt { found: true, name: cur.name, binder: cur.binder, root: cur.root } end
+    mut inner: AmbientAt = cur
+    if node.type == NodeType.SpawnExpr
+        r = ArenaHint_ambient_walk(node.left, target, cur)
+        if r.found return r end
+        return ArenaHint_ambient_walk(node.right, target, AmbientAt { found: false, name: "", binder: null, root: null })
+    end
+    // A `with arena` block's arena is ambient in its body only.
+    if node.type == NodeType.WithArenaStmt inner = AmbientAt { found: false, name: node.lexeme, binder: node, root: cur.root } end
+    r = ArenaHint_ambient_walk(node.left, target, cur)
+    if r.found return r end
+    r = ArenaHint_ambient_walk(node.right, target, cur)
+    if r.found return r end
+    r = ArenaHint_ambient_walk(node.condition, target, cur)
+    if r.found return r end
+    r = ArenaHint_ambient_walk(node.body, target, inner)
+    if r.found return r end
+    r = ArenaHint_ambient_walk(node.alt_body, target, cur)
+    if r.found return r end
+    for i in 0 .. node.children.length
+        r = ArenaHint_ambient_walk(node.children[i], target, cur)
+        if r.found return r end
+    end
+    return r
+end

@@ -1,0 +1,511 @@
+// =========================================================================
+// tc_typenames.blz — does every TYPE NAME the author writes resolve?
+// =========================================================================
+// A type expression is written in more places than a value is read, and every
+// one of them used to be taken on trust: a parameter, a return, a local, a
+// struct field, a union payload, a generic argument (`Vec<Nope>`), an explicit
+// call type argument (`twice<Nope>(1)`), a struct or `alloc` literal's type
+// name, and a closure's phantom signature. A name nothing declares reached GCC
+// as `unknown type name 'Nope'`, reported against generated C.
+//
+// ONE predicate answers "does this name denote a type" (TC_type_name_resolves),
+// and ONE walker applies it to a type expression (TC_check_type_names), so each
+// position adds a CALL, never a second rule. The walk descends every way a type
+// expression nests — pointer stars, the generic-argument chain, and a closure
+// phantom's parameter and return types — the same three TC_collect_type_names
+// (tc_visibility.blz) descends for E_PRIVATE.
+//
+// Defines: TC_type_name_resolves, TC_is_seeded_type, TC_check_type_names, TC_nearest_type_name,
+//          TC_check_decl_type_names, TC_check_call_type_args
+
+import "src/tc_members.blz"
+import "src/decl_index.blz"
+import "src/edit_distance.blz"
+import "src/foreign_prior.blz"
+import "src/parser.blz"
+import "src/pkg_qualify.blz"
+import "src/scope.blz"
+import "src/std_unread.blz"
+import "src/tc_cnames.blz"
+import "src/tc_generated.blz"
+import "src/tc_hints.blz"
+import "src/tc_imports.blz"
+import "src/tc_registries.blz"
+import "src/tc_typeresolve.blz"
+import "src/tc_visibility.blz"
+import "src/ty.blz"
+import "src/tc_templates.blz"
+import "src/tc_call.blz"
+import "src/tc_callform.blz"
+import "src/typechecker.blz"
+import "src/tc_error_kind.blz"
+import "src/error_path.blz"
+
+// Is @field(base) a type the language itself names, and no declaration does?
+fn TC_is_scalar_name(base: string) -> bool
+    return base.eq("string") or base.eq("bool") or base.eq("void") or TC_is_numeric_type(base)
+end
+
+@doc(
+    purpose: "Does the bare type name `base` (no stars, no arguments) denote a type the program can name?"
+    why: "Every answer is read off an oracle that already exists rather than a fresh list: a Blitz scalar (TC_is_numeric_type — the arithmetic rule's own set — plus `bool` and `string`), and every declaration extract_globals registered — struct, resource and union (@field(tc) structs), enum, machine, and a generic STRUCT template, the preamble's `Result` among them (TypeChecker_new registers it like a declaration). A type PARAMETER of the template being walked names a type too, and so does an opaque runtime type the checker seeds as a Struct symbol (`Arena`)."
+    why: "The scalar set is the LANGUAGE's, not the runtime's: `int`, `ptr` and `blitz_socket_t` are preamble typedefs the derivers can render, but no Blitz source names them, and accepting `int` meant an author who wrote the C spelling got a C `int` — 32 bits — with no word said. `void` is the one spelling with no declaration: it is what `Result<void>` carries."
+)
+fn TC_type_name_resolves(tc: *TypeChecker, base: string) -> bool
+    if base.length == 0 return true end
+    if TC_is_scalar_name(base) return true end
+    if StringSet_contains(tc.structs, base) return true end
+    if StringSet_contains(tc.enums, base) return true end
+    if StringSet_contains(tc.machines, base) return true end
+    if GenericTemplateRegistry_struct(tc.generics, base) >= 0 return true end
+    if TC_is_type_param(tc, base) return true end
+    return TC_is_seeded_type(tc, base)
+end
+
+// TC_type_name_resolves of the type @field(t), whatever its pointers; a
+// dependent type is named by the checker, not by a declaration.
+fn TC_ty_name_resolves(tc: *TypeChecker, t: *Ty) -> bool
+    return t == null or t.dep > 0 or TC_type_name_resolves(tc, Ty_base_name(t))
+end
+
+@doc(
+    purpose: "Is @field(base) one of the opaque C types the checker seeds in the ROOT scope as a Struct symbol (`Arena`, `string`, `ptr`)?"
+    why: "The root holds the program's own structs and unions as the same symbols, so a name with a declaration is none of these. Read off the root rather than the current scope, so a local that happens to share a type's name can never make that name a type. One predicate for the two questions asked of such a name: whether it names a type (TC_type_name_resolves) and what kind of value it is (TC_operand_kind_ty) — an `Arena` reached `==` as \"type cannot be determined\" because only the first question read the root."
+)
+fn TC_is_seeded_type(tc: *TypeChecker, base: string) -> bool
+    mut root: *Scope = tc.current_scope
+    loop
+        if root == null or root.parent == null break end
+        root = root.parent
+    end
+    mut sym: *Symbol = Scope_lookup(root, base)
+    return sym != null and sym.kind == SymbolKind.Struct and TC_type_decl_kind(tc, base).length == 0
+end
+
+@doc(
+    purpose: "The declared type name closest to `name` within a small edit distance, or \"\"."
+    why: "A misspelled type (`Pont` for `Point`) is the likeliest way an author meets E_UNKNOWN_TYPE, so the fix is offered from the same registries the predicate reads — never from a list of guesses."
+)
+fn TC_nearest_type_name(tc: *TypeChecker, name: string) -> string
+    ErrorPath_enter(tc.arena, "nearest type name")
+    mut best_dist: i64 = name.length / 4 + 1
+    if best_dist > 3 best_dist = 3 end
+    StdReach_near(tc.named.reach, name, best_dist, "TC_nearest_type_name")
+    mut best: string = ""
+    mut pool: Vec<string> = Vec_new<string>(tc.arena, 64)
+    for i in 0 .. tc.structs.items.length
+        pool.push(tc.structs.items[i])
+    end
+    for i in 0 .. tc.enums.items.length
+        pool.push(tc.enums.items[i])
+    end
+    for i in 0 .. tc.machines.items.length
+        pool.push(tc.machines.items[i])
+    end
+    for gi in 0 .. tc.generics.names.length
+        if tc.generics.is_fn[gi] == 0 pool.push(tc.generics.names[gi]) end
+    end
+    const scalars: string = "i8,i16,i32,i64,u8,u16,u32,u64,f32,f64,bool,char,string"
+    mut idx: i64 = 0
+    loop
+        const s: string = Parser_name_at(tc.arena, scalars, idx)
+        if s.length == 0 break end
+        pool.push(s)
+        idx = idx + 1
+    end
+    for i in 0 .. pool.length
+        const cand: string = pool[i]
+        // A package's qualified private is nameable only inside its module.
+        if PkgQ_original(tc.arena, cand).length > 0 continue end
+        const d: i64 = Edit_distance(tc.arena, name, cand, best_dist)
+        if d < best_dist
+            best_dist = d
+            best = cand
+        end
+    end
+    return best
+end
+
+fn TC_report_unknown_type(tc: *TypeChecker, base: string, line: i64)
+    if TC_report_pkg_private(tc, base, line) return end
+    if TC_report_std_unimported(tc, base, line) return end
+    mut msg: string = "E_UNKNOWN_TYPE: no type named '".concat(tc.arena, base)
+    msg = msg.concat(tc.arena, "' is declared — it is not a builtin scalar, a struct, union, enum, machine, resource, or generic struct in scope.")
+    mut near: string = ForeignPrior_type_synonym(base)
+    if near.length == 0 near = TC_nearest_type_name(tc, base) end
+    mut expl: string = ""
+    if near.length > 0
+        expl = "Did you mean '".concat(tc.arena, near)
+        expl = expl.concat(tc.arena, "'? ")
+    end
+    expl = expl.concat(tc.arena, TC_unknown_name_import_hint(tc, base))
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_hint(), line, base, near, expl)
+end
+
+fn TC_report_fn_type_position(tc: *TypeChecker, where: string, line: i64)
+    mut msg: string = "E_FN_TYPE_POS: a function type `fn(...) -> R` is written as ".concat(tc.arena, where)
+    msg = msg.concat(tc.arena, ", but it is only a closure PARAMETER's type. A function is not a value in Blitz: there is no function pointer to store, return or put in a container, because a higher-order function is monomorphized per call site with its closure's captures passed as hidden arguments.")
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_hint(), line, "", "",
+        "Declare it as a parameter of the function that calls it (`fn apply(x: i64, body: fn(i64) -> i64)`). For a callback that must outlive the call, store an i64 handle in a struct and dispatch on it — the pattern spawn task handles and Channel handles use.")
+end
+
+@doc(
+    purpose: "The generic STRUCT template whose C instantiation name `base` spells (`HashMap` for `HashMap_string_i64`, `Result` for `Result_i64`), or \"\"."
+    why: "Monomorphization mangles `HashMap<string, i64>` to `HashMap_string_i64` in the emitted C only; the source spelling is the template with its arguments. Recognising the mangled form is what lets the diagnostic name the canonical spelling instead of calling a real type undeclared. Read off the same template registry the predicate uses, plus the preamble `Result`."
+)
+fn TC_mangled_type_template(tc: *TypeChecker, base: string) -> string
+    const gi: i64 = GenericTemplateRegistry_struct_of(tc.generics, base)
+    if gi < 0 return "" end
+    return tc.generics.names[gi]
+end
+
+@doc(
+    purpose: "Is a value of the type spelled @field(t) a Result — its base the preamble's `Result` (or the pre-mangled `Result_void`, Ty_is_result), or a written mangled instance name such as `Result_i64` that names no declaration of the program? A pointer to a Result is not one."
+    why: "One answer for every typechecker site that asks — `?`, `Ok`/`Error`, `??`, `match`, the field set, the operand kind, a dropped call — so no two of them can disagree, and none with codegen: a pointer to a Result is a nullable pointer there (BLITZ_COALESCE_PTR, `->`), so `?` or a `match` on one is a coded error here rather than C that reads `.ok` off a pointer. A program's own `Result_set` is a struct: it is declared, so it is not the mangled spelling of anything."
+    why: "A written `-> Result_i64` is E_MANGLED_NAME where it is written, and it spells exactly one thing, the instance `Result<i64>`: answered as that Result, so the error is not followed by others (`Ok(...)` E_RESULT_CTX, `??` E_COALESCE_LHS) that only restate it. The spelling must be the bare name — its own base, no stars, no arguments — and TC_mangled_type_template picks the longest template, so a user generic `Result_Box<T>`'s instance names `Result_Box`, not `Result`."
+)
+fn TC_ty_is_result(tc: *TypeChecker, t: *Ty) -> bool
+    if t == null return false end
+    if Ty_is_result(t) return true end
+    // A mangled instance name begins with the template's own: most bases do
+    // not, and are answered before the template table is read.
+    if t.base.startsWith(TY_RESULT) == false return false end
+    if t.ptrs > 0 or t.args.length > 0 return false end
+    if TC_type_name_resolves(tc, t.base) return false end
+    return TC_mangled_type_template(tc, t.base).eq("Result")
+end
+
+@doc(
+    purpose: "When @field(t) is a pointer to a Result (at any depth), the expression that reads the Result it points at, written from @field(expr) as the author wrote it — `raw(h.rp[0])` for one star, `raw(pp[0][0])` for two; \"\" otherwise."
+    why: "A pointer to a Result is a pointer to every question (TC_ty_is_result), so `?` or `match` on one is an error, and the fix is the dereference — which depends on the operand and on how many pointers stand between it and the Result. One builder, so every diagnostic that names the fix names the same one."
+)
+fn TC_result_deref(tc: *TypeChecker, expr: string, t: *Ty) -> string
+    if t == null or TC_ty_is_result(tc, t) or Ty_base_is_result(t.base) == false return "" end
+    mut out: string = "raw(".concat(tc.arena, expr)
+    for i in 0 .. t.ptrs
+        out = out.concat(tc.arena, "[0]")
+    end
+    return out.concat(tc.arena, ")")
+end
+
+fn TC_report_mangled_type(tc: *TypeChecker, base: string, tmpl: string, line: i64)
+    mut msg: string = "E_MANGLED_NAME: '".concat(tc.arena, base)
+    msg = msg.concat(tc.arena, "' is the C name a monomorphized `")
+    msg = msg.concat(tc.arena, tmpl)
+    msg = msg.concat(tc.arena, "<...>` gets in the EMITTED code, not a type the source can name. Write the template with its type arguments — `")
+    msg = msg.concat(tc.arena, TC_unmangle_display(tc, base, tmpl))
+    msg = msg.concat(tc.arena, "`.")
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_hint(), line, base, TC_unmangle_display(tc, base, tmpl),
+        "Mangled instantiation names exist only in the emitted C; the source spelling is always `Template<Args>`.")
+end
+
+// A readable canonical spelling of a mangled instantiation for a diagnostic:
+// the template's arguments read back out of the name (TC_mangled_targs_exact,
+// the one reader of an instance name's arguments), `<...>` when they do not
+// read back. Display only — nothing decides anything from it.
+fn TC_unmangle_display(tc: *TypeChecker, base: string, tmpl: string) -> string
+    mut want: i64 = 1
+    const last: Result<i64> = tc.generics.last_struct.get(tmpl)
+    if last.ok want = tc.generics.param_counts[last.value] end
+    const at: i64 = Ty_standalone_instance_of(base, tmpl)
+    mut args: string = ""
+    if at > 0 args = TC_mangled_targs_exact(tc, base.slice(tc.arena, at, base.length), want) end
+    if args.length == 0 args = "..." end
+    return tmpl.concat(tc.arena, "<").concat(tc.arena, args).concat(tc.arena, ">")
+end
+
+@doc(
+    purpose: "Report every name in the type expression @field(t) that does not resolve (E_UNKNOWN_TYPE), and a closure phantom written anywhere but a parameter (E_FN_TYPE_POS)."
+    why: "Walks the three ways a type nests: pointer stars (set aside by Ty_base_name), the generic-argument chain (`left`, siblings linked by `right`), and a closure phantom `fn(T) -> R` (parameter types in `children`, return in `condition`). `fn_ok` is true only for the OUTERMOST type of a parameter — the one position a phantom lowers to something (a per-call-site monomorphization); everywhere else, a generic argument included, it named `__fn_type__` to GCC."
+    why: "The phantom's own encoding `__fn_type__` is never judged as a name: it is the parser's spelling, not something an author declared."
+)
+fn TC_check_type_names(tc: *TypeChecker, t: *ASTNode, line: i64, fn_ok: bool, where: string)
+    if t == null return end
+    if ASTNode_is_fn_type(t)
+        if fn_ok == false
+            TC_report_fn_type_position(tc, where, line)
+        end
+        for i in 0 .. t.children.length
+            TC_check_type_names(tc, t.children[i], line, false, "a closure parameter's own parameter type")
+        end
+        TC_check_type_names(tc, t.condition, line, false, "a closure's return type")
+        return
+    end
+    const base: string = Ty_base_name(TC_denotes(tc, t))
+    // The language's own scalar is known, takes no arguments and is every file's: the questions below are of declarations.
+    if t.left == null and TC_is_scalar_name(base) and tc.imports != null and tc.imports.decl_ids.has(base) == false return end
+    if TC_type_name_resolves(tc, base) == false
+        const tmpl: string = TC_mangled_type_template(tc, base)
+        if tmpl.length > 0
+            TC_report_mangled_type(tc, base, tmpl, line)
+        else
+            TC_report_unknown_type(tc, base, line)
+        end
+    else
+        TC_check_type_arg_count(tc, base, t.left, line, false)
+        // A written type name is a use of the file declaring it.
+        if ASTNode_left_out(t) == false TC_scope_use(tc, base, line) end
+        // A written generic struct with its arguments is an instantiation
+        // (tc_templates.blz) — a field's, a signature's, an annotation's.
+        if t.left != null and tc.instances.note_structs TC_note_type_instances(tc, TC_written_ty(tc, t), line) end
+    end
+    mut arg: *ASTNode = t.left
+    loop
+        if arg == null break end
+        TC_check_type_names(tc, arg, line, false, "a generic type argument")
+        arg = arg.right
+    end
+end
+
+// Does @field(name), bound to @field(sym), name a function or a closure
+// parameter, which read as a value is E_FN_VALUE? A union variant's bare name is
+// the one Function-kind symbol that IS a value: its tag constant.
+fn TC_names_fn_value(tc: *TypeChecker, sym: *Symbol, name: string) -> bool
+    if Ty_names_fn_phantom(sym.ty) return true end
+    return sym.kind == SymbolKind.Function and UnionVariantRegistry_parent(tc.union_variants_reg, name).length == 0
+end
+
+fn TC_report_fn_value(tc: *TypeChecker, name: string, line: i64)
+    mut what: string = "a function, and a function"
+    const sym: *Symbol = Scope_lookup(tc.current_scope, name)
+    if sym != null and Ty_names_fn_phantom(sym.ty) what = "a closure parameter, and a closure" end
+    mut msg: string = "E_FN_VALUE: '".concat(tc.arena, name)
+    msg = msg.concat(tc.arena, "' names ").concat(tc.arena, what).concat(tc.arena, " is not a value in Blitz — it can be CALLED, or passed as the argument of a parameter declared `fn(...) -> R`. There is no function pointer to store, return or pass anywhere else: a higher-order function is monomorphized per call site, with its closure's captures passed as hidden arguments. (Storing a closure literal is E_CLOSURE_STORE; this is the same rule for a named function.)")
+    mut expl: string = "Call it: `".concat(tc.arena, name)
+    expl = expl.concat(tc.arena, "(...)`. For a callback that must be stored, use the struct + i64-handle pattern.")
+    if sym != null and sym.kind == SymbolKind.Function and TC_callee_decl(tc, name) == null and TC_is_print_family(name) == false
+        // `Ok`, `Error`: a form of the language that no declaration backs.
+        expl = "`".concat(tc.arena, name).concat(tc.arena, "` builds a value and is no function of its own: where a function goes, write the closure that builds it, `fn(x) return ").concat(tc.arena, name).concat(tc.arena, "(x) end`.")
+    end
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_hint(), line, name, "", expl)
+end
+
+@doc(
+    purpose: "The number of type arguments the TYPE `base` declares — its generic struct template's parameter count (the preamble `Result` included) — or -1 when it is not generic."
+    why: "Read off the registry extract_globals fills from each `generic struct` declaration, so the arity of `Vec`, `HashMap`, a user's `Pair` and `Result` is each read the same way — never a list. A type PARAMETER is not generic even when it shares a template's name: inside `generic fn f<Vec>` the parameter wins."
+)
+fn TC_generic_type_arity(tc: *TypeChecker, base: string) -> i64
+    if TC_is_type_param(tc, base) return 0 - 1 end
+    const at: i64 = GenericTemplateRegistry_struct(tc.generics, base)
+    if at >= 0 return tc.generics.param_counts[at] end
+    return -1
+end
+
+@doc(
+    purpose: "Report a generic type written with the wrong number of type arguments (E_TARG_COUNT), none at all (T043), or a non-generic type given some (E_TARG_COUNT)."
+    why: "T043 was the zero-argument case for `Channel` alone, and the non-zero count was checked only at parameters, returns and locals, with `Result` exempted by name — so `Result<i64, string>` compiled, and a struct field `xs: Vec` or a literal `Pair { ... }` of a generic struct reached GCC naming a C type nothing defines. One rule, read off the declaration's own parameter count, at every position a type is written. @field(first_arg) @field(is_literal)"
+)
+fn TC_check_type_arg_count(tc: *TypeChecker, base: string, first_arg: *ASTNode, line: i64, is_literal: bool)
+    if StringSet_contains(tc.rejected_types, base) return end
+    mut got: i64 = 0
+    mut a: *ASTNode = first_arg
+    loop
+        if a == null break end
+        got = got + 1
+        a = a.right
+    end
+    const want: i64 = TC_generic_type_arity(tc, base)
+    if want < 0
+        if got > 0 TCHint_unknown_generic(tc, base, line) end
+        return
+    end
+    if got == want return end
+    if got > 0
+        TCHint_generic_arg_count(tc, base, want, got, line)
+        return
+    end
+    mut shape: string = base.concat(tc.arena, "<")
+    for i in 0 .. want
+        if i > 0 shape = shape.concat(tc.arena, ", ") end
+        shape = shape.concat(tc.arena, "_")
+    end
+    shape = shape.concat(tc.arena, ">")
+    mut msg: string = "T043: generic type '".concat(tc.arena, base)
+    msg = msg.concat(tc.arena, "' is written without its type arguments — it takes ")
+    msg = msg.concat(tc.arena, String.fromInt(tc.arena, want))
+    msg = msg.concat(tc.arena, ": `")
+    msg = msg.concat(tc.arena, shape)
+    msg = msg.concat(tc.arena, "`.")
+    mut expl: string = "Write the arguments where the type is named — e.g. `".concat(tc.arena, shape)
+    if is_literal
+        expl = expl.concat(tc.arena, " { ... }` for a literal. A struct literal has no binding annotation to read them from; a constructor call (`Vec.new(a, 4)`) does, which is why only the call may omit them.")
+    else
+        expl = expl.concat(tc.arena, "`. A generic type has no meaning until its parameters are bound.")
+    end
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_replace(), line, base, shape, expl)
+end
+
+// Answers whether a type argument was refused: the call then names no
+// instance, so what depends on one is not asked — the instance's name, its
+// parameters' types, the slot a closure among the arguments fills. Saying any
+// of it restates the one mistake; what does not depend on it (the template's
+// name, the counts, the callee's import) is still the call's own question.
+@doc(
+    purpose: "Check the explicit type arguments a call WRITES (`twice<Nope>(1)`, `Vec_new<Nope>(a, 4)`)."
+    why: "The parser keeps them as type nodes on the callee (`call.left.left`, siblings by `right`) after pre-mangling the call's name, so they are checked as types rather than reverse-engineered from the mangled spelling — a name that is not a type never reaches the mangler's output unexamined."
+)
+fn TC_check_call_type_args(tc: *TypeChecker, call: *ASTNode) -> bool
+    if call == null or call.left == null return false end
+    if call.left.type != NodeType.Identifier return false end
+    const before: i64 = tc.reported
+    mut arg: *ASTNode = call.left.left
+    loop
+        if arg == null break end
+        TC_check_type_names(tc, arg, call.line, false, "a call's type argument")
+        arg = arg.right
+    end
+    return tc.reported > before
+end
+
+@doc(
+    purpose: "Check every type a top-level DECLARATION writes: a function's parameters and return, a struct/resource field, a union payload, a top-level const's annotation, a generic template's own signature or fields, and a machine transition's parameters."
+    why: "A separate pass over the declarations, run before the body walk, because these types belong to the declaration rather than to any use of it: a struct field naming an undeclared type is wrong even when nothing constructs the struct, and a type-only declaration is never reached by the expression pass at all. Mirrors TypeChecker_check_visibility_surface, which walks the same signature sites for E_PRIV_LEAK. @field(tree)"
+    why: "A generic template's type parameters are in scope for its own signature and fields — set on @field(tc) generic_params for the duration, exactly as the body walk sets them."
+)
+fn TC_check_decl_type_names(tc: *TypeChecker, tree: *ASTNode)
+    if tree == null return end
+    const prev_params: string = tc.generic_params
+    for i in 0 .. tree.children.length
+        mut child: *ASTNode = tree.children[i]
+        if child == null continue end
+        if child.type == NodeType.FileBoundary
+            tc.current_file = child.lexeme
+            continue
+        end
+        mut decl: *ASTNode = child
+        tc.generic_params = prev_params
+        if child.type == NodeType.GenericDef
+            if child.body == null continue end
+            decl = child.body
+            tc.generic_params = child.lexeme
+        end
+        if decl.type == NodeType.FunctionDef
+            TC_check_fn_sig_type_names(tc, decl)
+        elif decl.type == NodeType.ImplementDef
+            for m in 0 .. decl.children.length
+                mut meth: *ASTNode = decl.children[m]
+                if meth != null and meth.type == NodeType.FunctionDef
+                    TC_check_fn_sig_type_names(tc, meth)
+                end
+            end
+        elif decl.type == NodeType.StructDef or decl.type == NodeType.ResourceDef
+            for fi in 0 .. decl.children.length
+                mut f: *ASTNode = decl.children[fi]
+                if f == null continue end
+                TC_check_type_names(tc, f.condition, f.line, false, "a struct field's type")
+            end
+        elif decl.type == NodeType.ProtocolDef
+            // `Self` is the protocol's one type parameter: the implementing
+            // type, bound per `implement` (tc_protocols.blz).
+            tc.generic_params = PROTOCOL_SELF
+            for mi in 0 .. decl.children.length
+                mut pm: *ASTNode = decl.children[mi]
+                if pm == null or pm.type != NodeType.ProtocolFuncDecl continue end
+                for pi in 0 .. pm.children.length
+                    mut pp: *ASTNode = pm.children[pi]
+                    if pp == null continue end
+                    TC_check_type_names(tc, pp.condition, pp.line, false, "a protocol method's parameter type")
+                end
+                TC_check_type_names(tc, pm.condition, pm.line, false, "a protocol method's return type")
+            end
+        elif decl.type == NodeType.UnionDef
+            for vi in 0 .. decl.children.length
+                mut v: *ASTNode = decl.children[vi]
+                if v == null continue end
+                TC_check_type_names(tc, v.condition, v.line, false, "a union variant's payload type")
+            end
+        elif decl.type == NodeType.MachineDef
+            for ti in 0 .. decl.children.length
+                mut tr: *ASTNode = decl.children[ti]
+                if tr == null or tr.type != NodeType.TransitionDef continue end
+                for pi in 0 .. tr.children.length
+                    mut p: *ASTNode = tr.children[pi]
+                    if p == null continue end
+                    TC_check_type_names(tc, p.condition, p.line, false, "a transition parameter's type")
+                end
+            end
+        end
+    end
+    tc.generic_params = prev_params
+end
+
+fn TC_check_fn_sig_type_names(tc: *TypeChecker, f: *ASTNode)
+    for pi in 0 .. f.children.length
+        mut p: *ASTNode = f.children[pi]
+        if p == null continue end
+        TC_check_type_names(tc, p.condition, p.line, true, "")
+    end
+    TC_check_type_names(tc, f.condition, f.line, false, "a return type")
+    if ASTNode_error_set(f) != null TC_check_error_set(tc, f) end
+end
+
+@doc(
+    purpose: "Reject a TYPE name declared a second time — by any two of struct, resource, union, enum, machine and generic struct (E_DUP_TYPE)."
+    why: "Only functions had a duplicate check. A second `struct Vec` beside the stdlib's `generic struct Vec<T>`, or two structs of one name in two imported files, registered silently and emitted two C definitions of one name; and a user type shadowing a stdlib one reached the visibility pass as the stdlib's own, reported as E_PRIV_LEAK at stdlib line numbers under the user's file. Asked of the registries extract_globals has filled SO FAR, so the later declaration — the one being registered — is the one reported, at its own line. @field(name)"
+)
+fn TC_check_dup_type(tc: *TypeChecker, name: string, line: i64)
+    const arena: *Arena = tc.arena
+    if name.length == 0 return end
+    // A runtime name (`Result`, `Arena`, `string`, …) is T046's, reported by the
+    // C-name check at this same declaration: one mistake, one diagnostic.
+    if TypeChecker_is_preamble_name(name) return end
+    mut dup: bool = StringSet_contains(tc.structs, name) or StringSet_contains(tc.enums, name) or StringSet_contains(tc.machines, name)
+    if dup == false dup = GenericTemplateRegistry_struct(tc.generics, name) >= 0 end
+    if dup == false return end
+    if StringSet_contains(tc.types_twice, name) == false StringSet_add(tc.arena, tc.types_twice, name) end
+    TC_refuse_name(tc, name)
+    mut msg: string = "E_DUP_TYPE: a type named '".concat(tc.arena, name)
+    const first: TypeFirst = TC_type_first(tc, name)
+    const std: bool = first.file.length == 0 or TC_file_is_std(tc, first.file)
+    mut where: string = ""
+    mut fix: string = "A type of std/ keeps its name in every program: pick a name of your own."
+    if first.file.length > 0 where = f", at {TC_display_file(tc, first.file)}:{first.line}" end
+    if std == false and first.file.eq(tc.current_file)
+        fix = "Give this one a name of its own, or take it out if the first says the same."
+    elif std == false and TC_file_imports(tc, tc.current_file, first.file)
+        fix = "Give this one a name of its own; or, if one type is meant, take this one out: this file imports the other already."
+    elif std == false
+        // (The other one can be named here: one that is private to another module isn't met.)
+        fix = f"Give this one a name of its own; or, if one type is meant, take this one out and write {TC_import_line(tc, TC_imports_canon(tc, tc.current_file), TC_imports_canon(tc, first.file))}."
+    end
+    msg = msg.concat(tc.arena, f"' is already declared{where}. Each type name maps to ONE C definition — rename this one.")
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_hint(), line, name, "", fix)
+end
+
+// Has the file @field(file) a line that imports @field(other)? Read off the program, where a
+// line that is below the declaration at hand is too.
+fn TC_file_imports(tc: *TypeChecker, file: string, other: string) -> bool
+    return DeclIndex_file_imports(DeclIndex_for(tc), tc.arena, file, TC_imports_canon(tc, other))
+end
+
+// Where a type is declared.
+struct TypeFirst
+    file: string
+    line: i64
+end
+
+// The first declaration of the type @field(name) in the program; its file is "" for none.
+fn TC_type_first(tc: *TypeChecker, name: string) -> TypeFirst
+    mut file: string = ""
+    for i in 0 .. tc.program.children.length
+        const d: *ASTNode = tc.program.children[i]
+        if d == null continue end
+        if d.type == NodeType.FileBoundary file = d.lexeme end
+        if TC_node_type_kind(d).length > 0 and PkgQ_decl_name(d).eq(name) return TypeFirst { file: file, line: d.line } end
+    end
+    return TypeFirst { file: "", line: 0 }
+end
+
+@doc(
+    purpose: "Check an argument written where a callee takes a TYPE (a `__type__` slot — `sizeof(T)`, `arenaAllocTyped(a, n, *Node)`)."
+    why: "The parser read the argument as a type (Ty_type_arg_written, recorded as ASTNode_type_arg), so it is a written type node — any type a declaration can write, pointers and generic instances included — and it is judged by the type-name walker a declaration's type is, not by the expression pass, which read `T`, `i64` or `bool` in that position as an undeclared VALUE. A name that resolves to no type is E_UNKNOWN_TYPE there, as in a declaration."
+    why: "A node that is not a written type cannot arrive here from the parser, which builds every type as an Identifier node; one that does is a compiler defect, and it is reported with a code rather than read as a type. @field(arg)"
+)
+fn TC_check_type_argument(tc: *TypeChecker, arg: *ASTNode, line: i64)
+    if arg == null return end
+    if arg.type != NodeType.Identifier
+        TypeChecker_error(tc, "E_UNKNOWN_TYPE: this argument must name a TYPE (the callee takes one here, like `sizeof(T)`), but it is an expression.", line)
+        return
+    end
+    TC_check_type_names(tc, arg, line, false, "a type argument")
+end

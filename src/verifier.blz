@@ -1,0 +1,1161 @@
+// --- blitzc Native State Machine Verifier ---
+// Performs graph analysis on MachineDef AST nodes
+// V001: Unreachable state
+// V002: Deadlock (no outgoing transitions, not terminal)
+// V003: No path to terminal state (infinite cycle)
+// V004: Composition invariant violated (lazy BFS over product automaton)
+
+import "src/machine_graph.blz"
+import "src/compose.blz"
+import "src/contract_verifier.blz"
+import "src/decl_index.blz"
+import "src/parser.blz"
+import "std/math.blz"
+import "std/os.blz"
+import "src/diag_ablate.blz"
+import "src/pkg_qualify.blz"
+import "src/ty.blz"
+
+// Initial capacity of the diagnostic buffers (Vecs — they grow past it).
+const VERIFIER_ERROR_CAP: i64 = 64
+
+// What is said of a clause that Verifier_eval_invariant cannot read.
+const VERIFIER_UNREAD_INVARIANT: string = "unsupported invariant expression (Phase 54 evaluator: only `not`/`and`/`or`/member-access are supported)"
+const VERIFIER_UNREAD_GUARD: string = "unsupported expression in compose guard (Phase 55 evaluator: only `not`/`and`/`or`/member-access are supported)"
+
+// Initial capacity for VerifyReport machine/compose slots (grown via grow.blz).
+const VERIFIER_REPORT_INIT_CAP: i64 = 16
+
+// Initial BFS visited/queue arrays for lazy product-automaton exploration.
+// Grown as needed during the walk.
+const VERIFIER_BFS_INIT_CAP: i64 = 64
+
+// Verifier report: structured results of each verification pass, surfaced
+// through `blitz api` as `certificate.verification.*` + `metadata.*`.
+// Lives in its own struct (parallel columns) to keep `Verifier` slim.
+@doc(
+    purpose: "Structured, machine-readable results of every verification pass for one program."
+    why: "Parallel arrays (not an array-of-structs) so the whole report allocates in a few flat arena blocks with no per-record allocator; each pass writes one index. Kept separate from Verifier so the checker struct stays slim and the report can be projected verbatim into the JSON certificate. @field(compose_result) is the ternary pass/partial/fail that distinguishes a proven-safe composition from one whose reachable space was only partially explored under a budget; @field(compose_verify_limit) is that budget, so a `partial` row carries what a caller needs to retry with a larger one."
+)
+struct VerifyReport
+    // Per-machine results
+    machine_names: Vec<string>
+    machine_files: Vec<string>
+    machine_reach: Vec<i64>        // 1 = pass, 0 = unreachable state found
+    machine_deadlock_free: Vec<i64>  // 1 = pass: no non-terminal state without an outgoing edge
+    machine_termination: Vec<i64>
+    // Per-compose results
+    compose_names: Vec<string>
+    compose_files: Vec<string>
+    compose_result: Vec<string>    // "pass" | "partial" | "fail"
+    compose_states_explored: Vec<i64>
+    compose_theoretical_max: Vec<i64>
+    compose_verify_limit: Vec<i64>   // the --verify-limit the exploration ran under
+    compose_guards_applied: Vec<i64>
+    compose_invariant_violations: Vec<i64>
+end
+
+fn VerifyReport_new(arena: *Arena) -> *VerifyReport
+    const cap: i64 = VERIFIER_REPORT_INIT_CAP
+    mut r: *VerifyReport = Arena.allocVerifyReport(arena)
+    r.machine_names = Vec_new<string>(arena, cap)
+    r.machine_files = Vec_new<string>(arena, cap)
+    r.machine_reach = Vec_new<i64>(arena, cap)
+    r.machine_deadlock_free = Vec_new<i64>(arena, cap)
+    r.machine_termination = Vec_new<i64>(arena, cap)
+    r.compose_names = Vec_new<string>(arena, cap)
+    r.compose_files = Vec_new<string>(arena, cap)
+    r.compose_result = Vec_new<string>(arena, cap)
+    r.compose_states_explored = Vec_new<i64>(arena, cap)
+    r.compose_theoretical_max = Vec_new<i64>(arena, cap)
+    r.compose_verify_limit = Vec_new<i64>(arena, cap)
+    r.compose_guards_applied = Vec_new<i64>(arena, cap)
+    r.compose_invariant_violations = Vec_new<i64>(arena, cap)
+    return r
+end
+
+fn VerifyReport_record_machine(arena: *Arena, r: *VerifyReport, name: string, file: string, reach: i64, dead: i64, term: i64)
+    r.machine_names.push(name)
+    r.machine_files.push(file)
+    r.machine_reach.push(reach)
+    r.machine_deadlock_free.push(dead)
+    r.machine_termination.push(term)
+end
+
+fn VerifyReport_record_compose(arena: *Arena, r: *VerifyReport, name: string, file: string, result: string, states_explored: i64, theoretical_max: i64, verify_limit: i64, guards_applied: i64, invariant_violations: i64)
+    r.compose_names.push(name)
+    r.compose_files.push(file)
+    r.compose_result.push(result)
+    r.compose_states_explored.push(states_explored)
+    r.compose_theoretical_max.push(theoretical_max)
+    r.compose_verify_limit.push(verify_limit)
+    r.compose_guards_applied.push(guards_applied)
+    r.compose_invariant_violations.push(invariant_violations)
+end
+
+@doc(
+    purpose: "The verification driver's mutable state: error/notice buffer and the running report."
+    why: "@field(has_error) gates the exit code. @field(partial_fails) decides what a composition explored only up to --verify-limit is: an error (V004-PARTIAL sets has_error) where the caller's product is a verification verdict, a warning notice (same buffer, has_error untouched) where it is a program to run — the entry point states which, through Verifier_partial_fails. Every machine and composition is checked on every run: no verdict is read from an earlier one, so none can be stale or another program's (#1739)."
+)
+struct Verifier
+    arena: *Arena
+    // The program's declarations by name (decl_index.blz), built on first use.
+    decls: *DeclIndex
+    has_error: bool
+    partial_fails: bool    // a V004-PARTIAL is an error (verdict) or a warning (build)
+    error_messages: Vec<string>
+    error_lines: Vec<i64>
+    error_codes: Vec<string>
+    report: *VerifyReport  // per-pass results, surfaced via api.blz
+end
+
+@doc(
+    purpose: "Construct a fresh Verifier over an arena."
+    why: "@field(partial_fails) is a parameter, not a field set afterwards, so every entry point that verifies has to say what a partial exploration is to it (Verifier_partial_fails). Error buffers pre-size to 64 and DOUBLE on demand: a verifier that reported only the first 64 violations while `has_error` claimed there were problems made the report unsound as data, which is what `verify --json` consumers act on."
+)
+fn Verifier_new(arena: *Arena, partial_fails: bool) -> Verifier
+    const cap: i64 = VERIFIER_ERROR_CAP
+    return Verifier {
+        arena: arena,
+        decls: null,
+        has_error: false,
+        partial_fails: partial_fails,
+        error_messages: Vec.new(arena, cap),
+        error_lines: Vec.new(arena, cap),
+        error_codes: Vec.new(arena, cap),
+        report: VerifyReport.new(arena)
+    }
+end
+
+fn Verifier_error(v: *Verifier, code: string, msg: string, line: i64)
+    if Ablate_drops(v.arena, "Verifier", code) return end
+    v.has_error = true
+    // A diagnostic names what the author wrote (pkg_qualify.blz).
+    v.error_messages.push(PkgQ_demangle(v.arena, msg))
+    v.error_lines.push(line)
+    v.error_codes.push(code)
+end
+
+@doc(
+    purpose: "Whether a composition explored only up to --verify-limit fails this verification: always where the caller's product is a verdict (@field(verdict): `blz verify`, the api `verify` mode), and everywhere when BLITZ_VERIFY_STRICT=1."
+    why: "A partial exploration found no violation in the part it reached, which is not a proof: an unfinished proof that passes is indistinguishable from a verified program to anything that reads only the exit status (#33). A command whose product is a running program (`blz run`, `blz test`, a plain compile) keeps building and reports the partial as a loud warning instead — the dev loop. `blz check` and `blz rosetta` set BLITZ_VERIFY_STRICT=1, because their product is a verdict over every program they compile, so a partial anywhere in the repo fails them. One reader of the variable, so no entry point can disagree with another about it."
+)
+pub fn Verifier_partial_fails(arena: *Arena, verdict: bool) -> bool
+    // EVIDENCE(machines-partial-fails): a verdict's caller fails on it, and so does every command under BLITZ_VERIFY_STRICT=1, which `blz check` sets
+    if verdict return true end
+    return OS.getenv(arena, "BLITZ_VERIFY_STRICT").eq("1")
+end
+
+// Informational notice (a warning). Reuses the error buffer so main.blz prints
+// it through the existing channel, but does NOT set has_error, so compilation
+// continues. Distinguished by its code (e.g. "V004-PARTIAL") not by a separate
+// buffer. It is reported to the ablation hook as "Notice", a name no stage of
+// the compiler carries: no verdict, and so no certificate claim, rests on a
+// report that fails nothing (tools/verifier_ablation.py, producer_stages).
+fn Verifier_notice(v: *Verifier, code: string, msg: string, line: i64)
+    if Ablate_drops(v.arena, "Notice", code) return end
+    v.error_messages.push(PkgQ_demangle(v.arena, msg))
+    v.error_lines.push(line)
+    v.error_codes.push(code)
+end
+
+// Check a single MachineDef node
+// EVIDENCE(machines-verifier-static): the three machine checks walk the declared states and arms
+// EVIDENCE(machines-v001): V001 is a search forward from state 0, the first declared
+@doc(
+    purpose: "Run the three single-machine safety checks (V001 reachability, V002 deadlock, V003 termination) over one MachineDef."
+    why: "V001 = forward BFS from the first declared state; any state left unvisited is dead code the author cannot reach. V002 = a non-terminal state with zero outgoing edges is a stuck point where the machine can never progress. V003 = backward BFS from terminal states; a reachable state that can't reach any terminal means an inescapable cycle. Transitions are lowered to a flat src/dst index pair per edge, and a multi-origin `A | B -> dst` arm expands to one edge PER source so every listed origin is independently checked."
+)
+fn Verifier_check_machine(v: *Verifier, node: *ASTNode, file: string)
+    // Collect states and transitions from node children
+    // States: children with type Identifier (lexeme=state name, condition != null means terminal)
+    // Transitions: children with type BinaryOp (lexeme=event, left=src, right=dst)
+    const mname: string = node.lexeme
+
+    // Track per-check pass/fail for the report.
+    mut reach_ok: i64 = 1
+    mut dead_ok: i64 = 1
+    mut term_ok: i64 = 1
+
+    const g: MachineGraph = MachineGraph_of(v.arena, node)
+    const state_count: i64 = g.state_count
+    const trans_count: i64 = g.trans_count
+    if state_count == 0
+        return
+    end
+    mut state_names: Vec<string> = g.state_names
+    mut is_terminal: Vec<i64> = g.is_terminal
+    mut state_lines: Vec<i64> = g.state_lines
+    mut trans_src: Vec<i64> = g.trans_src
+    mut trans_dst: Vec<i64> = g.trans_dst
+
+    // --- V001: Reachability Analysis ---
+    // BFS from state 0 (first declared state)
+    mut visited: Vec<i64> = Vec.filled(v.arena, state_count, 0)
+    mut queue: Vec<i64> = Vec.filled(v.arena, state_count, 0)
+    for i in 0 .. state_count
+        visited[i] = 0
+    end
+    visited[0] = 1
+    queue[0] = 0
+    mut q_head: i64 = 0
+    mut q_tail: i64 = 1
+
+    loop
+        if q_head >= q_tail
+            break
+        end
+        const curr: i64 = queue[q_head]
+        q_head = q_head + 1
+
+        for t in 0 .. trans_count
+            if trans_src[t] == curr
+                const dst: i64 = trans_dst[t]
+                if dst >= 0 and visited[dst] == 0
+                    visited[dst] = 1
+                    queue[q_tail] = dst
+                    q_tail = q_tail + 1
+                end
+            end
+        end
+    end
+
+    for i in 0 .. state_count
+        if visited[i] == 0
+            mut msg: string = "V001: Unreachable state '".concat(v.arena, state_names[i])
+            msg = msg.concat(v.arena, "' in machine '")
+            msg = msg.concat(v.arena, mname)
+            msg = msg.concat(v.arena, "'")
+            Verifier_error(v, "V001", msg, state_lines[i])
+            reach_ok = 0
+        end
+    end
+
+    // --- V002: Deadlock Detection ---
+    for i in 0 .. state_count
+        if is_terminal[i] == 0
+            mut has_outgoing: bool = false
+            for t in 0 .. trans_count
+                if trans_src[t] == i
+                    has_outgoing = true
+                end
+            end
+            if has_outgoing == false
+                mut msg: string = "V002: Deadlock state '".concat(v.arena, state_names[i])
+                msg = msg.concat(v.arena, "' in machine '")
+                msg = msg.concat(v.arena, mname)
+                msg = msg.concat(v.arena, "' (no outgoing transitions and not terminal)")
+                Verifier_error(v, "V002", msg, state_lines[i])
+                dead_ok = 0
+            end
+        end
+    end
+
+    // --- V003: Termination Path Analysis ---
+    // For each state, check if there exists a path to any terminal state via BFS
+    mut can_reach_terminal: Vec<i64> = Vec.filled(v.arena, state_count, 0)
+    for i in 0 .. state_count
+        can_reach_terminal[i] = 0
+        if is_terminal[i] == 1
+            can_reach_terminal[i] = 1
+        end
+    end
+
+    // Backwards BFS from terminal states
+    mut bq: Vec<i64> = Vec.filled(v.arena, state_count, 0)
+    mut bq_head: i64 = 0
+    mut bq_tail: i64 = 0
+    for i in 0 .. state_count
+        if is_terminal[i] == 1
+            bq[bq_tail] = i
+            bq_tail = bq_tail + 1
+        end
+    end
+
+    loop
+        if bq_head >= bq_tail
+            break
+        end
+        const term_curr: i64 = bq[bq_head]
+        bq_head = bq_head + 1
+
+        // Find all states that can reach term_curr via any transition
+        for t in 0 .. trans_count
+            if trans_dst[t] == term_curr
+                const src: i64 = trans_src[t]
+                if src >= 0 and can_reach_terminal[src] == 0
+                    can_reach_terminal[src] = 1
+                    bq[bq_tail] = src
+                    bq_tail = bq_tail + 1
+                end
+            end
+        end
+    end
+
+    for i in 0 .. state_count
+        if can_reach_terminal[i] == 0 and visited[i] == 1
+            mut msg: string = "V003: State '".concat(v.arena, state_names[i])
+            msg = msg.concat(v.arena, "' in machine '")
+            msg = msg.concat(v.arena, mname)
+            msg = msg.concat(v.arena, "' has no path to a terminal state")
+            Verifier_error(v, "V003", msg, state_lines[i])
+            term_ok = 0
+        end
+    end
+
+    VerifyReport_record_machine(v.arena, v.report, mname, file, reach_ok, dead_ok, term_ok)
+end
+
+// =====================================================================
+// Lazy BFS over `compose` product automata (V004)
+//
+// Strategy: lazy on-the-fly BFS with early termination on first invariant
+// violation. Guard pruning and `--verify-limit=N` bound the explored space.
+//
+// `Verifier_explore_lazy` is a pure function w.r.t. `*Verifier` state — it
+// allocates via the passed `*Arena` and returns an ExplorationResult. Error
+// emission happens in `Verifier_check_compose` after the function returns.
+// =====================================================================
+
+// Theoretical-max cap protects the i64 packed-state encoding. If the product
+// of machine state counts exceeds this, we can't safely encode joint states
+// as a single i64 — emit an overflow error before BFS starts. Distinct from
+// `--verify-limit=N`, which bounds the *explored* portion of the reachable
+// state space and returns a `partial` result instead of erroring.
+const COMPOSE_THEORETICAL_HARD_CAP: i64 = 1000000000
+
+@doc(
+    purpose: "The outcome of one lazy product-automaton exploration: verdict plus the metrics needed to classify and explain it."
+    why: "Four mutually-exclusive verdict flags rather than an enum so the caller reads each independently: @field(violated) (invariant broken — @field(violation_message) carries the counter-example trace), @field(overflow) (product space too large to encode as a packed i64), @field(partial) (budget hit before exhausting the reachable space — SOUND but incomplete: no violation was found IN THE EXPLORED PART, which is NOT a proof of safety), and @field(error) (malformed compose or an invariant the evaluator can't handle). @field(states_explored) vs @field(theoretical_max) lets the report show how much of the space was actually covered."
+)
+struct ExplorationResult
+    violated: bool
+    overflow: bool
+    partial: bool
+    error: bool
+    states_explored: i64
+    theoretical_max: i64
+    guards_applied: i64
+    verify_limit: i64
+    violation_line: i64
+    violation_message: string
+    overflow_message: string
+    error_message: string
+    // V002/V003 on the product: @field(stuck_tuple) is the joint state, and
+    // @field(violation_message) the trace that reaches it.
+    deadlock: bool
+    no_terminal: bool
+    stuck_tuple: string
+end
+
+// Evaluate an invariant expression against a current product state.
+// Storage uses flat arrays to avoid array-of-arrays allocators:
+//   state_names_flat[state_offset[mi] + s] = state name s of member machine mi
+// Returns 1 = true, 0 = false, -1 = unsupported expression.
+@doc(
+    purpose: "Evaluate an invariant/guard boolean expression against one concrete product state; returns 1/0/-1 (true/false/unsupported)."
+    why: "The -1 sentinel (distinct from the boolean 0/1) is the soundness lever: an expression the evaluator can't interpret (anything beyond `not`/`and`/`or`/`param.State` member-access) is NEVER silently treated as true — the caller surfaces it as a verification error, so an unrecognized invariant can't mask a real violation. Short-circuit `and`/`or` also propagate -1 outward so a malformed sub-expression is never swallowed. Member-access reads the current state of the named machine out of the flat state arrays via @field(state_offset)-indexing."
+)
+fn Verifier_eval_invariant(
+    expr: *ASTNode,
+    member_count: i64,
+    member_names: *Vec<string>,
+    member_state_idx: *Vec<i64>,
+    state_offset: *Vec<i64>,
+    state_counts: *Vec<i64>,
+    state_names_flat: *Vec<string>) -> i64
+    if expr == null return -1 end
+
+    if expr.type == NodeType.UnaryOp and expr.lexeme.eq("not")
+        const inner: i64 = Verifier_eval_invariant(expr.right, member_count, member_names, member_state_idx, state_offset, state_counts, state_names_flat)
+        if inner == -1 return -1 end
+        if inner == 0 return 1 end
+        return 0
+    end
+    if expr.type == NodeType.UnaryOp and expr.lexeme.eq("!")
+        const inner: i64 = Verifier_eval_invariant(expr.right, member_count, member_names, member_state_idx, state_offset, state_counts, state_names_flat)
+        if inner == -1 return -1 end
+        if inner == 0 return 1 end
+        return 0
+    end
+
+    if expr.type == NodeType.BinaryOp and expr.lexeme.eq("and")
+        const l: i64 = Verifier_eval_invariant(expr.left, member_count, member_names, member_state_idx, state_offset, state_counts, state_names_flat)
+        if l == -1 return -1 end
+        if l == 0 return 0 end
+        return Verifier_eval_invariant(expr.right, member_count, member_names, member_state_idx, state_offset, state_counts, state_names_flat)
+    end
+
+    if expr.type == NodeType.BinaryOp and expr.lexeme.eq("or")
+        const l: i64 = Verifier_eval_invariant(expr.left, member_count, member_names, member_state_idx, state_offset, state_counts, state_names_flat)
+        if l == -1 return -1 end
+        if l == 1 return 1 end
+        return Verifier_eval_invariant(expr.right, member_count, member_names, member_state_idx, state_offset, state_counts, state_names_flat)
+    end
+
+    // Member access: door.Open  →  BinaryOp(".", Identifier("door"), Identifier("Open"))
+    if expr.type == NodeType.BinaryOp and expr.lexeme.eq(".")
+        if expr.left == null or expr.right == null return -1 end
+        if expr.left.type != NodeType.Identifier return -1 end
+        if expr.right.type != NodeType.Identifier return -1 end
+        const param: string = expr.left.lexeme
+        const state: string = expr.right.lexeme
+        mut member_idx: i64 = -1
+        for i in 0 .. member_count
+            if String.eq(member_names[i], param)
+                member_idx = i
+            end
+        end
+        if member_idx == -1 return -1 end
+        const cur: i64 = member_state_idx[member_idx]
+        if cur < 0 or cur >= state_counts[member_idx] return -1 end
+        if String.eq(state_names_flat[state_offset[member_idx] + cur], state) return 1 end
+        return 0
+    end
+
+    return -1
+end
+
+@doc(
+    purpose: "Is @field(e) a condition that Verifier_eval_invariant reads whole: `not`, `and`, `or` and `<member>.<State>`?"
+    why: "Asked of every clause before the exploration. The evaluation stops at the operand that decides an `and` or an `or`, so a part it cannot read behind one that always decides was never told, and what that part names (`lock.state == Lock.Zzz`) was asked by no one."
+)
+fn Verifier_reads(e: *ASTNode) -> bool
+    if e == null return false end
+    if e.type == NodeType.UnaryOp return (e.lexeme.eq("not") or e.lexeme.eq("!")) and Verifier_reads(e.right) end
+    if e.type != NodeType.BinaryOp return false end
+    if e.lexeme.eq("and") or e.lexeme.eq("or") return Verifier_reads(e.left) and Verifier_reads(e.right) end
+    if e.lexeme.eq(".") == false or e.left == null or e.right == null return false end
+    return e.left.type == NodeType.Identifier and e.right.type == NodeType.Identifier
+end
+
+fn Verifier_format_tuple(
+    arena: *Arena,
+    member_count: i64,
+    state_idx: *Vec<i64>,
+    state_offset: *Vec<i64>,
+    state_names_flat: *Vec<string>) -> string
+    mut out: string = "("
+    for i in 0 .. member_count
+        if i > 0 out = out.concat(arena, ",") end
+        out = out.concat(arena, state_names_flat[state_offset[i] + state_idx[i]])
+    end
+    out = out.concat(arena, ")")
+    return out
+end
+
+fn Verifier_unpack(packed: i64, member_count: i64, pmul: *Vec<i64>, state_counts: *Vec<i64>, out_idx: *Vec<i64>)
+    for i in 0 .. member_count
+        out_idx[i] = (packed / pmul[i]) % state_counts[i]
+    end
+end
+
+// Lazy BFS over the product automaton. Pure function w.r.t. `Verifier` state.
+// `verify_limit` bounds the number of explored states; if the BFS hits it
+// without finding a violation, returns `partial=true` — the driver decides
+// whether that fails the verification (Verifier_partial_fails).
+// EVIDENCE(machines-bfs): the exploration is a breadth-first walk of joint states
+@doc(
+    purpose: "V004 core: lazy on-the-fly BFS over the composed machines' product automaton, checking every invariant at each reachable joint state."
+    why: "Lazy (generate successors on demand) instead of materializing the full product first: the reachable subset is typically far smaller than the theoretical N1*N2*... cross-product, so most joint states are never built. Joint states are packed into a single i64 (mixed-radix via per-machine multipliers) so `visited` is a flat int set — the COMPOSE_THEORETICAL_HARD_CAP guards that encoding from overflow. Two independent bounds: @field(verify_limit) caps EXPLORED states and yields a SOUND-but-partial result (BFS is level-order, so the explored frontier is the states nearest the initial one — the most likely place a shallow bug hides); the hard cap rejects encodings too big to pack. A `when`-guard whose predicate is false PRUNES that transition (the composition can't take it), so guard-blocked edges never generate successors. First invariant violation wins and short-circuits, reconstructing the counter-example event trace by walking the BFS parent chain back to the initial state. An unsupported invariant/guard expression returns an error verdict, never a silent pass."
+)
+fn Verifier_explore_lazy(
+    arena: *Arena,
+    compose_node: *ASTNode,
+    member_machines: *Vec<*ASTNode>,
+    member_count: i64,
+    member_names: *Vec<string>,
+    verify_limit: i64
+) -> ExplorationResult
+    mut r: ExplorationResult = ExplorationResult {
+        violated: false,
+        overflow: false,
+        partial: false,
+        error: false,
+        states_explored: 0,
+        theoretical_max: 0,
+        guards_applied: 0,
+        verify_limit: verify_limit,
+        violation_line: 0,
+        violation_message: "",
+        overflow_message: "",
+        error_message: "",
+        deadlock: false,
+        no_terminal: false,
+        stuck_tuple: ""
+    }
+
+    if member_count <= 0
+        r.error = true
+        r.error_message = "compose has no member machines"
+        return r
+    end
+
+    // --- Per-machine graphs + flat-array offsets ---
+    mut graphs: Vec<MachineGraph> = Vec.new(arena, member_count)
+    mut state_counts: Vec<i64> = Vec.filled(arena, member_count, 0)
+    mut trans_counts: Vec<i64> = Vec.filled(arena, member_count, 0)
+    mut state_offset: Vec<i64> = Vec.filled(arena, member_count, 0)
+    mut trans_offset: Vec<i64> = Vec.filled(arena, member_count, 0)
+    mut total_states: i64 = 0
+    mut total_trans: i64 = 0
+    for mi in 0 .. member_count
+        // One edge per source of a multi-origin arm: MachineGraph_of says why
+        // dropping one made V004 explore an incomplete automaton.
+        const mg: MachineGraph = MachineGraph_of(arena, member_machines[mi])
+        graphs.push(mg)
+        const sc: i64 = mg.state_count
+        const tc: i64 = mg.trans_count
+        if sc == 0
+            r.error = true
+            r.error_message = "compose member '".concat(arena, member_names[mi])
+            r.error_message = r.error_message.concat(arena, "' has no states")
+            return r
+        end
+        if sc > 100
+            r.error = true
+            r.error_message = "compose member '".concat(arena, member_names[mi])
+            r.error_message = r.error_message.concat(arena, "' exceeds 100-state Phase 54 cap")
+            return r
+        end
+        state_counts[mi] = sc
+        trans_counts[mi] = tc
+        state_offset[mi] = total_states
+        trans_offset[mi] = total_trans
+        total_states = total_states + sc
+        total_trans = total_trans + tc
+    end
+
+    // --- Flat-array population ---
+    mut state_names_flat: Vec<string> = Vec.filled(arena, total_states, "")
+    mut state_term_flat: Vec<bool> = Vec.filled(arena, total_states, false)
+    mut trans_event_flat: Vec<string> = Vec.filled(arena, total_trans + 1, "")
+    mut trans_src_flat: Vec<i64> = Vec.filled(arena, total_trans + 1, 0)
+    mut trans_dst_flat: Vec<i64> = Vec.filled(arena, total_trans + 1, 0)
+
+    for mi in 0 .. member_count
+        const mg: MachineGraph = graphs[mi]
+        for si in 0 .. mg.state_count
+            state_names_flat[state_offset[mi] + si] = mg.state_names[si]
+            state_term_flat[state_offset[mi] + si] = mg.is_terminal[si] == 1
+        end
+        for ti in 0 .. mg.trans_count
+            trans_event_flat[trans_offset[mi] + ti] = mg.trans_names[ti]
+            trans_src_flat[trans_offset[mi] + ti] = mg.trans_src[ti]
+            trans_dst_flat[trans_offset[mi] + ti] = mg.trans_dst[ti]
+        end
+    end
+
+    // --- Packing multipliers and theoretical_max ---
+    // Each multiplier is the product of the state counts before it, and every
+    // product is bounded BEFORE it is formed (`mulOverflows`, a division
+    // bound). Checking the result afterwards cannot work: arithmetic wraps, and
+    // a wrapped product can land on any value, a small positive one included,
+    // which would then pass the cap and corrupt the packed-state encoding.
+    // A product past i64 saturates at I64_MAX, which the cap then rejects.
+    mut pmul: Vec<i64> = Vec.filled(arena, member_count, 0)
+    mut theoretical: i64 = 1
+    for i in 0 .. member_count
+        pmul[i] = theoretical
+        if theoretical.mulOverflows(state_counts[i])
+            theoretical = I64_MAX
+            break
+        end
+        theoretical = theoretical * state_counts[i]
+    end
+    r.theoretical_max = theoretical
+    if theoretical > COMPOSE_THEORETICAL_HARD_CAP
+        r.overflow = true
+        mut om: string = "compose product space of "
+        if theoretical == I64_MAX
+            om = om.concat(arena, "more than 9223372036854775807")
+        else
+            om = om.concat(arena, String.fromInt(arena, theoretical))
+        end
+        om = om.concat(arena, " joint states exceeds the hard cap of ")
+        om = om.concat(arena, String.fromInt(arena, COMPOSE_THEORETICAL_HARD_CAP))
+        r.overflow_message = om.concat(arena, " (joint states are packed into one i64)")
+        return r
+    end
+
+    mut unread: *ASTNode = compose_node.alt_body
+    loop
+        if unread == null break end
+        if Verifier_reads(unread.condition) == false
+            r.error = true
+            r.error_message = VERIFIER_UNREAD_INVARIANT
+            r.violation_line = unread.line
+            return r
+        end
+        unread = unread.right
+    end
+
+    // --- Collect and resolve guards from compose_node->body chain ---
+    mut guard_count: i64 = 0
+    mut g_walk: *ASTNode = compose_node.body
+    loop
+        if g_walk == null break end
+        guard_count = guard_count + 1
+        g_walk = g_walk.left
+    end
+    mut guard_param_idx: Vec<i64> = Vec.filled(arena, guard_count + 1, 0)
+    mut guard_src: Vec<i64> = Vec.filled(arena, guard_count + 1, 0)
+    mut guard_dst: Vec<i64> = Vec.filled(arena, guard_count + 1, 0)
+    mut guard_event: Vec<string> = Vec.filled(arena, guard_count + 1, "")
+    mut guard_expr: Vec<*ASTNode> = Vec.filled(arena, guard_count + 1, null)
+    mut guard_line: Vec<i64> = Vec.filled(arena, guard_count + 1, 0)
+    mut gi: i64 = 0
+    g_walk = compose_node.body
+    loop
+        if g_walk == null break end
+        // Resolve param name -> member index
+        mut mi_idx: i64 = -1
+        for j in 0 .. member_count
+            if String.eq(member_names[j], g_walk.scope) mi_idx = j end
+        end
+        if mi_idx == -1
+            r.error = true
+            r.error_message = "compose guard references unknown param '".concat(arena, g_walk.scope)
+            r.error_message = r.error_message.concat(arena, "'")
+            r.violation_line = g_walk.line
+            return r
+        end
+        // Resolve src/dst state names -> indices within member machine mi_idx
+        mut src_resolved: i64 = -1
+        mut dst_resolved: i64 = -1
+        const sc: i64 = state_counts[mi_idx]
+        for j in 0 .. sc
+            if String.eq(state_names_flat[state_offset[mi_idx] + j], g_walk.right.lexeme) src_resolved = j end
+            if String.eq(state_names_flat[state_offset[mi_idx] + j], ASTNode_condition_name(g_walk)) dst_resolved = j end
+        end
+        if src_resolved == -1 or dst_resolved == -1
+            r.error = true
+            r.error_message = "compose guard references unknown state in machine '".concat(arena, g_walk.scope)
+            r.error_message = r.error_message.concat(arena, "'")
+            r.violation_line = g_walk.line
+            return r
+        end
+        // Verify the (event, src, dst) actually matches a transition in that machine
+        const toff: i64 = trans_offset[mi_idx]
+        const tcnt: i64 = trans_counts[mi_idx]
+        mut matched: bool = false
+        for t in 0 .. tcnt
+            if String.eq(trans_event_flat[toff + t], g_walk.lexeme) and trans_src_flat[toff + t] == src_resolved and trans_dst_flat[toff + t] == dst_resolved
+                matched = true
+            end
+        end
+        if matched == false
+            r.error = true
+            r.error_message = "compose guard '".concat(arena, g_walk.lexeme)
+            r.error_message = r.error_message.concat(arena, "' does not match any transition in machine '")
+            r.error_message = r.error_message.concat(arena, g_walk.scope)
+            r.error_message = r.error_message.concat(arena, "'")
+            r.violation_line = g_walk.line
+            return r
+        end
+        if Verifier_reads(g_walk.body) == false
+            r.error = true
+            r.error_message = VERIFIER_UNREAD_GUARD
+            r.violation_line = g_walk.line
+            return r
+        end
+        guard_param_idx[gi] = mi_idx
+        guard_src[gi] = src_resolved
+        guard_dst[gi] = dst_resolved
+        guard_event[gi] = g_walk.lexeme
+        guard_expr[gi] = g_walk.body
+        guard_line[gi] = g_walk.line
+        gi = gi + 1
+        g_walk = g_walk.left
+    end
+
+    // --- BFS state ---
+    // The four columns are parallel: entry i of each describes the same visited
+    // joint state, which is what lets `cur_visited_idx` below index `parent` and
+    // `parent_event` with a queue position. Their lengths replace the `count`
+    // and `q_tail` counters that used to be advanced by hand in lockstep.
+    mut visited: Vec<i64> = Vec.new(arena, VERIFIER_BFS_INIT_CAP)
+    mut queue: Vec<i64> = Vec.new(arena, VERIFIER_BFS_INIT_CAP)
+    mut parent: Vec<i64> = Vec.new(arena, VERIFIER_BFS_INIT_CAP)
+    mut parent_event: Vec<string> = Vec.new(arena, VERIFIER_BFS_INIT_CAP)
+    // `visited` keeps insertion order because the counter-example trace indexes
+    // it by BFS position; `visited_at` answers membership, with that position,
+    // which is what an edge records: the joint V003 check below walks the
+    // explored edges backwards from the terminal joint states. Order and
+    // membership are two questions, and the array could only answer the second
+    // by scanning.
+    mut visited_at: HashMap<i64, i64> = HashMap.new(arena, VERIFIER_BFS_INIT_CAP)
+    mut edge_from: Vec<i64> = Vec.new(arena, VERIFIER_BFS_INIT_CAP)
+    mut edge_to: Vec<i64> = Vec.new(arena, VERIFIER_BFS_INIT_CAP)
+    visited.push(0)
+    visited_at.insert(0, 0)
+    queue.push(0)
+    parent.push(-1)
+    parent_event.push("")
+    mut q_head: i64 = 0
+
+    mut cur_idx: Vec<i64> = Vec.filled(arena, member_count, 0)
+    mut nxt_idx: Vec<i64> = Vec.filled(arena, member_count, 0)
+
+    loop
+        if q_head >= queue.length break end
+        const packed: i64 = queue[q_head]
+        const cur_visited_idx: i64 = q_head
+        q_head = q_head + 1
+
+        Verifier_unpack(packed, member_count, &pmul, &state_counts, &cur_idx)
+
+        // --- Evaluate every invariant against current state ---
+        mut inv: *ASTNode = compose_node.alt_body
+        loop
+            if inv == null break end
+            const truth: i64 = Verifier_eval_invariant(inv.condition, member_count, member_names, &cur_idx, &state_offset, &state_counts, &state_names_flat)
+            if truth == -1
+                r.error = true
+                r.error_message = VERIFIER_UNREAD_INVARIANT
+                r.violation_line = inv.line
+                return r
+            end
+            if truth == 0
+                r.violated = true
+                r.violation_line = inv.line
+                r.states_explored = visited.length
+                r.violation_message = Verifier_trace(arena, cur_visited_idx, &visited, &parent, &parent_event, member_count, &pmul, &state_counts, &state_offset, &state_names_flat)
+                return r
+            end
+            inv = inv.right
+        end
+
+        // --- Generate successors: for each machine, fire each enabled transition ---
+        // `enabled` counts the events that can fire here, a guard included, to
+        // an explored state or a new one: none, in a joint state where some
+        // member is not terminal, is a deadlock of the product (V002).
+        mut enabled: i64 = 0
+        for mi in 0 .. member_count
+            const tcnt: i64 = trans_counts[mi]
+            const toff: i64 = trans_offset[mi]
+            for t in 0 .. tcnt
+                if trans_src_flat[toff + t] == cur_idx[mi]
+                    const tev: string = trans_event_flat[toff + t]
+                    const tsrc: i64 = trans_src_flat[toff + t]
+                    const tdst: i64 = trans_dst_flat[toff + t]
+                    // Guard pruning: ANY matching guard that evaluates to false
+                    // blocks the transition. Unknown expressions surface as
+                    // errors so silent-pass is impossible.
+                    mut guard_blocked: bool = false
+                    mut guard_err: bool = false
+                    for gj in 0 .. guard_count
+                        if guard_blocked break end
+                        if guard_param_idx[gj] == mi and String.eq(guard_event[gj], tev) and guard_src[gj] == tsrc and guard_dst[gj] == tdst
+                            const truth: i64 = Verifier_eval_invariant(guard_expr[gj], member_count, member_names, &cur_idx, &state_offset, &state_counts, &state_names_flat)
+                            if truth == -1
+                                r.error = true
+                                r.error_message = VERIFIER_UNREAD_GUARD
+                                r.violation_line = guard_line[gj]
+                                guard_err = true
+                                break
+                            end
+                            if truth == 0
+                                guard_blocked = true
+                                r.guards_applied = r.guards_applied + 1
+                            end
+                        end
+                    end
+                    if guard_err return r end
+                    if guard_blocked continue end
+                    for ci in 0 .. member_count
+                        nxt_idx[ci] = cur_idx[ci]
+                    end
+                    nxt_idx[mi] = tdst
+                    if nxt_idx[mi] < 0 continue end
+                    enabled = enabled + 1
+                    mut new_packed: i64 = 0
+                    for ci in 0 .. member_count
+                        new_packed = new_packed + nxt_idx[ci] * pmul[ci]
+                    end
+                    const seen: Result<i64> = visited_at.get(new_packed)
+                    if seen.ok
+                        edge_from.push(cur_visited_idx)
+                        edge_to.push(seen.value)
+                        continue
+                    end
+                    if visited.length + 1 > verify_limit
+                        r.partial = true
+                        r.states_explored = visited.length
+                        return r
+                    end
+                    edge_from.push(cur_visited_idx)
+                    edge_to.push(visited.length)
+                    visited_at.insert(new_packed, visited.length)
+                    visited.push(new_packed)
+                    parent.push(cur_visited_idx)
+                    parent_event.push(trans_event_flat[toff + t])
+                    queue.push(new_packed)
+                end
+            end
+        end
+        if enabled == 0 and Verifier_all_terminal(member_count, &cur_idx, &state_offset, &state_term_flat) == false
+            r.deadlock = true
+            r.states_explored = visited.length
+            r.stuck_tuple = Verifier_format_tuple(arena, member_count, &cur_idx, &state_offset, &state_names_flat)
+            r.violation_message = Verifier_trace(arena, cur_visited_idx, &visited, &parent, &parent_event, member_count, &pmul, &state_counts, &state_offset, &state_names_flat)
+            return r
+        end
+    end
+
+    r.states_explored = visited.length
+    // --- V003 on the product: every explored joint state reaches a terminal one ---
+    // The exploration is complete here (a partial one returned above), so the
+    // edges recorded are every move the composition can make. Walked backwards
+    // from the joint states where every member is terminal; the first state in
+    // BFS order left unreached is reported, with the shortest trace to it.
+    const n: i64 = visited.length
+    mut reaches: Vec<bool> = Vec.filled(arena, n, false)
+    mut rev_start: Vec<i64> = Vec.filled(arena, n + 1, 0)
+    for e in 0 .. edge_to.length
+        rev_start[edge_to[e] + 1] = rev_start[edge_to[e] + 1] + 1
+    end
+    for i in 0 .. n
+        rev_start[i + 1] = rev_start[i + 1] + rev_start[i]
+    end
+    mut rev_fill: Vec<i64> = Vec.filled(arena, n, 0)
+    for i in 0 .. n
+        rev_fill[i] = rev_start[i]
+    end
+    mut rev_src: Vec<i64> = Vec.filled(arena, edge_to.length + 1, 0)
+    for e in 0 .. edge_to.length
+        rev_src[rev_fill[edge_to[e]]] = edge_from[e]
+        rev_fill[edge_to[e]] = rev_fill[edge_to[e]] + 1
+    end
+    mut back: Vec<i64> = Vec.new(arena, n + 1)
+    for i in 0 .. n
+        Verifier_unpack(visited[i], member_count, &pmul, &state_counts, &cur_idx)
+        if Verifier_all_terminal(member_count, &cur_idx, &state_offset, &state_term_flat)
+            reaches[i] = true
+            back.push(i)
+        end
+    end
+    mut b_head: i64 = 0
+    loop
+        if b_head >= back.length break end
+        const at: i64 = back[b_head]
+        b_head = b_head + 1
+        for k in rev_start[at] .. rev_start[at + 1]
+            const src: i64 = rev_src[k]
+            if reaches[src] == false
+                reaches[src] = true
+                back.push(src)
+            end
+        end
+    end
+    for i in 0 .. n
+        if reaches[i] == false
+            Verifier_unpack(visited[i], member_count, &pmul, &state_counts, &cur_idx)
+            r.no_terminal = true
+            r.stuck_tuple = Verifier_format_tuple(arena, member_count, &cur_idx, &state_offset, &state_names_flat)
+            r.violation_message = Verifier_trace(arena, i, &visited, &parent, &parent_event, member_count, &pmul, &state_counts, &state_offset, &state_names_flat)
+            return r
+        end
+    end
+    return r
+end
+
+@doc(
+    purpose: "Is the joint state @field(state_idx) terminal — every member machine in one of its terminal states?"
+    why: "The product's terminal is where the composition has finished, which is every member finished: one member done while another still waits on it is exactly the state a pair of mutually-waiting guards strands. The same predicate decides both product checks — a joint state with no enabled event is a deadlock (V002) only when it is not terminal, and V003 asks every explored state to reach one."
+)
+fn Verifier_all_terminal(member_count: i64, state_idx: *Vec<i64>, state_offset: *Vec<i64>, state_term_flat: *Vec<bool>) -> bool
+    for i in 0 .. member_count
+        if state_term_flat[state_offset[i] + state_idx[i]] == false return false end
+    end
+    return true
+end
+
+@doc(
+    purpose: "The counter-example trace to the explored joint state at BFS position @field(at): every joint state from the initial one, joined by the event fired between them."
+    why: "BFS records each state's parent and the event that first reached it, so the parent chain is a shortest path from the initial state. One function builds it for every product verdict — an invariant violation (V004), a deadlock (V002), a state with no path to a terminal one (V003) — so each reads the same `(A0,B0) --go--> (A1,B0)` shape."
+)
+fn Verifier_trace(arena: *Arena, at: i64, visited: *Vec<i64>, parent: *Vec<i64>, parent_event: *Vec<string>, member_count: i64, pmul: *Vec<i64>, state_counts: *Vec<i64>, state_offset: *Vec<i64>, state_names_flat: *Vec<string>) -> string
+    mut path_len: i64 = 0
+    mut counter: i64 = at
+    loop
+        if counter < 0 break end
+        path_len = path_len + 1
+        counter = parent[counter]
+    end
+    mut path_idx: Vec<i64> = Vec.filled(arena, path_len, 0)
+    mut path_evt: Vec<string> = Vec.filled(arena, path_len, "")
+    mut p2: i64 = at
+    mut fill: i64 = path_len - 1
+    loop
+        if p2 < 0 break end
+        path_idx[fill] = p2
+        path_evt[fill] = parent_event[p2]
+        fill = fill - 1
+        p2 = parent[p2]
+    end
+    mut trace_str: string = ""
+    mut tmp_idx: Vec<i64> = Vec.filled(arena, member_count, 0)
+    for step in 0 .. path_len
+        Verifier_unpack(visited[path_idx[step]], member_count, pmul, state_counts, &tmp_idx)
+        if step > 0
+            trace_str = trace_str.concat(arena, " --")
+            trace_str = trace_str.concat(arena, path_evt[step])
+            trace_str = trace_str.concat(arena, "--> ")
+        end
+        trace_str = trace_str.concat(arena, Verifier_format_tuple(arena, member_count, &tmp_idx, state_offset, state_names_flat))
+    end
+    return trace_str
+end
+
+@doc(
+    purpose: "The V004-PARTIAL text for composition @field(cname): that it is not verified, the --verify-limit the exploration stopped at, the states it explored, and the limit that finishes it."
+    why: "The limit that finishes it is read off the result: the reachable joint states are at most the product of the machines' state counts (theoretical_max), so --verify-limit set to that product cannot stop early. Naming it turns 'rerun with a larger limit' into a command, and says how large the space can be."
+)
+fn Verifier_partial_message(arena: *Arena, cname: string, r: *ExplorationResult) -> string
+    return f"V004-PARTIAL: composition '{cname}' is not verified: its exploration stopped at --verify-limit={r.verify_limit} after {r.states_explored} states explored, with no invariant violation in that part of its space. A partial exploration is not a proof; --verify-limit={r.theoretical_max} (the product of its machines' state counts) explores all of it"
+end
+
+@doc(
+    purpose: "The V004-PARTIAL message as a build (`blz run`, `blz test`) reports it: marked a warning, and saying which commands fail on it."
+    why: "The build keeps going, which is the dev loop the owner chose (#33), so the one thing the line must not do is read like a pass: it says the composition is not verified and that the verdict commands refuse it."
+)
+fn Verifier_partial_warning(arena: *Arena, msg: string) -> string
+    return f"warning: {msg}. `blz verify` and `blz check` fail on it; this build continues"
+end
+
+// Driver: resolve member machines, call lazy BFS, emit V004 errors on result.
+@doc(
+    purpose: "V004 driver: resolve a compose block's member machines by name, run the lazy product BFS, and turn its result into V004 errors/notices plus a report row."
+    why: "Separates the impure edge (name resolution against the program tree, error emission into the Verifier) from the pure exploration, so the BFS itself stays testable in isolation. A violation/overflow/malformed-compose becomes a hard V004 error (exit 1). A budget-limited @field(verify_limit) exploration is V004-PARTIAL: an unfinished proof, so an ERROR where the Verifier's partial_fails says the caller issues a verdict, and a loud warning where it builds a program to run. Either way the message and the report row carry the limit reached and the states explored, which is what a caller needs to retry."
+)
+fn Verifier_check_compose(v: *Verifier, compose_node: *ASTNode, program: *ASTNode, verify_limit: i64, file: string)
+    const cname: string = compose_node.lexeme
+    const member_count: i64 = compose_node.children.length
+    if member_count <= 0
+        Verifier_error(v, "V004", "compose '".concat(v.arena, cname.concat(v.arena, "' has no member machines")), compose_node.line)
+        return
+    end
+    mut member_names: Vec<string> = Vec.filled(v.arena, member_count, "")
+    mut member_machines: Vec<*ASTNode> = Vec.filled(v.arena, member_count, null)
+    for i in 0 .. member_count
+        mut param: *ASTNode = compose_node.children[i]
+        member_names[i] = param.lexeme
+        const mty: *Ty = Ty_of_written(v.arena, param.condition)
+        // Resolve machine by name from program
+        v.decls = DeclIndex_of(v.arena, v.decls, program)
+        mut found: *ASTNode = v.decls.machines.get(Ty_plain_name(mty)) ?? null
+        if found == null
+            mut msg: string = "V004: compose '".concat(v.arena, cname)
+            msg = msg.concat(v.arena, "' references unknown machine '")
+            msg = msg.concat(v.arena, Ty_source(v.arena, mty))
+            msg = msg.concat(v.arena, "'")
+            Verifier_error(v, "V004", msg, compose_node.line)
+            return
+        end
+        member_machines[i] = found
+    end
+
+    mut result: ExplorationResult = Verifier_explore_lazy(v.arena, compose_node, &member_machines, member_count, &member_names, verify_limit)
+
+    // Classify result for the report (and JSON certificate).
+    mut result_str: string = "pass"
+    mut invariant_violations: i64 = 0
+
+    if result.error
+        mut msg: string = "V004: compose '".concat(v.arena, cname)
+        msg = msg.concat(v.arena, "': ")
+        msg = msg.concat(v.arena, result.error_message)
+        Verifier_error(v, "V004", msg, result.violation_line)
+        result_str = "fail"
+    elif result.violated
+        mut msg: string = "V004: Invariant violated in composition '".concat(v.arena, cname)
+        msg = msg.concat(v.arena, "'; counter-example: ")
+        msg = msg.concat(v.arena, result.violation_message)
+        Verifier_error(v, "V004", msg, result.violation_line)
+        result_str = "fail"
+        invariant_violations = 1
+    elif result.deadlock
+        mut msg: string = "V002: composition '".concat(v.arena, cname)
+        msg = msg.concat(v.arena, "' deadlocks in the joint state ").concat(v.arena, result.stuck_tuple)
+        msg = msg.concat(v.arena, ": no event can fire there, every guard and transition considered, and not every member is terminal; counter-example: ")
+        msg = msg.concat(v.arena, result.violation_message)
+        Verifier_error(v, "V002", msg, compose_node.line)
+        result_str = "fail"
+    elif result.no_terminal
+        mut msg: string = "V003: joint state ".concat(v.arena, result.stuck_tuple)
+        msg = msg.concat(v.arena, " of composition '").concat(v.arena, cname)
+        msg = msg.concat(v.arena, "' has no path to a terminal joint state (every member terminal); counter-example: ")
+        msg = msg.concat(v.arena, result.violation_message)
+        Verifier_error(v, "V003", msg, compose_node.line)
+        result_str = "fail"
+    elif result.overflow
+        mut msg: string = "V004: composition '".concat(v.arena, cname)
+        msg = msg.concat(v.arena, "': ")
+        msg = msg.concat(v.arena, result.overflow_message)
+        Verifier_error(v, "V004", msg, compose_node.line)
+        result_str = "fail"
+    elif result.partial
+        const msg: string = Verifier_partial_message(v.arena, cname, &result)
+        if v.partial_fails
+            Verifier_error(v, "V004-PARTIAL", msg, compose_node.line)
+        else
+            Verifier_notice(v, "V004-PARTIAL", Verifier_partial_warning(v.arena, msg), compose_node.line)
+        end
+        result_str = "partial"
+    end
+
+    VerifyReport_record_compose(v.arena, v.report, cname, file, result_str, result.states_explored, result.theoretical_max, verify_limit, result.guards_applied, invariant_violations)
+end
+
+// The name a result gives the file spelled @field(file) (Parser_file_label),
+// asked of the file system only for a file that declares something to verify.
+@path(file)
+fn Verifier_file_label(v: *Verifier, file: string) -> string
+    return Parser_file_label(v.arena, Parser_std_prefix(v.arena), file)
+end
+
+// Main entry: scan tree for all MachineDef and ComposeDef nodes and verify each.
+// `verify_limit` bounds the explored state space per compose block.
+@doc(
+    purpose: "Verification entry point: scan the program for every machine and compose block and check each in turn."
+    why: "Machines are checked BEFORE composes deliberately — the compose product BFS assumes its member machines are individually well-formed, so surfacing single-machine defects (V001-V003) first gives clearer diagnostics than a tangled product-level failure. @field(verify_limit) threads the per-compose exploration budget through unchanged."
+)
+fn Verifier_check(v: *Verifier, tree: *ASTNode, verify_limit: i64)
+    if tree == null return end
+    if tree.type != NodeType.Program return end
+    // Each result names the file that declares it, read off the FileBoundary
+    // markers the parser leaves around every file's declarations.
+    mut file: string = ""
+    for i in 0 .. tree.children.length
+        if tree.children[i].type == NodeType.FileBoundary
+            file = tree.children[i].lexeme
+        elif tree.children[i].type == NodeType.MachineDef
+            Verifier_check_machine(v, tree.children[i], Verifier_file_label(v, file))
+        end
+    end
+    file = ""
+    for i in 0 .. tree.children.length
+        if tree.children[i].type == NodeType.FileBoundary
+            file = tree.children[i].lexeme
+        elif tree.children[i].type == NodeType.ComposeDef
+            Verifier_check_compose(v, tree.children[i], tree, verify_limit, Verifier_file_label(v, file))
+        end
+    end
+    Verifier_check_compose_bypass(v, tree)
+end
+
+@doc(
+    purpose: "V004-BYPASS, a notice: each call, in a file that declares a composition, of an event that composition guards, fired on a machine that is no member of a composition value — `door.open()` on a free-standing Door, or the prefix form `Door_open(&door)`."
+    why: "V004's proof covers the machines a composition value holds, whose guarded events fire through it (codegen_compose.blz). A free-standing machine of a member's type is outside the proof, and legitimately so: a Door can be used on its own. So this is a notice, not an error — rejecting it would forbid a machine its own use wherever a composition of its type is declared. But in the file that declares the composition, a bare firing of an event it guards is most often the composition's own machine meant to be guarded, and then it follows none of the guards, so it is reported, naming the guard it skips."
+    why: "Read off the typechecker's records — each call's callee and its receiver's type — which is why it runs here, after the walk, and why a member reached through any spelling (a pointer, a field, an element) counts as fired through its composition."
+)
+fn Verifier_check_compose_bypass(v: *Verifier, tree: *ASTNode)
+    mut cfiles: Vec<string> = Vec.new(v.arena, 4)
+    mut cdefs: Vec<*ASTNode> = Vec.new(v.arena, 4)
+    mut file: string = ""
+    for i in 0 .. tree.children.length
+        const c: *ASTNode = tree.children[i]
+        if c == null continue end
+        if c.type == NodeType.FileBoundary file = c.lexeme end
+        if c.type == NodeType.ComposeDef
+            cfiles.push(file)
+            cdefs.push(c)
+        end
+    end
+    if cdefs.length == 0 return end
+    v.decls = DeclIndex_of(v.arena, v.decls, tree)
+    const std_prefix: string = Parser_std_prefix(v.arena)
+    file = ""
+    for i in 0 .. tree.children.length
+        const c: *ASTNode = tree.children[i]
+        if c == null continue end
+        if c.type == NodeType.FileBoundary
+            file = c.lexeme
+            continue
+        end
+        if c.type == NodeType.ComposeDef continue end
+        mut declares: bool = false
+        for k in 0 .. cfiles.length
+            if cfiles[k].eq(file) declares = true end
+        end
+        if declares Verifier_bypass_walk(v, c, Parser_file_label(v.arena, std_prefix, file), file, &cfiles, &cdefs) end
+    end
+end
+
+// Every call under @field(n), each asked Verifier_bypass_call.
+fn Verifier_bypass_walk(v: *Verifier, n: *ASTNode, label: string, file: string, cfiles: *Vec<string>, cdefs: *Vec<*ASTNode>)
+    if n == null return end
+    if n.type == NodeType.MethodCall or n.type == NodeType.FunctionCall
+        Verifier_bypass_call(v, n, label, file, cfiles, cdefs)
+    end
+    Verifier_bypass_walk(v, n.left, label, file, cfiles, cdefs)
+    Verifier_bypass_walk(v, n.right, label, file, cfiles, cdefs)
+    Verifier_bypass_walk(v, n.condition, label, file, cfiles, cdefs)
+    Verifier_bypass_walk(v, n.body, label, file, cfiles, cdefs)
+    Verifier_bypass_walk(v, n.alt_body, label, file, cfiles, cdefs)
+    for i in 0 .. n.children.length
+        Verifier_bypass_walk(v, n.children[i], label, file, cfiles, cdefs)
+    end
+end
+
+// The V004-BYPASS notice for @field(call), when it fires an event a
+// composition of its file guards on a machine no composition value holds.
+fn Verifier_bypass_call(v: *Verifier, call: *ASTNode, label: string, file: string, cfiles: *Vec<string>, cdefs: *Vec<*ASTNode>)
+    // Each declaration the call names (one per instance of a generic body
+    // whose receiver is typed by a type parameter) may be such an event.
+    for c in 0 .. ASTNode_callees_n(call)
+        Verifier_bypass_call_as(v, call, label, file, cfiles, cdefs, ASTNode_callees_at(call, c))
+    end
+end
+
+// Verifier_bypass_call for ONE declaration @field(callee) the call names.
+fn Verifier_bypass_call_as(v: *Verifier, call: *ASTNode, label: string, file: string, cfiles: *Vec<string>, cdefs: *Vec<*ASTNode>, callee: string)
+    if callee.length == 0 return end
+    // `X.m.e()` on a member m of a composition value fires through it, where it does in
+    // every instance of the body that fires this event.
+    mut f: *EventFired = ASTNode_fired(call)
+    mut free: bool = f == null
+    loop
+        if f == null break end
+        if f.owner == null and f.callee.eq(callee) free = true end
+        f = f.next
+    end
+    if free == false return end
+    for k in 0 .. cdefs.length
+        if cfiles[k].eq(file) == false continue end
+        const cdef: *ASTNode = cdefs[k]
+        for i in 0 .. cdef.children.length
+            const param: *ASTNode = cdef.children[i]
+            if param == null continue end
+            const mdef: *ASTNode = Compose_member_machine(v.arena, v.decls, cdef, param.lexeme)
+            if mdef == null continue end
+            const prefix: string = mdef.lexeme.concat(v.arena, "_")
+            if callee.startsWith(prefix) == false continue end
+            const ev: string = callee.slice(v.arena, prefix.length, callee.length)
+            if Compose_event_arm(mdef, ev) == null continue end
+            const guards: Vec<*ASTNode> = Compose_guards(v.arena, cdef, param.lexeme, ev)
+            if guards.length == 0 continue end
+            mut m: string = "V004-BYPASS: warning: `".concat(v.arena, ContractVerifier_expr_str(v.arena, call))
+            m = m.concat(v.arena, "` at ").concat(v.arena, label).concat(v.arena, ":").concat(v.arena, String.fromInt(v.arena, call.line))
+            m = m.concat(v.arena, " fires ").concat(v.arena, mdef.lexeme).concat(v.arena, ".").concat(v.arena, ev)
+            m = m.concat(v.arena, " on a machine no composition holds, so the `when ").concat(v.arena, ContractVerifier_expr_str(v.arena, guards[0].body))
+            m = m.concat(v.arena, "` guard of `compose ").concat(v.arena, cdef.lexeme).concat(v.arena, "` does not apply to it, and V004's proof of ").concat(v.arena, cdef.lexeme)
+            m = m.concat(v.arena, " says nothing about this machine. To have it guarded, hold it in a ").concat(v.arena, cdef.lexeme)
+            m = m.concat(v.arena, " value and fire it there: `").concat(v.arena, "<value>.").concat(v.arena, param.lexeme).concat(v.arena, ".").concat(v.arena, ev)
+            m = m.concat(v.arena, "()`. This build continues")
+            Verifier_notice(v, "V004-BYPASS", m, call.line)
+            return
+        end
+    end
+end
+
+// --- Typed arena allocator stubs (preamble macros) ---
+// Empty bodies + CodeGen_is_ffi_builtin entries: codegen emits neither a body
+// nor a forward decl (both would macro-expand). Declared HERE because this is
+// the file that defines the returned type. Registers a signature so E_ARITY /
+// E_ARG_TYPE / E_UNKNOWN_FN apply to these call sites.
+@keeps(none) @frees(none)
+fn Arena_allocVerifyReport(arena: *Arena) -> *VerifyReport
+end
+

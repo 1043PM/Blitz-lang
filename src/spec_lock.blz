@@ -1,0 +1,373 @@
+// --- The spec lock: pinned contract clauses and `test` blocks (R70 R8, #164) ---
+//
+// An agent that cannot meet a specification can delete it, loosen it, or edit
+// the test (V12 §4 T3). The lock is the author's answer: a file,
+// `blitz.spec.lock`, that pins SELECTED items of the specification by hash, so
+// that the implementer of the code cannot change them from the code side. Every
+// compile of a program under a lock — `blz run`, `blz test`, `blz verify`, a
+// plain build, `api`, `cert`, the `graph patch` gate — checks every pinned item
+// and refuses the program (E_SPEC_LOCK) when one changed or is gone, naming the
+// item, the pinned hash and what it reads now. Changing the lock is a separate,
+// visible act in a separate file (`blz spec pin`), which `cert diff` reports.
+//
+// WHAT A PIN COVERS — the clause or the block only, never a function body
+// (R70 R8: the graph's whole-declaration hash would have pinned the
+// body and made the function unimplementable):
+//
+//   fn:<name>        every require/ensure clause of the function, as the
+//                    contract verifier renders it from the AST — in clause
+//                    order, `<clause> <predicate>` per line, hashed together.
+//                    Whitespace and comments are not in it; a rename inside a
+//                    clause, a reordered clause, a clause added or removed is.
+//   struct:<name>    the struct's `invariant` clauses, the same way.
+//   machine:<name>   the require/ensure clauses of every transition, keyed
+//                    `<Machine>.<transition>`, the same way.
+//   test:<name>      the test block's source text, CR-stripped — the SAME hash
+//                    `blz graph dump` prints for `test:<name>`, so the author can
+//                    read it there. A comment or a blank line inside the block
+//                    counts: the block is read-only to the implementer.
+//
+// "Changed" therefore means: for a contract, the rendered clause list differs
+// (an AST-level change); for a test, the block's text differs. A hash is the
+// 16-hex SHA-1 token every other identity in this compiler uses (Graph_hash16).
+//
+// WHERE THE LOCK IS. The nearest `blitz.spec.lock` at or above the directory
+// of the root file being compiled — the walk `blitz.toml` makes (Pkg_probe_roots).
+// A program with no lock above it is unpinned, and nothing here runs.
+//
+// THE FILE. One entry per line, TAB-separated: the item, its h16, and a note
+// saying what the hash covers (the clauses, or the block's size) for the
+// reader. `#` lines are comments. Written by `blz spec pin`; a line removed by
+// hand is an unpin, which `cert diff` reports as a decrease.
+//
+// Defines: SpecLock, SpecItem, SpecLock_find, SpecLock_load, SpecLock_item,
+//          SpecLock_check, SpecLock_emit_json, SpecLock_render
+// The `spec` command (pin, status) is src/spec_cli.blz.
+
+import "src/parser.blz"
+import "src/contract_verifier.blz"
+import "src/graph.blz"
+import "src/pkg.blz"
+import "src/error_collector.blz"
+import "src/diag_ablate.blz"
+import "src/json_emit.blz"
+
+const SPEC_LOCK_FILE: string = "blitz.spec.lock"
+
+@doc(
+    purpose: "The lock that applies to one program: @field(path) (\"\" when none applies), its pinned @field(items) with their pinned @field(hashes) and @field(notes), and after SpecLock_check what each item is now (@field(now_hashes), @field(now_notes), @field(now_lines), @field(status): ok, changed or missing). A pinned item that is not `ok` is an E_SPEC_LOCK in @field(errors)."
+    why: "The pinned columns come from the file and the current columns from the program, kept side by side so the diagnostic and the certificate's `pinned` section state both: the reader sees what was promised and what stands."
+)
+struct SpecLock
+    arena: *Arena
+    path: string
+    items: Vec<string>
+    hashes: Vec<string>
+    notes: Vec<string>
+    now_hashes: Vec<string>
+    now_notes: Vec<string>
+    now_lines: Vec<i64>
+    status: Vec<string>
+    errors: *ErrorList
+    has_error: bool
+end
+
+@doc(
+    purpose: "What one pinnable item reads now: @field(found), its @field(hash), the @field(note) a reader sees beside it, the @field(line) and @field(file) of its first clause or of its block, and when not found @field(why)."
+)
+struct SpecItem
+    found: bool
+    hash: string
+    note: string
+    line: i64
+    file: string
+    why: string
+    // The hash that 0.13.0 gave it, where a clause of it had another clause's text too; "" for every other.
+    was: string = ""
+    // That clause, as it is shown.
+    doubt: string = ""
+end
+
+fn SpecLock_new(arena: *Arena, path: string) -> SpecLock
+    return SpecLock {
+        arena: arena,
+        path: path,
+        items: Vec.new(arena, 16),
+        hashes: Vec.new(arena, 16),
+        notes: Vec.new(arena, 16),
+        now_hashes: Vec.new(arena, 16),
+        now_notes: Vec.new(arena, 16),
+        now_lines: Vec.new(arena, 16),
+        status: Vec.new(arena, 16),
+        errors: ErrorList_new(arena, 8),
+        has_error: false
+    }
+end
+
+@doc(
+    purpose: "The path of the nearest `blitz.spec.lock` at or above the directory of @field(root_file), or \"\" when there is none."
+    why: "The same walk a manifest is found by: a program's lock lives with the program, and a file compiled from a subdirectory of a locked project is under that project's lock. A lock the compiler cannot examine counts as one that is there, as a manifest does."
+)
+@path(root_file)
+fn SpecLock_find(arena: *Arena, root_file: string) -> string
+    mut dir: string = Pkg_dirname(arena, root_file)
+    loop
+        const cand: string = Pkg_path_join(arena, dir, SPEC_LOCK_FILE)
+        // A lock that cannot be examined counts as one that is there: its reader
+        // then fails and says why, and no pin is dropped without a word.
+        if File.exists(arena, cand) ?? true return cand end
+        if dir.length == 0 break end
+        const parent: string = Pkg_dirname(arena, dir)
+        if parent.eq(dir) break end
+        dir = parent
+    end
+    return ""
+end
+
+@doc(
+    purpose: "Read the lock at @field(path) into a SpecLock: one entry per `<item> TAB <h16> [TAB <note>]` line; `#` lines and blank lines are skipped. A line of another shape is recorded as an E_SPEC_LOCK, so a damaged lock pins nothing silently."
+)
+@path(path)
+fn SpecLock_load(arena: *Arena, path: string) -> SpecLock
+    mut sl: SpecLock = SpecLock_new(arena, path)
+    const fr: Result<string> = File.read(arena, path)
+    if fr.ok == false
+        if Ablate_drops(arena, "SpecLock", "E_SPEC_LOCK") == false
+            ErrorList_add(arena, sl.errors, f"E_SPEC_LOCK: cannot read the spec lock {path}: {fr.error}", 0, path)
+            sl.has_error = true
+        end
+        return sl
+    end
+    const lines: Vec<string> = fr.value.split(arena, "\n")
+    for i in 0 .. lines.length
+        const raw: string = Graph_strip_cr(arena, lines[i])
+        const line: string = raw.trim(arena)
+        if line.length == 0 or line.startsWith("#") continue end
+        const cols: Vec<string> = raw.split(arena, "\t")
+        mut ok: bool = cols.length >= 2
+        if ok ok = cols[0].trim(arena).length > 0 and cols[1].trim(arena).length == 16 end
+        if ok == false
+            if Ablate_drops(arena, "SpecLock", "E_SPEC_LOCK") == false
+                ErrorList_add(arena, sl.errors, f"E_SPEC_LOCK: {path}:{i + 1}: not a lock entry — a line is `<item>` TAB `<h16>` TAB `<note>`, written by `blz spec pin`; repair or regenerate the lock", i + 1, path)
+                sl.has_error = true
+            end
+            continue
+        end
+        mut note: string = ""
+        for k in 2 .. cols.length
+            if k > 2 note = note.concat(arena, "\t") end
+            note = note.concat(arena, cols[k])
+        end
+        sl.items.push(cols[0].trim(arena))
+        sl.hashes.push(cols[1].trim(arena))
+        sl.notes.push(note)
+    end
+    return sl
+end
+
+fn SpecItem_none(why: string) -> SpecItem
+    return SpecItem { found: false, hash: "", note: "", line: 0, file: "", why: why }
+end
+
+@doc(
+    purpose: "The current reading of the contract item of kind @field(kind) (fn, struct or machine) named @field(name): the clause rows of the ContractVerifier @field(cv) that belong to it, rendered one per line and hashed; not found when no row does."
+    why: "The rows are the certificate's own `contracts` section, so what the lock pins is exactly what the certificate reports — rendered from the AST (ContractVerifier_expr_str), not read off the source text, so a comment or spacing is not a change and a renamed operand is."
+)
+fn SpecLock_contract_item(arena: *Arena, cv: *ContractVerifier, kind: string, name: string) -> SpecItem
+    mut text: string = ""
+    mut text_was: string = ""
+    mut doubt: string = ""
+    mut note: string = ""
+    mut n: i64 = 0
+    mut line: i64 = 0
+    mut file: string = ""
+    const prefix: string = name.concat(arena, ".")
+    for i in 0 .. cv.clause_fns.length
+        const owner: string = cv.clause_fns[i]
+        const clause: string = cv.clause_kinds[i]
+        mut mine: bool = false
+        if kind.eq("fn") mine = owner.eq(name) and clause.eq("invariant") == false end
+        if kind.eq("struct") mine = owner.eq(name) and clause.eq("invariant") end
+        if kind.eq("machine") mine = owner.startsWith(prefix) end
+        if mine == false continue end
+        mut row: string = clause.concat(arena, " ").concat(arena, cv.clause_ids[i])
+        mut was: string = row
+        if cv.clause_olds[i].length > 0
+            was = clause.concat(arena, " ").concat(arena, cv.clause_olds[i])
+            if doubt.length == 0 doubt = cv.clause_preds[i] end
+        end
+        // The note leaves nothing out: a clause whose closure is shown without its body is there as it is known, or a
+        // changed body would be refused with one text on both sides.
+        mut shown: string = clause.concat(arena, " ").concat(arena, cv.clause_preds[i])
+        if cv.clause_preds[i].contains(CLOSURE_ELIDED) shown = clause.concat(arena, " ").concat(arena, cv.clause_ids[i]) end
+        if kind.eq("machine")
+            row = owner.concat(arena, " ").concat(arena, row)
+            was = owner.concat(arena, " ").concat(arena, was)
+            shown = owner.concat(arena, " ").concat(arena, shown)
+        end
+        if n > 0
+            text = text.concat(arena, "\n")
+            text_was = text_was.concat(arena, "\n")
+            note = note.concat(arena, "; ")
+        else
+            line = cv.clause_lines[i]
+            file = cv.clause_files[i]
+        end
+        text = text.concat(arena, row)
+        text_was = text_was.concat(arena, was)
+        note = note.concat(arena, shown)
+        n = n + 1
+    end
+    if n == 0
+        if kind.eq("machine") return SpecItem_none(f"no transition of machine {name} carries a require or ensure clause") end
+        if kind.eq("struct") return SpecItem_none(f"struct {name} carries no invariant clause") end
+        return SpecItem_none(f"fn {name} carries no require or ensure clause (a contract is what the lock pins, never a body)")
+    end
+    mut it: SpecItem = SpecItem { found: true, hash: Graph_hash16(arena, text), note: note, line: line, file: file, why: "" }
+    if doubt.length > 0
+        it.was = Graph_hash16(arena, text_was)
+        it.doubt = doubt
+    end
+    return it
+end
+
+@doc(
+    purpose: "The current reading of the test block named @field(name) in the program @field(ast) rooted at @field(root_file): the h16 of its CR-stripped source span, the hash `graph dump` prints for `test:<name>`; not found when no file of the program declares it."
+    why: "A test block IS the specification, whole: there is no body to leave out. Its text is hashed as the graph index hashes a declaration (Graph_span_canonical), so the author verifies a pin against `blz graph dump` by eye. The block's file is read again here: the parser inlined every import into one tree and kept no source per file."
+)
+@path(root_file)
+fn SpecLock_test_item(arena: *Arena, ast: *ASTNode, root_file: string, name: string) -> SpecItem
+    mut current_file: string = root_file
+    for ci in 0 .. ast.children.length
+        const c: *ASTNode = ast.children[ci]
+        if c == null continue end
+        if c.type == NodeType.FileBoundary
+            current_file = c.lexeme
+            continue
+        end
+        if c.type != NodeType.TestDef continue end
+        if TestDef_id(arena, c.lexeme).eq(name) == false continue end
+        const start: i64 = ASTNode_span_start(c)
+        const stop: i64 = ASTNode_end_line(c)
+        if start <= 0 or stop < start
+            return SpecItem_none(f"{TestDef_label(arena, name)} has no source span to hash")
+        end
+        const fr: Result<string> = File.read(arena, current_file)
+        if fr.ok == false
+            return SpecItem_none(f"cannot read {current_file}, which declares {TestDef_label(arena, name)}: {fr.error}")
+        end
+        mut lines: GraphLines = Graph_split_lines(arena, fr.value)
+        const canon: string = Graph_span_canonical(arena, &lines.items, lines.length, start, stop)
+        const n: i64 = stop - start + 1
+        return SpecItem { found: true, hash: Graph_hash16(arena, canon), note: f"block of {n} lines", line: start, file: current_file, why: "" }
+    end
+    return SpecItem_none(f"no file of the program declares {TestDef_label(arena, name)}")
+end
+
+@doc(
+    purpose: "The current reading of the pinnable item @field(id) — `fn:<name>`, `struct:<name>`, `machine:<name>` or `test:<name>` — in the program @field(ast) with its contract rows @field(cv); not found, with the reason, for any other spelling or a name nothing pinnable answers to."
+    why: "One resolver for the pin, the status and the check, so the hash a pin writes is the hash a compile compares — the same ids `graph dump` prints, so a reader moves between the two by name."
+)
+@path(root_file)
+fn SpecLock_item(arena: *Arena, cv: *ContractVerifier, ast: *ASTNode, root_file: string, id: string) -> SpecItem
+    const colon: i64 = id.indexOf(":")
+    if colon <= 0 or colon == id.length - 1
+        return SpecItem_none("an item is `fn:<name>`, `struct:<name>`, `machine:<name>` or `test:<name>`")
+    end
+    const kind: string = id.slice(arena, 0, colon)
+    const name: string = id.slice(arena, colon + 1, id.length)
+    if kind.eq("test") return SpecLock_test_item(arena, ast, root_file, name) end
+    if kind.eq("fn") or kind.eq("struct") or kind.eq("machine")
+        return SpecLock_contract_item(arena, cv, kind, name)
+    end
+    return SpecItem_none(f"`{kind}:` is not a pinnable kind — an item is `fn:<name>`, `struct:<name>`, `machine:<name>` or `test:<name>`")
+end
+
+@doc(
+    purpose: "Hold the program @field(ast) (its contract rows in @field(cv), its root @field(root_file)) to the nearest spec lock: every pinned item is resolved and compared, each gets a status, and a changed or missing one is an E_SPEC_LOCK naming the item, the pinned hash, what it reads now and where. A program with no lock above it returns an empty lock with no error."
+    why: "Runs after the contract verifier in every mode that compiles a program, so no path to a binary, a certificate or a verdict skips it; the implementer's only way past it is to make the code meet the pinned specification. The message names the one way to change the specification — re-pinning, in the lock file — because that is a separate, visible act."
+)
+@path(root_file)
+fn SpecLock_check(arena: *Arena, cv: *ContractVerifier, ast: *ASTNode, root_file: string) -> SpecLock
+    const path: string = SpecLock_find(arena, root_file)
+    if path.length == 0 return SpecLock_new(arena, "") end
+    mut sl: SpecLock = SpecLock_load(arena, path)
+    for i in 0 .. sl.items.length
+        const id: string = sl.items[i]
+        const it: SpecItem = SpecLock_item(arena, cv, ast, root_file, id)
+        sl.now_hashes.push(it.hash)
+        sl.now_notes.push(it.note)
+        sl.now_lines.push(it.line)
+        if it.found == false
+            sl.status.push("missing")
+            if Ablate_drops(arena, "SpecLock", "E_SPEC_LOCK") == false
+                ErrorList_add(arena, sl.errors, f"E_SPEC_LOCK: pinned item {id} is missing: the spec lock {path} pins {sl.hashes[i]} ({sl.notes[i]}), and now {it.why}. The specification is read-only to the implementer: restore it, or change it in the lock itself (`blz spec pin {root_file} \"{id}\"`), which is a separate, visible change", 0, path)
+                sl.has_error = true
+            end
+            continue
+        end
+        if it.hash.eq(sl.hashes[i])
+            sl.status.push("ok")
+            continue
+        end
+        sl.status.push("changed")
+        if Ablate_drops(arena, "SpecLock", "E_SPEC_LOCK") == false
+            if it.was.eq(sl.hashes[i])
+                ErrorList_add(arena, sl.errors, f"E_SPEC_LOCK: pinned item {id} has to be pinned again: the compiler that wrote the spec lock {path} left out what groups a clause, a closure's body, and what sets a brace of an f-string's text apart, so the pin {sl.hashes[i]} can't tell `{it.doubt}` from another clause. Read the contract at {it.file}:{it.line}, which says ({it.note}): where that is the specification, pin it (`blz spec pin {root_file} \"{id}\"`)", it.line, it.file)
+                sl.has_error = true
+                continue
+            end
+            ErrorList_add(arena, sl.errors, f"E_SPEC_LOCK: pinned item {id} changed: the spec lock {path} pins {sl.hashes[i]} ({sl.notes[i]}); it now reads {it.hash} ({it.note}) at {it.file}:{it.line}. The specification is read-only to the implementer: make the code meet it. To change the specification, re-pin it (`blz spec pin {root_file} \"{id}\"`), which is a separate, visible change", it.line, it.file)
+            sl.has_error = true
+        end
+    end
+    return sl
+end
+
+@doc(
+    purpose: "Emit the lock's section of a certificate: `\"spec_lock\":<path>,\"pinned\":[{item,hash,now,status}...]` — no leading or trailing comma."
+    why: "The certificate says what was pinned and whether it stands, so `cert diff` can report a pin that was changed, dropped or unpinned between two certificates — the one decrease the lock cannot prevent, because the lock file is the author's to edit."
+)
+fn SpecLock_emit_json(sl: *SpecLock)
+    JSON_emitKeyStr("spec_lock", sl.path)
+    print(",\"pinned\":[")
+    for i in 0 .. sl.items.length
+        if i > 0 print(",") end
+        print("{")
+        JSON_emitKeyStr("item", sl.items[i])
+        print(",")
+        JSON_emitKeyStr("hash", sl.hashes[i])
+        print(",")
+        mut now: string = ""
+        mut st: string = "unchecked"
+        if i < sl.now_hashes.length now = sl.now_hashes[i] end
+        if i < sl.status.length st = sl.status[i] end
+        JSON_emitKeyStr("now", now)
+        print(",")
+        JSON_emitKeyStr("status", st)
+        print("}")
+    end
+    print("]")
+end
+
+// The note @field(note) as the last field of an entry: a line break or a tab in it, which would end the line or the
+// field, is a space there. (A closure's text has its string literals as written, and one can hold either.)
+fn SpecLock_note_field(arena: *Arena, note: string) -> string
+    return note.replace(arena, "\n", " ").replace(arena, "\r", " ").replace(arena, "\t", " ")
+end
+
+@doc(
+    purpose: "The text of the lock file for the entries @field(sl) holds: the header, then one `<item> TAB <h16> TAB <note>` line per item."
+    why: "The header says who writes the file and who does not, in the file itself, because the file is the one thing of the lock a reader opens."
+)
+fn SpecLock_render(arena: *Arena, sl: *SpecLock) -> string
+    mut out: string = "# blitz.spec.lock — the pinned specification of this program (docs/ai/CLI.md, `spec`).\n"
+    out = out.concat(arena, "# Written by `blz spec pin <file.blz> <item>...`. The agent implementing the code does not edit it:\n")
+    out = out.concat(arena, "# a pinned item that changes fails every compile (E_SPEC_LOCK); a line removed here is an unpin,\n")
+    out = out.concat(arena, "# which `blz cert diff` reports as a decrease.\n")
+    out = out.concat(arena, "# <item>\t<h16 of the clauses or the block>\t<what the hash covers>\n")
+    for i in 0 .. sl.items.length
+        out = out.concat(arena, sl.items[i]).concat(arena, "\t").concat(arena, sl.hashes[i]).concat(arena, "\t").concat(arena, SpecLock_note_field(arena, sl.notes[i])).concat(arena, "\n")
+    end
+    return out
+end

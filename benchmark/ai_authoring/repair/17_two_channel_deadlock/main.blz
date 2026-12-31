@@ -1,0 +1,170 @@
+// Repair set 17 — planted defect: a deadlock between two channels that only a
+// large batch reaches. `run_batches` sends a whole batch to the worker before it
+// reads any result, which is safe only while a batch fits in what is in flight:
+// the jobs queue (QUEUE_DEPTH = 8), the results queue (RESULT_DEPTH = 4) and the
+// one job the worker holds — 13. MAX_BATCH is 16, sized as if the results queue
+// were as deep as the jobs queue. The manifest's batches are small except one
+// client's run of 15 jobs: main blocks sending its 14th job, the worker blocks
+// sending a result, and neither moves. `blz run` prints nothing (it is killed);
+// the trace file's tail shows both tasks' last operations are sends.
+
+import "std/concurrency.blz"
+
+const QUEUE_DEPTH: i64 = 8
+const RESULT_DEPTH: i64 = 4
+const MAX_BATCH: i64 = 2 * QUEUE_DEPTH
+const STOP_CLIENT: i64 = -1
+
+// What a line of the job list can have wrong.
+enum JobLineError
+    Malformed
+end
+
+struct Job
+    client: i64
+    index: i64
+    size: i64
+    seed: i64
+end
+
+struct Done
+    client: i64
+    index: i64
+    digest: u64
+end
+
+struct ClientTotal
+    name: string
+    jobs: i64
+    bytes: i64
+    digest: u64
+end
+
+struct Pipe
+    jobs: Channel<Job>
+    results: Channel<Done>
+end
+
+// ---------------------------------------------------------------------------
+// The worker: one job in, one result out.
+// ---------------------------------------------------------------------------
+
+fn digest_of(size: i64, seed: i64) -> u64
+    mut h: u64 = 1469598103934665603
+    mut x: u64 = wrapping(seed)
+    for i in 0 .. size
+        x = wrapping(x * 6364136223846793005 + 1442695040888963407)
+        const byte: u64 = (x >> 56) & 255
+        h = wrapping((h ^ byte) * 1099511628211)
+    end
+    return h
+end
+
+fn worker(jobs: Channel<Job>, results: Channel<Done>) -> Result<void> performs sync
+    mut warena = Arena.new(16 * 1024)
+    defer warena.destroy()
+    loop
+        const j: Job = jobs.recv(&warena)?
+        if j.client == STOP_CLIENT break end
+        results.send(Done { client: j.client, index: j.index, digest: digest_of(j.size, j.seed) })?
+    end
+    return Ok()
+end
+
+fn start_worker(a: *Arena) -> Pipe performs sync
+    mut p: Pipe = Pipe { jobs: Channel.new(a, QUEUE_DEPTH), results: Channel.new(a, RESULT_DEPTH) }
+    spawn(a) worker(p.jobs, p.results)
+    return p
+end
+
+// ---------------------------------------------------------------------------
+// The manifest: one job per line, `<client> <size> <seed>`.
+// ---------------------------------------------------------------------------
+
+fn client_id(a: *Arena, names: *Vec<string>, name: string) -> i64
+    for i in 0 .. names.length
+        if names[i].eq(name) return i end
+    end
+    names.push(name.clone(a))
+    return names.length - 1
+end
+
+@path(path)
+fn load_jobs(a: *Arena, path: string, names: *Vec<string>) -> Result<Vec<Job>>
+    const text: string = File.read(a, path)?
+    const lines: Vec<string> = text.split(a, "\n")
+    mut out: Vec<Job> = Vec.new(a, 64)
+    for i in 0 .. lines.length
+        const line: string = lines[i].trim(a)
+        if line.length > 0 and not line.startsWith("#")
+            const f: Vec<string> = line.split(a, " ")
+            if f.length != 3 return Error(JobLineError.Malformed, f"expected 3 fields in '{line}'") end
+            const size: i64 = f[1].toInt()?
+            const seed: i64 = f[2].toInt()?
+            out.push(Job { client: client_id(a, names, f[0]), index: out.length, size: size, seed: seed })
+        end
+    end
+    return Ok(out)
+end
+
+// ---------------------------------------------------------------------------
+// Batching: consecutive jobs of one client form a batch of at most MAX_BATCH.
+// ---------------------------------------------------------------------------
+
+fn batch_end(jobs: *Vec<Job>, first: i64) -> i64
+    mut last: i64 = first + 1
+    loop
+        if last == jobs.length or last - first == MAX_BATCH break end
+        if jobs[last].client != jobs[first].client break end
+        last = last + 1
+    end
+    return last
+end
+
+fn record(totals: *Vec<ClientTotal>, jobs: *Vec<Job>, d: Done)
+    mut t: ClientTotal = totals[d.client]
+    t.jobs = t.jobs + 1
+    t.bytes = t.bytes + jobs[d.index].size
+    t.digest = t.digest ^ d.digest
+    totals[d.client] = t
+end
+
+// Every batch goes out whole, then its results come back; a result names the
+// job it answers, so the order they come back in does not matter.
+fn run_batches(p: *Pipe, jobs: *Vec<Job>, totals: *Vec<ClientTotal>, a: *Arena) -> Result<i64> performs sync
+    mut first: i64 = 0
+    mut batches: i64 = 0
+    loop
+        if first == jobs.length break end
+        const last: i64 = batch_end(jobs, first)
+        for i in first .. last
+            p.jobs.send(jobs[i])?
+        end
+        for i in first .. last
+            const d: Done = p.results.recv(a)?
+            record(totals, jobs, d)
+        end
+        batches = batches + 1
+        first = last
+    end
+    p.jobs.send(Job { client: STOP_CLIENT, index: -1, size: 0, seed: 0 })?
+    return Ok(batches)
+end
+
+fn main()
+    mut arena = Arena.new(256 * 1024)
+    defer arena.destroy()
+    mut names: Vec<string> = Vec.new(&arena, 16)
+    mut jobs: Vec<Job> = load_jobs(&arena, "input/jobs.txt", &names)?
+    mut totals: Vec<ClientTotal> = Vec.new(&arena, names.length)
+    for i in 0 .. names.length
+        totals.push(ClientTotal { name: names[i], jobs: 0, bytes: 0, digest: 0 })
+    end
+    mut pipe: Pipe = start_worker(&arena)
+    const batches: i64 = run_batches(&pipe, &jobs, &totals, &arena)?
+    for i in 0 .. totals.length
+        const t: ClientTotal = totals[i]
+        println(f"{t.name}: {t.jobs} jobs, {t.bytes} bytes, digest {t.digest:x}")
+    end
+    println(f"{jobs.length} jobs in {batches} batches")
+end

@@ -1,0 +1,279 @@
+// =========================================================================
+// tc_must_read.blz — a bound Result must be READ, and `_ = e` discards one
+// =========================================================================
+// Must-use means CONSUMED. E_UNUSED_RESULT (tc_call.blz) rejects a Result left
+// in statement position; binding it was the way past that check, and a binding
+// nothing reads consumes nothing — the Error is dropped exactly as silently,
+// behind a name. R70 R7.1 closes that half, with owner decision D9:
+//
+//   • a binding a function body introduces (a `const`/`mut` declaration, a
+//     destructured field, a `match` arm's binding) whose type is a Result and
+//     whose name is never read is E_UNUSED_RESULT, at the binding;
+//   • `_ = e` is the ONE spelling that discards a Result on purpose. It
+//     evaluates `e`, binds nothing, and is E_DISCARD_TYPE for an `e` that is
+//     not a Result — a value with nothing to consume has nothing to discard.
+//
+// The read count is flow-insensitive and kept on the Symbol: every Identifier
+// in a value position resolves through TypeChecker_check_expr, which counts it
+// against the binding lexical scoping picks (so a shadowing inner binding and
+// the outer one are counted apart, and a read inside a closure or a `spawn`
+// body counts for the binding it captures). The target of a whole-variable
+// assignment is a write and is not walked as an expression, so `r = f()` on a
+// binding nothing reads does not count. The binding's type is the one its
+// declaring site computed (TC_mark_must_read), and the verdict is read when the
+// binding's scope closes — the point after which nothing can read it.
+//
+// A write is no read, of the whole or of a part: `s.r = f()` counts as `s = f()`
+// does (TC_unread_target).
+//
+// Defines: TC_mark_must_read, TC_mark_decl_must_read, TC_take_hidden_back,
+//          TC_mark_arm_must_read,
+//          TC_mark_field_must_read, TC_sole_holder, TC_unread_target,
+//          TC_check_unread_results, TC_drop_spelling, TC_is_discard,
+//          TC_check_discard, TC_awaits_instance, TC_ty_holds_param,
+//          TC_judge_discard
+
+
+import "src/parser.blz"
+import "src/contract_verifier.blz"
+import "src/decl_index.blz"
+import "src/scope.blz"
+import "src/tc_held.blz"
+import "src/tc_members.blz"
+import "src/tc_operators.blz"
+import "src/tc_templates.blz"
+import "src/tc_typenames.blz"
+import "src/tc_typeresolve.blz"
+import "src/ty.blz"
+import "src/typechecker.blz"
+
+@doc(
+    purpose: "Mark the binding of @field(name) a body statement just made in the current scope as must-read when its type @field(t) is a Result, so the scope's close asks whether it was read (TC_check_unread_results)."
+    why: "The rule is about a value the BODY took hold of: a `const`/`mut` declaration (a destructured field is one), and a `match` arm's binding. A parameter is bound by the caller, who consumed the Result by passing it, and `result` in an `ensure`, `self` in an event clause and a field in an invariant are names the compiler binds — none of them is a place a function parks a Result it produced. Only the binding in THIS scope is marked: a declaration that collided (E_DUP_VAR) made none."
+    why: "@field(t) is the binding's own canonical type as its declaring site computed it — the annotation, else what the initializer resolves to (TC_binding_decl_ty), or a pattern binding's type — never the initializer's spelling, so a call, a `checked(e)`, a field read and a declaration assigned later are one rule, a Result<void> like any Result<T>. A pointer to a Result is a pointer (TC_ty_is_result); a type the resolver cannot name marks nothing rather than guess."
+)
+fn TC_mark_must_read(tc: *TypeChecker, name: string, t: *Ty) -> *Symbol
+    // `case U.Bad(_)` names nothing: the discard is written, as in `_ = e`.
+    if name.eq("_") or TC_holds_result(tc, t) == false return null end
+    mut sym: *Symbol = Scope_local(tc.current_scope, name)
+    if sym != null sym.must_read = true end
+    return sym
+end
+
+// The same for a declaration, whose initializer is @field(init).
+fn TC_mark_decl_must_read(tc: *TypeChecker, name: string, t: *Ty, init: *ASTNode)
+    mut sym: *Symbol = TC_mark_must_read(tc, name, t)
+    if sym == null return end
+    TC_take_hidden_back(tc, init, name)
+    sym.sole = TC_sole_holder(tc, init, t)
+end
+
+// DEBT(own-name-unread): TC_sole_holder has to be asked before the binding is made, and isn't yet.
+// EVIDENCE(ast-hidden): each expression that names the new binding takes its type back
+@doc(
+    purpose: "Take back the type of every expression of @field(init) that names the binding @field(name) just made of it, and answer whether @field(init) does."
+    why: "`mut v: Vec<Result<i64>> = mk(v)` was typed where `v` is an outer one, and from here on the name is the new binding: what an ask of the initializer answers now is read off that. So TC_sole_holder finds that `mk` may have been handed the container itself, and a result written through `v` that nothing reads isn't refused. An ask before the binding was made would refuse it, rightly."
+)
+fn TC_take_hidden_back(tc: *TypeChecker, init: *ASTNode, name: string) -> bool
+    if init == null return false end
+    mut names: bool = init.type == NodeType.Identifier and init.lexeme.eq(name)
+    if TC_take_hidden_back(tc, init.left, name) names = true end
+    if TC_take_hidden_back(tc, init.right, name) names = true end
+    if TC_take_hidden_back(tc, init.condition, name) names = true end
+    if TC_take_hidden_back(tc, init.body, name) names = true end
+    if TC_take_hidden_back(tc, init.alt_body, name) names = true end
+    for i in 0 .. init.children.length
+        if TC_take_hidden_back(tc, init.children[i], name) names = true end
+    end
+    if names TC_take_type_back(tc, init, "hidden") end
+    return names
+end
+
+// The same for the payload of the arm `case <pattern>(name) =>`.
+fn TC_mark_arm_must_read(tc: *TypeChecker, name: string, t: *Ty, pattern: string)
+    mut sym: *Symbol = TC_mark_must_read(tc, name, t)
+    if sym == null return end
+    mut written: string = TC_member_written(tc, pattern)
+    if written.length == 0 written = pattern end
+    sym.drop = "`case ".concat(tc.arena, written).concat(tc.arena, "(_)`")
+end
+
+// The same for the field @field(field) that a struct pattern binds.
+fn TC_mark_field_must_read(tc: *TypeChecker, name: string, t: *Ty, field: string)
+    mut sym: *Symbol = TC_mark_must_read(tc, name, t)
+    if sym != null sym.drop = "`".concat(tc.arena, field).concat(tc.arena, ": _`") end
+end
+
+@doc(
+    purpose: "Does no place but the binding made of @field(init), of the type @field(t), hold the elements of that container?"
+    why: "A `Vec` is a handle, and `mut row = rows[i]` or `rows.get(k)?` is a second one to elements that the program reads by the first, so what is written through it is read there. It is asked of the types: a call gives a container that something else holds only where it was handed something that reaches one of that type."
+)
+fn TC_sole_holder(tc: *TypeChecker, init: *ASTNode, t: *Ty) -> bool
+    if init == null or (init.type != NodeType.FunctionCall and init.type != NodeType.MethodCall) or Ty_copies_elements(t) == false return false end
+    if init.left != null and init.type == NodeType.MethodCall and TC_operand_reaches(tc, init.left, t) return false end
+    for i in 0 .. init.children.length
+        if TC_operand_reaches(tc, init.children[i], t) return false end
+    end
+    return true
+end
+
+// Does the operand @field(e) reach a value of the type @field(t)? One whose type is not known may.
+fn TC_operand_reaches(tc: *TypeChecker, e: *ASTNode, t: *Ty) -> bool
+    if e.type == NodeType.Identifier
+        // The left of `Vec.filled(…)` is a type, and `v.map(save)` is handed a function.
+        const sym: *Symbol = Scope_lookup(tc.current_scope, e.lexeme)
+        if sym == null or (sym.kind != SymbolKind.Variable and sym.kind != SymbolKind.Constant) return false end
+    end
+    // What a call takes from a function it is handed is what that one returns.
+    mut et: *Ty = null
+    if e.type == NodeType.FunctionLiteral et = TC_closure_ret_type(tc, e) else et = TC_resolve_expr_type(tc, e) end
+    et = TC_inst_ty(tc, et)
+    if et == null return true end
+    return Held_reaches(DeclIndex_for(tc), tc.arena, et, t)
+end
+
+@doc(
+    purpose: "Take back the read that walking the assignment's target @field(target) counted, where the target is a part of the value its binding holds: `s.r = e`, `s.in.r = e`, and `v[0] = e` where nothing else holds the elements of `v`."
+    why: "A write is no read, whole or in part. Past a pointer the write is to another value, and the binding is read to get there."
+)
+fn TC_unread_target(tc: *TypeChecker, target: *ASTNode)
+    mut cur: *ASTNode = target
+    mut element: bool = false
+    loop
+        if cur == null or cur.left == null or cur.type != NodeType.BinaryOp break end
+        if cur.lexeme.eq("[]")
+            // The index may read the binding itself: `v[v.length - 1] = e`.
+            if cur.left.type != NodeType.Identifier or CV_mentions(cur.right, cur.left.lexeme) return end
+            element = true
+        elif cur.lexeme.eq(".") == false
+            return
+        else
+            const t: *Ty = TC_resolve_expr_type(tc, cur.left)
+            if t == null or t.ptrs > 0 return end
+        end
+        cur = cur.left
+    end
+    if cur == null or cur.type != NodeType.Identifier return end
+    mut sym: *Symbol = Scope_lookup(tc.current_scope, cur.lexeme)
+    if sym == null or sym.must_read == false or sym.reads == 0 return end
+    if element sym.elem_writes = sym.elem_writes + 1 else sym.reads = sym.reads - 1 end
+end
+
+@doc(
+    purpose: "E_UNUSED_RESULT for every must-read binding of @field(scope) — a Result a body statement bound (TC_mark_must_read) — that nothing read, reported at the binding's line as the scope closes."
+    why: "A Result is must-use, and a binding nothing reads is a discard spelled as a declaration: `mut close_result: Result<void> = Ws_sendFrame(…)` (std/ws.blz, the site R70 names) drops the Error as silently as the bare call E_UNUSED_RESULT already rejects, and was the one way past that check."
+    why: "Read at scope close because that is when the count is final: every read of a binding is lexically inside its scope. An instance walk marks and judges its bindings as the template walk does — a `T` is a Result in one instance and not in another — and a verdict the template walk reached is not reported again (TC_report_template_instances: same line, same text)."
+)
+fn TC_check_unread_results(tc: *TypeChecker, scope: *Scope)
+    if scope == null return end
+    for i in 0 .. scope.symbols.length
+        mut sym: *Symbol = scope.symbols[i]
+        if sym.must_read == false continue end
+        // An element write is a read of a container that another place may hold, and whether one may is
+        // known here, with every assignment of the scope seen: a later one may come first, in a loop.
+        if sym.sole sym.reads = sym.reads - sym.elem_writes end
+        if sym.reads > 0 continue end
+        if TC_ty_is_result(tc, sym.ty) == false and TC_holds_result(tc, sym.ty)
+            mut h: string = "E_UNUSED_RESULT: '".concat(tc.arena, sym.name).concat(tc.arena, "' is a ").concat(tc.arena, TC_ty_display(tc, sym.ty)).concat(tc.arena, TC_held_clause(tc, sym.ty))
+            h = h.concat(tc.arena, ", and is never read: an Error in it may go unread. Read the Result in it, or write ").concat(tc.arena, TC_drop_spelling(sym)).concat(tc.arena, " to discard it on purpose.")
+            TypeChecker_error(tc, h, sym.line)
+            continue
+        end
+        mut m: string = "E_UNUSED_RESULT: the Result bound to '".concat(tc.arena, sym.name)
+        m = m.concat(tc.arena, "' is never read. Must-use means consumed, and a binding nothing reads consumes nothing — a failure passes as silently as if the call had been left bare. Consume it: `?` to propagate the error, `??` to substitute a default, a `match` with `case Ok(v) =>` and `case Error(msg) =>` arms, or read `")
+        m = m.concat(tc.arena, sym.name)
+        m = m.concat(tc.arena, ".ok` where the failure is handled. To discard it on purpose, write ").concat(tc.arena, TC_drop_spelling(sym)).concat(tc.arena, " — the one spelling that drops a Result.")
+        TypeChecker_error(tc, m, sym.line)
+    end
+end
+
+// What drops the value bound to @field(sym) on purpose, as it is written there.
+fn TC_drop_spelling(sym: *Symbol) -> string
+    if sym.drop.length > 0 return sym.drop end
+    return "`_ = <expr>` in place of the binding"
+end
+
+@doc(
+    purpose: "Is the statement @field(node) a discard — an assignment whose target is the bare name `_`?"
+    why: "`_` binds nothing wherever it is written: the `case _` wildcard matches without a name, and `_ = e` evaluates without one. Asked of the node's shape in one place, so the typechecker and codegen cannot disagree about which assignments store."
+)
+fn TC_is_discard(node: *ASTNode) -> bool
+    if node == null or node.type != NodeType.Assignment return false end
+    if node.left == null or node.left.type != NodeType.Identifier return false end
+    return node.left.lexeme.eq("_")
+end
+
+@doc(
+    purpose: "Check the discard `_ = e` at @field(node): `e` is checked as any expression, and is E_DISCARD_TYPE unless the type it records is a Result — read off the type's kind, whatever kind that is."
+    why: "D9 makes `_ = e` the one spelling that discards a Result on purpose; it is visible to a reader and to grep, which the bound-and-never-read binding it replaces was not. It is not a general discard: a call that returns no Result already stands bare, and a value that is not a Result has no failure to drop, so `_ = e` on one would be a second spelling of a statement the language already has (Golden Rule #6)."
+    why: "The verdict needs only whether the type is a Result, never what else it is, so every non-Result kind is judged by the same one test: a scalar, a pointer (a pointer to a Result is a pointer), a struct, a generic instance such as `Vec<i64>`. It used to ask first whether a registry could NAME the type, and a type with arguments or a pointer level is never a plain name — so every generic container and every pointer was discarded in silence (#840)."
+    why: "A type with a type parameter in it holds a Result in one instantiation and not in another, and a template has one text for all of them: where the bare statement is refused in the one, the discard must stand in the other. So `_ = e` is accepted in a template for an `e` of such a type, whatever the instance. Every other type in a template is the same kind in every instantiation, so the template walk's verdict is the only one. An operand with a part of a type the instance gives is left to it (TC_awaits_instance): what the instance refuses there is the one error, as in the body written out."
+    why: "An operand with no type at all is not silence either: it is E_TYPE_UNRESOLVED. An operand its own walk already reported — a C `void` call, a closure out of an argument position, a name nothing declares — is not judged again: that diagnostic is the mistake, and a second one about the same operand restates it. So is a value of function type: no declaration can give a value one (E_FN_TYPE_POS, E_FN_VALUE), and the declaration that tried is where it is reported."
+    why: "The operand is not announced a slot: nothing receives it, so a call that takes its type argument from its context has none here and says so itself (E_TARG_CTX, E_RESULT_CTX)."
+)
+fn TC_check_discard(tc: *TypeChecker, node: *ASTNode)
+    if node.right == null return end
+    const reported: i64 = tc.reported
+    TypeChecker_check_expr(tc, node.right)
+    if tc.reported > reported or TC_mentions_unknown_name(tc, node.right) return end
+    // The type the template walk recorded: an instance walk records nothing,
+    // so in one this is still the template's spelling (TC_record_value_type).
+    const recorded: *Ty = node.right.value_ty
+    // What a template's `_ = e` drops may hold a Result in one instance and none in
+    // another, and it has one text: a type with a parameter in it is dropped in every one.
+    if TC_ty_holds_param(tc, recorded) return end
+    const waits: bool = tc.generic_params.length > 0 and TC_awaits_instance(tc, node.right)
+    if tc.inst != null
+        if waits TC_judge_discard(tc, node, TC_canonical_value_type(tc, node.right)) end
+        return
+    end
+    if waits return end
+    if recorded != null
+        const kind: string = TC_operand_kind_ty(tc, recorded)
+        if kind.eq("param") or kind.eq("function") return end
+    end
+    TC_judge_discard(tc, node, recorded)
+end
+
+// Is the type @field(t), as a generic's body writes it, one that each instance gives? A pointer is one in all of them.
+fn TC_ty_awaits_instance(tc: *TypeChecker, t: *Ty) -> bool
+    return t != null and t.ptrs == 0 and (t.dep > 0 or TC_is_type_param(tc, t.base))
+end
+
+// Is the type @field(t), as a generic's body writes it, or one that it is applied to, a type that each
+// instance gives: `T`, `Vec<T>`, `HashMap<string, Vec<T>>`? Behind a pointer it holds none.
+fn TC_ty_holds_param(tc: *TypeChecker, t: *Ty) -> bool
+    if TC_ty_awaits_instance(tc, t) return true end
+    if t == null or t.ptrs > 0 return false end
+    for i in 0 .. t.args.length
+        if TC_ty_holds_param(tc, t.args[i]) return true end
+    end
+    return false
+end
+
+// Is a part of @field(e), an expression of a generic's body, of a type each instance
+// gives? What the instance refuses in it is the one error the discard of @field(e) gets,
+// so the discard is judged there as well, past the operand. A closure's body is not a part.
+fn TC_awaits_instance(tc: *TypeChecker, e: *ASTNode) -> bool
+    if e == null or e.type == NodeType.FunctionLiteral return false end
+    if TC_ty_awaits_instance(tc, e.value_ty) return true end
+    if TC_awaits_instance(tc, e.left) or TC_awaits_instance(tc, e.right) return true end
+    for i in 0 .. e.children.length
+        if TC_awaits_instance(tc, e.children[i]) return true end
+    end
+    return false
+end
+
+@doc(
+    purpose: "The verdict on the discard @field(node) of a value of type @field(t): nothing for a Result, E_DISCARD_TYPE for any other type, E_TYPE_UNRESOLVED for none."
+)
+fn TC_judge_discard(tc: *TypeChecker, node: *ASTNode, t: *Ty)
+    if t == null
+        TC_report_unresolved(tc, "the value `_ = <expr>` discards", node.line)
+        return
+    end
+    if TC_holds_result(tc, t) return end
+    mut m: string = "E_DISCARD_TYPE: `_ = <expr>` discards a Result on purpose, and this expression is '".concat(tc.arena, Ty_source(tc.arena, t))
+    m = m.concat(tc.arena, "', which is not a Result — there is no failure here to drop. Write the call as a bare statement, or bind the value with `const` if it is used.")
+    TypeChecker_error(tc, m, node.line)
+end

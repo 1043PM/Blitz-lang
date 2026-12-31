@@ -1,0 +1,194 @@
+// A compiler-made deep copy holds no byte of its source that it did not copy
+// deeply: a part the data says is dead is zero in the copy (#1513). A bit copy
+// of one kept a pointer into the source's arena, and a read of it after that
+// arena's reset read freed memory, with no diagnostic.
+//
+// `dead_parts` makes one value with a dead part of every kind, all of them in
+// the arena it is handed; `check_dead` reads each one in the copy. The three
+// ways a deep copy is made — `@derive(Clone)`, a `Channel`, a `spawn`'s
+// argument — carry the same value. A failed Result that keeps its value is one more such part,
+// which only C can make: test/ablated/clone_dead_result.blz, where the `spawn` is too.
+
+import "std/concurrency.blz"
+import "std/deque.blz"
+import "std/pool.blz"
+
+union Wrap
+    Text(string)
+    Num(i64)
+end
+
+@derive(Clone)
+struct Parts
+    longer: Wrap
+    pool: Pool<string>
+    map: HashMap<string, string>
+    ring: Deque<string>
+    vec: Vec<string>
+end
+
+// A struct by value in each place a clone reaches: its text and containers are
+// its own. (A resource there is refused: test_resource_copy_rejects.blz.)
+@derive(Clone)
+struct Row
+    s: string
+    names: Vec<string>
+    fd: i64
+end
+
+union Slot
+    Of(Row)
+    Free
+end
+
+// A pointer crosses no channel, so these parts are a clone's alone.
+@derive(Clone)
+struct Held
+    p: Parts
+    row: Row
+    in_vec: Vec<Row>
+    in_map: HashMap<string, Row>
+    slot: Slot
+    freed: Slot
+end
+
+@extern(header: "<string.h>", symbol: "memcpy")
+@writes(dst) @keeps(none) @frees(none)
+fn copy_bytes(dst: *i64, src: ptr, n: u64) performs unsafe
+end
+
+// The first three words of the value at @field(p), as they lie in memory.
+fn words_of(p: ptr) -> Vec<i64> allocs performs unsafe
+    mut out: Vec<i64> = Vec.new(ambient, 3)
+    for i in 0 .. 3
+        out.push(0 - 1)
+    end
+    copy_bytes(out.data, p, 24)
+    return out
+end
+
+fn row(a: *Arena, fd: i64) -> Row
+    mut names: Vec<string> = Vec.new(a, 1)
+    names.push("na".concat(a, "me"))
+    return Row { s: "te".concat(a, "xt"), names: names, fd: fd }
+end
+
+fn check_row(r: *Row, fd: i64) -> Result<void> allocs
+    assertEq(r.s, "text")?
+    assertEq(r.names[0], "name")?
+    assertEq(r.fd, fd)?
+    return Ok()
+end
+
+fn dead_parts(a: *Arena) -> Result<Parts> performs unsafe
+    // The bytes of `Text` stay behind the shorter variant that replaces it.
+    mut longer: Wrap = Wrap.Text("te".concat(a, "xt"))
+    longer = Wrap.Num(7)
+    mut pool: Pool<string> = Pool.new(a, 2)
+    const k: PoolKey<string> = pool.insert("te".concat(a, "xt"))?
+    pool.remove(k)?
+    mut map: HashMap<string, string> = HashMap.new(a, 8)
+    map.insert("k".concat(a, "1"), "te".concat(a, "xt"))?
+    map.insert("k".concat(a, "2"), "li".concat(a, "ve"))?
+    map.remove("k1")?
+    mut ring: Deque<string> = Deque.new(a, 4)
+    ring.pushBack("te".concat(a, "xt"))
+    ring.pushBack("li".concat(a, "ve"))
+    _ = ring.popFront()
+    mut vec: Vec<string> = Vec.new(a, 4)
+    vec.push("li".concat(a, "ve"))
+    vec.push("te".concat(a, "xt"))
+    _ = vec.pop()
+    return Ok(Parts {
+        longer: longer, pool: pool, map: map, ring: ring, vec: vec
+    })
+end
+
+enum Failure
+    VariantChanged
+end
+
+// Every dead part reads as zero, and every live one as it was.
+fn check_dead(p: *Parts) -> Result<void> allocs performs unsafe
+    match p.longer
+        case Wrap.Num(n) => assertEq(n, 7)?
+        case _ => return Error(Failure.VariantChanged, "the variant changed")
+    end
+    // A union is its tag's word and its payload: `Num` fills the payload's
+    // first word, and the next one was the length of `Text`'s string.
+    const longer: Vec<i64> = words_of(&p.longer)
+    assertEq(longer[1], 7)?
+    assertEq(longer[2], 0)?
+    assertEq(raw(p.pool.slots[0]), "")?
+    mut live: i64 = 0
+    for i in 0 .. p.map.capacity
+        if raw(p.map.state[i]) == 1
+            live = live + 1
+        else
+            assertEq(raw(p.map.keys[i]), "")?
+            assertEq(raw(p.map.values[i]), "")?
+        end
+    end
+    assertEq(live, 1)?
+    assertEq(p.map.get("k2") ?? "", "live")?
+    assertEq(p.ring.length, 1)?
+    assertEq(p.ring.at(0) ?? "", "live")?
+    assertEq(p.vec[0], "live")?
+    return Ok()
+end
+
+test "a dead part is zero in a derived clone" performs unsafe
+    mut a = Arena.new(4096)
+    defer a.destroy()
+    mut in_vec: Vec<Row> = Vec.new(&a, 1)
+    in_vec.push(row(&a, 4))
+    mut in_map: HashMap<string, Row> = HashMap.new(&a, 4)
+    in_map.insert("k", row(&a, 5))?
+    // The bytes of `Of` stay behind the variant with no payload.
+    mut freed: Slot = Slot.Of(row(&a, 7))
+    freed = Slot.Free
+    const h: Held = Held {
+        p: dead_parts(&a)?, row: row(&a, 3), in_vec: in_vec, in_map: in_map,
+        slot: Slot.Of(row(&a, 6)), freed: freed
+    }
+    mut c: Held = Held_clone(&h, ambient)
+    a.reset()
+    check_dead(&c.p)?
+    check_row(&c.row, 3)?
+    check_row(&c.in_vec[0], 4)?
+    mut m: Row = c.in_map.get("k")?
+    check_row(&m, 5)?
+    match c.slot
+        case Slot.Of(r) =>
+            mut mine: Row = r
+            check_row(&mine, 6)?
+        case Slot.Free => return Error(Failure.VariantChanged, "the variant changed")
+    end
+    assert(c.freed.tag == Slot.Free)?
+    const freed_words: Vec<i64> = words_of(&c.freed)
+    assertEq(freed_words[1], 0)?
+    assertEq(freed_words[2], 0)?
+end
+
+test "a dead part is zero in what a channel hands back" performs sync, unsafe
+    mut a = Arena.new(4096)
+    defer a.destroy()
+    mut ch: Channel<Parts> = Channel.new(ambient, 1)
+    ch.send(dead_parts(&a)?)?
+    a.reset()
+    mut got: Parts = ch.recv(ambient)?
+    check_dead(&got)?
+end
+
+// The twin: the same parts, live, are copied deep and read as they were.
+test "a live part is copied" performs sync
+    mut a = Arena.new(4096)
+    defer a.destroy()
+    mut ch: Channel<Result<Vec<string>>> = Channel.new(ambient, 1)
+    mut words: Vec<string> = Vec.new(&a, 2)
+    words.push("te".concat(&a, "xt"))
+    ch.send(Ok(words))?
+    a.reset()
+    const got: Result<Vec<string>> = ch.recv(ambient)?
+    assertEq(got.value[0], "text")?
+end

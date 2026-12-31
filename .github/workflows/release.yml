@@ -1,0 +1,274 @@
+name: Release
+
+# A version is released once: the `v<version>` tag of Blitz_version() in
+# src/pkg.blz — the one place the version lives — on a line that is frozen
+# (tools/std_surface.sh --frozen). Nobody has to push the tag. Every push to
+# master asks whether master's version is due: its line frozen and no release
+# of it yet. When it is, this run tags master, runs the gate on the tagged
+# commit, and publishes. So the change that asks for a release is the merged
+# change that freezes a line or moves the version on a frozen line
+# (docs/ai/skills/09_github.md "Tags and releases"); every other push finds
+# nothing due and ends in seconds.
+#
+# A tag pushed by hand is released the same way, and a tag with no release — a
+# run that failed — is released by the next push to master that names its
+# version, or by running this workflow by hand with that tag. A failed release
+# opens (or comments on) one issue labelled `release`: a version that was
+# tagged and never published must not go silent, as v0.11.0 did for five days
+# when this workflow kept its own copy of the gate's toolchain and the copy
+# lacked gcc-multilib.
+#
+# The verdict is the merge gate's own: the composite action
+# .github/actions/blitz-gate-setup and .github/scripts/blitz_gate.sh, read from
+# the tagged tree (tools/lint_gate_workflows.sh holds every workflow that runs
+# `blz check` to that pair). The seed is the verified output.c the merge train
+# recorded for the tagged tree when one is still kept, else the blitz-checkpoint
+# tag. The release carries what makes it reproducible without this
+# repository's history:
+#
+#   blitz-<ver>-output.c            the fixpoint-verified C of the compiler.
+#                                   `gcc -fwrapv -ffp-contract=off -I lib <it> -o blitzc -O2 -lm`
+#                                   in the source tree rebuilds the compiler —
+#                                   an off-machine copy of the recovery seed
+#   blitzc-<ver>-linux-x86_64       that compiler, built here
+#   blitz-<ver>-linux-x86_64.tar.gz what install.sh installs: that compiler
+#                                   with the launcher, std/ and lib/ it runs
+#                                   with (tools/release_tarball.sh)
+#   SHA256SUMS                      install.sh refuses a tarball it does not match
+#
+# Notes are generated from the merged pull requests since the previous `v` tag.
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: A v<version> tag with no release yet (empty — master's version)
+        required: false
+        default: ""
+
+permissions:
+  contents: write # the tag and the release
+  actions: read   # the merge train's verified-tree artifact
+  issues: write   # a failed release is reported as an issue
+
+# One release decision at a time: a run queued behind another sees the release
+# the first one published and finds nothing due.
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  due:
+    name: is a release due
+    runs-on: ${{ fromJSON(vars.BLITZ_RUNS_ON || '["ubuntu-latest"]') }}
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.due.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: The version due, if any
+        id: due
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          ver=$(sed -nE '/^fn Blitz_version\(\)/,/^end/ s/.*return "([^"]+)".*/\1/p' src/pkg.blz)
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            tag="$GITHUB_REF_NAME"
+          elif [ -n "${INPUT_TAG:-}" ]; then
+            tag="$INPUT_TAG"
+            git rev-parse -q --verify "refs/tags/$tag" >/dev/null \
+              || { echo "::error::There is no tag $tag to release."; exit 1; }
+          else
+            tag="v$ver"
+          fi
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Nothing due: $tag is released."
+            exit 0
+          fi
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            echo "$tag is tagged ($(git rev-parse --short "$tag^{commit}")) and has no release: releasing it."
+          else
+            # Only master's own version reaches here untagged.
+            if ! frozen=$(tools/std_surface.sh --frozen 2>&1); then
+              echo "Nothing due: $frozen"
+              exit 0
+            fi
+            echo "$frozen"
+            git config user.name  "blitz-ci"
+            git config user.email "ci@blitz-lang.invalid"
+            git tag -a "$tag" HEAD -m "Blitz $ver"
+            git push origin "refs/tags/$tag"
+            echo "Tagged $tag at $(git rev-parse --short HEAD)."
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  release:
+    name: gate + publish ${{ needs.due.outputs.tag }}
+    needs: due
+    if: needs.due.outputs.tag != ''
+    runs-on: ${{ fromJSON(vars.BLITZ_RUNS_ON || '["ubuntu-latest"]') }}
+    # The merge gate runs here whole: 43 to 74 minutes in the trains of 2026-12-27.
+    # A run that ends before its gate leaves a tag with no release.
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ needs.due.outputs.tag }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: The tag names the compiler's own version
+        id: ver
+        env:
+          TAG: ${{ needs.due.outputs.tag }}
+        run: |
+          set -euo pipefail
+          ver=$(sed -nE '/^fn Blitz_version\(\)/,/^end/ s/.*return "([^"]+)".*/\1/p' src/pkg.blz)
+          if [ "v$ver" != "$TAG" ]; then
+            echo "::error::Tag $TAG does not match Blitz_version() = \"$ver\" in src/pkg.blz."
+            exit 1
+          fi
+          echo "ver=$ver" >> "$GITHUB_OUTPUT"
+          echo "line=$(cut -d. -f1,2 <<<"$ver")" >> "$GITHUB_OUTPUT"
+
+      # A released line is a promise about std/'s `pub` surface, and the promise
+      # is the baseline in std/surface.txt. A tag whose line has no baseline of
+      # its own would publish a line `blz check` holds to nothing (#234).
+      - name: The line being released is frozen
+        run: tools/std_surface.sh --frozen
+
+      - name: Gate setup (git identity, 32-bit and wasm32-wasip1 toolchains)
+        uses: ./.github/actions/blitz-gate-setup
+
+      # The C that builds the tagged tree: the merge train records the verified
+      # output.c of every tree it passes, for 14 days. A tag released later than
+      # that seeds from blitz-checkpoint, which the gate converges as ci.yml does.
+      - name: The seed
+        id: seed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tree=$(git rev-parse 'HEAD^{tree}')
+          run_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=verified-tree-$tree&per_page=20" \
+                     --jq '[.artifacts[] | select(.expired | not)][0].workflow_run.id // empty')
+          if [ -n "$run_id" ]; then
+            gh run download "$run_id" -n "verified-tree-$tree" -D "$RUNNER_TEMP/seed"
+            seed=$(tools/checkpoint_snapshot.sh "$RUNNER_TEMP/seed/output.c" "$(git rev-parse --short HEAD)")
+            echo "seed: the verified output.c of tree $tree (run $run_id)"
+          else
+            seed=blitz-checkpoint
+            echo "seed: blitz-checkpoint (no verified record of tree $tree is kept)"
+          fi
+          echo "ref=$seed" >> "$GITHUB_OUTPUT"
+
+      # Two of the check's gates judge the tree against the ref it lands on —
+      # the compiler's certificate may not decrease (tools/src_cert.sh) and a
+      # frozen baseline may not change (tools/std_surface.sh) — and default to
+      # origin/master, the ref the merge train lands on. A tagged commit has
+      # already landed, and origin/master may have moved past it since: every
+      # clause added on master after the tag would read as one the tag removed.
+      # The tree is judged as the train judged it, against the master it landed
+      # on: its first parent. The first commit of a repository has none (every
+      # tag is fetched whole, so a parent that isn't there never was) and is
+      # judged against itself.
+      - name: blz check
+        run: |
+          set -euo pipefail
+          landed_on=$(git rev-parse -q --verify HEAD^1 || git rev-parse HEAD)
+          echo "judged against the master it landed on: $landed_on"
+          BLITZ_CERT_BASE="$landed_on" BLITZ_SURFACE_BASE="$landed_on" \
+            .github/scripts/blitz_gate.sh "${{ steps.seed.outputs.ref }}"
+
+      # The compiler published here names the release and nothing else. Its
+      # build identity (tools/build_id.sh, linked in by `blitz.sh rebuild` as
+      # -DBLITZ_BUILD_ID) is empty at a clean release tag, so `--version` is
+      # the bare line, which the first step proved equals the tag. A `+…` here
+      # would mean the checkout was not the tag's tree.
+      - name: The built compiler reports the tag
+        run: |
+          set -euo pipefail
+          got=$(build/blitzc --version)
+          if [ "$got" != "blitz ${{ steps.ver.outputs.ver }}" ]; then
+            echo "::error::build/blitzc --version printed '$got', not 'blitz ${{ steps.ver.outputs.ver }}'."
+            exit 1
+          fi
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.due.outputs.tag }}
+        run: |
+          set -euo pipefail
+          ver="${{ steps.ver.outputs.ver }}"
+          mkdir -p dist
+          # EVIDENCE(release-has-c): the compiler as C is put into the release that this job makes
+          # EVIDENCE(readme-install-platform): the release that this job makes holds an installable build for linux-x86_64
+          # EVIDENCE(roadmap-platform): the builds that this job puts into a release are for linux-x86_64 and no other
+          cp build/output.c   "dist/blitz-$ver-output.c"
+          cp build/blitzc "dist/blitzc-$ver-linux-x86_64"
+          tools/release_tarball.sh "$ver" linux-x86_64 build/blitzc dist
+          (cd dist && sha256sum * > SHA256SUMS)
+
+          # The release before this one, by version — compared as numbers, and
+          # only over v<x.y.z> tags (the remote also holds `v1`, which a
+          # version sort puts after every 0.x release).
+          prev=$(tools/build_id.sh --previous "$TAG" .)
+          cat > notes.md <<EOF
+          **Language line ${{ steps.ver.outputs.line }}** (\`blitz = "${{ steps.ver.outputs.line }}"\` in \`blitz.toml\`).
+
+          Install (Linux x86_64; needs gcc):
+
+          \`\`\`bash
+          curl -fsSL https://raw.githubusercontent.com/1043PM/Blitz-lang/master/install.sh | BLITZ_VERSION=$ver sh
+          \`\`\`
+
+          Rebuild the compiler from this release alone, inside the source tree of this tag:
+
+          \`\`\`bash
+          gcc -fwrapv -ffp-contract=off -I lib blitz-$ver-output.c -o build/blitzc -O2 -lm
+          tools/run/make.sh
+          \`\`\`
+          EOF
+          args=(--title "Blitz $ver" --notes-file notes.md --generate-notes --verify-tag)
+          [ -n "$prev" ] && args+=(--notes-start-tag "$prev")
+          # EVIDENCE(release-has-c): what is in dist/ is uploaded to the release
+          gh release create "$TAG" dist/* "${args[@]}"
+
+  report:
+    name: report a failed release
+    needs: [due, release]
+    if: failure()
+    runs-on: ${{ fromJSON(vars.BLITZ_RUNS_ON || '["ubuntu-latest"]') }}
+    timeout-minutes: 5
+    steps:
+      - name: Open or update the release issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.due.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh label create release --color B60205 --description "A version that was due and not published" 2>/dev/null || true
+          what=${TAG:-"the version master names"}
+          title="Release failed: $what"
+          body="The Release workflow could not publish $what.
+
+          Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID
+
+          Fix the cause on master; the next push to master that names this version releases it (or run the Release workflow by hand with the tag). The tag itself is immutable: never move or delete it."
+          num=$(gh issue list --label release --state open --search "in:title \"$title\"" --json number --jq '.[0].number // empty')
+          if [ -n "$num" ]; then
+            gh issue comment "$num" --body "$body"
+          else
+            gh issue create --title "$title" --label release --body "$body"
+          fi

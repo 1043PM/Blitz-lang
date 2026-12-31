@@ -1,0 +1,2259 @@
+// Function + machine emission.
+//
+// Defines:
+//   CodeGen_emit_function   — emit a user function with parameters,
+//                             return type, require/ensure contract
+//                             checks, body, and main() special-case
+//   CodeGen_emit_machine    — emit a state machine: enum of states,
+//                             struct, and one transition fn per arm
+//                             (legacy BinaryOp or contracted
+//                             TransitionDef shape)
+//   CodeGen_emit_machine_state_to_str — the `__blitz_enum_str_<Machine>__State`
+//                             name-rendering switch, the machine-state
+//                             counterpart of CodeGen_emit_enum_to_str
+//   CodeGen_emit_machine_state_json — the `__blitz_enum_json_<Machine>__State`
+//                             switch of JSON tokens a transition trace's
+//                             `from` is selected from
+//   CodeGen_emit_trace_contract / CodeGen_emit_trace_transition — the
+//                             `trace contracts` / `trace machines` events
+//   CodeGen_emit_param_list — the `<type> <name>, …` between a signature's
+//                             parens, shared by every forward declaration
+//                             and definition
+//   CodeGen_emit_generic_intrinsic — the four type-parameter-dispatched
+//                             intrinsics used inside generic stdlib bodies
+//
+
+import "src/cg_registries.blz"
+import "src/codegen.blz"
+import "src/codegen_compose.blz"
+import "src/codegen_contain.blz"
+import "src/arena_hint.blz"
+import "src/codegen_contract.blz"
+import "src/codegen_fstring.blz"
+import "src/codegen_generics.blz"
+import "src/codegen_spawn.blz"
+import "src/codegen_typeresolve.blz"
+import "src/codegen_types.blz"
+import "src/contract_verifier.blz"
+import "src/ffi_registry.blz"
+import "src/intrinsics.blz"
+import "src/foreign_prior.blz"
+import "src/operand_place.blz"
+import "src/parser.blz"
+import "src/tc_call.blz"
+import "src/pkg_qualify.blz"
+import "src/prelude.blz"
+import "src/tc_registries.blz"
+import "src/tc_typeresolve.blz"
+import "src/ty.blz"
+import "src/trace_mode.blz"
+
+@doc(
+    purpose: "Emit the `trace contracts` event for one `require`/`ensure`/`invariant` clause of the declaration @field(fn_name): its @field(kind), its predicate as written (@field(text)), the clause's own site @field(at) (`<file>:<line>`), and whether it held (@field(verdict_c), the C verdict its check also tests). @field(lhs_c) and @field(rhs_c) name the two integer operands the check compared, or are both \"\" for a predicate of any other shape."
+    why: "Every check of a clause is emitted by CodeGen_emit_contract_check (codegen_contract.blz), which emits this inside the check, from the verdict the check tests, so each string the event prints is a JSON token because this emitter encodes it (CodeGen_trace_json), not because each site remembered to. The caller writes the indentation."
+    why: "The predicate is evaluated in the \"contract\" mode, the mode its check evaluates it in, so the `passed` the event reports is the verdict the check reaches. Its text is supplied, because a struct invariant's predicate is evaluated after its fields are rewritten to `self` and must still print as written."
+    why: "The operands are the temporaries the check already holds for its stop, so the event prints the values that were compared and evaluates nothing of its own."
+)
+fn CodeGen_emit_trace_contract(cg: *CodeGen, fn_name: string, kind: string, text: string, at: string, verdict_c: string, lhs_c: string, rhs_c: string)
+    mut callee: string = "_blitz_trace_contract(\""
+    if lhs_c.length > 0 callee = "_blitz_trace_contract_vals(\"" end
+    CodeGen_emit3(cg, callee, CodeGen_trace_json(cg, fn_name), "\", \"")
+    CodeGen_emit3(cg, CodeGen_trace_json(cg, kind), "\", \"", CodeGen_trace_json(cg, text))
+    CodeGen_emit3(cg, "\", \"", CodeGen_trace_json(cg, at), "\", (")
+    CodeGen_emit2(cg, verdict_c, ")")
+    if lhs_c.length > 0
+        CodeGen_emit4(cg, ", ", lhs_c, ", ", rhs_c)
+    end
+    CodeGen_emit_line(cg, ");")
+end
+
+@doc(
+    purpose: "Emit a function's `ensure` checks on its FALL-THROUGH exit — the end of the body, reached without a `return`."
+    why: "A clause naming `result` is skipped: `result` lowers to the value a return captured in `__blitz_result` (its `.value` in a Result function), which only a function that returns holds, and on the fall-through path there is no returned value for it to describe — every return is checked at the post-condition exit (CodeGen_post_exit_end). A clause that does not name `result` constrains state on this exit too and is emitted. A body @field(body) that cannot reach its end has no such exit, and nothing is emitted."
+    why: "ONE emitter for plain functions and generic instances. The generic path kept its own copy of this loop without the `result` skip, which went unnoticed only while a return's capture leaked into function scope — a generic `ensure result > 0` then read the LAST return's temporary on a path that had not assigned it. @field(ensures)"
+)
+fn CodeGen_emit_fallthrough_ensures(cg: *CodeGen, ensures: *ASTNode, body: *ASTNode)
+    // A body that cannot reach its end has no fall-through exit — a return
+    // falling into the post-condition exit included, where code here would run
+    // on its way into the checks (CodeGen_falls_through).
+    if CodeGen_falls_through(body) == false return end
+    cg.in_ensure_check = true
+    mut ens: *ASTNode = ensures
+    loop
+        if ens == null break end
+        if ens.type == NodeType.EnsureClause and AST_names_result(ens.condition)
+            ens = ens.right
+            continue
+        end
+        if ens.type == NodeType.EnsureClause
+            CodeGen_emit_ensure_check(cg, ens)
+        end
+        ens = ens.right
+    end
+    cg.in_ensure_check = false
+end
+
+// What a `return` statically says about the value it hands back, for the
+// post-condition exit: POST_RET_ERROR — built by `Error(...)`, so no `ensure`
+// applies (one describes the SUCCESSFUL outcome); POST_RET_OK — built by
+// `Ok(...)` (or a bare `return`, which is `Ok()`), or any return of a function
+// that does not return a Result, so the checks apply without asking; and
+// POST_RET_DYN — a computed Result, whose `.ok` is only known at run time.
+const POST_RET_ERROR: i64 = 0
+const POST_RET_OK: i64 = 1
+const POST_RET_DYN: i64 = 2
+
+@doc(
+    purpose: "Classify `return` @field(ret) of the function-like body being emitted (whose return type is cg.current_result_ty) as POST_RET_ERROR, POST_RET_OK or POST_RET_DYN."
+    why: "The constructor is read off the returned expression itself — a bare `Ok(...)`/`Error(...)`, or the one this function's Result type mangles to (`Ok_i64` in a `Result_i64` function) — so the answer is what the C compiler could fold at that return. Anything else, a call returning a Result or a binding holding one, is computed."
+)
+fn CodeGen_return_kind(cg: *CodeGen, ret: *ASTNode) -> i64
+    if Ty_is_result(cg.current_result_ty) == false return POST_RET_OK end
+    if ret.right == null return POST_RET_OK end
+    const e: *ASTNode = ret.right
+    if e.type != NodeType.FunctionCall return POST_RET_DYN end
+    const base: string = CodeGen_result_payload_c(cg)
+    if e.lexeme.eq("Ok") or e.lexeme.eq(Ty_instance_name(cg.arena, "Ok", Ty_arg_block(cg.arena, base), "")) return POST_RET_OK end
+    if e.lexeme.eq("Error") or e.lexeme.eq(Ty_instance_name(cg.arena, "Error", Ty_arg_block(cg.arena, base), "")) return POST_RET_ERROR end
+    return POST_RET_DYN
+end
+
+// True when @node, a body or any statement in it, holds a `return` of the
+// function-like declaration being emitted that the post-condition exit checks
+// (one not built by `Error(...)`) — a function literal inside it (a closure, a
+// spawn literal) is its own declaration with its own returns.
+fn CodeGen_body_returns_checked(cg: *CodeGen, node: *ASTNode) -> bool
+    if node == null return false end
+    if node.type == NodeType.ReturnStmt return CodeGen_return_kind(cg, node) != POST_RET_ERROR end
+    if node.type == NodeType.FunctionLiteral return false end
+    if CodeGen_body_returns_checked(cg, node.left) return true end
+    if CodeGen_body_returns_checked(cg, node.right) return true end
+    if CodeGen_body_returns_checked(cg, node.condition) return true end
+    if CodeGen_body_returns_checked(cg, node.body) return true end
+    if CodeGen_body_returns_checked(cg, node.alt_body) return true end
+    for i in 0 .. node.children.length
+        if CodeGen_body_returns_checked(cg, node.children[i]) return true end
+    end
+    return false
+end
+
+@doc(
+    purpose: "Decide whether the function-like body @field(body) about to be emitted, under the `ensure` chain @field(ensures), routes its `return`s to the post-condition exit; when it does, declare `__blitz_result` — the value a checked return stores — and set cg.post_exit. Call it after the entry checks and `old()` snapshots, and pair it with CodeGen_post_exit_end."
+    why: "A postcondition is part of the declaration: its names are resolved where the declaration is written — the parameters, captures, `old()` snapshots and globals — never where a `return` happens to sit. A check emitted inline at the return ran inside every C block the body had opened, so a binding the body declared under a name the clause reads (`const CAP = 1` shadowing a global `CAP`, a closure's local shadowing its capture) answered for the clause: a false stop, or a violation that passed. So the checks run once, at an exit emitted after the body's own block, where only the declaration's scope is in force; a return stores its value and runs its defers where it stands (value first, then cleanup, then the check — the order is unchanged) and jumps there."
+    why: "Only a body that has an `ensure` and a return the checks apply to takes the exit, so every other function emits exactly as before. A return built by `Error(...)` never enters it (CodeGen_return_kind): no `ensure` applies to it, and routing it through the exit only made the exit's `.ok` a run-time question. `main` records no result type and is never routed."
+)
+fn CodeGen_post_exit_begin(cg: *CodeGen, ensures: *ASTNode, body: *ASTNode)
+    cg.post_exit = false
+    cg.post_dyn_used = false
+    cg.post_ok_used = false
+    cg.post_dyn_goto = false
+    cg.post_tail = null
+    if cg.current_result_ty == null return end
+    mut has_ensure: bool = false
+    mut e: *ASTNode = ensures
+    loop
+        if e == null break end
+        if e.type == NodeType.EnsureClause has_ensure = true end
+        e = e.right
+    end
+    if has_ensure == false or CodeGen_body_returns_checked(cg, body) == false return end
+    cg.post_exit = true
+    // A body whose last statement is a checked return has no fall-through
+    // exit: that return falls straight into the post-condition exit.
+    if body != null and body.children.length > 0
+        const last: *ASTNode = body.children[body.children.length - 1]
+        if last.type == NodeType.ReturnStmt and CodeGen_return_kind(cg, last) != POST_RET_ERROR
+            cg.post_tail = last
+        end
+    end
+    // No initializer: every path into the exit stores the value first, and a
+    // zeroing store ran on every call of every such function. A `-> void`
+    // body has no value to store.
+    if Ty_is_named(cg.current_result_ty, "void") == false
+        CodeGen_indent(cg)
+        CodeGen_emit2(cg, CodeGen_result_c(cg), " __blitz_result;")
+        CodeGen_emit_line(cg, "")
+    end
+end
+
+@doc(
+    purpose: "Emit the post-condition exit CodeGen_post_exit_begin opened for @field(ensures): `__blitz_post`, where a computed Result enters and an Error leaves; `__blitz_ok`, where a return built by `Ok(...)` enters; then the `ensure` checks against the stored `__blitz_result` and the return of that value. Nothing when the body did not take the exit."
+    why: "It is emitted after the body's block and after the fall-through exit, so it is reached only by a jump from a return, and the clause's names resolve in the declaration's scope (CodeGen_post_exit_begin)."
+    why: "The exit keeps what each return knows statically. A postcondition describes the SUCCESSFUL outcome, so a Result value is checked on Ok only — but only a computed Result has to be asked: a return built by `Ok(...)` jumps past the test, so the exit's `.ok` is never a merged run-time value the C compiler cannot fold (that cost two to three instructions per `Vec_push`). Each label is emitted only when a return jumps to it."
+)
+fn CodeGen_post_exit_end(cg: *CodeGen, ensures: *ASTNode)
+    if cg.post_exit == false return end
+    cg.post_exit = false
+    cg.post_tail = null
+    if cg.post_dyn_used
+        if cg.post_dyn_goto CodeGen_emit_line(cg, "__blitz_post:") end
+        CodeGen_indent(cg)
+        CodeGen_emit_line(cg, "if (!__blitz_result.ok) return __blitz_result;")
+    end
+    if cg.post_ok_used
+        CodeGen_emit_line(cg, "__blitz_ok:")
+    end
+    cg.in_ensure_check = true
+    mut ens: *ASTNode = ensures
+    loop
+        if ens == null break end
+        if ens.type == NodeType.EnsureClause CodeGen_emit_ensure_check(cg, ens) end
+        ens = ens.right
+    end
+    cg.in_ensure_check = false
+    CodeGen_indent(cg)
+    if Ty_is_named(cg.current_result_ty, "void")
+        CodeGen_emit_line(cg, "return;")
+    else
+        CodeGen_emit_line(cg, "return __blitz_result;")
+    end
+end
+
+@doc(
+    purpose: "Emit a function-like declaration's body @field(body): in a C block of its own when its returns take the post-condition exit (cg.post_exit), so the exit after it sees none of the body's bindings; straight into the function otherwise."
+)
+fn CodeGen_emit_decl_body(cg: *CodeGen, body: *ASTNode)
+    if body == null return end
+    if cg.post_exit
+        CodeGen_emit_literal_body(cg, body)
+        return
+    end
+    CodeGen_visit_block(cg, body)
+end
+
+@doc(
+    purpose: "End a function-like body's fall-through exit with `return Ok_void();` when the C return type it recorded is `Result_void`, or `return;` when a `-> void` body routes returns to the post-condition exit."
+    why: "A payload-less result implicitly succeeds when control reaches the end of the body, however its type was spelled — no annotation (Automagic Void) or an explicit `-> Result<void>` both emit `Result_void`, and that type is what CodeGen_emit_return_type records in cg.current_result_ty. Reading THAT, rather than whether the declaration omitted its return type, is what keeps the spellings from diverging: the plain function, the generic instance, the closure helper, the closure-HOF instance and the spawn literal's body each tested the omitted-annotation spelling on their own, so every one but the plain function fell off the end of a non-void C function for `-> Result<void>` and its caller read an indeterminate Result. `main` records an empty type and is never completed here; a declared payload never is either — TypeChecker_check_missing_return rejects a body that can fall through it. A `-> void` body with `post_exit` returns before the `__blitz_ok:` label emitted after the fall-through exit so its ensures do not run twice. A body @field(body) that cannot reach its end has no fall-through exit to complete. @field(cg)"
+)
+fn CodeGen_emit_implicit_success(cg: *CodeGen, body: *ASTNode)
+    if CodeGen_falls_through(body) == false return end
+    const rt: *Ty = cg.current_result_ty
+    if rt == null or rt.ptrs > 0 return end
+    if cg.post_exit and Ty_is_named(rt, "void")
+        CodeGen_indent(cg)
+        CodeGen_emit_line(cg, "return;")
+        return
+    end
+    if Ty_names_result_void(rt) == false return end
+    CodeGen_indent(cg)
+    CodeGen_emit_line(cg, "return Ok_void();")
+end
+
+// Emit the `<type> <name>, …` that goes between a C signature's parens,
+// including the synthetic ambient arena an `allocs` function carries as its
+// hidden first parameter.
+//
+// A forward declaration and the definition it precedes MUST produce the same
+// text here or GCC rejects the program, and that invariant is not checkable
+// while the emission is copy-pasted across four passes — it silently drifted
+// for protocol-impl methods, whose declarations rendered a generic parameter
+// as the bare base name (`Vec batch`) while the definition mangled it
+// (`Vec_i64 batch`), so any impl method taking a container failed to compile
+// with `unknown type name 'Vec'`.
+//
+// Each declared type is written through the one C-type printer
+// (CodeGen_emit_type_node): mangled when it carries type arguments, else the
+// name under the substitution in force — which, in a generic instantiation,
+// is what turns `T` into the instantiated type, and outside one is no change.
+fn CodeGen_emit_param_list(cg: *CodeGen, fn_node: *ASTNode)
+    if fn_node.is_allocs
+        CodeGen_emit(cg, "Arena* __blitz_arena")
+        if fn_node.children.length > 0
+            CodeGen_emit(cg, ", ")
+        end
+    end
+    for i in 0 .. fn_node.children.length
+        const param: *ASTNode = fn_node.children[i]
+        if param.condition != null
+            CodeGen_emit_type_node(cg, param.condition)
+        else
+            CodeGen_emit(cg, "i64")
+        end
+        CodeGen_emit2(cg, " ", ASTNode_c_name(param))
+        if i < (fn_node.children.length - 1)
+            CodeGen_emit(cg, ", ")
+        end
+    end
+    CodeGen_emit_site_param(cg, fn_node, fn_node.is_allocs == false and fn_node.children.length == 0)
+end
+
+@doc(
+    purpose: "Emit the ambient arena of `main` @field(node) — made at the program's start, before the body, as `__blitz_arena` — and push its destroy onto the defer stack beneath every defer the body registers."
+    why: "`main` is an `allocs` context (Parser_mainContext), so its body reads `__blitz_arena` exactly as an `allocs` function's does; only who makes it differs: a caller makes an `allocs` function's, the test harness a `test` block's, and the program's start `main`'s. The destroy is the stack's FIRST entry, so it runs at every exit the body's own defers run at — the fall-through, a `return`, a `?` that ends the program (whose Error text the exit report holds across it) — and after all of them, so a defer may still read what `ambient` holds. `exit(n)` runs no defer, and so not this one either: the process ends, and the operating system takes its memory back."
+    why: "The arena is the runtime's, not a statement's, so it is made through the same wrapper with `runtime` set, like the test harness's: a budget report and a `trace arenas` event name `main`'s line."
+)
+fn CodeGen_emit_main_arena(cg: *CodeGen, node: *ASTNode)
+    CodeGen_indent(cg)
+    CodeGen_emit3(cg, "Arena __blitz_main_arena = ", CodeGen_arena_made_open(cg), "Arena_new(65536)")
+    CodeGen_emit2(cg, CodeGen_arena_made_close(cg, CodeGen_site_text(cg, node.line), true), ";")
+    CodeGen_emit_line(cg, "")
+    CodeGen_indent(cg)
+    CodeGen_emit_line(cg, "Arena* __blitz_arena = &__blitz_main_arena;")
+    mut destroy: *ASTNode = ASTNode.new(cg.arena, NodeType.FunctionCall, "Arena_destroy", node.line)
+    destroy.left = ASTNode.new(cg.arena, NodeType.Identifier, "Arena_destroy", node.line)
+    mut addr: *ASTNode = ASTNode.new(cg.arena, NodeType.UnaryOp, "&", node.line)
+    addr.right = ASTNode.new(cg.arena, NodeType.Identifier, "__blitz_main_arena", node.line)
+    ASTNode_addChild(destroy, addr)
+    CodeGen_push_defer(cg, destroy)
+end
+
+@doc(
+    purpose: "Emit the definition of @field(node) and the blank line that separates it from the next item — the line only when a definition was written."
+    why: "A function with no body to emit (an FFI declaration, a function the target omits) writes nothing, and a separator after nothing is a line every program carries for a function it may never call (#391): each FFI declaration in std/ was one blank line in every unit."
+)
+fn CodeGen_emit_function_item(cg: *CodeGen, node: *ASTNode)
+    const before: i64 = cg.out.length
+    CodeGen_emit_function(cg, node)
+    if cg.out.length > before CodeGen_emit_line(cg, "") end
+end
+
+fn CodeGen_emit_function(cg: *CodeGen, node: *ASTNode)
+    // Skip emitting C definitions for FFI mocks defined in std/io.blz, and a
+    // function the build target cannot run (CodeGen_target_omits).
+    if CodeGen_is_ffi_decl(node) return end
+    if CodeGen_target_omits(cg, node) return end
+    // The program's grant, as the table `main` installs (R73 C.2).
+    if node.lexeme.eq("main") CodeGen_emit_contain_main(cg, node) end
+
+    // Anchor the source map at the signature so a diagnostic on the emitted
+    // prototype (return type, parameter types) lands on the fn's own line.
+    CodeGen_map_line(cg, node)
+
+    // Each function starts with an empty defer stack and a function-level
+    // loop base (bare break/continue see [0..count)).
+    cg.defers.clear()
+    cg.frame_node = node
+    cg.defer_loop_base = 0
+    const names_saved: CgNames = CodeGen_names_open(cg)
+
+    // Dynamic UFCS: clear var types for this function scope
+    CodeGen_clear_vars(cg)
+    // An `allocs` function receives a synthetic ambient arena as a hidden first
+    // parameter. Register it so CodeGen_find_ambient_arena (used by f-strings AND
+    // the `ambient` keyword) resolves to it, and so allocs->allocs call-site
+    // threading can pass it onward.
+    if node.is_allocs
+        CodeGen_register_var(cg, "__blitz_arena", "Arena*")
+    end
+    // Register the function's parameters in the scope table with their C
+    // types (a GENERIC param type mangled as a local's is — `r: Result<i64>` is
+    // "Result_i64"), which is what the ambient-arena scan searches by type.
+    for i in 0 .. node.children.length
+        if node.children[i].condition != null
+            CodeGen_register_binding(cg, node.children[i], CodeGen_type_node_text(cg, node.children[i].condition))
+        end
+    end
+
+    // Return type
+    if node.lexeme.eq("main") == false
+        CodeGen_emit_return_type(cg, node.condition)
+        NameSet_add(&cg.declared_fns, node.lexeme)
+        CodeGen_emit(cg, " ")
+    else
+        cg.current_result_ty = null
+    end
+    // Special case: main receives the process arguments. Their C names are in
+    // the compiler's `__` namespace like every other name codegen declares in
+    // a scope the author's code shares: a plain `argc` put `const argc` in the
+    // author's `main` in conflict with the parameter, reported by GCC as
+    // "redeclared as different kind of symbol" (E_RESERVED_NAME keeps the
+    // author out of `__`, so the two sets cannot meet).
+    if node.lexeme.eq("main")
+        CodeGen_emit_line(cg, "int main(int __blitz_argc, char** __blitz_argv) {")
+        cg.indent_level = cg.indent_level + 1
+        CodeGen_indent(cg)
+        CodeGen_emit_line(cg, "__blitz_start(__blitz_argc, __blitz_argv);")
+        // The frame a stop a fault handler found is run from (lib/preamble.h,
+        // "The stop point"): main's, live while the program runs.
+        CodeGen_indent(cg)
+        CodeGen_emit_line(cg, "__BLZ_STOP_POINT();")
+        CodeGen_indent(cg)
+        CodeGen_emit_line(cg, "__blitz_contain_install(&__blitz_contain_main);")
+        CodeGen_emit_main_arena(cg, node)
+        cg.indent_level = cg.indent_level - 1
+    else
+        // A declared function's symbol is its name, unless a package qualified
+        // it; a synthesized one (a `test` block) was named by its emitter.
+        CodeGen_name_frame(cg, node.lexeme, node.lexeme)
+        CodeGen_emit2(cg, CodeGen_head_name(cg, node, node.lexeme), "(")
+        CodeGen_emit_param_list(cg, node)
+        CodeGen_emit_line(cg, ") {")
+    end
+
+    cg.indent_level = (cg.indent_level + 1)
+    CodeGen_emit_param_aliases(cg, node)
+    // The function's file's grants hold for everything done on its behalf.
+    CodeGen_emit_grants_enter(cg)
+
+    // Preconditions: each stops the program naming the CALLER's site, which
+    // the caller passed in `__blitz_site` (codegen_contract.blz). `main` has no
+    // caller to pass one — the program's start is what runs it.
+    cg.current_func_name = node.lexeme
+    CodeGen_note_fn_decl(cg, node)
+    cg.site.contract_fn = node.lexeme
+    cg.site.contract_decl = node.lexeme
+    if node.lexeme.eq("main")
+        CodeGen_emit_site_local(cg, node, "main, at the program's start")
+    end
+    CodeGen_emit_require_checks(cg, node)
+    const site_saved: bool = CodeGen_body_site_open(cg, node)
+
+    // Capture old() expressions from ensure clauses before body
+    CodeGen_emit_old_captures(cg, node)
+
+    // Store ensures so ReturnStmt can inject them before returning
+    cg.current_ensures = node.alt_body
+
+    const saved_post: bool = cg.post_exit
+    CodeGen_post_exit_begin(cg, node.alt_body, node.body)
+    CodeGen_emit_decl_body(cg, node.body)
+
+    // The FALL-THROUGH exit's postconditions: the end of the body, reached
+    // without a `return`. A clause naming `result` describes a RETURNED value,
+    // so it is checked only at the post-condition exit every return jumps to
+    // (CodeGen_post_exit_end); here there is no returned value, and a clause
+    // that does not name `result` still constrains state on this exit.
+    CodeGen_emit_fallthrough_ensures(cg, node.alt_body, node.body)
+
+    // Emit defers in LIFO order before the implicit end-of-function return.
+    // Skip if no defers in scope. ReturnStmt already inlines its own defers,
+    // so the only path that hits this is fall-through to the end of body.
+    if cg.defers.length > 0 and CodeGen_falls_through(node.body)
+        CodeGen_emit_defers_lifo(cg)
+    end
+
+    CodeGen_emit_implicit_success(cg, node.body)
+    CodeGen_post_exit_end(cg, node.alt_body)
+    cg.post_exit = saved_post
+
+    cg.indent_level = (cg.indent_level - 1)
+
+    if node.lexeme.eq("main")
+        CodeGen_indent(cg)
+        CodeGen_emit_line(cg, "return 0;")
+    end
+
+    CodeGen_body_site_close(cg, site_saved)
+    CodeGen_emit_line(cg, "}")
+    CodeGen_names_close(cg, names_saved)
+end
+
+// --- Machine codegen ---
+// Emits `__blitz_enum_str_<Machine>__State(<Machine>__State v, Arena* arena)`
+// directly below the machine's struct typedef — the switch mirrors
+// CodeGen_emit_enum_to_str exactly (same shape: a case per constant, falling
+// back to the integer for an out-of-range value), sourced from the MACHINE's
+// declared states instead of an EnumDef's children, since a machine's state
+// enum has no EnumDef node of its own to read from.
+fn CodeGen_emit_machine_state_to_str(cg: *CodeGen, node: *ASTNode, mname: string)
+    CodeGen_emit4(cg, "static string __blitz_enum_str_", mname, "__State(", mname)
+    CodeGen_emit_line(cg, "__State v, Arena* arena) {")
+    CodeGen_emit_line(cg, "    switch (v) {")
+    for i in 0 .. node.children.length
+        mut c: *ASTNode = node.children[i]
+        if c == null or c.type != NodeType.Identifier continue end
+        CodeGen_emit4(cg, "        case ", mname, "_", c.lexeme)
+        CodeGen_emit2(cg, ": return String_from(\"", c.lexeme)
+        CodeGen_emit_line(cg, "\");")
+    end
+    CodeGen_emit_line(cg, "        default: break;")
+    CodeGen_emit_line(cg, "    }")
+    CodeGen_emit_line(cg, "    return __blitz_fmt_int(arena, (i64)v);")
+    CodeGen_emit_line(cg, "}")
+end
+
+@doc(
+    purpose: "Emits `__blitz_enum_print_<Machine>__State(<Machine>__State v)` beside `__blitz_enum_str_<Machine>__State` — the print-only renderer, taking no Arena (CodeGen_emit_enum_print's rationale, mirrored for a machine's implicit state enum)."
+    why: "A machine's `.state` reaches `println` the same way a plain enum value does, so it needs the same print-only sibling: every declared state renders a static string literal with nothing to allocate, and only a value cast in from outside the declared range falls to the thread-local `__blitz_static_itoa` buffer."
+)
+fn CodeGen_emit_machine_state_print(cg: *CodeGen, node: *ASTNode, mname: string)
+    CodeGen_emit4(cg, "static string __blitz_enum_print_", mname, "__State(", mname)
+    CodeGen_emit_line(cg, "__State v) {")
+    CodeGen_emit_line(cg, "    switch (v) {")
+    for i in 0 .. node.children.length
+        mut cp: *ASTNode = node.children[i]
+        if cp == null or cp.type != NodeType.Identifier continue end
+        CodeGen_emit4(cg, "        case ", mname, "_", cp.lexeme)
+        CodeGen_emit2(cg, ": return String_from(\"", cp.lexeme)
+        CodeGen_emit_line(cg, "\");")
+    end
+    CodeGen_emit_line(cg, "        default: break;")
+    CodeGen_emit_line(cg, "    }")
+    CodeGen_emit_line(cg, "    return __blitz_static_itoa((i64)v);")
+    CodeGen_emit_line(cg, "}")
+end
+
+@doc(
+    purpose: "Emits `__blitz_enum_json_<Machine>__State(<Machine>__State v)` under `trace machines`: each declared state's name as a finished JSON string token, the `from` of a transition event."
+    why: "`from` is the one trace string chosen at run time, so it cannot be encoded at its call site the way the others are. Its VALUES are known here — the machine's declared states — so each is encoded by CodeGen_trace_json, the encoder every other trace string goes through, and the runtime selects a finished token. A value cast in from outside the declared range renders as its integer, a JSON number, as the print renderer renders it. @field(node)"
+)
+fn CodeGen_emit_machine_state_json(cg: *CodeGen, node: *ASTNode, mname: string)
+    CodeGen_emit4(cg, "static string __blitz_enum_json_", mname, "__State(", mname)
+    CodeGen_emit_line(cg, "__State v) {")
+    CodeGen_emit_line(cg, "    switch (v) {")
+    for i in 0 .. node.children.length
+        mut cj: *ASTNode = node.children[i]
+        if cj == null or cj.type != NodeType.Identifier continue end
+        CodeGen_emit4(cg, "        case ", mname, "_", cj.lexeme)
+        CodeGen_emit2(cg, ": return String_from(\"", CodeGen_trace_json(cg, cj.lexeme))
+        CodeGen_emit_line(cg, "\");")
+    end
+    CodeGen_emit_line(cg, "        default: break;")
+    CodeGen_emit_line(cg, "    }")
+    CodeGen_emit_line(cg, "    return __blitz_static_itoa((i64)v);")
+    CodeGen_emit_line(cg, "}")
+end
+
+// EVIDENCE(machines-stage-codegen): writes the constants and the struct of a machine
+// EVIDENCE(machines-c-constants): for each state, one enum constant `<Machine>_<State>`
+// EVIDENCE(machines-state-member): the constant of a state is named `<Machine>_<State>`
+// EVIDENCE(machines-c-struct): after the enum, the machine is a tagged struct whose one field is `state`
+fn CodeGen_emit_machine(cg: *CodeGen, node: *ASTNode)
+    // node->lexeme = machine name
+    // children: state nodes (Identifier, condition=terminal if terminal)
+    //           transition nodes:
+    //             BinaryOp (legacy): lexeme=event, left=src, right=dst
+    //             TransitionDef (new): lexeme=event, right=src, condition=dst,
+    //               left=RequireClause chain, alt_body=EnsureClause chain, children=params
+    const mname: string = node.lexeme
+
+    // Collect state names for enum
+    CodeGen_emit(cg, "// Machine: ")
+    CodeGen_emit_line(cg, mname)
+
+    // Emit enum: typedef enum { Machine_State1, Machine_State2, ... } Machine__State;
+    CodeGen_emit(cg, "typedef enum { ")
+    mut first_state: bool = true
+    for i in 0 .. node.children.length
+        mut child: *ASTNode = node.children[i]
+        if child.type == NodeType.Identifier
+            if first_state == false
+                CodeGen_emit(cg, ", ")
+            end
+            CodeGen_emit3(cg, mname, "_", child.lexeme)
+            first_state = false
+        end
+    end
+    CodeGen_emit2(cg, " } ", mname)
+    CodeGen_emit_line(cg, "__State;")
+
+    // A tagged struct, as every user type is, so the forward declaration
+    // `typedef struct Machine Machine;` names this same type.
+    CodeGen_emit4(cg, "typedef struct ", mname, " ", mname)
+    CodeGen_emit_line(cg, ";")
+    CodeGen_emit4(cg, "struct ", mname, " { ", mname)
+    CodeGen_emit_line(cg, "__State state; };")
+
+    // A machine's implicit `<Machine>__State` enum gets the same
+    // `__blitz_enum_str_<T>` name-rendering switch a plain `enum` gets
+    // (CodeGen_emit_enum_to_str) — one helper, so `println(d.state)` and
+    // `f"{d.state}"` agree with each other and with how a real enum renders,
+    // instead of falling through to C's integer `_Generic` case and printing
+    // the state's ordinal.
+    CodeGen_emit_machine_state_to_str(cg, node, mname)
+    CodeGen_emit_machine_state_print(cg, node, mname)
+    if CodeGen_traces_decl(cg, TRACE_MACHINES, mname)
+        CodeGen_emit_machine_state_json(cg, node, mname)
+    end
+
+    // The transitions are FUNCTIONS, and their contracts may name anything a
+    // function body can: a global const, a function declared later in the
+    // file. Only their prototypes belong with the type; the bodies are emitted
+    // with every other function body (CodeGen_emit_machine_transitions, from
+    // CodeGen_emit_fn_bodies), after every declaration they can reference.
+    // Emitting them here, in the type phase, made `require n > LIMIT` reach GCC
+    // as "'LIMIT' undeclared" and `require is_ok(n)` as an implicit declaration.
+    for i in 0 .. node.children.length
+        mut child: *ASTNode = node.children[i]
+        if child.type == NodeType.BinaryOp or child.type == NodeType.TransitionDef
+            CodeGen_emit_transition_signature(cg, mname, child)
+            CodeGen_emit_line(cg, ";")
+        end
+    end
+end
+
+@doc(
+    purpose: "Emit the C signature of one machine transition — `Result_void <M>_<event>(<M>* self[, <param>...])` — with no terminator."
+    why: "Shared by the prototype (type phase) and the definition (body phase), so the two cannot disagree about a parameter's C type. @field(child)"
+    why: "Each parameter's type is written through the C-type printer a function's parameters are (CodeGen_emit_type_node). Its raw lexeme drops the type arguments that hang off the type node: `items: Vec<i64>` was emitted `Vec items`, a type GCC does not know."
+)
+fn CodeGen_emit_transition_signature(cg: *CodeGen, mname: string, child: *ASTNode)
+    CodeGen_emit4(cg, "Result_void ", mname, "_", child.lexeme)
+    CodeGen_emit3(cg, "(", mname, "* self")
+    if child.type == NodeType.TransitionDef
+        for pi in 0 .. child.children.length
+            CodeGen_emit(cg, ", ")
+            if child.children[pi].condition != null
+                CodeGen_emit_type_node(cg, child.children[pi].condition)
+            else
+                CodeGen_emit(cg, "i64")
+            end
+            CodeGen_emit2(cg, " ", ASTNode_c_name(child.children[pi]))
+        end
+        CodeGen_emit_site_param(cg, child, false)
+    end
+    CodeGen_emit(cg, ")")
+end
+
+@doc(
+    purpose: "Emit the `trace machines` event for one transition of a machine into state `dst`: its `from` is `self->state` rendered at run time, before the assignment."
+    why: "The traced source is the state the machine is IN when the event fires. A name fixed at codegen time cannot say that — a multi-origin arm (`Closed | Open -> Off`) fires from any of its sources — so both transition shapes call this one emitter rather than each naming a state. It renders through `__blitz_enum_json_<Machine>__State`, which CodeGen_emit_machine declares with the type, ahead of every transition body. @field(child) @field(dst)"
+    why: "Every other string the event prints is encoded by CodeGen_trace_json at this call site, and `from` by the same function over each declared state — so no string reaches the line unencoded, whatever a name is spelled with."
+)
+fn CodeGen_emit_trace_transition(cg: *CodeGen, mname: string, child: *ASTNode, dst: string, indent: string)
+    CodeGen_emit4(cg, indent, "_blitz_trace_transition(\"", CodeGen_trace_json(cg, mname), "\", \"")
+    CodeGen_emit4(cg, CodeGen_trace_json(cg, child.lexeme), "\", __blitz_enum_json_", mname, "__State(self->state), \"")
+    CodeGen_emit(cg, CodeGen_trace_json(cg, dst))
+    CodeGen_emit_line(cg, "\");")
+end
+
+@doc(
+    purpose: "Emit the `trace machines` event for one event REFUSED by its state guard: the machine and event, and the state it was fired from, read at run time."
+    why: "Every event fired on a machine is traced, whichever way it goes. A refusal changes no state and returns an Error the caller may never print, so without its own line the trace showed a refused event as if it had never been fired. Both transition shapes call this from their guard's failure path. @field(child)"
+)
+fn CodeGen_emit_trace_refused(cg: *CodeGen, mname: string, child: *ASTNode, indent: string)
+    CodeGen_emit4(cg, indent, "_blitz_trace_refused(\"", CodeGen_trace_json(cg, mname), "\", \"")
+    CodeGen_emit3(cg, CodeGen_trace_json(cg, child.lexeme), "\", __blitz_enum_json_", mname)
+    CodeGen_emit_line(cg, "__State(self->state));")
+end
+
+// EVIDENCE(machines-stage-codegen): writes the function of each event
+// EVIDENCE(machines-union-guard): the one function of a plain arm tests the first source, OR each further one
+@doc(
+    purpose: "Emit the BODIES of a machine's transition functions, whose prototypes CodeGen_emit_machine declared with the machine's type."
+    why: "Called from the function-body phase, so a transition's contract sees every global const and every function prototype — the same position a struct invariant checker's body already had to move to for the same reason. @field(node)"
+)
+fn CodeGen_emit_machine_transitions(cg: *CodeGen, node: *ASTNode)
+    const mname: string = node.lexeme
+    // Emit transition functions
+    for i in 0 .. node.children.length
+        mut child: *ASTNode = node.children[i]
+
+        if child.type == NodeType.BinaryOp
+            // Simple transition: Result_void Machine_event(Machine* self).
+            // Returns a value, not void, so firing an event from a state the
+            // machine cannot take it from is REPORTED rather than silently
+            // ignored — that silence let a terminal-state machine accept any
+            // event and stay put with no error at any layer. Same shape as the
+            // contracted TransitionDef below (one obvious way), and a transition
+            // is a contract: the verifier proves the graph, this guards the call
+            // site the verifier cannot see.
+            CodeGen_emit_transition_signature(cg, mname, child)
+            CodeGen_emit_line(cg, " {")
+            // The machine is reached through its pointer: checked on entry.
+            if CodeGen_tags(cg) CodeGen_emit_line(cg, "    self = __BLZ_PD(self);") end
+            // State guard: `self->state == M_A` for a single source, OR-extended
+            // with each extra source (`|| self->state == M_B ...`) for a
+            // multi-origin transition (children hold the additional sources).
+            CodeGen_emit4(cg, "    if (self->state == ", mname, "_", child.left.lexeme)
+            for si in 0 .. child.children.length
+                CodeGen_emit4(cg, " || self->state == ", mname, "_", child.children[si].lexeme)
+            end
+            CodeGen_emit_line(cg, ") {")
+            if CodeGen_traces_decl(cg, TRACE_MACHINES, mname)
+                CodeGen_emit_trace_transition(cg, mname, child, child.right.lexeme, "        ")
+            end
+            CodeGen_emit4(cg, "        self->state = ", mname, "_", child.right.lexeme)
+            CodeGen_emit_line(cg, ";")
+            CodeGen_emit_line(cg, "        return Ok_void();")
+            CodeGen_emit_line(cg, "    }")
+            if CodeGen_traces_decl(cg, TRACE_MACHINES, mname)
+                CodeGen_emit_trace_refused(cg, mname, child, "    ")
+            end
+            // The program prints this text, so it names the machine as its
+            // author wrote it (CodeGen_c_str_body), not its C name.
+            CodeGen_emit2(cg, "    return __blitz_fail_as(Result_void, MachineError_Refused, \"Invalid transition: ", CodeGen_c_str_body(cg, child.lexeme))
+            CodeGen_emit2(cg, " cannot fire from the current state of ", CodeGen_c_str_body(cg, mname))
+            CodeGen_emit_line(cg, "\");")
+            CodeGen_emit_line(cg, "}")
+        end
+
+        if child.type == NodeType.TransitionDef
+            // Contracted transition: Result_void Machine_event(Machine* self, params...)
+            // child->right = src state, child->condition = dst state
+            // child->left = RequireClause chain, child->alt_body = EnsureClause chain
+            // child->children = parameters
+
+            CodeGen_emit_transition_signature(cg, mname, child)
+            CodeGen_emit_line(cg, " {")
+            // The machine is reached through its pointer: checked on entry.
+            if CodeGen_tags(cg) CodeGen_emit_line(cg, "    self = __BLZ_PD(self);") end
+            // A transition's parameters are registered exactly as a function's
+            // are. They were emitted but never recorded, so a `require`/`ensure`
+            // predicate naming one had a receiver of unknown type — which only
+            // showed once the field separator started being read off that type
+            // instead of copied from the operator the author wrote.
+            CodeGen_register_var(cg, "self", mname.concat(cg.arena, "*"))
+            for pi in 0 .. child.children.length
+                if child.children[pi].condition != null
+                    CodeGen_register_binding(cg, child.children[pi], CodeGen_type_node_text(cg, child.children[pi].condition))
+                else
+                    CodeGen_register_binding(cg, child.children[pi], "i64")
+                end
+            end
+
+            // State guard: check source state
+            CodeGen_emit4(cg, "    if (self->state != ", mname, "_", child.right.lexeme)
+            CodeGen_emit_line(cg, ") {")
+            if CodeGen_traces_decl(cg, TRACE_MACHINES, mname)
+                CodeGen_emit_trace_refused(cg, mname, child, "        ")
+            end
+            CodeGen_emit2(cg, "        return __blitz_fail_as(Result_void, MachineError_Refused, \"Invalid transition: ", CodeGen_c_str_body(cg, child.lexeme))
+            CodeGen_emit2(cg, " requires state ", CodeGen_c_str_body(cg, child.right.lexeme))
+            CodeGen_emit_line(cg, "\");")
+            CodeGen_emit_line(cg, "    }")
+
+            // Preconditions stop naming the caller's site; postconditions name
+            // the event as the author wrote it (`Door.open`).
+            cg.site.contract_fn = mname.concat(cg.arena, ".").concat(cg.arena, child.lexeme)
+            cg.site.contract_decl = mname
+            const names_saved: CgNames = CodeGen_names_open(cg)
+            cg.indent_level = 1
+            CodeGen_emit_require_checks(cg, child)
+            cg.indent_level = 0
+
+            // Capture old() expressions from ensure clauses
+            cg.indent_level = 1
+            CodeGen_emit_old_captures(cg, child)
+            cg.indent_level = 0
+
+            // Perform state transition
+            if CodeGen_traces_decl(cg, TRACE_MACHINES, mname)
+                CodeGen_emit_trace_transition(cg, mname, child, ASTNode_condition_name(child), "    ")
+            end
+            CodeGen_emit4(cg, "    self->state = ", mname, "_", ASTNode_condition_name(child))
+            CodeGen_emit_line(cg, ";")
+
+            // Postconditions, after the state has moved.
+            mut ens: *ASTNode = child.alt_body
+            cg.indent_level = 1
+            loop
+                if ens == null break end
+                if ens.type == NodeType.EnsureClause
+                    CodeGen_emit_ensure_check(cg, ens)
+                end
+                ens = ens.right
+            end
+            cg.indent_level = 0
+
+            CodeGen_emit_line(cg, "    return Ok_void();")
+            CodeGen_emit_line(cg, "}")
+            CodeGen_names_close(cg, names_saved)
+        end
+    end
+end
+
+// ============================================================================
+// Call / invocation emission.
+// flatten_name + emit_method_call + emit_pipeline + emit_call form the
+// "how an invocation is emitted" cluster: leaf emitters called from
+// CodeGen_visit_expr / CodeGen_visit_stmt. Includes the closure call-site
+// rewrite + body-substitution + mut-capture threading hooks in emit_call.
+// ============================================================================
+
+// --- Flatten a dotted name (e.g. String.eq -> String_eq, TokenType.EOF -> TokenType_EOF) ---
+fn CodeGen_flatten_name(cg: *CodeGen, node: *ASTNode)
+    if node.type == NodeType.BinaryOp and node.lexeme.eq(".")
+        CodeGen_flatten_name(cg, node.left)
+        CodeGen_emit(cg, "_")
+        CodeGen_flatten_name(cg, node.right)
+    else
+        CodeGen_emit(cg, node.lexeme)
+    end
+end
+
+// The same name CodeGen_flatten_name would EMIT for a callee, returned as a
+// string instead. A plain Identifier answers its lexeme (already pre-mangled by
+// the parser for a generic call: `Vec_new<i64>` → `Vec_i64_new`); a dotted
+// namespace callee answers the flattened form (`String.concat` → `String_concat`,
+// the canonical call spelling). Anything else — a computed callee — answers ""
+// so callers that key off a resolved signature stay conservative.
+fn CodeGen_callee_flat_name(arena: *Arena, callee: *ASTNode) -> string
+    if callee == null return "" end
+    if callee.type == NodeType.Identifier return callee.lexeme end
+    if callee.type == NodeType.BinaryOp and callee.lexeme.eq(".")
+        const l: string = CodeGen_callee_flat_name(arena, callee.left)
+        const r: string = CodeGen_callee_flat_name(arena, callee.right)
+        if l.length == 0 or r.length == 0 return "" end
+        return String.concat(arena, l.concat(arena, "_"), r)
+    end
+    return ""
+end
+
+@doc(
+    purpose: "The parameter slot a string method's RECEIVER occupies in the emitted C call — 1 when the callee is arena-first, 0 otherwise."
+    why: "Read off the callee's DECLARED parameters (slot 0 an Arena pointer, slot 1 a string) instead of a name list. The list named three methods — concat, slice, fromChar — while std/string.blz declares thirteen that take the arena first, so the other ten lowered with the receiver in slot 0: `s.trim(a)` emitted String_trim(s, a) and reported E_ARG_TYPE against correct source."
+    why: "It also named fromChar, whose slot 1 is a u8 rather than a string. That method has no string receiver at all, so no dot form can reach it — the entry could only ever have mis-hoisted. Deriving from the signature drops it without a special case."
+    why: "Matched against the RECEIVER's own type rather than hardcoded to `string`, so the rule reaches every type. `JSON_push(arena, arr: *JSONNode, val)` is arena-first exactly like the thirteen string methods, and while this knew only `string` the dot form emitted the arena and the receiver in swapped order — the same defect the old name list caused, one type over. The `+ \"*\"` case is the auto-ref: a struct receiver is passed by address, so a `JSONNode` receiver fills a `*JSONNode` parameter."
+)
+fn CodeGen_recv_slot(cg: *CodeGen, callee: string, recv: *Ty) -> i64
+    if callee.length == 0 or recv == null return 0 end
+    mut sig: *RecvSig = cg.recv_sigs.get(callee) ?? null
+    if sig == null
+        sig = RecvSig_of(cg.arena, CodeGen_lookup_param_ty(cg, callee, 0), CodeGen_lookup_param_ty(cg, callee, 1))
+        cg.recv_sigs.insert(callee, sig)
+    end
+    if sig.arena_first == false return 0 end
+    return Recv_slot_rule(sig, recv, RecvSig_p1_same(sig, recv))
+end
+
+@doc(
+    purpose: "The parameter receiver call @field(node) passes its receiver in: for a generic template @field(dti) the checker's answer asked of the receiver's recorded type (TC_generic_recv_slot), for any other callee @field(sym) CodeGen_recv_slot over its declaration (@field(recv) the receiver's type)."
+    why: "Both are Recv_slot_rule over the callee's declared parameters. A generic instance's C symbol (`String_i64_tag`) is no top-level declaration the parameter lookup can read, so it was always lowered with the receiver first — `s.tag(&a, 5)` emitted the arena and the receiver swapped."
+)
+fn CodeGen_dot_recv_slot(cg: *CodeGen, node: *ASTNode, dti: i64, sym: string, recv: *Ty) -> i64
+    if dti >= 0
+        const tgi: i64 = TC_generic_index_by_name(cg.tc, cg.generic_store.names[dti])
+        const rt: *Ty = CodeGen_recorded_ty(cg, node.left)
+        if tgi >= 0 and rt != null return TC_generic_recv_slot(cg.tc, tgi, rt) end
+    end
+    return CodeGen_recv_slot(cg, sym, recv)
+end
+
+// --- Emit a Method Call (UFCS) ---
+@doc(
+    purpose: "The C symbol a NUMERIC receiver's method names — `x.sqrt()` on an f64 is `sqrt_f64`. Empty when nothing of that name exists."
+    why: "The SUFFIX form is not a second convention competing with the struct form's `Type_method` prefix — it is the one the standalone-generic mangler already produces, because `abs<f64>` IS `abs_f64`. std/math.blz's libm wrappers are named to match, so ONE rule resolves both the concrete wrappers and the four comparison generics: `x.sqrt()` and `x.abs()` need no separate cases."
+    why: "Existence is CHECKED, in the two places the name can come from — a top-level FunctionDef (the wrappers) or a generic template of the bare name (the generics). Emitting an unchecked `<method>_<type>` would turn every misspelled method on a number into a GCC implicit declaration, which is the failure E_UFCS_RECV exists to prevent."
+    why: "`string` is excluded even though it is a value type: its methods carry a `String_` PREFIX that the namespace path already resolves, and admitting it here would send `s.length()` looking for `length_string`."
+    why: "Every numeric width is a receiver, not just i64 and f64: an operation has its operands' exact type (R63 D1), so `(a * b).abs()` on two u64 is a u64 receiver and names `abs_u64`. A width nothing declares a method for (`x.sqrt()` on an f32 — std/math has sqrt_f64 only) answers \"\" and is E_UFCS_RECV, never a guess."
+)
+fn CodeGen_scalar_method_symbol(cg: *CodeGen, node: *ASTNode, dti: i64, recv_type: string, method: string) -> string
+    if TC_is_numeric_scalar(recv_type) == false return "" end
+    if method.length == 0 return "" end
+    const cand: string = CodeGen_module_member(cg, cg.site.src_file, String.concat(cg.arena, method.concat(cg.arena, "_"), recv_type))
+    if cg.program != null and CodeGen_decls(cg).fns.has(cand) return cand end
+    // A generic template of the bare method: the instance the receiver and the
+    // call's arguments bind, the one the collect pass registered — `cnt2_f64`
+    // for `n.cnt2(2.5)` on `cnt2<T>(x: i64, y: T)` — never `<method>_<receiver
+    // type>` read off the receiver alone.
+    return CodeGen_dot_instance_name(cg, node, dti)
+end
+
+// `prefix` is the symbol's own prefix — what `<prefix>_<method>` would emit —
+// so the string path asks about `String`, not about the type name `string`.
+//
+// A name starts with `<prefix>_` exactly when <prefix> is the text before one of
+// its `_`s, so the question is a lookup in the set of those texts. Both sets
+// only grow, so each index absorbs the items added since it last looked.
+@doc(
+    purpose: "Does this translation unit know the receiver type's API at all — is there ANY declaration of the form `<recv>_*` in scope?"
+    why: "A file compiles against its own import closure, and the preamble carries prototypes for stdlib functions the closure may not include: `src/scope.blz` imports only std/vec.blz, calls `sym.name.eq(name)`, and the `String_eq` prototype in lib/preamble.h is what makes that emit valid C. Asking `is String_eq declared?` answers NO there and the call is still correct, so the existence check needs a precondition, not an exemption list."
+    why: "The precondition is the compiler's own knowledge: when the unit declares no `String_*` at all it has no basis to call `String_nosuchmethod` absent, and stays quiet; when it declares some — the normal case, since a file that calls a type's methods imports that type's module — an unknown one is a real defect and is named. It fails toward the miss, which is the direction this codebase treats as the cheaper error: firing on correct code is worse."
+)
+fn CodeGen_type_api_in_scope(cg: *CodeGen, prefix: string) -> bool
+    if prefix.length == 0 return false end
+    for i in cg.api_prefixes_upto .. cg.declared_fns.items.length
+        const name: string = cg.declared_fns.items[i]
+        for k in 1 .. name.length
+            if name[k] == 95
+                const head: string = name.slice(cg.arena, 0, k)
+                if cg.api_prefixes.has(head) == false cg.api_prefixes.insert(head, 1) end
+            end
+        end
+    end
+    cg.api_prefixes_upto = cg.declared_fns.items.length
+    if cg.api_prefixes.has(prefix) return true end
+    // A generic's methods live on the TEMPLATE (`Vec_push`), so an instance
+    // (`Vec_i64`) never matches the prefix above until its bodies are emitted.
+    // Its struct does (CodeGen_method_struct_cut): the prefix is that struct,
+    // or one of its instances, whose C name's first segment is the struct's
+    // name (Ty_instance_name).
+    for ti in cg.api_bases_upto .. cg.generic_store.names.length
+        const tname: string = cg.generic_store.names[ti]
+        const cut: i64 = CodeGen_method_struct_cut(cg, tname)
+        if cut > 0
+            const base: string = tname.slice(cg.arena, 0, cut)
+            if cg.api_bases.has(base) == false cg.api_bases.insert(base, 1) end
+        end
+    end
+    cg.api_bases_upto = cg.generic_store.names.length
+    if cg.api_bases.has(prefix) return true end
+    const j: i64 = Ty_first_joint(prefix, 0)
+    return j < prefix.length and cg.api_bases.has(Ty_unsegment(cg.arena, prefix.slice(cg.arena, 0, j)))
+end
+
+@doc(
+    purpose: "The generic struct base a mangled receiver type instantiates — \"HashMap\" for \"HashMap_string_i64\" — or @field(recv) itself unchanged when it names no known generic struct instance."
+    why: "The foreign-prior table's receiver-typed rows are keyed on the DECLARED base (`HashMap`, `Vec`) an author reads and writes — but codegen's own receiver type is always the MANGLED instance by the time a call fails to resolve (the receiver's C name is its instance's). Un-mangling it is the same lookup CodeGen_type_api_in_scope already does for the same reason: a generic's methods live on the TEMPLATE, and the mangler always appends the type arguments to the base, so the base is read off the template store rather than kept as a second list of container names."
+)
+fn CodeGen_generic_receiver_base(cg: *CodeGen, recv: string) -> string
+    for ti in 0 .. cg.generic_store.names.length
+        const tname: string = cg.generic_store.names[ti]
+        const cut: i64 = CodeGen_method_struct_cut(cg, tname)
+        if cut <= 0 continue end
+        const base: string = tname.slice(cg.arena, 0, cut)
+        if recv.eq(base) return base end
+        if Ty_standalone_instance_of(recv, base) > 0 return base end
+    end
+    return recv
+end
+
+// Is @field(tname) a template that is a module's own member (its qualifier in
+// front of the type's name, PkgQ_original), named with @field(suffix), of the
+// type @field(recv) is, or is an instance of?
+fn CodeGen_module_template_covers(cg: *CodeGen, tname: string, recv: string, suffix: string) -> bool
+    if CodeGen_template_index_by_name(cg, tname) < 0 return false end
+    if tname.length <= suffix.length or tname.endsWith(suffix) == false return false end
+    const t_orig: string = PkgQ_original(cg.arena, tname)
+    if t_orig.length == 0 or t_orig.length >= tname.length or t_orig.length <= suffix.length return false end
+    const tbase: string = t_orig.slice(cg.arena, 0, t_orig.length - suffix.length)
+    return recv.eq(tbase) or Ty_standalone_instance_of(recv, tbase) > 0
+end
+
+@doc(
+    purpose: "Does the C symbol a UFCS call is about to name exist? False means the emission would be a call to a function nothing defines."
+    why: "E_UFCS_RECV used to ask only whether the RECEIVER had a type, so a resolved receiver plus an undeclared method emitted the mangled name anyway — `v.nosuchmethod(1)` reaching GCC as `implicit declaration of Vec_i64_nosuchmethod`, a symbol the author never wrote, reported against generated C. The numeric path already checked existence (CodeGen_scalar_method_symbol); this is the same question asked for the other receiver kinds."
+    why: "Every source a `<Type>_<method>` symbol can come from is consulted, and each is a REGISTRY rather than a list of names: @field(cg.declared_fns) holds every top-level fn, impl method, FFI declaration, machine event, union constructor, derived helper and struct allocator (all registered before any body emits); @field(cg.emitted) holds the monomorphized bodies already written; and the generic store answers for an instance whose body is emitted later. Unknown means unknown to all of them, so a new symbol source registers itself here by registering itself there."
+)
+fn CodeGen_ufcs_symbol_known(cg: *CodeGen, sym: string, recv: string, method: string) -> bool
+    if sym.length == 0 return true end
+    if NameSet_has(&cg.declared_fns, sym) return true end
+    if CodeGen_is_ffi_builtin(sym) return true end
+    if NameSet_has(&cg.emitted, sym) return true end
+    // A generic method arrives MANGLED (`Vec_i64_push`), and its body is emitted
+    // from the template `Vec_push` — which no registry of concrete names can
+    // answer for until that instantiation is drained. Ask the template store
+    // instead: a template `<B>_<method>` covers a receiver that IS `B` or is one
+    // of B's instances (`Vec_i64`, `HashMap_string_i64` — the mangler always
+    // appends the arguments to the base).
+    // A module's own private member of a type it does not own carries the
+    // module's qualifier in front of the type's name (`Mod_a__Vec_total`),
+    // and so does every instance of it: it covers that type, for the symbol
+    // of that one module only (CodeGen_module_member).
+    // The qualifier is read off the TEMPLATE the symbol names an instance of
+    // (Ty_standalone_instance_of), never out of the symbol's text, whose
+    // segments are escaped (Ty_instance_name).
+    const suffix: string = "_".concat(cg.arena, method)
+    const head: string = GenericTemplateRegistry_head(cg.tc.generics, recv)
+    if recv.length > 0 and CodeGen_template_index_by_name(cg, recv.concat(cg.arena, suffix)) >= 0 return true end
+    if head.length > 0 and CodeGen_template_index_by_name(cg, head.concat(cg.arena, suffix)) >= 0 return true end
+    if CodeGen_module_template_covers(cg, sym, recv, suffix) return true end
+    return CodeGen_module_template_covers(cg, GenericTemplateRegistry_head(cg.tc.generics, sym).clone(cg.arena), recv, suffix)
+end
+
+// The E_UFCS_RECV a RESOLVED receiver gets: its type is known, the method is
+// not. Kept beside the unresolved-receiver form below so the two stay one
+// diagnostic with one code — the reader's question is the same either way.
+fn CodeGen_error_unknown_method(cg: *CodeGen, node: *ASTNode, recv: string, method: string, sym: string)
+    // `s.len()`, `r.unwrap()`: a member another language taught answers from
+    // the foreign-prior table with the Blitz form, asked by the receiver's
+    // generic base (`HashMap`, not `HashMap_string_i64`).
+    const prior: string = ForeignPrior_member(cg.arena, Ty_named(cg.arena, CodeGen_generic_receiver_base(cg, recv)), method)
+    if prior.length > 0
+        CodeGen_error(cg, node.line, prior, "")
+        return
+    end
+    mut m: string = "E_UFCS_RECV: '".concat(cg.arena, recv)
+    m = m.concat(cg.arena, "' has no method '")
+    m = m.concat(cg.arena, method)
+    m = m.concat(cg.arena, "' — nothing declares `")
+    m = m.concat(cg.arena, sym)
+    m = m.concat(cg.arena, "`.")
+    mut h: string = "  hint: `recv.method()` names the C symbol `<receiver type>_<method>`, so this call would emit `"
+    h = h.concat(cg.arena, sym)
+    h = h.concat(cg.arena, "` — a function nothing defines.\n    Check the spelling, or add the `import` for the file that declares it (the prelude — ").concat(cg.arena, Prelude_names(cg.arena)).concat(cg.arena, " — needs none).\n    A method that takes a CLOSURE is not reachable through a receiver at all: write the prefix form (`Vec_sort<i64>(&v, cmp)`).")
+    CodeGen_error(cg, node.line, m, h)
+end
+
+@doc(
+    purpose: "Walk a receiver chain down to the IDENTIFIER whose own declaration a fix would annotate — the root binding under a field/index/method chain — or null when the chain bottoms out in something else (a bare call, a literal)."
+    why: "E_UFCS_RECV used to describe the general rule (what resolves, what does not) without ever naming the one thing the author had to change — so `parts.data[1].trim(a).toInt()` left the reader to find `parts` by hand. This recovers it: `.` / `->` / `?.` / `[]` all pass through to their LEFT operand, and a MethodCall passes through to its receiver, mirroring exactly the shapes a receiver's type is resolved through."
+)
+fn CodeGen_ufcs_root_binding(cg: *CodeGen, node: *ASTNode) -> *ASTNode
+    if node == null return null end
+    if node.type == NodeType.Identifier return node end
+    if node.type == NodeType.BinaryOp
+        if node.lexeme.eq(".") or node.lexeme.eq("->") or node.lexeme.eq("?.") or node.lexeme.eq("[]")
+            return CodeGen_ufcs_root_binding(cg, node.left)
+        end
+        return null
+    end
+    if node.type == NodeType.MethodCall
+        return CodeGen_ufcs_root_binding(cg, node.left)
+    end
+    return null
+end
+
+@doc(
+    purpose: "Emit the free @field(node) the author wrote as `unkept(...)` (ASTNode_unkept): the runtime's `__blitz_arena_reset_unkept` or `__blitz_arena_destroy_unkept`, handed the arena and the site as the author wrote it."
+    why: "It is the same free — the same cleanups run, the same memory goes — and one thing more: in a build `blz run` or `blz test` makes, the runtime retires what it frees, so a use of that memory after it stops the program, naming this site. A release build's `_unkept` free is the plain one (lib/preamble.h). The receiver is passed as the free's own parameter takes it: an `Arena` binding by its address, a `*Arena` as it is."
+)
+fn CodeGen_emit_unkept_free(cg: *CodeGen, node: *ASTNode)
+    const callee: string = ASTNode_callee_in(node, cg.substitution.inst_key)
+    if ArenaHint_is_free_op(callee) == false
+        // The typechecker reported it (E_UNKEPT): nothing is emitted for a call no stage resolved.
+        CodeGen_error(cg, node.line, "E_UNKEPT: `unkept(…)` is around a call that frees no arena", "")
+        return
+    end
+    if callee.eq(ARENA_KILL_OP)
+        CodeGen_emit(cg, "__blitz_arena_destroy_unkept(")
+    else
+        CodeGen_emit(cg, "__blitz_arena_reset_unkept(")
+    end
+    const recv_ty: *Ty = CodeGen_expr_ty(cg, node.left)
+    if recv_ty != null and recv_ty.ptrs == 0 CodeGen_emit(cg, "&") end
+    CodeGen_emit(cg, "(")
+    CodeGen_visit_expr(cg, node.left)
+    CodeGen_emit(cg, "), ")
+    CodeGen_emit(cg, CodeGen_site_literal(cg, CodeGen_at_site(cg, ContractVerifier_expr_str(cg.arena, node), node.line)))
+    CodeGen_emit(cg, ")")
+end
+
+@doc(
+    purpose: "The checker's TC_module_member asked in codegen: the calling module's own private member @field(sym) — `<module qualifier>Vec_total` — when the module of @field(file), the file the call is written in, declares one; else @field(sym)."
+    why: "Codegen builds a receiver call's symbol from the receiver's type, as the checker does, and must reach the same declaration. Where the checker records the callee (ASTNode.callee) it is that record already; where it records none — a receiver typed by a template's parameter, resolved per instantiation — this asks the checker's own question of codegen's tables, with the module read off the same boundary record (TC_qual_of_file), so the two passes cannot pick different members. @field(file) is passed, not read: the collect pass and the emit pass each know where they are."
+)
+fn CodeGen_module_member(cg: *CodeGen, file: string, sym: string) -> string
+    if cg.tc == null or sym.length == 0 return sym end
+    const q: string = TC_qual_of_file(cg.tc, file)
+    if q.length == 0 return sym end
+    const cand: string = PkgQ_apply(cg.arena, q, sym)
+    if cg.program != null and CodeGen_decls(cg).fns.has(cand) return cand end
+    if CodeGen_template_index_by_name(cg, cand) >= 0 return cand end
+    return sym
+end
+
+@doc(
+    purpose: "The namespace a static call's receiver @field(recv) names in the code being emitted: the type a template's parameter is bound to in this instance (`T.alloc(a)` in `mk<Hold>` is `Hold_alloc`), else the name as written."
+    why: "A static call on a type parameter names a different declaration per instance; the typechecker resolves it the same way in each instance walk (TC_param_namespace_call_name), and the flattened spelling `T_alloc` is a symbol nothing declares. @field(cg)"
+)
+fn CodeGen_namespace_text(cg: *CodeGen, recv: *ASTNode) -> string
+    const bound: *Ty = CodeGen_namespace_bound(cg, recv)
+    if bound != null return TC_namespace_of_ty(cg.arena, bound) end
+    return recv.lexeme
+end
+
+// The type the instance being emitted binds the namespace receiver @field(recv)
+// to, when it names a type parameter; null otherwise. @field(cg)
+fn CodeGen_namespace_bound(cg: *CodeGen, recv: *ASTNode) -> *Ty
+    if recv == null or recv.type != NodeType.Identifier return null end
+    for i in 0 .. cg.substitution.bound.names.length
+        if cg.substitution.bound.names[i].eq(recv.lexeme) return TyBindings_type(&cg.substitution.bound, i) end
+    end
+    return null
+end
+
+@doc(
+    purpose: "The C symbol of a static call @field(node) on a type parameter bound, in the instance being emitted, to a generic instance whose base has the method template (TC_param_static_template) — `Vec_f64_new` for `T.new(a, 4)` with `T = Vec<f64>` — else \"\"; @field(out_ti) receives the template's index."
+    why: "The typechecker binds the template from the instance's own arguments; this is that same answer named the way every instance is (CodeGen_mangled_instance_name), and the collect walk registers the instance under it, so the call and the body it calls agree. @field(cg)"
+)
+fn CodeGen_param_static_instance(cg: *CodeGen, node: *ASTNode, out_ti: *i64) -> string
+    raw(out_ti[0]) = 0 - 1
+    if cg.tc == null or node.left == null return "" end
+    const bound: *Ty = CodeGen_namespace_bound(cg, node.left)
+    if bound == null return "" end
+    const tgi: i64 = TC_param_static_template(cg.tc, bound, node.lexeme)
+    if tgi < 0 return "" end
+    const ti: i64 = CodeGen_template_index_by_name(cg, cg.tc.generics.names[tgi])
+    if ti < 0 return "" end
+    raw(out_ti[0]) = ti
+    mut bargs: Vec<*Ty> = Ty_args_list(cg.arena, bound)
+    return CodeGen_mangled_instance_name(cg, ti, Ty_tys_ident(cg.arena, &bargs))
+end
+
+fn CodeGen_emit_method_call(cg: *CodeGen, node: *ASTNode)
+    // A call written after `?.` is E_OPTIONAL_CALL wherever the typechecker
+    // walks; emitting it as a plain call would drop the `?` the author wrote.
+    if node.annex != null and node.annex.optional_call
+        CodeGen_error(cg, node.line, "E_OPTIONAL_CALL: `?.` reads a field through a pointer that may be null; it calls no method", "")
+        return
+    end
+    // A free written as `unkept(...)`.
+    if ASTNode_unkept(node)
+        CodeGen_emit_unkept_free(cg, node)
+        return
+    end
+    // An event fired on a member of a composition goes through its guards.
+    const cdef: *ASTNode = CodeGen_compose_route(cg, node)
+    if cdef != null
+        CodeGen_emit_compose_call(cg, node, cdef)
+        return
+    end
+    const method_name: string = node.lexeme
+    mut s_method: string = method_name
+    
+    // Check if the receiver is a Namespace/Static struct (starts with Uppercase A-Z)
+    mut is_static: bool = CodeGen_ident_is_namespace(cg, node.left)
+    
+    // --- Dynamic UFCS: look up receiver type ---
+    mut recv_ty: *Ty = null
+    mut used_dynamic: bool = false
+    if is_static == false and node.left != null
+        // The receiver's type is its record, the one the collect pass also
+        // reads — so the instance named here is the one it registered a body for.
+        recv_ty = CodeGen_expr_ty(cg, node.left)
+    end
+    // The generic template a receiver call names, asked once: the instance it
+    // performs, how its receiver is passed and whether it is `allocs` all read it.
+    const dti: i64 = CodeGen_dot_template_index(cg, node, cg.site.src_file)
+    
+    // The receiver's KIND is its type with every pointer level aside
+    // (`*Lexer` -> `Lexer`, `**string` -> `string`), the same reading the
+    // checker takes, so a pointer to a number, a string or a bool names its
+    // method by the rule the value does. The receiver's own type (`recv_ty`)
+    // still decides how it is PASSED.
+    mut clean_type: string = ""
+    if recv_ty != null clean_type = Ty_c(cg.ty_print, cg.arena, Ty_with_ptrs(cg.arena, recv_ty, 0)) end
+
+    // Value kinds are named by their kind, whatever the pointer depth.
+    mut is_value_type: bool = false
+    if clean_type.eq("string") or TC_is_numeric_scalar(clean_type) or clean_type.eq("bool")
+        is_value_type = true
+    end
+
+    // The typechecker makes every receiver call that takes a closure the prefix
+    // call it means (TC_receiver_call_become_prefix) or refuses it, and a fused
+    // chain is lowered whole, so none is lowered here: naming the method would
+    // emit a symbol with no instance behind it.
+    if ASTNode_has_closure_arg(node) and node.scope.length == 0 and is_static == false
+        CodeGen_error(cg, node.line, "internal: '".concat(cg.arena, method_name).concat(cg.arena, "' takes a closure and reached codegen as a receiver call, which has no instance to call."), "  hint: a compiler defect — report it with the source line.")
+        return
+    end
+
+    if recv_ty != null and is_value_type == false and is_static == false
+        // Struct type: construct Type_method and auto-inject &receiver
+        s_method = CodeGen_module_member(cg, cg.site.src_file, clean_type.concat(cg.arena, "_".concat(cg.arena, method_name)))
+        // A generic template names the instance the receiver and the call's
+        // arguments bind (CodeGen_dot_instance_name) — `Pair_f64_i64_second` for
+        // `Pair_second<B, A>` on a `Pair<i64, f64>`, `P_with_i64` on a plain
+        // struct — not `<receiver C type>_<method>`, which is that instance only
+        // when the template's parameters are the receiver's own, in order.
+        const dinst: string = CodeGen_dot_instance_name(cg, node, dti)
+        if dinst.length > 0 s_method = dinst end
+        used_dynamic = true
+
+        // A struct VALUE receiver is passed by address, and `&` needs an lvalue —
+        // which a CALL result is not. `b.bump().label(a)` emitted `&Box_bump(&b)`
+        // and GCC answered "lvalue required as unary '&' operand". Bind it to a
+        // temporary inside a statement expression first, the same shape the
+        // f-string path uses for a struct-returning call (ShowTmp). Nested chains
+        // nest their own blocks, so each link's temporary is scoped to its link.
+        //
+        // The `&` is the PARAMETER's: a receiver of a parameter declared by
+        // value (`Color_code(c: Color)`) is passed by value.
+        const rslot: i64 = CodeGen_dot_recv_slot(cg, node, dti, s_method, recv_ty)
+        const needs_ref: bool = (recv_ty == null or recv_ty.ptrs == 0) and CodeGen_recv_by_address(cg, node, dti, s_method, rslot, recv_ty) != 0
+        const is_rvalue: bool = CodeGen_expr_is_lvalue(cg, node.left) == false
+        mut wrapped: bool = false
+        if needs_ref and is_rvalue
+            wrapped = true
+            CodeGen_emit3(cg, "({ ", clean_type, " __blitz_recv_tmp = ")
+            CodeGen_visit_expr(cg, node.left)
+            CodeGen_emit(cg, "; ")
+        end
+
+        // The receiver resolved, so the symbol is NAMED — but naming it is not
+        // finding it. Emitting an unchecked `<Type>_<method>` is the shape that
+        // put `Vec_i64_nosuchmethod` and `Arena_yield` in front of GCC.
+        // (Where declarations of std/ were left out, none of a type's is no reason to
+        // stay quiet: what is reported there makes the compile start over.)
+        if CodeGen_type_api_in_scope(cg, clean_type) or cg.tc.named.reach != null
+            if CodeGen_ufcs_symbol_known(cg, s_method, clean_type, method_name) == false
+                CodeGen_error_unknown_method(cg, node, clean_type, method_name, s_method)
+                return
+            end
+        end
+        // A struct method can be arena-first too — `JSON_push(arena,
+        // arr, s)` — so the receiver's slot (rslot above) is read off the
+        // signature here as well, not assumed to be 0.
+        CodeGen_emit2(cg, s_method, "(")
+        if CodeGen_method_callee_is_allocs(cg, node, dti, s_method) CodeGen_emit_ambient_arg(cg, node, s_method, true) end
+        mut swi: i64 = 0
+        for p in 0 .. (node.children.length + 1)
+            if p > 0 CodeGen_emit(cg, ", ") end
+            if p == rslot
+                // Auto address-of: pass &receiver for struct VALUES only. A
+                // receiver that is already a pointer (registered type carries a
+                // trailing '*', e.g. a `sb: *StringBuilder` param) is passed
+                // as-is — `&` on it would produce a double pointer.
+                if needs_ref
+                    CodeGen_emit(cg, "&")
+                end
+                if wrapped
+                    CodeGen_emit(cg, "__blitz_recv_tmp")
+                else
+                    CodeGen_visit_expr(cg, node.left)
+                end
+            else
+                if CodeGen_autoref_arena_arg(cg, s_method, node.children[swi], p)
+                    CodeGen_emit(cg, "&")
+                end
+                CodeGen_visit_expr(cg, node.children[swi])
+                swi = swi + 1
+            end
+        end
+        CodeGen_emit_site_arg(cg, CodeGen_callee_site_kind(cg, s_method), node, false)
+        CodeGen_emit(cg, ")")
+        if wrapped
+            CodeGen_emit(cg, "; })")
+        end
+        return
+    end
+    
+    if clean_type.eq("string") and is_static == false
+        // String type: construct String_method, pass by value — or, for a
+        // generic template, the instance the call binds.
+        s_method = CodeGen_module_member(cg, cg.site.src_file, "String_".concat(cg.arena, method_name))
+        const sinst: string = CodeGen_dot_instance_name(cg, node, dti)
+        if sinst.length > 0 s_method = sinst end
+        used_dynamic = true
+
+        // Same question, same answer: a `string` receiver names `String_<method>`
+        // and `s.nosuchmethod()` used to reach GCC as an implicit declaration.
+        if CodeGen_type_api_in_scope(cg, "String") or cg.tc.named.reach != null
+            if CodeGen_ufcs_symbol_known(cg, s_method, "String", method_name) == false
+                CodeGen_error_unknown_method(cg, node, "string", method_name, s_method)
+                return
+            end
+        end
+
+        // Arena-first string methods, read off the callee's own parameters.
+        mut is_arena_str: bool = false
+        if CodeGen_dot_recv_slot(cg, node, dti, s_method, recv_ty) == 1
+            is_arena_str = true
+        end
+
+        mut sslot: i64 = 0
+        if is_arena_str sslot = 1 end
+        const s_tmp: bool = CodeGen_open_value_receiver(cg, node, dti, s_method, sslot, recv_ty)
+        CodeGen_emit2(cg, s_method, "(")
+        if CodeGen_method_callee_is_allocs(cg, node, dti, s_method) CodeGen_emit_ambient_arg(cg, node, s_method, true) end
+        if is_arena_str and node.children.length > 0
+            // The hoisted arena takes param slot 0; the receiver follows it.
+            if CodeGen_autoref_arena_arg(cg, s_method, node.children[0], 0)
+                CodeGen_emit(cg, "&")
+            end
+            CodeGen_visit_expr(cg, node.children[0]) // Arena
+            CodeGen_emit(cg, ", ")
+            CodeGen_emit_value_receiver(cg, node, dti, s_method, sslot, recv_ty, s_tmp)
+            for i in 1 .. node.children.length
+                CodeGen_emit(cg, ", ")
+                CodeGen_visit_expr(cg, node.children[i])
+            end
+        else
+            CodeGen_emit_value_receiver(cg, node, dti, s_method, sslot, recv_ty, s_tmp)
+            for i in 0 .. node.children.length
+                CodeGen_emit(cg, ", ")
+                CodeGen_visit_expr(cg, node.children[i])
+            end
+        end
+        CodeGen_emit_site_arg(cg, CodeGen_callee_site_kind(cg, s_method), node, false)
+        CodeGen_emit(cg, ")")
+        if s_tmp CodeGen_emit(cg, "; })") end
+        return
+    end
+    
+    // Nothing keyed on the METHOD NAME resolves a call here. Eighteen names used
+    // to map to String_* / StringBuilder_*, and they answered for whatever reached
+    // this point — a receiver whose type did not resolve, a scalar receiver, and a
+    // NAMESPACE call, which skips the type lookup above entirely. So `Doc.build(a,
+    // n)` emitted StringBuilder_build and GCC reported "too many arguments" against
+    // a symbol the author never wrote, while `Doc_build` sat declared in the same
+    // file. Eight of the eighteen (length, len, contains, slice, clear, build,
+    // append, eq) are also real methods on Vec, HashSet, Buffer or Pool, so the
+    // table decided BETWEEN types on a name they share.
+    //
+    // The receiver's resolved type selects the callee, or nothing does and
+    // E_UFCS_RECV says so below.
+
+    // If still not mapped and is static, flatten as Namespace_method
+    // The generic template this namespace call resolved to, or -1. Held past the
+    // rename below because the arena auto-ref needs the TEMPLATE to read its
+    // parameter types from — the mangled instance is a GenericDef, so the
+    // top-level FunctionDef lookup the auto-ref normally uses cannot see it.
+    mut tmpl_idx: i64 = 0 - 1
+    mut pti_slot: i64 = 0 - 1
+    const pinst: string = CodeGen_param_static_instance(cg, node, &pti_slot)
+    if is_static and s_method.eq(method_name) and pinst.length > 0
+        s_method = pinst
+        tmpl_idx = pti_slot
+    elif is_static and s_method.eq(method_name)
+        s_method = CodeGen_module_member(cg, cg.site.src_file, CodeGen_namespace_text(cg, node.left).concat(cg.arena, "_".concat(cg.arena, method_name)))
+        // `Vec.new(arena)` flattens to the TEMPLATE name `Vec_new`, which is
+        // not a C symbol — the instance is. Mangle it with the type arguments
+        // the binding declares, the same inference the prefix spelling gets.
+        const gi: i64 = CodeGen_template_index_by_name(cg, s_method)
+        if gi >= 0
+            // The instance the checker typed this call as — its slot's, else
+            // its arguments' (CodeGen_call_targs) — the same answer the prefix
+            // spelling reads, and the one the typechecker's E_TARG_CTX gate asks.
+            mut targs: Vec<*Ty> = CodeGen_call_tys(cg, node, gi, 0 - 1)
+            if targs.length > 0
+                const margs: string = Ty_tys_ident(cg.arena, &targs)
+                const inst: string = CodeGen_mangled_instance_name(cg, gi, margs)
+                if inst.length > 0
+                    s_method = inst
+                    tmpl_idx = gi
+                end
+            end
+        end
+    end
+    
+    // A NUMERIC receiver resolves last, and only where nothing else did: the
+    // struct path requires `is_value_type == false`, so a number fell straight
+    // through to the legacy name map and emitted the BARE method — `x.sqrt()`
+    // reaching GCC as an implicit declaration, or worse, silently binding libm's
+    // own `sqrt` with no Blitz declaration behind it.
+    if is_static == false and s_method.eq(method_name)
+        const scalar_sym: string = CodeGen_scalar_method_symbol(cg, node, dti, clean_type, method_name)
+        if scalar_sym.length > 0
+            s_method = scalar_sym
+        end
+    end
+    // A BOOL receiver is a value kind too, named the way the checker names it
+    // (TC_ufcs_call_name): the type's PREFIX, `bool_<method>`. It used to fall
+    // through here to the bare method name.
+    if is_static == false and s_method.eq(method_name) and clean_type.eq("bool")
+        const bool_sym: string = CodeGen_module_member(cg, cg.site.src_file, "bool_".concat(cg.arena, method_name))
+        if CodeGen_decls(cg).fns.has(bool_sym)
+            s_method = bool_sym
+        end
+    end
+
+    // Every path above that RESOLVED the call rewrote s_method into a prefixed C
+    // symbol. Reaching here with it still equal to the bare method name means a
+    // value receiver whose type nothing could supply, and the emission would be a
+    // call to a C function named after the method alone — which exists only by
+    // coincidence. That reached GCC as "implicit declaration of function 'push'",
+    // naming a symbol the author never wrote and pointing at generated C.
+    // A NUMERIC receiver whose method did not resolve is unresolvable too, even
+    // though the RECEIVER's type is known: nothing declares `<method>_<type>`, so
+    // the emission would be the bare method — `x.nosuchmethod()` reaching GCC as an
+    // implicit declaration. Admitting the dot on numbers makes that shape far more
+    // reachable, so it is diagnosed here rather than left to the linker.
+    mut scalar_unresolved: bool = false
+    if is_static == false and s_method.eq(method_name)
+        if TC_is_numeric_scalar(clean_type) or clean_type.eq("bool")
+            scalar_unresolved = true
+        end
+    end
+    if is_static == false and s_method.eq(method_name) and (recv_ty == null or scalar_unresolved)
+        mut m: string = "E_UFCS_RECV: "
+        // The receiver's own SOURCE TEXT, and — when the chain bottoms out in
+        // one — the ROOT binding a fix would annotate. Recovered before the
+        // branch so both the message and the hint below can name them; the old
+        // message described the general rule but never the one thing the
+        // author had to change, leaving even a short chain (`parts.data[1]`) to
+        // be found by hand.
+        const recv_src: string = ContractVerifier_expr_str(cg.arena, node.left)
+        mut root_node: *ASTNode = CodeGen_ufcs_root_binding(cg, node.left)
+        mut root: string = ""
+        if root_node != null root = root_node.lexeme end
+        if scalar_unresolved
+            m = m.concat(cg.arena, "'")
+            m = m.concat(cg.arena, clean_type)
+            m = m.concat(cg.arena, "' has no method '")
+            m = m.concat(cg.arena, method_name)
+            m = m.concat(cg.arena, "' — nothing declares `")
+            if clean_type.eq("bool")
+                m = m.concat(cg.arena, "bool_")
+                m = m.concat(cg.arena, method_name)
+            else
+                m = m.concat(cg.arena, method_name)
+                m = m.concat(cg.arena, "_")
+                m = m.concat(cg.arena, clean_type)
+            end
+            m = m.concat(cg.arena, "`.")
+        else
+            m = m.concat(cg.arena, "`")
+            m = m.concat(cg.arena, recv_src)
+            m = m.concat(cg.arena, "` has no resolvable type, so `.")
+            m = m.concat(cg.arena, method_name)
+            m = m.concat(cg.arena, "(...)` has no receiver type to prefix its call with.")
+        end
+        if scalar_unresolved
+            CodeGen_error(cg, node.line, m,
+                "  hint: a NUMERIC receiver resolves to the SUFFIX form `<method>_<type>` — the same name the standalone-generic mangler produces, so `x.sqrt()` is `sqrt_f64` and `x.abs()` is `abs_f64`.\n    Check the spelling, or import the std/ module that declares the wrapper — `import \"std/math.blz\"` for sqrt_f64, floor_f64 and the rest (only the prelude, ".concat(cg.arena, Prelude_names(cg.arena)).concat(cg.arena, ", needs no import)."))
+            return
+        end
+        // Annotating the root binding is the fix only when the root itself is
+        // untyped; a typed root with an untyped chain gets the general hint.
+        mut root_typed: bool = false
+        if CodeGen_expr_ty(cg, root_node) != null
+            root_typed = true
+        end
+        mut hint: string = ""
+        if root.length > 0 and root_typed == false
+            hint = "  hint: annotate `".concat(cg.arena, root)
+            hint = hint.concat(cg.arena, "`'s own declaration with an explicit type (`const ")
+            hint = hint.concat(cg.arena, root)
+            hint = hint.concat(cg.arena, ": <Type> = ...`) — or use the prefix form and pass the receiver explicitly, e.g. `<Owner>_")
+            hint = hint.concat(cg.arena, method_name)
+            hint = hint.concat(cg.arena, "(&(")
+            hint = hint.concat(cg.arena, recv_src)
+            hint = hint.concat(cg.arena, "), ...)`.\n    Do NOT bind a STRUCT receiver to a local to work around this: a struct receiver COPIES, so a mutating method would update the copy and leave the original untouched.")
+        else
+            hint = "  hint: a receiver's type resolves from a named binding, a literal, a field, or a call — this one does not. Bind it to an annotated local first (`const x: <Type> = ".concat(cg.arena, recv_src)
+            hint = hint.concat(cg.arena, "`), or use the prefix form and pass the receiver explicitly, e.g. `<Owner>_")
+            hint = hint.concat(cg.arena, method_name)
+            hint = hint.concat(cg.arena, "(&(")
+            hint = hint.concat(cg.arena, recv_src)
+            hint = hint.concat(cg.arena, "), ...)`.")
+        end
+        CodeGen_error(cg, node.line, m, hint)
+        return
+    end
+
+    mut is_arena_method: bool = false
+    if is_static == false and CodeGen_dot_recv_slot(cg, node, dti, s_method, recv_ty) == 1
+        is_arena_method = true
+    end
+    mut v_tmp: bool = false
+    mut vslot: i64 = 0
+    if is_arena_method vslot = 1 end
+    if is_static == false
+        v_tmp = CodeGen_open_value_receiver(cg, node, dti, s_method, vslot, recv_ty)
+    end
+
+    CodeGen_emit2(cg, s_method, "(")
+    // A receiver always follows the ambient arena; a namespace call's
+    // arguments may not.
+    mut amb_first: bool = false
+    if CodeGen_method_callee_is_allocs(cg, node, dti, s_method)
+        CodeGen_emit_ambient_arg(cg, node, s_method, is_static == false or node.children.length > 0)
+        amb_first = true
+    end
+
+    if is_static
+        // A NAMESPACE call (`String.concat(arena, ...)`) injects no receiver, so
+        // source-argument index == parameter index. This is the CANONICAL call
+        // spelling, and it reaches GCC as a raw `Arena` without the auto-ref.
+        for i in 0 .. node.children.length
+            mut wants_ref: bool = CodeGen_autoref_arena_arg(cg, s_method, node.children[i], i)
+            if wants_ref == false
+                wants_ref = CodeGen_template_arg_wants_arena_ref(cg, tmpl_idx, node.children[i], i)
+            end
+            if wants_ref
+                CodeGen_emit(cg, "&")
+            end
+            CodeGen_visit_expr(cg, node.children[i])
+            if i < (node.children.length - 1) CodeGen_emit(cg, ", ") end
+        end
+    else
+        // Normal UFCS method: inject receiver as first arg
+        if is_arena_method and node.children.length > 0
+            // The hoisted arena takes param slot 0; the receiver follows it.
+            if CodeGen_autoref_arena_arg(cg, s_method, node.children[0], 0)
+                CodeGen_emit(cg, "&")
+            end
+            CodeGen_visit_expr(cg, node.children[0]) // Arena
+            CodeGen_emit(cg, ", ")
+            CodeGen_emit_value_receiver(cg, node, dti, s_method, vslot, recv_ty, v_tmp)
+            for i in 1 .. node.children.length
+                CodeGen_emit(cg, ", ")
+                CodeGen_visit_expr(cg, node.children[i])
+            end
+        else
+            CodeGen_emit_value_receiver(cg, node, dti, s_method, vslot, recv_ty, v_tmp)
+            for i in 0 .. node.children.length
+                CodeGen_emit(cg, ", ")
+                // Param slot i + 1 — the receiver already took slot 0.
+                if CodeGen_autoref_arena_arg(cg, s_method, node.children[i], i + 1)
+                    CodeGen_emit(cg, "&")
+                end
+                CodeGen_visit_expr(cg, node.children[i])
+            end
+        end
+    end
+    CodeGen_emit_site_arg(cg, CodeGen_callee_site_kind(cg, s_method), node, is_static and node.children.length == 0 and amb_first == false)
+    CodeGen_emit(cg, ")")
+    if v_tmp CodeGen_emit(cg, "; })") end
+end
+
+@doc(
+    purpose: "Is the receiver of call @field(node), of type @field(recv), passed by ADDRESS to the parameter it fills (@field(slot)) of the function the call names as @field(sym)? 1 yes, 0 no, -1 when no declaration of that parameter is found."
+    why: "A receiver is passed as the parameter it fills declares — by address when that parameter is a pointer and the receiver is not, by value otherwise — the rule the checker states (TC_passes_by_address, asked here) and binds a generic receiver by (TC_dot_receiver_match). Codegen injected the `&` by the receiver's KIND instead: always for a struct or an enum, never for a number or a string, so `c.code()` on `Color_code(c: Color)` and `n.twice()` on `twice_f64(x: *f64)` both reached GCC as an incompatible argument."
+)
+fn CodeGen_recv_by_address(cg: *CodeGen, node: *ASTNode, dti: i64, sym: string, slot: i64, recv: *Ty) -> i64
+    mut declared: *Ty = null
+    if dti >= 0
+        const tgi: i64 = TC_generic_index_by_name(cg.tc, cg.generic_store.names[dti])
+        if tgi >= 0 declared = TC_recv_declared(cg.tc, tgi, slot) end
+    end
+    if declared == null declared = CodeGen_lookup_param_ty(cg, sym, slot) end
+    if declared == null return 0 - 1 end
+    if TC_passes_by_address(declared, recv) return 1 end
+    return 0
+end
+
+// Open the temporary a VALUE-kind receiver (a number, a string) passed by
+// address needs when it is not a place: `&` needs one. Emits
+// `({ <type> __blitz_recv_tmp = <receiver>; ` and answers true, so the caller
+// closes it after the call; false when the receiver is passed as written.
+fn CodeGen_open_value_receiver(cg: *CodeGen, node: *ASTNode, dti: i64, sym: string, slot: i64, recv: *Ty) -> bool
+    if recv == null or CodeGen_recv_by_address(cg, node, dti, sym, slot, recv) != 1 return false end
+    if CodeGen_expr_is_lvalue(cg, node.left) return false end
+    CodeGen_emit3(cg, "({ ", Ty_c(cg.ty_print, cg.arena, recv), " __blitz_recv_tmp = ")
+    CodeGen_visit_expr(cg, node.left)
+    CodeGen_emit(cg, "; ")
+    return true
+end
+
+// Emit the address of the place @field(e): of one in this frame, the address; of
+// one reached through a pointer, a pointer into arena memory, which carries its
+// page's tag as `&place` written out does.
+fn CodeGen_emit_place_address(cg: *CodeGen, e: *ASTNode)
+    if CodeGen_tags(cg) == false or CodeGen_place_in_frame(cg, e)
+        CodeGen_emit(cg, "&")
+        CodeGen_visit_expr(cg, e)
+        return
+    end
+    CodeGen_emit(cg, "__BLZ_PTAG(&")
+    CodeGen_visit_expr(cg, e)
+    CodeGen_emit(cg, ")")
+end
+
+@doc(
+    purpose: "Declare @field(name), what the program's own code is handed for the value @field(e) of the struct whose C name is @field(ctype): a pointer to its place, or a temporary that holds the value (Operand_by_address, @field(later) the operand evaluated after it). Returns the C text of the pointer to hand on."
+    why: "The address is the program's to keep or to write through, as that of `f(&x)` is, so it is of `x` itself wherever `x` has a place: the address of a copy is dead when the construct ends, and the lowered form the verifiers read states `x` (#1724). Declared in the order the operands are evaluated, each once."
+)
+fn CodeGen_hold_handed(cg: *CodeGen, ctype: string, name: string, e: *ASTNode, later: *ASTNode) -> string
+    if Operand_by_address(cg.arena, e, later, &cg.substitution.bound)
+        CodeGen_emit4(cg, ctype, "* ", name, " = ")
+        CodeGen_emit_place_address(cg, e)
+        CodeGen_emit(cg, "; ")
+        return name
+    end
+    CodeGen_emit4(cg, ctype, " ", name, " = (")
+    CodeGen_visit_expr(cg, e)
+    CodeGen_emit(cg, "); ")
+    return "&".concat(cg.arena, name)
+end
+
+// Emit a VALUE-kind receiver as the parameter it fills takes it: by address
+// (the temporary CodeGen_open_value_receiver opened, when @field(tmp)), or by
+// value.
+fn CodeGen_emit_value_receiver(cg: *CodeGen, node: *ASTNode, dti: i64, sym: string, slot: i64, recv: *Ty, tmp: bool)
+    if tmp
+        CodeGen_emit(cg, "&__blitz_recv_tmp")
+        return
+    end
+    if recv != null and CodeGen_recv_by_address(cg, node, dti, sym, slot, recv) == 1
+        CodeGen_emit_place_address(cg, node.left)
+        return
+    end
+    CodeGen_visit_expr(cg, node.left)
+end
+
+// Normalize a type spelling to the trailing-star convention, so a parameter
+// written `*Arena` and a resolved expression type `Arena*` compare equal.
+fn CodeGen_norm_ptr_type(cg: *CodeGen, t: string) -> string
+    if t.length == 0 return t end
+    if t[0] != 42 return t end
+    return t.slice(cg.arena, 1, t.length).concat(cg.arena, "*")
+end
+
+@doc(
+    purpose: "The parameter slot a pipeline's PIPED value fills in the right-hand call of @field(node), whose callee is @field(fname): the checker's own judgment (TC_pipe_fit over TC_pipe_params), asked with the types the checker RECORDED for the piped value and the written arguments, under the current generic substitution. -1 when the callee's signature does not resolve or no arrangement fits."
+    why: "The slot is the checker's question, so codegen asks it the same way rather than keeping a second rule of its own. It used to: every numeric width shared one class here and nowhere in the checker, so `2.5 |> h(1)` on `h(a: i64, b: f64)` was judged as `h(1, 2.5)` and emitted as `h(2.5, 1)`; and a generic callee was never resolved, so `5 |> tagged<i64>(\"n\")` on `tagged<T>(label: string, x: T)` fell to the spelling rule and reached GCC as `tagged_i64(5, \"n\")`."
+    why: "Read under the substitution, so a pipeline in a generic body fills, in each instance, the slot that instance's types fit — as the checker's instance walk judges it."
+)
+fn CodeGen_pipe_inject_slot(cg: *CodeGen, fname: string, node: *ASTNode) -> i64
+    if fname.length == 0 return 0 - 1 end
+    const declared: Vec<*Ty> = TC_pipe_params(cg.tc, node.right, fname)
+    const written: i64 = node.right.children.length
+    if declared.length != written + 1 return 0 - 1 end
+    mut params: Vec<*Ty> = Vec.new(cg.arena, declared.length)
+    for p in 0 .. declared.length
+        params.push(CodeGen_subst_ty(cg, declared[p]))
+    end
+    mut args: Vec<*Ty> = Vec.new(cg.arena, written + 1)
+    for i in 0 .. written
+        args.push(TC_pipe_written_ty(cg.tc, node.right, i, CodeGen_recorded_ty(cg, node.right.children[i])))
+    end
+    return TC_pipe_fit(cg.tc, &params, CodeGen_recorded_ty(cg, node.left), &args)
+end
+
+@doc(
+    purpose: "The prefix FunctionCall stand-in a pipeline @field(node) spells: the right-hand call with the piped value placed in the parameter slot its type fits among the written arguments."
+    why: "Every pipeline — into a closure parameter, a plain/generic/namespace callee (with or without closure arguments), or a bare identifier `A |> B` — spells a prefix call, so building that stand-in once and handing it to CodeGen_emit_call_as lowers every piped call through the single ordinary call path, including per-call-site closure HOF specialization."
+    why: "The slot is the checker's judgment (TC_pipe_fit), read off the closure parameter's signature under the instance's substitution when the callee is a bound closure parameter, or via CodeGen_pipe_inject_slot for a named/generic/namespace callee; where none fits, the slot the checker reported against (TC_pipe_fallback_slot)."
+)
+fn CodeGen_pipeline_as_call(cg: *CodeGen, node: *ASTNode) -> *ASTNode
+    const rhs: *ASTNode = node.right
+    mut is_call: bool = false
+    mut call_name: string = rhs.lexeme
+    mut callee: *ASTNode = null
+    mut slot: i64 = 0 - 1
+    if rhs.type == NodeType.FunctionCall
+        is_call = true
+        if rhs.left != null
+            callee = rhs.left
+        else
+            callee = ASTNode.new(cg.arena, NodeType.Identifier, rhs.lexeme, rhs.line)
+        end
+        mut pb: *ClosureParamBinding = null
+        if rhs.left != null and rhs.left.type == NodeType.Identifier
+            pb = CodeGen_binding_named(cg, rhs.left.lexeme)
+        end
+        if pb != null
+            const sig: *ASTNode = pb.param.condition
+            if sig != null and sig.children.length == rhs.children.length + 1
+                mut params: Vec<*Ty> = Vec.new(cg.arena, sig.children.length)
+                for p in 0 .. sig.children.length
+                    params.push(CodeGen_subst_ty(cg, Ty_of_written(cg.arena, sig.children[p])))
+                end
+                mut args: Vec<*Ty> = Vec.new(cg.arena, rhs.children.length)
+                for i in 0 .. rhs.children.length
+                    args.push(TC_pipe_written_ty(cg.tc, rhs, i, CodeGen_recorded_ty(cg, rhs.children[i])))
+                end
+                slot = TC_pipe_fit(cg.tc, &params, CodeGen_recorded_ty(cg, node.left), &args)
+            end
+        else
+            slot = CodeGen_pipe_inject_slot(cg, rhs.lexeme, node)
+        end
+    elif rhs.type == NodeType.MethodCall and CodeGen_ident_is_namespace(cg, rhs.left)
+        is_call = true
+        call_name = CodeGen_namespace_text(cg, rhs.left).concat(cg.arena, "_").concat(cg.arena, rhs.lexeme)
+        mut pti_slot: i64 = 0 - 1
+        const pinst: string = CodeGen_param_static_instance(cg, rhs, &pti_slot)
+        if pinst.length > 0 call_name = pinst end
+        callee = ASTNode.new(cg.arena, NodeType.Identifier, call_name, rhs.line)
+        if pinst.length > 0
+            // The method template at the bound instance's own arguments, the
+            // parameters the checker fitted the piped value to (TC_pipe_params).
+            mut pparams: Vec<*Ty> = TC_generic_params_at(cg.tc, TC_generic_index_by_name(cg.tc, cg.generic_store.names[pti_slot]), Ty_args_list(cg.arena, CodeGen_namespace_bound(cg, rhs.left)))
+            mut pargs: Vec<*Ty> = Vec.new(cg.arena, rhs.children.length)
+            for i in 0 .. rhs.children.length
+                pargs.push(TC_pipe_written_ty(cg.tc, rhs, i, CodeGen_recorded_ty(cg, rhs.children[i])))
+            end
+            slot = TC_pipe_fit(cg.tc, &pparams, CodeGen_recorded_ty(cg, node.left), &pargs)
+        else
+            slot = CodeGen_pipe_inject_slot(cg, call_name, node)
+        end
+    end
+    mut call: *ASTNode = ASTNode_stand_in(cg.arena, rhs, NodeType.FunctionCall, call_name)
+    if is_call == false
+        if rhs.type == NodeType.Identifier
+            call.left = rhs
+        else
+            call.left = ASTNode.new(cg.arena, NodeType.Identifier, rhs.lexeme, rhs.line)
+        end
+        ASTNode_addChild(call, node.left)
+        return call
+    end
+    if slot < 0 slot = TC_pipe_fallback_slot(rhs) end
+    call.left = callee
+    mut wi: i64 = 0
+    for p in 0 .. (rhs.children.length + 1)
+        if p == slot
+            ASTNode_addChild(call, node.left)
+        else
+            ASTNode_addChild(call, rhs.children[wi])
+            wi = wi + 1
+        end
+    end
+    return call
+end
+
+@doc(
+    purpose: "Report a broken compiler invariant (`internal:`): the pipeline @field(node) is emitted with its piped value in @field(slot), and the typechecker recorded another (ASTNode_pipe_slot)."
+    why: "Every pass after the checker reads the call a pipeline spells off that record — the lifetime checker's keeps, frees and borrows among them (ASTNode_call_operand) — so the call it judged must be the call that runs. Codegen asks the arrangement again under its instance substitution; an answer that differs means a pass read a call other than the emitted one, which no program can reach through a correct compiler, so it carries no code (tools/lint_diag_codes.sh). An instance whose answer differs from another's is recorded as such (PIPE_SLOT_VARIES) and judged as such, so it is no disagreement here."
+)
+fn CodeGen_check_pipe_slot(cg: *CodeGen, node: *ASTNode, slot: i64)
+    const rec: i64 = ASTNode_pipe_slot(node.right)
+    if rec == slot or rec == PIPE_SLOT_VARIES return end
+    mut m: string = "internal: the pipeline into `".concat(cg.arena, node.right.lexeme)
+    m = m.concat(cg.arena, "` is emitted with its piped value in parameter slot ").concat(cg.arena, String.fromInt(cg.arena, slot))
+    if rec < 0
+        m = m.concat(cg.arena, ", and the typechecker recorded no slot for it.")
+    else
+        m = m.concat(cg.arena, ", and the typechecker recorded slot ").concat(cg.arena, String.fromInt(cg.arena, rec)).concat(cg.arena, ".")
+    end
+    CodeGen_error(cg, node.line, m, "It is a compiler defect: the lifetime checker judged a different call from the one emitted (TC_record_pipe).")
+end
+
+// --- Emit a Pipeline ---
+fn CodeGen_emit_pipeline(cg: *CodeGen, node: *ASTNode)
+    if node.right == null return end
+    const rhs: *ASTNode = node.right
+    const call: *ASTNode = CodeGen_pipeline_as_call(cg, node)
+    if rhs.type == NodeType.FunctionCall or (rhs.type == NodeType.MethodCall and CodeGen_ident_is_namespace(cg, rhs.left))
+        mut at: i64 = 0 - 1
+        for i in 0 .. call.children.length
+            if call.children[i] == node.left at = i end
+        end
+        CodeGen_check_pipe_slot(cg, node, at)
+    end
+    CodeGen_emit_call_as(cg, call, node)
+end
+
+@doc(
+    purpose: "The std/ function the @field(branch) branch of intrinsic @field(name) calls, read off the intrinsic table the typechecker required it from."
+    why: "Emitting the callee from a literal here is how a lowering came to depend on a std/ module with nothing checking the caller could see it; `blz lint-preamble` now rejects a std/ name in a literal of an intrinsic lowering. A row that lacks the branch is a compiler defect, reported as one rather than emitted as a guess."
+)
+fn CodeGen_intrinsic_std_callee(cg: *CodeGen, name: string, branch: string, line: i64) -> string
+    const callee: string = Intrinsic_std_callee(&cg.tc.intrinsics, name, branch)
+    if callee.length == 0
+        // A backstop for an invariant of the compiler — codegen's branch and
+        // the table's row disagree — not a diagnostic about the program, so it
+        // carries no user-facing code (like the union-member backstop in
+        // codegen_binop.blz), and `internal:` says so.
+        CodeGen_error(cg, line, "internal: intrinsic '".concat(cg.arena, name).concat(cg.arena, "' has no std/ callee for its ").concat(cg.arena, branch).concat(cg.arena, " branch in src/intrinsics.blz."), "It is a compiler defect — add the row's IntrinsicCall; the typechecker requires the callee from the same row.")
+    end
+    return callee
+end
+
+@doc(
+    purpose: "Emit the ambient arena an `allocs` callee @field(sym) takes as its hidden first argument — followed by `, ` when @field(more) arguments follow — or L013 when no ambient arena is in scope."
+    why: "An `allocs` function's C signature begins with `Arena* __blitz_arena`, whatever spelling calls it. Only the plain call path threaded it, so a receiver call (`f.label()`), a namespace call and a generic call written without type arguments (`Num_pair(9)`) called it one argument short and GCC reported `too few arguments`. Every call path asks this one helper, so the next spelling does too. The source is whatever CodeGen_resolve_ambient resolves — the innermost `with arena` block arena, else the caller's own __blitz_arena (allocs->allocs) or an explicit `*Arena` in scope."
+)
+fn CodeGen_emit_ambient_arg(cg: *CodeGen, node: *ASTNode, sym: string, more: bool)
+    mut amb_call: string = CodeGen_resolve_ambient(cg)
+    if amb_call.length == 0
+        mut named: string = ASTNode_callee_in(node, cg.substitution.inst_key)
+        if named.length == 0 named = sym end
+        CodeGen_error(cg, node.line, String.concat(cg.arena, "L013: call to `allocs` function '".concat(cg.arena, named), "' has no ambient arena to thread."), "  hint: call it from inside an `allocs` function or a `with arena(...) as a` block, or pass an explicit arena by being in a function with an `arena: *Arena` parameter.")
+        CodeGen_emit(cg, "__blitz_ambient_requires_allocs_or_with_arena")
+    else
+        CodeGen_emit(cg, amb_call)
+    end
+    if more CodeGen_emit(cg, ", ") end
+end
+
+// Is the function that the call @field(node) names, written before its arguments, an
+// `allocs` one? Asked of the declaration that the typechecker recorded: the name in the C
+// is the instance's (`save_i64`), which another template may have for its own. A call that
+// codegen made has no record, and names what it calls.
+fn CodeGen_call_is_allocs(cg: *CodeGen, node: *ASTNode) -> bool
+    if node.left == null or node.left.type != NodeType.Identifier or cg.program == null return false end
+    const d: *ASTNode = CodeGen_decls(cg).callables.get(ASTNode_callee_in(node, cg.substitution.inst_key)) ?? null
+    if d != null return d.is_allocs end
+    return CodeGen_fn_is_allocs(cg, node.left.lexeme)
+end
+
+// Is the function dot-form call @field(node) names as @field(sym) declared
+// `allocs`? A generic template — @field(dti), CodeGen_dot_template_index —
+// answers for its instances: a receiver call's instance (`Box_i64_pair`) does
+// not begin with its template's name, so the template is asked directly.
+fn CodeGen_method_callee_is_allocs(cg: *CodeGen, node: *ASTNode, dti: i64, sym: string) -> bool
+    if dti >= 0
+        mut tmpl: *ASTNode = cg.generic_store.templates[dti]
+        return tmpl.body.is_allocs
+    end
+    return CodeGen_fn_is_allocs(cg, sym)
+end
+
+// --- Emit a function call ---
+// Resolve the concrete key type K for the __key_hash/__key_eq intrinsics —
+// the FIRST type param of the enclosing generic instantiation (same dispatch
+// as __deep_clone_into). Emits a CodegenError and returns "" for key types
+// the design rejects: float keys (NaN/precision footgun — the
+// float-range-pattern stance) and raw-pointer keys (the pointee's arena
+// lifetime is invisible to the map — store the value or a PoolKey<T>).
+fn CodeGen_key_type_for_intrinsic(cg: *CodeGen, name: string, line: i64) -> string
+    mut kt: *Ty = null
+    if cg.substitution != null
+        if cg.substitution.bound.names.length > 0
+            kt = TyBindings_type(&cg.substitution.bound, 0)
+        end
+    end
+    if kt == null
+        // A backstop for the same kind of invariant: the intrinsics exist only
+        // inside the stdlib's generic bodies.
+        CodeGen_error(cg, line, String.concat(cg.arena, "internal: intrinsic '".concat(cg.arena, name), "' used outside a generic instantiation (no active type substitution)."), "")
+        return ""
+    end
+    if Ty_is_named(kt, "f64") or Ty_is_named(kt, "f32")
+        CodeGen_error(cg, line, "E_MAP_KEY: float HashMap keys are rejected by design (NaN/precision make float equality a footgun - same stance as float range patterns).", "  hint: use an integer, string, or @derive(Equal, Hash) struct key.")
+        return ""
+    end
+    if kt.ptrs > 0
+        CodeGen_error(cg, line, "E_MAP_KEY: raw-pointer HashMap keys are rejected - the pointee's arena lifetime is invisible to the map.", "  hint: key by the value itself, or by a PoolKey<T> handle.")
+        return ""
+    end
+    const keyT: string = Ty_c(cg.ty_print, cg.arena, kt)
+    if CodeGen_key_has_dispatch(cg, keyT) == false
+        // Once per key type: every map operation the program instantiates
+        // reaches here, each at its own line of std/hashmap.blz.
+        const once: string = "E_MAP_KEY:".concat(cg.arena, keyT)
+        if cg.reported.has(once) return "" end
+        cg.reported.insert(once, 1)
+        mut msg: string = "E_MAP_KEY: HashMap key type '".concat(cg.arena, CodeGen_key_type_label(cg, keyT))
+        msg = msg.concat(cg.arena, "' has no hash and no equality: a key is a string, an integer, `char`, `bool`, an enum, or a struct with @derive(Equal, Hash).")
+        CodeGen_error(cg, line, msg, "  hint: key the map by an id of one of those kinds and keep this value as the map's value (`HashMap<i64, Order>`).")
+        return ""
+    end
+    return keyT
+end
+
+@doc(
+    purpose: "Does the key type C names @field(keyT) have one of the hash/equality lowerings `__key_hash` and `__key_eq` dispatch to — a string, a registered `struct` (whose derives the call checks), or a scalar `==` compares whole: an integer of any width, `char`, `bool`, an enum?"
+    why: "The scalar lowering casts the key to `i64` and compares it with `==`, which C defines on scalars only, so it is admitted by naming what IS a scalar, not by being what is left over. Reached as the leftover, every aggregate without a lowering of its own — a machine, a union, a resource, a generic instance such as `Vec<i64>` or `Pair<i64>` — reached the C compiler as an operand error inside std/hashmap.blz."
+)
+fn CodeGen_key_has_dispatch(cg: *CodeGen, keyT: string) -> bool
+    if keyT.eq("string") or keyT.eq("bool") or Ty_int_width(keyT) > 0 return true end
+    if CodeGen_enum_lookup(cg, keyT) != null return true end
+    const sdef: *ASTNode = StructRegistry_lookup(cg.structs, keyT)
+    return sdef != null and sdef.type == NodeType.StructDef
+end
+
+// The key type C names @field(keyT) as its author wrote it: a generic
+// instance as `Name<args>`, any other type by its own name.
+fn CodeGen_key_type_label(cg: *CodeGen, keyT: string) -> string
+    for gi in 0 .. cg.instantiations.names.length
+        if CodeGen_generic_struct_name(cg, gi).eq(keyT)
+            return cg.instantiations.names[gi].concat(cg.arena, "<").concat(cg.arena, cg.instantiations.targs_c[gi]).concat(cg.arena, ">")
+        end
+    end
+    return keyT
+end
+
+// True when `arg` is a VALUE-typed `Arena` identifier landing in parameter slot
+// `idx` of the already-resolved C function `fname`, which declares that slot
+// `*Arena`. In that case the call site auto-emits `&` (address-of), matching the
+// implicit `&` Blitz already does for UFCS receivers — so the canonical
+// `mut arena = Arena.new(...)` composes with the stdlib instead of
+// failing GCC.
+//
+// `idx` is the PARAMETER index, not the source-argument index: a UFCS call whose
+// receiver occupies slot 0 passes `i + 1`, and the arena-first string methods
+// (`s.concat(arena, ...)` → `String_concat(arena, s, ...)`) pass 0 for the arena
+// they hoist ahead of the receiver.
+//
+// The typechecker cannot catch the missing `&`: TC_types_assignable models the
+// value→pointer auto-ref, so it sees legal code — the `&` has to be emitted here
+// or GCC reports the mismatch against a C name the author never wrote.
+//
+// CONSERVATIVE by construction: it fires only when the arg is a value-`Arena`
+// local AND a signature actually resolves to `Arena*`, so by-value arena
+// transfer (a parameter declared `Arena`) and callees whose signature can't be
+// resolved are untouched.
+@doc(
+    purpose: "The declared type of a GENERIC template's parameter `idx`, found from an already-mangled call name; null when none matches."
+    why: "The receiver form of a generic call carries no type-argument nodes — the "
+         "parser already mangled them into the name — so the node-based "
+         "CodeGen_lookup_generic_param_ty cannot answer for it. Both manglings "
+         "the parser emits are reversed here, the same head/tail reconstruction "
+         "TC_generic_index_for_call uses; longest template name wins, since "
+         "`Vec_i64_push_grow` matches both `Vec_push` and `Vec_push_grow`. @field(mangled)"
+    why: "The type is the one written in the template, type parameters unsubstituted: "
+         "the one caller asks whether it is `*Arena`, which no type parameter is."
+)
+fn CodeGen_generic_param_ty_by_name(cg: *CodeGen, mangled: string, idx: i64) -> *Ty
+    if cg.program == null or mangled.length == 0 return null end
+    mut best: *Ty = null
+    mut best_len: i64 = 0 - 1
+    for i in 0 .. cg.program.children.length
+        mut g: *ASTNode = cg.program.children[i]
+        if g.type != NodeType.GenericDef continue end
+        if g.body == null or g.body.type != NodeType.FunctionDef continue end
+        const gname: string = g.body.lexeme
+        const glen: i64 = gname.length
+        if glen == 0 or mangled.length <= glen or mangled[0] != gname[0] continue end
+        // standalone (`assertOk<i64>` -> `assert_ok_i64`) or method-style
+        // (`Channel_recv<Msg>` -> `Channel_Msg_recv`), read as
+        // TC_generic_index_for_call reads it.
+        if Ty_standalone_instance_of(mangled, gname) < 0 and Ty_member_instance_of(mangled, gname) == false continue end
+        if glen <= best_len continue end
+        if idx >= g.body.children.length continue end
+        best = Ty_of_written(cg.arena, g.body.children[idx].condition)
+        best_len = glen
+    end
+    return best
+end
+
+@doc(
+    purpose: "Does @field(node) evaluate to an arena VALUE (`Arena`, not `*Arena`), as the typechecker recorded it?"
+    why: "The one place codegen asks it: an arena value passed where a pointer is wanted is address-of'd (CodeGen_autoref_arena_arg, CodeGen_arg_wants_arena_ptr), and a call that yields one from a runtime constructor makes a new arena (CodeGen_call_makes_arena)."
+)
+fn CodeGen_expr_is_arena(cg: *CodeGen, node: *ASTNode) -> bool
+    return Ty_is_named(CodeGen_expr_ty(cg, node), "Arena")
+end
+
+fn CodeGen_autoref_arena_arg(cg: *CodeGen, fname: string, arg: *ASTNode, idx: i64) -> bool
+    if arg == null or arg.type != NodeType.Identifier return false end
+    if fname.length == 0 return false end
+    // A slot the typechecker recorded is CodeGen_visit_expr's, which writes the
+    // `&` itself (CodeGen_slot_autoref); the signature lookups below answer an
+    // argument whose slot no check recorded.
+    if CodeGen_slot_autoref(cg, arg) return false end
+    if CodeGen_expr_is_arena(cg, arg) == false return false end
+    if Ty_is_arena_ptr(CodeGen_lookup_param_ty(cg, fname, idx)) return true end
+    // A GENERIC callee declares as a GenericDef, which the FunctionDef lookup
+    // above misses entirely. The fallback lives HERE rather than at the call
+    // sites so every spelling inherits it: the FunctionCall path had gained its
+    // own generic fallback (CodeGen_arg_wants_arena_ptr) while the three UFCS
+    // arg loops kept calling this predicate bare — so `Channel_recv<Msg>(&ch,
+    // arena)` auto-ref'd and `ch.recv(arena)`, the spelling the docs tell you to
+    // write, did not, reaching GCC as "incompatible type for argument 2".
+    if Ty_is_arena_ptr(CodeGen_generic_param_ty_by_name(cg, fname, idx)) return true end
+    // A callee with no FunctionDef in the tree still has a signature: one the
+    // typechecker registered, or — for the helpers the compiler generates per
+    // struct (`<Struct>_alloc`, `_clone`, `_toString`) — the one the generator
+    // fixes (TC_type_helper_param). `Foo.alloc(a)` on a `with arena` binding
+    // typechecked and then reached GCC without its `&`, because the only
+    // signatures consulted here were written ones.
+    if Ty_is_arena_ptr(FnSigRegistry_param_type(cg.tc.fn_sigs, fname, idx)) return true end
+    return TC_type_helper_param(cg.tc, fname, idx).eq("Arena*")
+end
+
+// The FunctionCall-node form of the rule above. The callee's signature is
+// resolved through three spellings, because a value arena is passed to all three
+// and the C parameter is `Arena*` in every case:
+//   1. a plain identifier      — `String_concat(arena, ...)`
+//   2. a dotted callee         — flattened to `Recv_method` (the namespace form
+//      that parses as a FunctionCall rather than a MethodCall)
+//   3. a generic instantiation — `Vec_new<i64>(arena, 4)`, whose lexeme is the
+//      parser-mangled `Vec_i64_new` and whose declaration is a GenericDef, so
+//      the top-level FunctionDef lookup misses it entirely
+// Spelling 3 is why the canonical value-arena form used to compose with the
+// stateless stdlib but not with the generic container constructors — the more
+// common shape by far.
+fn CodeGen_arg_wants_arena_ptr(cg: *CodeGen, node: *ASTNode, i: i64) -> bool
+    if node.left == null return false end
+    mut arg: *ASTNode = node.children[i]
+    if arg.type != NodeType.Identifier return false end
+    // A recorded slot is CodeGen_visit_expr's `&` (CodeGen_slot_autoref).
+    if CodeGen_slot_autoref(cg, arg) return false end
+    if CodeGen_expr_is_arena(cg, arg) == false return false end
+    const name: string = CodeGen_callee_flat_name(cg.arena, node.left)
+    if CodeGen_autoref_arena_arg(cg, name, arg, i) return true end
+    if node.left.type != NodeType.Identifier return false end
+    return Ty_is_arena_ptr(CodeGen_lookup_generic_param_ty(cg, node.left, i))
+end
+
+// The C type the active substitution binds the first type parameter to — the
+// T of the Channel<T> body being emitted — or "" when none is bound.
+fn CodeGen_intrinsic_t_ctype(cg: *CodeGen) -> string
+    return Ty_c(cg.ty_print, cg.arena, CodeGen_intrinsic_t_ty(cg))
+end
+
+// The type the active substitution binds the first type parameter to, or null.
+fn CodeGen_intrinsic_t_ty(cg: *CodeGen) -> *Ty
+    if cg.substitution == null return null end
+    if cg.substitution.param_types.length == 0 return null end
+    return TyBindings_type(&cg.substitution.bound, 0)
+end
+
+// The type `__deep_clone_into(value, arena)` copies: its operand's.
+fn CodeGen_deep_cloned_ty(cg: *CodeGen, call: *ASTNode) -> *Ty
+    if call.children.length == 0 return null end
+    return CodeGen_recorded_ty(cg, call.children[0])
+end
+
+// The four intrinsics that exist only inside generic stdlib bodies. Each is
+// dispatched on the ACTIVE TYPE PARAMETER rather than on an argument: the
+// substitution context is live while a Channel<T> or HashMap<K, V> body is
+// being emitted, which is what lets one generic body reach the per-T function
+// name (`<T>__deep_clone`, `<K>_hash`) without ever naming it.
+//
+// Returns true when the call was one of them and has been emitted — including
+// the diagnostic paths, which emit a `0` placeholder so the C stays parseable
+// after CodeGen_error has recorded the real complaint.
+fn CodeGen_emit_generic_intrinsic(cg: *CodeGen, node: *ASTNode) -> bool
+    if node.left == null or node.left.type != NodeType.Identifier return false end
+    if Intrinsic_is(&cg.tc.intrinsics, node.left.lexeme) == false return false end
+    // Intrinsic: `__deep_clone_into(value, arena)` lowers to the deep copy of
+    // `value` into `arena`, dispatched on the type the checker recorded on the
+    // value, under this instance's arguments (a Channel's payload, a
+    // container's element, a map's key and its value alike)
+    // by CodeGen_dc_allocates — the predicate that decided which
+    // `<T>__deep_clone` functions exist: a T whose copy allocates calls its own
+    // (`String_new` for a string), any other T is its bit copy. Keeps the
+    // generic stdlib body free of the per-T function name.
+    if node.left != null and node.left.type == NodeType.Identifier and node.left.lexeme.eq("__deep_clone_into")
+        const dcT: *Ty = CodeGen_deep_cloned_ty(cg, node)
+        if CodeGen_dc_allocates(cg, dcT) == false
+            CodeGen_visit_expr(cg, node.children[0])
+        else
+            // Bind both operands once, then copy through the one per-member
+            // rule (CodeGen_dc_copy_expr) — the same expression a field or an
+            // element of this type gets. A payload carries no pointer (L007),
+            // so no Clone memo is in play.
+            CodeGen_emit3(cg, "({ ", Ty_c(cg.ty_print, cg.arena, dcT), " __dci_v = (")
+            CodeGen_visit_expr(cg, node.children[0])
+            CodeGen_emit(cg, "); Arena* __dci_a = (")
+            CodeGen_visit_expr(cg, node.children[1])
+            CodeGen_emit3(cg, "); ", CodeGen_dc_copy_expr(cg, dcT, "__dci_v", "__dci_a", DcMemo.None), "; })")
+        end
+        return true
+    end
+    // Intrinsic: `__channel_slab_bytes()` lowers to the initial size of a
+    // slot's slab for the active Channel<T>: 256 bytes when T's transit copy
+    // allocates (it is made into the slot's slab), 0 when it is a bit copy, so
+    // blitz_channel_new skips the slab pool entirely and the channel keeps its
+    // zero-overhead path. The same predicate as __deep_clone_into, so a channel
+    // has a slab exactly when its copy has something to put in one. The slab
+    // starts small and the runtime grows it to what crosses the slot
+    // (__blitz_channel_slab, __blitz_channel_slab_reset): measured on a bgrep
+    // search, 256 B and 1 KB tie and 4 KB costs 9 ms more, while 2 KB, 256 KB
+    // and 100-string messages stream at the old 64 KB speed.
+    // EVIDENCE(memint-slabs): a slab only where T's copy allocates
+    if node.left != null and node.left.type == NodeType.Identifier and node.left.lexeme.eq("__channel_slab_bytes")
+        if CodeGen_dc_allocates(cg, CodeGen_intrinsic_t_ty(cg))
+            CodeGen_emit(cg, "256")
+        else
+            CodeGen_emit(cg, "0")
+        end
+        return true
+    end
+    // Intrinsic: `__key_hash(k)` → non-negative i64 hash of k, dispatched on
+    // the FIRST type param of the enclosing generic fn (K in HashMap<K, V>
+    // stdlib bodies — same mechanism as __deep_clone_into). string →
+    // String_keyHash; a struct → <K>_hash, derived or the author's, handed the
+    // key's own address (CodeGen_hold_handed), masked non-negative; any other scalar
+    // (integers, bool, char, enums) → __blitz_hash_i64 splitmix64 mixer.
+    if node.left != null and node.left.type == NodeType.Identifier and node.left.lexeme.eq("__key_hash")
+        const hkT: string = CodeGen_key_type_for_intrinsic(cg, "__key_hash", node.line)
+        if hkT.length == 0
+            CodeGen_emit(cg, "0")
+            return true
+        end
+        if hkT.eq("string")
+            // Masked non-negative like the struct/scalar paths below: every
+            // key hash HashMap reads is non-negative.
+            CodeGen_emit3(cg, "(", CodeGen_intrinsic_std_callee(cg, "__key_hash", "string", node.line), "(")
+            CodeGen_visit_expr(cg, node.children[0])
+            CodeGen_emit(cg, ") & 0x7FFFFFFFFFFFFFFFLL)")
+        elif StructRegistry_lookup(cg.structs, hkT) != null
+            if CodeGen_struct_derives_trait(cg, hkT, "Hash") == false
+                CodeGen_error(cg, node.line, String.concat(cg.arena, "E_MAP_KEY: HashMap key type '".concat(cg.arena, hkT), "' does not @derive(Hash)."), "  hint: add @derive(Equal, Hash) to the struct to use it as a HashMap key.")
+                CodeGen_emit(cg, "0")
+                return true
+            end
+            CodeGen_emit(cg, "({ ")
+            const key: string = CodeGen_hold_handed(cg, hkT, "__bk", node.children[0], null)
+            CodeGen_emit4(cg, "(i64)(", hkT, "_hash(", key)
+            CodeGen_emit(cg, ") & 0x7FFFFFFFFFFFFFFFULL); })")
+        else
+            CodeGen_emit(cg, "__blitz_hash_i64((i64)(")
+            CodeGen_visit_expr(cg, node.children[0])
+            CodeGen_emit(cg, "))")
+        end
+        return true
+    end
+    // Intrinsic: `__key_eq(a, b)` → bool key equality, same dispatch as
+    // __key_hash (string → String_eq; @derive(Equal) struct → <K>_equal;
+    // scalar → plain ==).
+    if node.left != null and node.left.type == NodeType.Identifier and node.left.lexeme.eq("__key_eq")
+        const ekT: string = CodeGen_key_type_for_intrinsic(cg, "__key_eq", node.line)
+        if ekT.length == 0
+            CodeGen_emit(cg, "false")
+            return true
+        end
+        if ekT.eq("string")
+            CodeGen_emit2(cg, CodeGen_intrinsic_std_callee(cg, "__key_eq", "string", node.line), "(")
+            CodeGen_visit_expr(cg, node.children[0])
+            CodeGen_emit(cg, ", ")
+            CodeGen_visit_expr(cg, node.children[1])
+            CodeGen_emit(cg, ")")
+        elif StructRegistry_lookup(cg.structs, ekT) != null
+            if CodeGen_struct_derives_trait(cg, ekT, "Equal") == false
+                CodeGen_error(cg, node.line, String.concat(cg.arena, "E_MAP_KEY: HashMap key type '".concat(cg.arena, ekT), "' does not @derive(Equal)."), "  hint: add @derive(Equal, Hash) to the struct to use it as a HashMap key.")
+                CodeGen_emit(cg, "false")
+                return true
+            end
+            CodeGen_emit(cg, "({ ")
+            const ka: string = CodeGen_hold_handed(cg, ekT, "__ba", node.children[0], node.children[1])
+            const kb: string = CodeGen_hold_handed(cg, ekT, "__bb", node.children[1], null)
+            CodeGen_emit4(cg, ekT, "_equal(", ka, ", ")
+            CodeGen_emit2(cg, kb, "); })")
+        else
+            CodeGen_emit(cg, "((")
+            CodeGen_visit_expr(cg, node.children[0])
+            CodeGen_emit(cg, ") == (")
+            CodeGen_visit_expr(cg, node.children[1])
+            CodeGen_emit(cg, "))")
+        end
+        return true
+    end
+    return false
+end
+
+// The four type-dispatched print builtins (std/io.blz) — the shape
+// CodeGen_emit_call's enum-rendering rewrite applies to.
+fn CodeGen_is_print_builtin(name: string) -> bool
+    return name.eq("println") or name.eq("print") or name.eq("eprintln") or name.eq("eprint")
+end
+
+@doc(
+    purpose: "Is @field(node)'s Blitz type `bool`, as the typechecker recorded it?"
+    why: "C gives a comparison, `and`/`or` and `not` the type `int`, so a consumer that dispatches on the C type — `println`'s `_Generic`, the assert diff — read a Blitz bool as a number and printed `1`. The record says `bool` for every one of them, so the answer is read, not re-derived from the operator."
+)
+fn CodeGen_expr_is_bool(cg: *CodeGen, node: *ASTNode) -> bool
+    if node == null return false end
+    return Ty_is_named(CodeGen_recorded_ty(cg, node), "bool")
+end
+
+// A runtime allocator's pointer, as Blitz code receives it, carries its page's
+// tag (__BLZ_PTAG): the callee is a function or type macro lib/preamble.h
+// implements, its first parameter is the arena, and what it returns is a
+// pointer — read off the signature, so the runtime and foreign C that call the
+// same function get the bare address.
+fn CodeGen_emit_call(cg: *CodeGen, node: *ASTNode)
+    if CodeGen_tags(cg) and CodeGen_call_tags_arena_ptr(cg, node)
+        CodeGen_emit(cg, "__BLZ_PTAG_NEW(")
+        CodeGen_emit_call_body(cg, node, node)
+        CodeGen_emit(cg, ")")
+        return
+    end
+    CodeGen_emit_call_body(cg, node, node)
+end
+
+@doc(
+    purpose: "Emit call @field(node) with @field(site) as the contract call-site AST node (identical to @field(node) for ordinary calls, the enclosing Pipeline for piped calls)."
+)
+fn CodeGen_emit_call_as(cg: *CodeGen, node: *ASTNode, site: *ASTNode)
+    if CodeGen_tags(cg) and CodeGen_call_tags_arena_ptr(cg, node)
+        CodeGen_emit(cg, "__BLZ_PTAG_NEW(")
+        CodeGen_emit_call_body(cg, node, site)
+        CodeGen_emit(cg, ")")
+        return
+    end
+    CodeGen_emit_call_body(cg, node, site)
+end
+
+fn CodeGen_emit_call_body(cg: *CodeGen, node: *ASTNode, site: *ASTNode)
+    if CodeGen_emit_generic_intrinsic(cg, node) return end
+    // A print of a BOOL-valued expression hands `_Generic` a C `bool`, not
+    // the `int` C's comparison and logical operators produce — which printed
+    // `println(x == 3)` as `1` while `const b: bool = x == 3` then
+    // `println(b)` printed `true`.
+    if node.left != null and node.left.type == NodeType.Identifier and node.children.length == 1 and CodeGen_is_print_builtin(node.left.lexeme)
+        if CodeGen_expr_is_bool(cg, node.children[0])
+            CodeGen_emit2(cg, node.left.lexeme, "((bool)(")
+            CodeGen_visit_expr(cg, node.children[0])
+            CodeGen_emit(cg, "))")
+            return
+        end
+    end
+    // A monomorphized `Ok<R>(...)` whose R resolved to void. Result<void> has
+    // no payload, so its constructor takes no operand — see CodeGen_emit_ok_void.
+    if CodeGen_call_is_ok_void(cg, node)
+        CodeGen_emit_ok_void(cg, node)
+        return
+    end
+    // print/println/eprint/eprintln of an enum-like value (a real `enum`, or a
+    // machine's `.state`): rewrite the single argument to its pre-rendered
+    // NAME so the C `_Generic` dispatch in lib/preamble.h — which has no enum
+    // case — never sees the raw value and silently prints its ordinal (an
+    // enum's C representation is compatible with an unsigned integer type, so
+    // it fell into the plain-integer branch with no diagnostic anywhere).
+    // No ambient arena needed: `__blitz_enum_print_<T>` (CodeGen_emit_enum_print)
+    // is the print-only sibling of `__blitz_enum_str_<T>` — every named case
+    // returns a STATIC string, and its out-of-range fallback formats into a
+    // thread-local buffer instead of allocating. `@derive(Show)` and
+    // f-strings still call the Arena-taking `__blitz_enum_str_<T>` (they build
+    // a string that outlives this one call); this rewrite is print's alone.
+    if node.left != null and node.left.type == NodeType.Identifier and node.children.length == 1 and CodeGen_is_print_builtin(node.left.lexeme)
+        const penum_tn: string = CodeGen_print_arg_enum_type_name(cg, node.children[0])
+        if penum_tn.length > 0
+            CodeGen_emit3(cg, node.left.lexeme, "(__blitz_enum_print_", penum_tn)
+            CodeGen_emit(cg, "(")
+            CodeGen_visit_expr(cg, node.children[0])
+            CodeGen_emit(cg, "))")
+            return
+        end
+    end
+    // Call-site rewrite: a call to a closure-HOF (tagged in ->scope by the
+    // collection pre-pass) lowers to a call to the per-call-site monomorphized
+    // instance, dropping the FunctionLiteral argument — it's baked into the
+    // instance via a sibling helper.
+    if CodeGen_is_closure_site_call(node)
+        // The instance for THIS emission. A site outside a template was named
+        // when it was collected; one inside a template is pointed at the
+        // instance made for the instantiation being emitted, immediately
+        // before this body (CodeGen_emit_template_closure_sites).
+        const clo_iname: string = node.scope
+        CodeGen_emit2(cg, clo_iname, "(")
+        mut firstarg: bool = true
+        // If the HOF is `allocs`, its instance takes the ambient arena as a
+        // hidden first param (injected in emit_closure_hof_instance) — thread
+        // the matching argument here, mirroring the regular allocs call-site.
+        // Resolve the HOF def the same way the instance emitter does
+        // (base name → find_function / generic-HOF template).
+        mut hof_def: *ASTNode = CodeGen_find_function(cg, node.left.lexeme)
+        if hof_def == null
+            mut gt: *ASTNode = CodeGen_find_generic_hof_for_call(cg, node)
+            if gt != null hof_def = gt.body end
+        end
+        if hof_def != null and hof_def.is_allocs
+            CodeGen_emit(cg, CodeGen_resolve_ambient(cg))
+            firstarg = false
+        end
+        for i in 0 .. node.children.length
+            if node.children[i].type == NodeType.FunctionLiteral continue end
+            if firstarg == false CodeGen_emit(cg, ", ") end
+            firstarg = false
+            CodeGen_visit_expr(cg, node.children[i])
+        end
+        // The HOF's own `require` names this call (the instance takes the site
+        // after its parameters, before the captures).
+        if CodeGen_fn_takes_site(hof_def)
+            CodeGen_emit_hof_site_arg(cg, CodeGen_fn_site_kind(hof_def), site, firstarg)
+            firstarg = false
+        end
+        // Append captured outer-locals as trailing arguments.
+        CodeGen_emit_callsite_capture_args(cg, node, firstarg)
+        CodeGen_emit(cg, ")")
+        return
+    end
+    // Closure-body substitution: while emitting a HOF instance body — or a
+    // closure made for that instance — a call to the closure parameter name is
+    // a direct call to the sibling helper, with its captures threaded as
+    // trailing arguments, under the names this instance's functions carry them.
+    mut pb: *ClosureParamBinding = null
+    if node.left != null and node.left.type == NodeType.Identifier pb = CodeGen_binding_named(cg, node.left.lexeme) end
+    if pb != null
+        CodeGen_emit2(cg, pb.helper, "(")
+        mut bfirst: bool = true
+        for i in 0 .. node.children.length
+            if bfirst == false CodeGen_emit(cg, ", ") end
+            bfirst = false
+            CodeGen_visit_expr(cg, node.children[i])
+        end
+        // A closure's own `require` names the HOF's call of it — this one.
+        if CodeGen_fn_takes_site(pb.lit)
+            CodeGen_emit_site_arg(cg, CodeGen_fn_site_kind(pb.lit), site, bfirst)
+            bfirst = false
+        end
+        for c in 0 .. pb.caps.names.length
+            if bfirst == false CodeGen_emit(cg, ", ") end
+            bfirst = false
+            CodeGen_emit(cg, pb.caps.names[c])
+        end
+        CodeGen_emit(cg, ")")
+        return
+    end
+    if node.left != null and node.left.type == NodeType.BinaryOp and node.left.lexeme.eq(".")
+        // Flatten: String.eq(...) -> String_eq(...)
+        CodeGen_flatten_name(cg, node.left)
+    else
+        if node.left != null
+            CodeGen_visit_expr(cg, node.left)
+        end
+    end
+    CodeGen_emit(cg, "(")
+    // When the callee is an `allocs` function, thread the current ambient arena as
+    // its hidden first argument. The source is whatever CodeGen_resolve_ambient
+    // resolves — the innermost `with arena` block arena, else the caller's own
+    // __blitz_arena (allocs->allocs) or an explicit `*Arena` in scope. Empty
+    // means there is no ambient to pass: a codegen error.
+    const takes_ambient: bool = CodeGen_call_is_allocs(cg, node)
+    if takes_ambient
+        CodeGen_emit_ambient_arg(cg, node, node.left.lexeme, node.children.length > 0)
+    end
+    for i in 0 .. node.children.length
+        // Handle FieldInit nodes (struct init)
+        if node.children[i].type == NodeType.FieldInit
+            CodeGen_emit3(cg, ".", node.children[i].lexeme, " = ")
+            if node.children[i].left != null
+                CodeGen_visit_expr(cg, node.children[i].left)
+            end
+        else
+            // Auto-& a value-Arena passed to a *Arena param.
+            if CodeGen_arg_wants_arena_ptr(cg, node, i)
+                CodeGen_emit(cg, "&")
+            end
+            CodeGen_visit_expr(cg, node.children[i])
+        end
+        if i < (node.children.length - 1)
+            CodeGen_emit(cg, ", ")
+        end
+    end
+    const no_args: bool = node.children.length == 0 and takes_ambient == false
+    CodeGen_emit_site_arg(cg, CodeGen_callee_site_kind(cg, CodeGen_callee_c_name(cg, node.left)), site, no_args)
+    CodeGen_emit(cg, ")")
+end

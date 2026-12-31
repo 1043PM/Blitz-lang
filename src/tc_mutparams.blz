@@ -1,0 +1,813 @@
+import "src/arena_hint.blz"
+import "src/decl_index.blz"
+import "src/parser.blz"
+import "src/ty.blz"
+
+// Which POINTER parameters a function writes through — read off the body, so
+// that a `const` binding handed to a mutating slot can be rejected without the
+// language growing a read-only pointer spelling.
+//
+// Blitz signatures cannot answer this on their own: `Vec_push(v: *Vec<T>, …)`
+// and `Vec_at(v: *Vec<T>, …)` have the SAME receiver shape, so a rule reading
+// only the signature would reject both or neither. The property is derivable
+// from the body, so it is derived.
+@doc(
+    purpose: "Per-function record of which parameter slots the body writes through."
+    why: "The mask column is a STRING of '0'/'1' rather than a bitmask because a mask in an i64 would silently cap at 63 parameters — a fixed cap with a silent skip. One character per declared parameter has no cap to exceed."
+    why: "Keyed by the declaration's name, and for a generic by each INSTANCE as well (MutParams_unit: `set@<arguments>`): every instance shares one body, but which of its parameters are pointers, and what its calls call, is the instance's. The template's own key answers for a call no concrete instance was read for."
+)
+struct MutParamRegistry
+    names: Vec<string>
+    masks: Vec<string>
+    // Name -> position in @field(names); names are unique (set replaces).
+    index: HashMap<string, i64>
+end
+
+fn MutParamRegistry_new(arena: *Arena, cap: i64) -> *MutParamRegistry
+    // The compiler-generated zeroing bump allocator every struct gets, rather
+    // than a hand-declared `Arena_alloc…` twin: an empty-body declaration is
+    // the one shape that yields a real, empty C function if it is ever missed.
+    mut r: *MutParamRegistry = MutParamRegistry_alloc(arena)
+    r.names = Vec_new<string>(arena, cap)
+    r.masks = Vec_new<string>(arena, cap)
+    r.index = HashMap.new(arena, cap * 2 + 16)
+    return r
+end
+
+fn MutParamRegistry_find(r: *MutParamRegistry, name: string) -> i64
+    return r.index.get(name) ?? -1
+end
+
+@doc(
+    purpose: "Record name's parameter-mutation mask, replacing any earlier entry for the same name."
+    why: "Replace rather than append: the transitive fixpoint re-publishes a name's mask each round, and a second entry would leave the lookup answering with the stale first one."
+)
+fn MutParamRegistry_set(arena: *Arena, r: *MutParamRegistry, name: string, mask: string)
+    const at: i64 = MutParamRegistry_find(r, name)
+    if at >= 0
+        r.masks[at] = mask
+        return
+    end
+    r.index.insert(name, r.names.length)
+    Vec_push<string>(&r.names, name)
+    Vec_push<string>(&r.masks, mask)
+end
+
+// The key of the instance of the generic @field(name) with the type arguments
+// @field(targs). No function's name holds an `@`.
+fn MutParams_unit(arena: *Arena, name: string, targs: *Vec<*Ty>) -> string
+    return name.concat(arena, "@").concat(arena, Ty_tys_ident(arena, targs))
+end
+
+// The declaration a key of the registry is of: the name before its `@`. A view.
+fn MutParams_unit_decl(unit: string) -> string
+    const at: i64 = unit.indexOf("@")
+    if at < 0 return unit end
+    return unit.view(0, at)
+end
+
+// Does `name` — a declaration, or an instance of one (MutParams_unit) — write
+// through parameter `idx`? An instance never walked answers as its template.
+// Unknown name → false: the check this feeds must fail OPEN, so an unanalyzed
+// callee never rejects a caller.
+fn MutParamRegistry_mutates(r: *MutParamRegistry, name: string, idx: i64) -> bool
+    mut at: i64 = MutParamRegistry_find(r, name)
+    if at < 0 at = MutParamRegistry_find(r, MutParams_unit_decl(name)) end
+    if at < 0 return false end
+    const m: string = r.masks[at]
+    if idx < 0 or idx >= m.length return false end
+    return m[idx] == 49
+end
+
+fn MutParams_is_access_op(op: string) -> bool
+    if op.eq(".") return true end
+    if op.eq("->") return true end
+    if op.eq("?.") return true end
+    if op.eq("[]") return true end
+    return false
+end
+
+// The place or pointer @field(e) is one hop from: the base of `e.f` and `e[i]`,
+// the operand of `*e` — null when @field(e) is no such hop.
+fn MutParams_hop(e: *ASTNode) -> *ASTNode
+    if e.type == NodeType.BinaryOp and MutParams_is_access_op(e.lexeme) return e.left end
+    if e.type == NodeType.UnaryOp and e.lexeme.eq("*") return e.right end
+    return null
+end
+
+@doc(
+    purpose: "Root identifier of an assignment target, or null when the target is not rooted in a plain name."
+    why: "Stops at the first hop AFTER the root that is itself a pointer dereference — writing to `v.arena.x` or `v.data[i]` reaches storage the pointee does not own, so it is not a mutation OF the parameter. This is the same ownership line E_ASSIGN_CONST draws for a `const` binding, applied one position over: one rule, two positions."
+)
+fn MutParams_write_root(lhs: *ASTNode, ptr_hop_out: *i64) -> *ASTNode
+    raw(ptr_hop_out[0]) = 0
+    if lhs == null return null end
+    mut cur: *ASTNode = MutParams_hop(lhs)
+    loop
+        if cur == null return null end
+        if cur.type == NodeType.Identifier return cur end
+        // An intermediate hop exists, so the write does not land in the root's
+        // own storage. Report it; the caller decides.
+        raw(ptr_hop_out[0]) = 1
+        cur = MutParams_hop(cur)
+    end
+end
+
+// The position among the parameters of @field(fndef) of the binding the
+// identifier @field(ref) names, or -1. A binding is known by its identity
+// (ASTNode.binding_id). Where one side has none — a parameter the compiler binds
+// itself, or a name in a statement the checker refused before resolving it — it
+// is known by its name, which reads it as the parameter: more, never less.
+fn MutParams_param_of(fndef: *ASTNode, ref: *ASTNode) -> i64
+    if fndef == null or ref == null return 0 - 1 end
+    for i in 0 .. fndef.children.length
+        const p: *ASTNode = fndef.children[i]
+        if p == null continue end
+        if p.binding_id != 0 and ref.binding_id != 0
+            if p.binding_id == ref.binding_id return i end
+        elif p.lexeme.eq(ref.lexeme)
+            return i
+        end
+    end
+    return 0 - 1
+end
+
+@doc(
+    purpose: "The locals of one body that may hold an address into what a parameter points to, by their binding (ASTNode.binding_id) and the parameters each may hold one of (@field(holds)), as read in the bindings of the instance the body is read in (@field(bind)). Null for a body with neither such a local nor a by-value parameter."
+    why: "A by-value parameter is the body's copy of its argument, and is read as a local copy is: a write to its own storage (`x.k = 1`) stays in the body, and one past an address it holds (`x.q.f = 9`, `x.v[0] = 9`) lands where the argument's pointers do, so the caller's `const` covers it. `bump(&x)` on an `x: H` that holds no address hands on the copy alone (#1093)."
+    why: "A write through a local that holds a parameter (`const y = x` then `y.f = 9`) is a write through the parameter, whatever binding it is spelled through: a mask that counts only writes spelled through the parameter's own name is the rule keyed on one spelling, and `const y = x` laundered a write to the caller's `const` (#1092). Which locals those are is one fixpoint over the body's bindings, assignments and match bindings, with no ordering: a binding that holds a parameter anywhere in the body is taken to hold it everywhere, which reads as more, never less."
+    why: "A local is its binding, not its name: two bindings of one name — a shadow, a sibling block — are two locals. Keyed by name, `y = p` was typed by an unrelated `const y: i64` declared earlier in another block, read as holding no address, and the write through `y` that followed was dropped."
+    why: "A binding holds what its value carries when its type reaches an address at any depth (MutParams_reaches): a pointer, or a copy of a struct, a Vec, a Result or a union payload that holds one. `mut c = *x` copies what `x` points to, but `c.q` is still `x.q`, and the caller's `const` covers what its pointers reach. A write that stays in the copy (`c.f = 1`) writes the copy alone (MutParams_crosses)."
+)
+struct MutReach
+    ids: Vec<i64>
+    // The name of each, for a name the checker left unresolved (MutReach_holder).
+    names: Vec<string>
+    // Per local in @field(ids), 1 per parameter it may hold an address into.
+    holds: Vec<Vec<i64>>
+    // Per local, how many addresses a write through it crosses before it lands
+    // past the body's own storage (MutReach_need).
+    need: Vec<i64>
+    // Per parameter, 1 when it is a pointer (MutParams_is_ptr_slot). A by-value
+    // one holds what its value carries, as a local copy does
+    // (MutParams_propagate_arg).
+    ptr_slots: Vec<i64>
+    // Per parameter, 1 when it is a by-value one whose value reaches no address
+    // (MutParams_reaches): it holds nothing of its caller's, so no local takes a
+    // slot from it (MutParams_reach).
+    bare_slots: Vec<i64>
+    // What an argument handed to a call is read in (MutParams_propagate_arg):
+    // the unit's bindings, the program's declarations, the instances met.
+    arena: *Arena
+    decls: *DeclIndex
+    bind: *TyBindings
+    visiting: Vec<string>
+end
+
+// What one walk of a body collects, reused from body to body: the recorded type
+// of each binding the body declares, by its identity, which is dense within a
+// declaration (ASTNode.binding_id); each binding that takes a value with a root
+// (MutParams_value_roots), and those roots; and the place of each write through
+// one. None of it depends on an instance's bindings, and the instances of a
+// generic read one body, so a walk is kept for the next unit of the same
+// @field(body).
+struct ReachWalk
+    body: *ASTNode
+    id_tys: Vec<*Ty>
+    // The node that declares or assigns the binding of each value.
+    flow_at: Vec<*ASTNode>
+    // The roots of the i-th value are roots[flow_ends[i - 1] .. flow_ends[i]].
+    flow_ends: Vec<i64>
+    roots: Vec<*ASTNode>
+    // Per root, the place the value reads from it (`c.q`, `*pc`, the root
+    // itself), and 1 when the value is that place's address (`&c.k`).
+    paths: Vec<*ASTNode>
+    taken: Vec<i64>
+    // The place of each write through one (an assignment's target).
+    writes: Vec<*ASTNode>
+    // Scratch of the solve and of the unit's record, kept from body to body: a
+    // parameter set, the parameters a body writes and their types, the
+    // aggregate instances a type walk has met.
+    probe: Vec<i64>
+    wrote: Vec<i64>
+    params: Vec<*Ty>
+    visiting: Vec<string>
+end
+
+fn ReachWalk_new(arena: *Arena) -> *ReachWalk
+    mut w: *ReachWalk = ReachWalk.alloc(arena)
+    w.body = null
+    w.id_tys = Vec.new(arena, 32)
+    w.flow_at = Vec.new(arena, 32)
+    w.flow_ends = Vec.new(arena, 32)
+    w.roots = Vec.new(arena, 32)
+    w.paths = Vec.new(arena, 32)
+    w.taken = Vec.new(arena, 32)
+    w.writes = Vec.new(arena, 32)
+    w.probe = Vec.new(arena, 8)
+    w.wrote = Vec.new(arena, 8)
+    w.params = Vec.new(arena, 8)
+    w.visiting = Vec.new(arena, 4)
+    return w
+end
+
+fn ReachWalk_clear(w: *ReachWalk)
+    w.body = null
+    w.id_tys.clear()
+    w.flow_at.clear()
+    w.flow_ends.clear()
+    w.roots.clear()
+    w.paths.clear()
+    w.taken.clear()
+    w.writes.clear()
+end
+
+// The binding the node @field(at) declares, of the recorded type @field(t), and
+// the value @field(src) it takes (null for none). A node that declares no
+// binding the checker identified (binding_id 0) is a program it refused.
+fn ReachWalk_bind(w: *ReachWalk, at: *ASTNode, t: *Ty, src: *ASTNode)
+    if at == null or at.binding_id == 0 return end
+    loop
+        if w.id_tys.length > at.binding_id break end
+        w.id_tys.push(null)
+    end
+    w.id_tys[at.binding_id] = t
+    ReachWalk_flow(w, at, src)
+end
+
+// The binding @field(at) declares or assigns takes the value @field(src): kept
+// when the value has a root, as a value with none can carry no parameter's
+// address.
+fn ReachWalk_flow(w: *ReachWalk, at: *ASTNode, src: *ASTNode)
+    if at.binding_id == 0 or src == null return end
+    const from: i64 = w.roots.length
+    MutParams_value_roots(src, null, 0, &w.roots, &w.paths, &w.taken)
+    if w.roots.length == from return end
+    w.flow_at.push(at)
+    w.flow_ends.push(w.roots.length)
+end
+
+// DEBT(write-mask-escapes): an address a parameter holds that leaves the body —
+// stored into a field or element, held by a literal, returned, or handed to a
+// call that names no declaration — is not followed, and counts as nothing. Whether
+// a `const` covers what such a pointer is used for once it has left is the
+// language's question (#1092), not the summary's.
+@doc(
+    purpose: "Collect, from the body under @field(node), what MutReach is computed from: the bindings it declares, the bindings that take a value, and the places written through."
+    why: "A closure literal's body is walked as part of this one, so what it does with a captured parameter is read like the rest of the body; it cannot outlive the call (E_CLOSURE_STORE)."
+)
+fn ReachWalk_visit(w: *ReachWalk, node: *ASTNode)
+    if node == null return end
+    if node.type == NodeType.VariableDecl
+        ReachWalk_bind(w, node, node.value_ty, node.right)
+    elif node.type == NodeType.Assignment and node.left != null
+        if node.left.type == NodeType.Identifier
+            ReachWalk_flow(w, node.left, node.right)
+        else
+            w.writes.push(node.left)
+        end
+    elif node.type == NodeType.MatchStmt
+        // A pattern binds what the scrutinee holds; the pattern itself is no
+        // literal and no write.
+        ReachWalk_visit(w, node.condition)
+        for i in 0 .. node.children.length
+            const arm: *ASTNode = node.children[i]
+            if arm == null continue end
+            if arm.left != null and arm.left.type == NodeType.Identifier
+                ReachWalk_bind(w, arm.left, arm.left.value_ty, node.condition)
+            end
+            ReachWalk_pattern(w, arm.condition, node.condition)
+            ReachWalk_visit(w, arm.right)
+            ReachWalk_visit(w, arm.body)
+            ReachWalk_visit(w, arm.alt_body)
+        end
+        return
+    end
+    if node.left != null ReachWalk_visit(w, node.left) end
+    if node.right != null ReachWalk_visit(w, node.right) end
+    if node.condition != null ReachWalk_visit(w, node.condition) end
+    if node.body != null ReachWalk_visit(w, node.body) end
+    if node.alt_body != null ReachWalk_visit(w, node.alt_body) end
+    for i in 0 .. node.children.length
+        ReachWalk_visit(w, node.children[i])
+    end
+end
+
+// The bindings a struct pattern @field(pat) makes of the scrutinee @field(src),
+// at every depth.
+fn ReachWalk_pattern(w: *ReachWalk, pat: *ASTNode, src: *ASTNode)
+    if pat == null or pat.type != NodeType.FunctionCall return end
+    for i in 0 .. pat.children.length
+        const f: *ASTNode = pat.children[i]
+        if f == null or f.type != NodeType.FieldInit or f.left == null continue end
+        if f.left.type == NodeType.Identifier
+            ReachWalk_bind(w, f.left, f.left.value_ty, src)
+        else
+            ReachWalk_pattern(w, f.left, src)
+        end
+    end
+end
+
+@doc(
+    purpose: "Does a value of type @field(t), read in the bindings @field(b), reach an address — is it a pointer, or does it hold one at any depth: a struct field, a union payload, a generic aggregate's member as this instance substitutes it (`Vec<T>` through `data: *T`), a Result's payload? @field(visiting) is scratch."
+    why: "A write through such a value can land outside it: `mut c = *x` then `c.q.f = 9` writes what `x.q` points to. What cannot carry a write back is answered no — a scalar, an enum, a `string` (its bytes are never written through), and the `Error` of a Result. A type nothing recorded, or a dependent type the unit's bindings give none (TyBindings.deps), is an expression the typechecker refused, which has its own diagnostic: silence, as for every unresolved root in this summary. A type whose members cannot be read (an opaque handle, a parameter the unit leaves unbound) is answered yes."
+)
+fn MutParams_reaches(arena: *Arena, decls: *DeclIndex, t: *Ty, b: *TyBindings, visiting: *Vec<string>) -> bool
+    if t == null return false end
+    // A plain type has nothing to bind and holds nothing.
+    if t.ptrs == 0 and t.args.length == 0 and ArenaHint_is_plain(t.base) return false end
+    mut bound: *Ty = t
+    if b != null bound = Ty_subst(arena, t, b) end
+    // A dependent type the unit binds no type to is a part its walk refused.
+    if bound == null or bound.dep > 0 return false end
+    if bound.ptrs > 0 return true end
+    if ArenaHint_is_plain(bound.base) return false end
+    visiting.clear()
+    return MutParams_reaches_in(arena, decls, bound, visiting)
+end
+
+// MutParams_reaches for @field(t), bound, inside the walk of the aggregate
+// instances named in @field(visiting): one met again adds nothing its other
+// members do not.
+fn MutParams_reaches_in(arena: *Arena, decls: *DeclIndex, t: *Ty, visiting: *Vec<string>) -> bool
+    // The members still to ask, the next one last: an aggregate holds others
+    // as deep as the program declares, so the way there is in the arena (#1832).
+    mut todo: Vec<*Ty> = Vec.new(arena, 4)
+    todo.push(t)
+    loop
+        if todo.length == 0 return false end
+        const u: *Ty = todo[todo.length - 1]
+        todo.truncate(todo.length - 1)
+        // (A union variant with no payload has no type to hold anything.)
+        if u == null continue end
+        if u.ptrs > 0 return true end
+        if ArenaHint_is_plain(u.base) continue end
+        if decls != null and DeclIndex_is_tag(decls, u.base) continue end
+        if Ty_is_result(u)
+            if u.args.length != 1 return true end
+            todo.push(u.args[0])
+            continue
+        end
+        if DeclIndex_aggregate(decls, u) == null return true end
+        const key: string = ArenaHint_instance_key(decls, arena, u)
+        mut met: bool = false
+        for i in 0 .. visiting.length
+            if visiting[i].eq(key) met = true end
+        end
+        if met continue end
+        visiting.push(key)
+        const members: Vec<*Ty> = ArenaHint_member_tys(arena, decls, u)
+        for i in 0 .. members.length
+            todo.push(members[members.length - 1 - i])
+        end
+    end
+end
+
+@doc(
+    purpose: "Does the place @field(place) lie past an address from its root — is one of its hops a `*`, a subscript, or a field read through a pointer, its base's type read in the bindings @field(b)? A place that does not lies in its root's own storage."
+    why: "A write to a place in a local's own storage writes that local, whatever it holds: `c.f = 1` on a `mut c = *x` changes the copy, while `c.q.f = 1` writes through the pointer the copy holds, which is `x.q`. A subscript is past an address however its base is typed: a Vec's and a string's elements live in an arena, not in the value. A `*` and a `.` are past one when their base is a pointer: `*x` on an `x` that is not one is T044, its own diagnostic. How many each hop crosses is MutParams_hop_crossings."
+)
+fn MutParams_crosses(arena: *Arena, place: *ASTNode, b: *TyBindings) -> bool
+    return MutParams_crossings(arena, place, b) > 0
+end
+
+@doc(
+    purpose: "How many addresses the place @field(place) lies past from its root, its base types read in the bindings @field(b): each hop crosses the addresses it dereferences (MutParams_hop_crossings). `c.q.f` is one, `(*pc).q.f` and `r.f` on an `r: **H` two."
+)
+fn MutParams_crossings(arena: *Arena, place: *ASTNode, b: *TyBindings) -> i64
+    mut n: i64 = 0
+    mut cur: *ASTNode = place
+    loop
+        if cur == null return n end
+        const base: *ASTNode = MutParams_hop(cur)
+        if base == null return n end
+        mut t: *Ty = base.value_ty
+        if t != null and b != null t = Ty_subst(arena, t, b) end
+        n = n + MutParams_hop_crossings(cur, t)
+        cur = base
+    end
+end
+
+@doc(
+    purpose: "How many addresses the hop @field(hop) dereferences, its base typed @field(t): a `*` one; a `.` every pointer level of its base; a subscript of a Vec or a string the pointer it sees the container through, if any, and then the container's storage; a raw pointer subscript the pointer it indexes."
+    why: "A write lands past every address its place goes through, so the count is read off the operand's type, not off the hop's spelling. `r.f` on an `r: **H` goes through `r` and through the `*H` it points to, exactly as `(*r).f` does, and `r[0]` on an `r: *Vec<i64>` goes through `r` and the Vec's buffer. A base nothing recorded is answered by the spelling alone: a subscript one, any other hop none (MutParams_reaches)."
+)
+fn MutParams_hop_crossings(hop: *ASTNode, t: *Ty) -> i64
+    if hop.lexeme.eq("[]")
+        if t == null return 1 end
+        // What the subscript indexes, as the typechecker classified it, or for
+        // a part of a type parameter, as this instance binds it.
+        mut k: IndexClass = hop.index_class
+        if k == IndexClass.None
+            if t.ptrs <= 1 and (t.base.eq("Vec") or (t.base.eq("string") and t.args.length == 0))
+                k = IndexClass.Vec
+            elif t.ptrs > 0
+                k = IndexClass.Raw
+            end
+        end
+        if k == IndexClass.Vec or k == IndexClass.Str return t.ptrs + 1 end
+        return 1
+    end
+    if t == null or t.ptrs == 0 return 0 end
+    if hop.type == NodeType.UnaryOp return 1 end
+    return t.ptrs
+end
+
+fn MutParams_is_pointer_operand(e: *ASTNode) -> bool
+    return e != null and e.value_ty != null and e.value_ty.ptrs > 0
+end
+
+@doc(
+    purpose: "The names whose storage the value @field(e) may carry an address into: the root of a place (`x`, `&x.f`, `*x`, `x[i]`), each side of `??`, the pointer of a pointer offset, the operand of `?`. Each is pushed onto @field(out); onto @field(paths) the place the value reads from it (@field(path) when one encloses @field(e)), and onto @field(taken) 1 when the value is that place's address (@field(taken) when one is taken around @field(e))."
+    why: "What a value holds of a parameter is counted in the addresses a write through it crosses before it leaves the body's own storage (MutReach_need): a place read from a root keeps the root's count less the addresses it lies past, and an address taken of it adds one. `const pk = &c.k` after `mut c = *x` points into the copy, as `bumpi(&c.k)` hands the copy on."
+    why: "A value a call computes has no root here: a callee that returns an address its parameter holds does not count that parameter as written (DEBT(write-mask-escapes))."
+)
+fn MutParams_value_roots(e: *ASTNode, path: *ASTNode, taken: i64, out: *Vec<*ASTNode>, paths: *Vec<*ASTNode>, takens: *Vec<i64>)
+    if e == null return end
+    if e.type == NodeType.Identifier
+        out.push(e)
+        if path == null
+            paths.push(e)
+        else
+            paths.push(path)
+        end
+        takens.push(taken)
+        return
+    end
+    if e.type == NodeType.UnaryOp and e.lexeme.eq("&")
+        MutParams_value_roots(e.right, e.right, 1, out, paths, takens)
+        return
+    end
+    if e.type == NodeType.UnaryOp and e.lexeme.eq("?")
+        MutParams_value_roots(e.right, path, taken, out, paths, takens)
+        return
+    end
+    const hop: *ASTNode = MutParams_hop(e)
+    if hop != null
+        if path == null
+            MutParams_value_roots(hop, e, taken, out, paths, takens)
+        else
+            MutParams_value_roots(hop, path, taken, out, paths, takens)
+        end
+        return
+    end
+    if e.type == NodeType.BinaryOp and e.lexeme.eq("??")
+        MutParams_value_roots(e.left, path, taken, out, paths, takens)
+        MutParams_value_roots(e.right, path, taken, out, paths, takens)
+    elif e.type == NodeType.BinaryOp and (e.lexeme.eq("+") or e.lexeme.eq("-"))
+        // A pointer offset: the pointer operand carries the address, the count
+        // carries none.
+        if MutParams_is_pointer_operand(e.left) MutParams_value_roots(e.left, path, taken, out, paths, takens) end
+        if MutParams_is_pointer_operand(e.right) MutParams_value_roots(e.right, path, taken, out, paths, takens) end
+    end
+end
+
+@doc(
+    purpose: "How many addresses a write through the identifier @field(ref) of @field(fndef) crosses before it lands past the body's own storage: one for a parameter, and for a local of @field(reach) the least over the values it takes (MutReach_value_need)."
+    why: "A copy of what a parameter points to (`mut c = *x`), a by-value parameter and a pointer it holds (`c.q`) are one address from what the caller's `const` covers. The address of a copy (`const pc = &c`, `&x` on a by-value `x`, `&c.n`) is one further: `pc.k = 9` writes the copy, `(*pc).q.f = 9` writes the caller's. A local that takes several values is read at the nearest, so it is never read as further than it is."
+)
+fn MutReach_need(reach: *MutReach, fndef: *ASTNode, ref: *ASTNode) -> i64
+    if MutParams_param_of(fndef, ref) >= 0 return 1 end
+    const at: i64 = MutReach_holder(reach, ref)
+    if at < 0 or reach.need[at] < 1 return 1 end
+    return reach.need[at]
+end
+
+// The count MutReach_need gives a value read at @field(path) from a root whose
+// own count is @field(need), its address taken when @field(taken) is 1: the
+// addresses the place lies past bring it nearer, and taking its address puts it
+// one further. Never under one: a value is the body's own until it is written
+// through.
+fn MutReach_value_need(reach: *MutReach, need: i64, path: *ASTNode, taken: i64) -> i64
+    const at: i64 = need - MutParams_crossings(reach.arena, path, reach.bind) + taken
+    if at < 1 return 1 end
+    return at
+end
+
+// Set in @field(mask) each parameter of @field(fndef) the identifier @field(ref)
+// may hold an address into — the parameter it names, or those a local of
+// @field(reach) it names holds. True when a slot was new.
+fn MutReach_mark(reach: *MutReach, fndef: *ASTNode, ref: *ASTNode, mask: *Vec<i64>) -> bool
+    mut grew: bool = false
+    const pi: i64 = MutParams_param_of(fndef, ref)
+    if pi >= 0 and pi < mask.length and mask[pi] == 0
+        mask[pi] = 1
+        grew = true
+    end
+    const at: i64 = MutReach_holder(reach, ref)
+    if at < 0 return grew end
+    const h: Vec<i64> = reach.holds[at]
+    for k in 0 .. h.length
+        if h[k] == 1 and k < mask.length and mask[k] == 0
+            mask[k] = 1
+            grew = true
+        end
+    end
+    return grew
+end
+
+// The position among the locals @field(reach) holds of the one the identifier
+// @field(ref) names, or -1: by its binding, or, for a name in a statement the
+// checker refused before resolving it, by its name (MutParams_param_of).
+fn MutReach_holder(reach: *MutReach, ref: *ASTNode) -> i64
+    if reach == null return 0 - 1 end
+    for i in 0 .. reach.ids.length
+        if ref.binding_id != 0
+            if reach.ids[i] == ref.binding_id return i end
+        elif reach.names[i].eq(ref.lexeme)
+            return i
+        end
+    end
+    return 0 - 1
+end
+
+// Does @field(ref) name a parameter of @field(fndef), or a local of @field(reach)
+// that holds an address one holds?
+fn MutReach_names_root(reach: *MutReach, fndef: *ASTNode, ref: *ASTNode) -> bool
+    return MutParams_param_of(fndef, ref) >= 0 or MutReach_holder(reach, ref) >= 0
+end
+
+// The position in @field(reach) of the local @field(binder) declares or
+// assigns, made when absent, holding no parameter yet.
+fn MutReach_slot(arena: *Arena, reach: *MutReach, binder: *ASTNode, n: i64) -> i64
+    const at: i64 = MutReach_holder(reach, binder)
+    if at >= 0 return at end
+    reach.ids.push(binder.binding_id)
+    reach.names.push(binder.lexeme)
+    reach.holds.push(Vec.filled(arena, n, 0))
+    reach.need.push(0)
+    return reach.ids.length - 1
+end
+
+// The type of the binding @field(id) of the body @field(fndef) whose walk
+// @field(w) holds: as declared in the body, else as a parameter (w.params).
+fn ReachWalk_type_of(w: *ReachWalk, fndef: *ASTNode, id: i64) -> *Ty
+    if id < w.id_tys.length and w.id_tys[id] != null return w.id_tys[id] end
+    for i in 0 .. fndef.children.length
+        const p: *ASTNode = fndef.children[i]
+        if p != null and p.binding_id == id and i < w.params.length return w.params[i] end
+    end
+    return null
+end
+
+@doc(
+    purpose: "Solve the holders of the body of @field(fndef), read in the bindings @field(bind), whose walk @field(w) holds (ReachWalk_visit): the locals that may hold an address into what a parameter reaches. Set in @field(wrote) each parameter the body writes through — by name, or through a local that holds it, at a place past an address (MutParams_crosses)."
+    why: "The locals are found first, as the least fixpoint over every binding that takes a value — the set only grows, so it ends — and the writes are then read through them, so `const z = y` after `const y = x` is `x` however many bindings deep."
+)
+fn MutParams_reach(arena: *Arena, decls: *DeclIndex, fndef: *ASTNode, bind: *TyBindings, w: *ReachWalk, wrote: *Vec<i64>) -> *MutReach
+    // Made for a by-value parameter, or on the first local found to hold a
+    // parameter; a body with neither has none.
+    mut reach: *MutReach = null
+    const n: i64 = fndef.children.length
+    for i in 0 .. n
+        if MutParams_is_ptr_slot(&w.params, i) == false
+            reach = MutReach_make(arena, decls, bind, &w.params, n)
+            break
+        end
+    end
+    ReachWalk_fill(&w.probe, n)
+    // DEBT(write-mask-flow): a local holds, everywhere in the body, every
+    // parameter it holds anywhere. A store that replaces the address a place
+    // holds (`c.q = &own`, `c = N { q: fresh }`) does not end what it held, so a
+    // write through it afterwards counts, and a `const` caller is refused.
+    mut changed: bool = true
+    loop
+        if changed == false break end
+        changed = false
+        mut from: i64 = 0
+        for i in 0 .. w.flow_at.length
+            const upto: i64 = w.flow_ends[i]
+            // Whether the binding's type reaches an address, asked once a root
+            // names a parameter or a holder: 0 unasked, 1 yes, 2 no.
+            mut reaches: i64 = 0
+            for r in from .. upto
+                // Cheapest question first: most values are rooted in neither a
+                // parameter nor a local holding one. And a local that holds
+                // nothing yet is not made: only a binding that holds a parameter
+                // is one.
+                const root: *ASTNode = w.roots[r]
+                if MutReach_names_root(reach, fndef, root) == false continue end
+                // A by-value parameter whose value reaches no address holds
+                // nothing a local could take: `const q = &x` on an `x: string`
+                // points at the body's own copy, and past it is no caller's.
+                const rp: i64 = MutParams_param_of(fndef, root)
+                if rp >= 0 and reach != null and rp < reach.bare_slots.length and reach.bare_slots[rp] == 1 continue end
+                if reaches == 0
+                    reaches = 2
+                    if MutParams_reaches(arena, decls, ReachWalk_type_of(w, fndef, w.flow_at[i].binding_id), bind, &w.visiting) reaches = 1 end
+                end
+                if reaches == 2 break end
+                ReachWalk_fill(&w.probe, n)
+                MutReach_mark(reach, fndef, root, &w.probe)
+                if reach == null reach = MutReach_make(arena, decls, bind, &w.params, n) end
+                const need: i64 = MutReach_value_need(reach, MutReach_need(reach, fndef, root), w.paths[r], w.taken[r])
+                const at: i64 = MutReach_slot(arena, reach, w.flow_at[i], n)
+                mut h: Vec<i64> = reach.holds[at]
+                for k in 0 .. n
+                    if w.probe[k] == 1 and h[k] == 0
+                        h[k] = 1
+                        changed = true
+                    end
+                end
+                if reach.need[at] == 0 or need < reach.need[at]
+                    reach.need[at] = need
+                    changed = true
+                end
+            end
+            from = upto
+        end
+    end
+    for i in 0 .. w.writes.length
+        mut hop: i64 = 0
+        const root: *ASTNode = MutParams_write_root(w.writes[i], &hop)
+        if root == null continue end
+        // A pointer parameter is written wherever the place lies. A by-value
+        // one, like a local holding one, is the body's own storage up to the
+        // first address it holds, and written past it alone.
+        const pi: i64 = MutParams_param_of(fndef, root)
+        mut counts: bool = false
+        if pi >= 0 and MutParams_is_ptr_slot(&w.params, pi)
+            counts = true
+        else
+            const past: i64 = MutParams_crossings(arena, w.writes[i], bind)
+            if pi >= 0
+                counts = past > 0 and MutParams_reaches(arena, decls, w.params[pi], bind, &w.visiting)
+            elif MutReach_holder(reach, root) >= 0
+                counts = past >= MutReach_need(reach, fndef, root)
+            end
+        end
+        if counts MutReach_mark(reach, fndef, root, wrote) end
+    end
+    return reach
+end
+
+// The holders of a body with parameters @field(params), none yet.
+fn MutReach_make(arena: *Arena, decls: *DeclIndex, bind: *TyBindings, params: *Vec<*Ty>, n: i64) -> *MutReach
+    mut reach: *MutReach = MutReach.alloc(arena)
+    reach.ids = Vec.new(arena, 4)
+    reach.names = Vec.new(arena, 4)
+    reach.holds = Vec.new(arena, 4)
+    reach.need = Vec.new(arena, 4)
+    reach.ptr_slots = Vec.filled(arena, n, 0)
+    reach.bare_slots = Vec.filled(arena, n, 0)
+    reach.visiting = Vec.new(arena, 4)
+    for i in 0 .. n
+        if MutParams_is_ptr_slot(params, i)
+            reach.ptr_slots[i] = 1
+        elif i < params.length and MutParams_reaches(arena, decls, params[i], bind, &reach.visiting) == false
+            reach.bare_slots[i] = 1
+        end
+    end
+    reach.arena = arena
+    reach.decls = decls
+    reach.bind = bind
+    return reach
+end
+
+// Make @field(v) @field(n) zeros, keeping its storage.
+fn ReachWalk_fill(v: *Vec<i64>, n: i64)
+    v.clear()
+    for k in 0 .. n
+        v.push(0)
+    end
+end
+
+// The mask is stored as text and worked on as slots; these are the two ends of
+// that one representation, kept together so neither drifts.
+fn MutParams_mask_to_vec(arena: *Arena, r: *MutParamRegistry, name: string, n: i64) -> Vec<i64>
+    mut out: Vec<i64> = Vec_new<i64>(arena, n)
+    const at: i64 = MutParamRegistry_find(r, name)
+    for i in 0 .. n
+        mut bit: i64 = 0
+        if at >= 0
+            const m: string = r.masks[at]
+            if i < m.length and m[i] == 49 bit = 1 end
+        end
+        Vec_push<i64>(&out, bit)
+    end
+    return out
+end
+
+fn MutParams_vec_to_mask(arena: *Arena, mask: *Vec<i64>) -> string
+    mut sb: StringBuilder = StringBuilder.new(arena, mask.length + 1)
+    for i in 0 .. mask.length
+        if mask[i] == 1
+            sb.append("1")
+        else
+            sb.append("0")
+        end
+    end
+    return sb.build()
+end
+
+// Root identifier of an ARGUMENT expression: the name whose storage the callee
+// could reach through it. `&b.items` and `b.items` and `b` all root at `b`.
+fn MutParams_arg_root(node: *ASTNode) -> *ASTNode
+    mut cur: *ASTNode = node
+    loop
+        if cur == null return null end
+        if cur.type == NodeType.Identifier return cur end
+        if cur.type == NodeType.UnaryOp and cur.lexeme.eq("&")
+            cur = cur.right
+        else
+            cur = MutParams_hop(cur)
+        end
+    end
+end
+
+@doc(
+    purpose: "Propagate mutation through one call: a parameter handed to a slot the callee mutates is itself mutated. Returns true when it changed the mask."
+    why: "Without this, a one-line wrapper launders the property away — `fn Bucket_add(b: *Bucket, x: i64)` calling `Vec_push(&b.items, x)` would report itself pure and let a `const Bucket` be mutated through it."
+    why: "The callee is looked up by the name the call CARRIES. A generic call arrives pre-mangled and its template is resolved by the caller supplying `resolve`, so this stays free of typechecker state."
+)
+fn MutParams_propagate_call(r: *MutParamRegistry, fndef: *ASTNode, reach: *MutReach, call: *ASTNode, callee: string, recv_slot: i64, mask: *Vec<i64>) -> bool
+    if call == null return false end
+    mut changed: bool = false
+    // A UFCS receiver occupies a slot the argument list does not carry, and so
+    // does a value piped into the call (ASTNode_call_operand).
+    if recv_slot >= 0 and MutParams_propagate_arg(r, fndef, reach, call.left, callee, recv_slot, mask) changed = true end
+    const piped_at: i64 = ASTNode_piped_at(call)
+    if piped_at >= 0 and MutParams_propagate_arg(r, fndef, reach, ASTNode_piped(call), callee, piped_at, mask) changed = true end
+    for ai in 0 .. call.children.length
+        // The receiver already holds its slot, so a written argument at or past
+        // it shifts by one; below it the numbering is unchanged. A receiver call
+        // is never piped into, so the two never shift one call.
+        mut slot: i64 = ai
+        if recv_slot >= 0 and ai >= recv_slot slot = ai + 1 end
+        if piped_at >= 0 and ai >= piped_at slot = ai + 1 end
+        if MutParams_propagate_arg(r, fndef, reach, call.children[ai], callee, slot, mask) changed = true end
+    end
+    return changed
+end
+
+// One argument of a call: the parameters of @field(fndef) it may carry an address
+// into — through its root, or a local of @field(reach) holding one — are written
+// when the callee writes through slot @field(slot). True when that is new.
+fn MutParams_propagate_arg(r: *MutParamRegistry, fndef: *ASTNode, reach: *MutReach, arg: *ASTNode, callee: string, slot: i64, mask: *Vec<i64>) -> bool
+    const root: *ASTNode = MutParams_arg_root(arg)
+    if root == null return false end
+    if MutReach_names_root(reach, fndef, root) == false return false end
+    if MutParamRegistry_mutates(r, callee, slot) == false return false end
+    // A pointer parameter carries the write whatever is handed on; a by-value
+    // one, or a local holding one, only what reaches past its own storage.
+    const pi: i64 = MutParams_param_of(fndef, root)
+    const by_ptr: bool = pi >= 0 and (reach == null or reach.ptr_slots[pi] == 1)
+    if by_ptr == false and MutReach_carries(reach, fndef, arg) == false return false end
+    return MutReach_mark(reach, fndef, root, mask)
+end
+
+// DEBT(write-mask-depth): a callee's mask says it writes through a slot, not how
+// far past it, so the address of the body's own copy handed to a callee that
+// writes only the copy's fields counts when the copy holds an address.
+@doc(
+    purpose: "Does the argument @field(arg) of a call in @field(fndef), rooted at a by-value parameter or a local of @field(reach) that holds a parameter and handed to a slot its callee writes through, carry an address into what that parameter reaches?"
+    why: "A pointer one address from what the caller's `const` covers does (MutReach_need): loaded from a copy, it points where the copy's pointers do (`set(c.q, 9)` after `mut c = *x`), and so does the address of a place past one (`&c.q.f`). A pointer to the body's own storage (`&c`, `&c.f`, `pc` after `const pc = &c`, or a receiver the call takes the address of) does only when what it points to reaches an address, since the callee may write past it (MutParams_reaches); `&c.f` on an `f: i64` hands the callee the copy's own storage and nothing past it. Whether the callee writes the pointee or past it is not recorded (DEBT(write-mask-depth))."
+)
+fn MutReach_carries(reach: *MutReach, fndef: *ASTNode, arg: *ASTNode) -> bool
+    const root: *ASTNode = MutParams_arg_root(arg)
+    if root == null return false end
+    const need: i64 = MutReach_need(reach, fndef, root)
+    if arg.type == NodeType.UnaryOp and arg.lexeme.eq("&")
+        if arg.right == null return false end
+        if MutReach_value_need(reach, need, arg.right, 1) <= 1 return true end
+        return MutParams_reaches(reach.arena, reach.decls, arg.right.value_ty, reach.bind, &reach.visiting)
+    end
+    mut t: *Ty = arg.value_ty
+    if t != null and reach.bind != null t = Ty_subst(reach.arena, t, reach.bind) end
+    if t == null or t.dep > 0 return false end
+    if t.ptrs > 0
+        if MutReach_value_need(reach, need, arg, 0) <= 1 return true end
+        return MutParams_reaches(reach.arena, reach.decls, Ty_pointee(reach.arena, t), reach.bind, &reach.visiting)
+    end
+    if MutParams_crosses(reach.arena, arg, reach.bind) return true end
+    return MutParams_reaches(reach.arena, reach.decls, arg.value_ty, reach.bind, &reach.visiting)
+end
+
+// Record the mask of @field(name), whose body writes the slots @field(wrote)
+// through: a pointer parameter, or a by-value one past an address its value holds
+// (MutParams_reach).
+fn MutParams_record_written(arena: *Arena, r: *MutParamRegistry, name: string, wrote: *Vec<i64>)
+    MutParamRegistry_set(arena, r, name, MutParams_vec_to_mask(arena, wrote))
+end
+
+@doc(
+    purpose: "Record the parameter-mutation mask of a declaration with no Blitz body — an FFI binding in std/ or an `@extern` one — from what the declaration states."
+    why: "Its body is C, which the summary cannot read, and reading nothing answered 'writes nothing': `Memcpy(&b, &src, 1)` changed a `const b` with no diagnostic. So the fact is stated where the binding is: the parameters the declaration marks `@writes(...)` are the ones it writes through, and every other one is read."
+    why: "That reading is complete for both kinds of binding. std/'s are the runtime's own, written beside their C, so an unmarked pointer there is one the runtime only reads (`Stdout_writeBytes(s.data, s.length)` on a `const s`). An `@extern` with a parameter that is or holds a pointer must state `@writes(<params>)` or `@writes(none)` (E_EXTERN_ATTR, TC_check_writes), so there is no unstated binding left to guess about."
+    why: "A by-value slot that is marked is written past an address its value holds, as one of a function with a body is (MutParams_record_written). A mark on a `@path` parameter is about the file, and a `string` is the one type such a parameter has."
+)
+fn MutParams_record_bodyless(arena: *Arena, r: *MutParamRegistry, name: string, fndef: *ASTNode)
+    const n: i64 = fndef.children.length
+    if n == 0 return end
+    mut sb: StringBuilder = StringBuilder.new(arena, n + 1)
+    for i in 0 .. n
+        mut bit: string = "0"
+        if ASTNode_writes(fndef.children[i]) and ASTNode_grant(fndef.children[i]).eq("path") == false bit = "1" end
+        sb.append(bit)
+    end
+    MutParamRegistry_set(arena, r, name, sb.build())
+end
+
+fn MutParams_is_ptr_slot(params: *Vec<*Ty>, i: i64) -> bool
+    return i < params.length and params[i] != null and params[i].ptrs > 0
+end

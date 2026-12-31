@@ -1,0 +1,458 @@
+// Blitz Native Standard Library
+// Generic HashMap<K, V> — THE map type.
+//
+// Key types (dispatched at monomorphization by the __key_hash / __key_eq
+// codegen intrinsics):
+//   - string                                → String_keyHash / String_eq
+//   - integer scalars / bool / char / enums → splitmix64 mix / ==
+//   - structs with @derive(Equal, Hash)     → <K>_hash / <K>_equal
+// Rejected at compile time BY DESIGN: f64/f32 keys (NaN/precision footgun —
+// the float-range-pattern stance) and raw-pointer keys (the pointee's arena
+// lifetime is invisible to the map; key by value or by a PoolKey<T> handle).
+// Any other key type — a machine, a union, a resource, a generic instance
+// such as Vec<i64> — has none of these lowerings and is E_MAP_KEY too.
+//
+// Open addressing, linear probing, TOMBSTONE deletion — a removed slot is
+// marked (state 2), not emptied, so keys that probed past it stay reachable.
+// Three parallel arrays (no nested-generic entry struct); the capacity is a power
+// of two, so a probe position is the hash masked by capacity - 1.
+
+import "std/error.blz"
+import "std/string.blz"
+import "std/vec.blz"
+
+// Grow threshold: expand when occupied slots >= capacity * 70%.
+// Integer form avoids floating point: occupied * HASHMAP_LOAD_NUM >= capacity * HASHMAP_LOAD_DEN.
+pub const HASHMAP_LOAD_NUM: i64 = 10
+pub const HASHMAP_LOAD_DEN: i64 = 7
+
+// Slot states: 0 = empty (never used), 1 = occupied, 2 = tombstone (removed;
+// probing continues past it, a later insert may reuse it).
+
+@doc(
+    purpose: "An open-addressed hash map backed by an arena, doubling its power-of-two capacity at 70% load."
+    why: "Parallel arrays plus a per-slot state (0 empty, 1 occupied, 2 tombstone) rather than"
+    why: "buckets of nodes — one allocation per array, none per entry, which is what an arena wants."
+    why: "@field(state) is one byte per slot: it holds three values, and a probe reads it before it"
+    why: "touches a key, so eight times fewer bytes per slot is eight times more slots per cache line."
+    why: "@field(capacity) doubles on a rehash at 70% load, so sizing is a hint, not a hard limit —"
+    why: "but only when LIVE entries fill half that load. A table at 70% whose slots are mostly"
+    why: "tombstones is rebuilt IN PLACE at the same capacity, so a map that cycles distinct keys"
+    why: "through a constant number of live entries — a cache, a visited set, a session table — keeps"
+    why: "the capacity its live count needs, instead of doubling on every 70% of churn forever."
+    why: "@field(tombstones) is maintained by insert/remove rather than recounted: the rehash trigger"
+    why: "reads live + tombstone slots, and deriving that by scanning would make every insert cost"
+    why: "O(capacity) — quadratic to fill a table, which is the one thing a hash map must not be."
+)
+@owner
+pub generic struct HashMap<K, V>
+    arena: *Arena
+    keys: *K
+    values: *V
+    state: *u8
+    capacity: i64
+    length: i64
+    tombstones: i64
+end
+
+@doc(
+    purpose: "Allocate a HashMap of `capacity` slots, all empty."
+    why: "Capacity is a sizing HINT, not a hard limit — HashMap_insert rehashes (doubling) at 70%"
+    why: "load, so sizing for the worst case only avoids the first few rehashes."
+    why: "Keys must be scalars, strings, or structs deriving both Equal and Hash."
+    why: "A hint below Container_minCapacity (std/vec.blz) — 0 or negative — is floored to it, so the"
+    why: "map always has a slot; a negative capacity would otherwise reach an allocation-size overflow."
+    why: "The capacity is the hint rounded UP to a power of two, and every rehash doubles it, so it stays"
+    why: "one: a slot is then `hash & (capacity - 1)`, one AND per probe step where `hash % capacity` was"
+    why: "a 64-bit division. The key hashes mix their low bits (splitmix64 for scalars, djb2 for strings),"
+    why: "which is what a mask reads."
+)
+pub generic fn HashMap_new<K, V>(a: *Arena, capacity: i64) -> HashMap<K, V>
+    const hint: i64 = Container_minCapacity(capacity)
+    mut cap: i64 = 1
+    loop
+        if cap >= hint break end
+        cap = cap * 2
+    end
+    // The keys and values are not cleared, here or in a rehash: one is read only
+    // where the state says so, and it is written before the state is read.
+    // EVIDENCE(memint-uncleared): one of std/'s containers taking the uncleared form
+    mut keys: *K = __arena_alloc_uncleared(a, cap, K)
+    mut values: *V = __arena_alloc_uncleared(a, cap, V)
+    mut state: *u8 = __arena_alloc_uncleared(a, cap, u8)
+    for i in 0 .. cap
+        raw(state[i]) = 0
+    end
+    return HashMap<K, V> {
+        arena: a,
+        keys: keys,
+        values: values,
+        state: state,
+        capacity: cap,
+        length: 0,
+        tombstones: 0
+    }
+end
+
+// Slot state 3 is private to the rebuild below: a live entry that has not
+// yet been placed at the slot its hash now reaches.
+@doc(
+    purpose: "Purge every tombstone and re-seat every live entry, in the arrays the map already has."
+    why: "Allocating a same-sized table would leave the old one in the arena, which an arena never"
+    why: "frees — under churn that is the growth this rebuild exists to avoid, one table per rebuild."
+    why: "So the walk works in place: every live slot is marked unplaced (3), every tombstone emptied,"
+    why: "then each unplaced entry probes from its home slot past PLACED slots only, to the first slot"
+    why: "that is empty (move there) or unplaced (swap, and seat the displaced entry next). A placed"
+    why: "slot never empties again, so every probe path a lookup will later walk stays unbroken."
+    why: "Each step seats one entry for good: the walk is O(capacity), amortized over the 70% of"
+    why: "removals that had to happen since the last rebuild."
+)
+generic fn HashMap_rehash_in_place<K, V>(m: *HashMap<K, V>)
+    const mask: i64 = m.capacity - 1
+    for i in 0 .. m.capacity
+        if raw(m.state[i]) == 1
+            raw(m.state[i]) = 3
+        elif raw(m.state[i]) == 2
+            raw(m.state[i]) = 0
+        end
+    end
+    for i in 0 .. m.capacity
+        loop
+            if raw(m.state[i]) != 3 break end
+            mut j: i64 = __key_hash(raw(m.keys[i])) & mask
+            loop
+                if raw(m.state[j]) != 1 break end
+                j = (j + 1) & mask
+            end
+            if j == i
+                raw(m.state[i]) = 1
+                break
+            end
+            if raw(m.state[j]) == 0
+                raw(m.keys[j]) = __move_out(raw(m.keys[i]))
+                raw(m.values[j]) = __move_out(raw(m.values[i]))
+                raw(m.state[j]) = 1
+                raw(m.state[i]) = 0
+                break
+            end
+            // state[j] == 3: seat the entry from i at j, and bring j's entry
+            // back to i, where the next turn of this loop seats it.
+            const tk: K = __move_out(raw(m.keys[j]))
+            const tv: V = __move_out(raw(m.values[j]))
+            raw(m.keys[j]) = __move_out(raw(m.keys[i]))
+            raw(m.values[j]) = __move_out(raw(m.values[i]))
+            raw(m.state[j]) = 1
+            raw(m.keys[i]) = tk
+            raw(m.values[i]) = tv
+        end
+    end
+    m.tombstones = 0
+end
+
+@doc(
+    purpose: "Put `key` -> `value` in the table and answer the slot it wrote."
+    why: "The slot is the insertion's to say. A search for the key afterwards does not always meet it: a key need not equal itself, as a NaN does not."
+)
+@takes(value)
+generic fn HashMap_place<K, V>(m: *HashMap<K, V>, key: K, value: V) -> Result<i64, LimitError.ArenaBudget>
+    // Rebuild at >= 70% occupancy (live + tombstone slots), which purges the
+    // tombstones — that is why the count includes them. The capacity DOUBLES
+    // only when live entries alone are at least half of that load (35%);
+    // otherwise the occupancy is churn, and the table is rebuilt in place at
+    // the same capacity. Either way fewer than 70% of the slots are live or
+    // tombstoned afterwards, the invariant the probe below leans on.
+    const occupied: i64 = m.length + m.tombstones
+    if occupied * HASHMAP_LOAD_NUM >= m.capacity * HASHMAP_LOAD_DEN
+        if m.length * HASHMAP_LOAD_NUM * 2 < m.capacity * HASHMAP_LOAD_DEN
+            HashMap_rehash_in_place<K, V>(m)
+        else
+        const old_cap: i64 = m.capacity
+        mut old_keys: *K = m.keys
+        mut old_values: *V = m.values
+        mut old_state: *u8 = m.state
+        const new_cap: i64 = old_cap * 2
+        mut new_keys: *K = __arena_try_alloc_uncleared(m.arena, new_cap, K)
+        mut new_values: *V = __arena_try_alloc_uncleared(m.arena, new_cap, V)
+        mut new_state: *u8 = __arena_try_alloc_uncleared(m.arena, new_cap, u8)
+        if new_keys == null or new_values == null or new_state == null
+            return Error(LimitError.ArenaBudget, "oom")
+        end
+        for i in 0 .. new_cap
+            raw(new_state[i]) = 0
+        end
+        m.keys = new_keys
+        m.values = new_values
+        m.state = new_state
+        m.capacity = new_cap
+        m.length = 0
+        m.tombstones = 0
+        // Re-insert live entries; tombstones are dropped by the rehash. The
+        // new table holds them without growing, so none of these can fail.
+        for i in 0 .. old_cap
+            if raw(old_state[i]) == 1
+                _ = HashMap_place(m, __move_out(raw(old_keys[i])), __move_out(raw(old_values[i])))
+            end
+        end
+        end
+    end
+    // The rebuild above leaves fewer than 70% of the slots live or
+    // tombstoned, so an EMPTY slot exists and this probe always reaches one:
+    // the map never reports itself full. That is the invariant the loop leans
+    // on, and why it has no bound — a bounded probe would need an exit that
+    // can never run, and that exit would be an Error the declaration claims.
+    const h: i64 = __key_hash(key)
+    mut idx: i64 = h & (m.capacity - 1)
+    mut first_tomb: i64 = -1
+    loop
+        if raw(m.state[idx]) == 0
+            // Empty: the key is absent on this chain. Reuse a passed tombstone.
+            if first_tomb >= 0
+                idx = first_tomb
+                m.tombstones = m.tombstones - 1
+            end
+            raw(m.state[idx]) = 1
+            raw(m.keys[idx]) = key
+            raw(m.values[idx]) = value
+            m.length = m.length + 1
+            return Ok(idx)
+        end
+        if raw(m.state[idx]) == 2
+            if first_tomb < 0
+                first_tomb = idx
+            end
+        else
+            const same: bool = __key_eq(raw(m.keys[idx]), key)
+            if same
+                raw(m.values[idx]) = value
+                return Ok(idx)
+            end
+        end
+        idx = (idx + 1) & (m.capacity - 1)
+    end
+end
+
+@doc(
+    purpose: "Insert `key` -> `value`, replacing any existing binding."
+    why: "A new key reuses the FIRST tombstone on its probe path, so a table that has seen many"
+    why: "removals stays dense instead of degrading toward a linear scan."
+    why: "At 70% occupancy (live + tombstones) the table is rebuilt: DOUBLED when live entries are at"
+    why: "least 35% of it, else IN PLACE at the same capacity — growth follows the live count, never"
+    why: "the churn, so insert+remove of ever-new keys runs in constant memory."
+    why: "A command: the Result is a failure channel — returning `value` would echo the caller's own."
+    why: "Error(LimitError.ArenaBudget) is the ONLY Error: the table grows before it can fill, so the one way to fail is an arena growth budget the program set (OomPolicy.Fail), which is why a bare call stays legal."
+    why: "ADD-OR-REPLACE, and on the add path the map ADOPTS `key` — it stores the argument itself, so the key must live at least as long as the map. To change the value of a key that is already there, use HashMap_set, whose contract never stores `key`: the two differ in who owns the key, not in spelling."
+)
+@takes(value)
+pub generic fn HashMap_insert<K, V>(m: *HashMap<K, V>, key: K, value: V) -> Result<void, LimitError.ArenaBudget>
+ensure m.length >= old(m.length)
+ensure m.length <= m.capacity
+    HashMap_place(m, key, value)?
+    return Ok()
+end
+
+@doc(
+    purpose: "Replace the value of an EXISTING `key`; Error(LookupError.NoSuchKey) when it is absent."
+    why: "The update, as opposed to HashMap_insert's add-or-replace: `key` is only used to find the slot and is NEVER stored, so a key that lives in a shorter-lived arena than the map (a per-item scratch) is safe to pass — which the lifetime checker reads off this body, so it is checked, not just promised."
+    why: "A command, the exact parallel of Pool_set: the Result is a failure channel only. Absence is an Error rather than a silent insert, because inserting would adopt `key` — the one thing this operation exists not to do."
+)
+@takes(value)
+pub generic fn HashMap_set<K, V>(m: *HashMap<K, V>, key: K, value: V) -> Result<void, LookupError.NoSuchKey>
+ensure m.length == old(m.length)
+    const h: i64 = __key_hash(key)
+    mut idx: i64 = h & (m.capacity - 1)
+    mut visited: i64 = 0
+    loop
+        if visited >= m.capacity break end
+        if raw(m.state[idx]) == 0
+            return Error(LookupError.NoSuchKey, "key not found")
+        end
+        if raw(m.state[idx]) == 1
+            const same: bool = __key_eq(raw(m.keys[idx]), key)
+            if same
+                raw(m.values[idx]) = value
+                return Ok()
+            end
+        end
+        idx = (idx + 1) & (m.capacity - 1)
+        visited = visited + 1
+    end
+    return Error(LookupError.NoSuchKey, "key not found")
+end
+
+@doc(
+    purpose: "Look up `key`, or Error when it is absent."
+    why: "A query: the value IS the answer, so it is must-use. Probing stops at an empty slot but"
+    why: "walks THROUGH tombstones, which is what keeps a removal from hiding later keys."
+)
+pub generic fn HashMap_get<K, V>(m: *HashMap<K, V>, key: K) -> Result<V, LookupError.NoSuchKey>
+    const h: i64 = __key_hash(key)
+    mut idx: i64 = h & (m.capacity - 1)
+    mut visited: i64 = 0
+    loop
+        if visited >= m.capacity break end
+        if raw(m.state[idx]) == 0
+            return Error(LookupError.NoSuchKey, "Key not found")
+        end
+        if raw(m.state[idx]) == 1
+            const same: bool = __key_eq(raw(m.keys[idx]), key)
+            if same
+                return Ok(raw(m.values[idx]))
+            end
+        end
+        idx = (idx + 1) & (m.capacity - 1)
+        visited = visited + 1
+    end
+    return Error(LookupError.NoSuchKey, "Key not found")
+end
+
+@doc(
+    purpose: "Is `key` present?"
+    why: "A plain bool, not a Result: absence is the question being asked, not a failure. Use this"
+    why: "rather than reading insert's return to ask `was it already there?`."
+)
+pub generic fn HashMap_has<K, V>(m: *HashMap<K, V>, key: K) -> bool
+    const h: i64 = __key_hash(key)
+    mut idx: i64 = h & (m.capacity - 1)
+    mut visited: i64 = 0
+    loop
+        if visited >= m.capacity break end
+        if raw(m.state[idx]) == 0
+            return false
+        end
+        if raw(m.state[idx]) == 1
+            const same: bool = __key_eq(raw(m.keys[idx]), key)
+            if same
+                return true
+            end
+        end
+        idx = (idx + 1) & (m.capacity - 1)
+        visited = visited + 1
+    end
+    return false
+end
+
+@doc(
+    purpose: "Remove `key`'s binding."
+    why: "Tombstone, not erase: the slot is marked deleted rather than emptied, because emptying it"
+    why: "would break every probe chain that passes through and silently hide live keys behind it."
+    why: "A command — a missing key is an Error, not a `false` a caller can drop on the floor."
+)
+pub generic fn HashMap_remove<K, V>(m: *HashMap<K, V>, key: K) -> Result<void, LookupError.NoSuchKey>
+    const h: i64 = __key_hash(key)
+    mut idx: i64 = h & (m.capacity - 1)
+    mut visited: i64 = 0
+    loop
+        if visited >= m.capacity break end
+        if raw(m.state[idx]) == 0
+            return Error(LookupError.NoSuchKey, "key not found")
+        end
+        if raw(m.state[idx]) == 1
+            const same: bool = __key_eq(raw(m.keys[idx]), key)
+            if same
+                raw(m.state[idx]) = 2
+                m.length = m.length - 1
+                m.tombstones = m.tombstones + 1
+                return Ok()
+            end
+        end
+        idx = (idx + 1) & (m.capacity - 1)
+        visited = visited + 1
+    end
+    return Error(LookupError.NoSuchKey, "key not found")
+end
+
+@doc(
+    purpose: "Collect every live key into a fresh Vec<K> allocated in `arena`."
+    why: "Slot order, which is hash order — deliberately NOT insertion order, and not stable across"
+    why: "capacities. Sort the result if you need determinism; do not infer an order from it."
+)
+pub generic fn HashMap_keys<K, V>(m: *HashMap<K, V>, arena: *Arena) -> Vec<K>
+    mut out: Vec<K> = Vec.new(arena, m.length + 1)
+    for i in 0 .. m.capacity
+        if raw(m.state[i]) == 1
+            out.push(raw(m.keys[i]))
+        end
+    end
+    return out
+end
+
+@doc(
+    purpose: "Collect every live value into a fresh Vec<V> allocated in `arena`."
+    why: "Same slot order as keys, so index i of both lines up — that pairing is the only ordering"
+    why: "guarantee either one makes."
+)
+pub generic fn HashMap_values<K, V>(m: *HashMap<K, V>, arena: *Arena) -> Vec<V>
+    mut out: Vec<V> = Vec.new(arena, m.length + 1)
+    for i in 0 .. m.capacity
+        if raw(m.state[i]) == 1
+            out.push(raw(m.values[i]))
+        end
+    end
+    return out
+end
+
+@doc(
+    purpose: "A copy of @field(m) in @field(arena) that shares no memory with it: tables of its own, and each live key and value copied as deeply."
+    why: "Every entry keeps its slot, the tombstones with them, so nothing is hashed again. A slot that holds no entry is left as it was allocated: what was removed from it is no part of the map and is not read, and an element's zero may be a value its type refuses."
+)
+pub generic fn HashMap_clone<K, V>(m: *HashMap<K, V>, arena: *Arena) -> HashMap<K, V>
+    mut out: HashMap<K, V> = HashMap_new<K, V>(arena, m.capacity)
+    for i in 0 .. m.capacity
+        raw(out.state[i]) = raw(m.state[i])
+        if raw(m.state[i]) == 1
+            const k: K = __deep_clone_into(raw(m.keys[i]), arena)
+            const v: V = __deep_clone_into(raw(m.values[i]), arena)
+            raw(out.keys[i]) = k
+            raw(out.values[i]) = v
+        end
+    end
+    out.length = m.length
+    out.tombstones = m.tombstones
+    return out
+end
+
+@doc(
+    purpose: "The slot that holds @field(key), or -1 when the map has no such key."
+    why: "A slot rather than a Result: `refOr` puts an absent key there, and has no failure of a lookup to hand on."
+)
+generic fn HashMap_slot<K, V>(m: *HashMap<K, V>, key: K) -> i64
+    const h: i64 = __key_hash(key)
+    mut idx: i64 = h & (m.capacity - 1)
+    mut visited: i64 = 0
+    loop
+        if visited >= m.capacity break end
+        if raw(m.state[idx]) == 0 break end
+        if raw(m.state[idx]) == 1
+            const same: bool = __key_eq(raw(m.keys[idx]), key)
+            if same return idx end
+        end
+        idx = (idx + 1) & (m.capacity - 1)
+        visited = visited + 1
+    end
+    return -1
+end
+
+@doc(
+    purpose: "A pointer to the value under @field(key), or Error when the key is absent."
+    why: "The way to read or change a value where it is, once it owns storage and `get` cannot copy it out: `(m.ref(k)?).push(x)`."
+)
+pub generic fn HashMap_ref<K, V>(m: *HashMap<K, V>, key: K) -> Result<*V, LookupError.NoSuchKey>
+    const slot: i64 = HashMap_slot(m, key)
+    if slot < 0 return Error(LookupError.NoSuchKey, "key not found") end
+    // DEBT(elem-pointer-across-growth): as Vec_ref's; an insert that rebuilds
+    // the table moves the values.
+    return Ok(&raw(m.values[slot]))
+end
+
+@doc(
+    purpose: "A pointer to the value under @field(key), storing @field(fresh) there first when the key is absent."
+    why: "Look up or start: `(m.refOr(k, Vec.new(a, 4))?).push(x)`. @field(fresh) is handed over either way, and dropped when the key was there."
+    why: "The Error is `insert`'s: an arena set to refuse growth."
+)
+@takes(fresh)
+pub generic fn HashMap_refOr<K, V>(m: *HashMap<K, V>, key: K, fresh: V) -> Result<*V, LimitError.ArenaBudget>
+    mut slot: i64 = HashMap_slot(m, key)
+    if slot < 0 slot = HashMap_place(m, key, fresh)? end
+    // DEBT(elem-pointer-across-growth): as Vec_ref's.
+    return Ok(&raw(m.values[slot]))
+end

@@ -1,0 +1,349 @@
+// Mutant schemata — every mutant of a program in one build, behind a switch.
+//
+// `blz mutate` (src/mutate.blz) judges a mutant by running the program it
+// makes. Built one at a time, every mutant costs a front end, a C compile and a
+// run; for a program the size of this compiler the C compile alone is most of a
+// minute. A SCHEMATA build carries every mutant of the scope at once: each
+// mutated site is emitted as a choice between the code as written and the code
+// the mutant makes, made at run time by the mutant's id, so a mutant costs a run
+// and nothing else.
+//
+// THE SWITCH. The emitted program reads two environment variables once, at
+// start-up (a constructor, before `main`), and only in a schemata build:
+//   BLITZ_MUTANT=<schema>:<id>          the one mutant this run activates
+//   BLITZ_MUTANT_COVER=<schema>:<dir>   record which sites this run reaches
+// A value that names another schema is ignored, so a schemata compiler that
+// builds and runs a schemata program of its own (an api test measuring a
+// program) never activates the program's mutant with its own id. With neither
+// set every switch takes the code as written.
+//
+// THE SITE. The marking walk (MutWalk, mutate.blz) leaves each valid mutant's
+// id on the node it changes (ASTAnnex.mut_site / mut_kind / mut_to), and the
+// emitters below read it there:
+//   LEXEME, OPERAND  `(__blitz_mut_on(k) ? (<mutant>) : (<as written>))` — the
+//                    mutant is a copy of the node with its change applied,
+//                    emitted with no switch inside it (`plain`); the code as
+//                    written keeps the switches of the sites below it. A
+//                    literal-only integer expression is folded to one literal,
+//                    which would hide those switches, so it is emitted as the
+//                    choice among the values each of its mutants folds to.
+//   COND             `if ((__blitz_mut_on(k) != !!(<c>)))`
+//   RETURN           `if (__blitz_mut_on(k)) { return <literal>; } else { <as written> }`
+//   REMOVE           `if (!__blitz_mut_on(k)) { <statement> }`
+//   ENTRY            `if (__blitz_mut_on(k)) { return; }` before the body's first statement
+// Each branch is the code generator's own emission of that program, so a
+// mutant behaves as the program it makes would: evaluated once, in order, with
+// its own short circuits. One switch costs a load, a compare and a branch.
+//
+// THE PROOFS. A range proof (ovf_range.blz) and a loop's check-free copy
+// (loop_version.blz) are facts about the code as written; every mutant of a
+// function shares its one emission, so a function carrying mutants (ROOT) is
+// emitted without them — every check in place, which is the language's own
+// semantics for each mutant (a check a proof elides can never fire).
+//
+// THE COVERAGE. Under BLITZ_MUTANT_COVER each process maps a file
+// `<dir>/<unit>.<pid>` (the unit is BLITZ_DIAG_UNIT, the name the test runner
+// gives every test) of one byte per id, `0`, and marks each switch it reaches
+// `1`. The mapping is shared, so a test harness's forked children mark it too,
+// and it is the file itself, so a process that stops or is killed has marked
+// it already.
+//
+// Defines: CodeGen_mut_runtime, CodeGen_mut_expr, CodeGen_mut_stmt,
+//          CodeGen_mut_cond_open, CodeGen_mut_entry, CodeGen_mut_switch,
+//          CodeGen_mut_fold_select, CodeGen_mut_sites_under, CodeGen_mut_changed,
+//          CodeGen_mut_holds, CodeGen_mut_literal, CodeGen_mut_switches
+
+import "src/cg_registries.blz"
+import "src/codegen.blz"
+import "src/codegen_order.blz"
+import "src/codegen_overflow.blz"
+import "src/parser.blz"
+
+@doc(
+    purpose: "Emit the schemata runtime of @field(cg)'s build: the active id and the coverage map, read once at start-up, and `__blitz_mut_on(k)`, the switch every site calls."
+    why: "Emitted only in a schemata build, after the runtime header: a normal build emits none of it, so its C is the C it was before schemata existed. The schema's id is compared with the variables' prefix so a value meant for another schemata program is never read as this one's."
+)
+fn CodeGen_mut_runtime(cg: *CodeGen)
+    const ms: *MutSchema = cg.site.schema
+    const n: string = String.fromInt(cg.arena, ms.count)
+    CodeGen_emit_line(cg, "// blz mutate: the schemata switch (codegen_schemata.blz)")
+    CodeGen_emit_line(cg, "#include <sys/mman.h>")
+    CodeGen_emit_line(cg, "#include <fcntl.h>")
+    CodeGen_emit_line(cg, "#include <sys/stat.h>")
+    CodeGen_emit_line(cg, "#include <unistd.h>")
+    CodeGen_emit_line(cg, "static int64_t __blitz_mut_id = -1;")
+    CodeGen_emit_line(cg, "static unsigned char* __blitz_mut_hits = NULL;")
+    CodeGen_emit_line(cg, "static inline bool __blitz_mut_on(int64_t k) {")
+    CodeGen_emit_line(cg, "    if (__blitz_mut_hits != NULL) __blitz_mut_hits[k] = '1';")
+    CodeGen_emit_line(cg, "    return __blitz_mut_id == k;")
+    CodeGen_emit_line(cg, "}")
+    CodeGen_emit_line(cg, "// The value of variable `name` when it names this schema, else NULL.")
+    CodeGen_emit_line(cg, "static const char* __blitz_mut_env(const char* name) {")
+    CodeGen_emit3(cg, "    static const char schema[] = \"", ms.schema, "\";")
+    CodeGen_emit_line(cg, "")
+    CodeGen_emit_line(cg, "    const char* v = getenv(name);")
+    CodeGen_emit_line(cg, "    if (v == NULL || strncmp(v, schema, sizeof(schema) - 1) != 0 || v[sizeof(schema) - 1] != ':') return NULL;")
+    CodeGen_emit_line(cg, "    return v + sizeof(schema);")
+    CodeGen_emit_line(cg, "}")
+    CodeGen_emit_line(cg, "__attribute__((constructor)) static void __blitz_mut_init(void) {")
+    CodeGen_emit_line(cg, "    const char* id = __blitz_mut_env(\"BLITZ_MUTANT\");")
+    CodeGen_emit_line(cg, "    if (id != NULL) __blitz_mut_id = strtoll(id, NULL, 10);")
+    CodeGen_emit_line(cg, "    const char* dir = __blitz_mut_env(\"BLITZ_MUTANT_COVER\");")
+    CodeGen_emit_line(cg, "    if (dir == NULL) return;")
+    CodeGen_emit_line(cg, "    const char* unit = getenv(\"BLITZ_DIAG_UNIT\");")
+    CodeGen_emit_line(cg, "    if (unit == NULL || unit[0] == '\\0') unit = \"-\";")
+    CodeGen_emit_line(cg, "    char name[256];")
+    CodeGen_emit_line(cg, "    size_t k = 0;")
+    CodeGen_emit_line(cg, "    for (; unit[k] != '\\0' && k + 1 < sizeof(name); k++) {")
+    CodeGen_emit_line(cg, "        const char c = unit[k];")
+    CodeGen_emit_line(cg, "        name[k] = ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') ? c : '_';")
+    CodeGen_emit_line(cg, "    }")
+    CodeGen_emit_line(cg, "    name[k] = '\\0';")
+    CodeGen_emit_line(cg, "    char path[4096];")
+    CodeGen_emit_line(cg, "    snprintf(path, sizeof(path), \"%s/%s.%ld\", dir, name, (long)getpid());")
+    CodeGen_emit_line(cg, "    const int fd = open(path, O_RDWR | O_CREAT, 0644);")
+    CodeGen_emit_line(cg, "    if (fd < 0) return;")
+    CodeGen_emit_line(cg, "    struct stat st;")
+    CodeGen_emit_line(cg, "    const bool fresh = fstat(fd, &st) == 0 && st.st_size == 0;")
+    CodeGen_emit3(cg, "    if (ftruncate(fd, ", n, ") == 0) {")
+    CodeGen_emit_line(cg, "")
+    CodeGen_emit3(cg, "        void* m = mmap(NULL, ", n, ", PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);")
+    CodeGen_emit_line(cg, "")
+    CodeGen_emit_line(cg, "        if (m != MAP_FAILED) {")
+    CodeGen_emit3(cg, "            if (fresh) memset(m, '0', ", n, ");")
+    CodeGen_emit_line(cg, "")
+    CodeGen_emit_line(cg, "            __blitz_mut_hits = (unsigned char*)m;")
+    CodeGen_emit_line(cg, "        }")
+    CodeGen_emit_line(cg, "    }")
+    CodeGen_emit_line(cg, "    close(fd);")
+    CodeGen_emit_line(cg, "}")
+end
+
+// Open the switch of mutant @id: `__blitz_mut_on(<id>)`, and record that it was emitted.
+fn CodeGen_mut_switch(cg: *CodeGen, id: i64)
+    const ms: *MutSchema = cg.site.schema
+    if id >= 0 and id < ms.emitted.length ms.emitted[id] = true end
+    CodeGen_emit3(cg, "__blitz_mut_on(", String.fromInt(cg.arena, id), ")")
+end
+
+@doc(
+    purpose: "Emit the expression @field(node) of a schemata build when it carries a switch — its own mutant (LEXEME, OPERAND), or the mutants of a literal-only integer expression it folds — and answer true; false when the caller emits it as usual."
+    why: "Called first by CodeGen_visit_expr_node, before anything decides what the node becomes, so the code as written is emitted by the one path every expression takes (the node is `skip`ped once) and the mutant by the same path with its change applied and no switch inside (`plain`)."
+)
+fn CodeGen_mut_expr(cg: *CodeGen, node: *ASTNode) -> bool
+    mut ms: *MutSchema = cg.site.schema
+    if ms.plain return false end
+    if ms.skip == node
+        ms.skip = null
+        return false
+    end
+    if (node.type == NodeType.BinaryOp or node.type == NodeType.UnaryOp) and CodeGen_is_literal_int_const(node)
+        if node.type == NodeType.BinaryOp or node.right.type != NodeType.NumberLiteral
+            return CodeGen_mut_fold_select(cg, node)
+        end
+    end
+    const id: i64 = ASTNode_mut_id(node)
+    if id < 0 return false end
+    const kind: i64 = ASTNode_mut_kind(node)
+    if kind != MUT_SITE_LEXEME and kind != MUT_SITE_OPERAND return false end
+    // Each branch orders its own operands (CodeGen_order_node): an operand
+    // shared by the two is evaluated by the branch taken and by no other.
+    CodeGen_emit(cg, "(")
+    CodeGen_mut_switch(cg, id)
+    CodeGen_emit(cg, " ? (")
+    ms.plain = true
+    if kind == MUT_SITE_OPERAND
+        CodeGen_visit_expr(cg, node.right)
+    else
+        CodeGen_order_node(cg, CodeGen_mut_changed(cg, node, node))
+    end
+    ms.plain = false
+    CodeGen_emit(cg, ") : (")
+    ms.skip = node
+    CodeGen_order_node(cg, node)
+    CodeGen_emit(cg, "))")
+    return true
+end
+
+@doc(
+    purpose: "Will CodeGen_mut_expr write @field(node) behind a switch — once per branch — rather than once as written?"
+    why: "Asked by CodeGen_order_open before it orders a node's operands: a plan opened around the switch would take an operand's text from the first branch and bind it ahead of both, so the other branch would run it again and the mutant would run what its own build never does. The same tests as CodeGen_mut_expr, with nothing changed."
+)
+fn CodeGen_mut_switches(cg: *CodeGen, node: *ASTNode) -> bool
+    const ms: *MutSchema = cg.site.schema
+    if ms.plain or ms.skip == node return false end
+    if (node.type == NodeType.BinaryOp or node.type == NodeType.UnaryOp) and CodeGen_is_literal_int_const(node)
+        if node.type == NodeType.BinaryOp or node.right.type != NodeType.NumberLiteral
+            mut sites: Vec<*ASTNode> = Vec.new(cg.arena, 4)
+            CodeGen_mut_sites_under(node, &sites)
+            if sites.length > 0 return true end
+        end
+    end
+    if ASTNode_mut_id(node) < 0 return false end
+    const kind: i64 = ASTNode_mut_kind(node)
+    return kind == MUT_SITE_LEXEME or kind == MUT_SITE_OPERAND
+end
+
+@doc(
+    purpose: "Emit the literal-only integer expression @field(node) as the choice among the values it folds to: one per mutant inside it, then the value as written. False (nothing emitted) when it carries no mutant."
+    why: "Codegen emits such an expression as the one literal its value folds to (CodeGen_emit_folded_int_const), so a switch on one of its literals or operators would never be emitted. Folding the expression once per mutant, with that mutant's change applied, gives each mutant the value its own build folds to — or, where its fold fails, the C its own build emits instead."
+)
+fn CodeGen_mut_fold_select(cg: *CodeGen, node: *ASTNode) -> bool
+    mut sites: Vec<*ASTNode> = Vec.new(cg.arena, 4)
+    CodeGen_mut_sites_under(node, &sites)
+    if sites.length == 0 return false end
+    mut ms: *MutSchema = cg.site.schema
+    ms.plain = true
+    for i in 0 .. sites.length
+        CodeGen_emit(cg, "(")
+        CodeGen_mut_switch(cg, ASTNode_mut_id(sites[i]))
+        CodeGen_emit(cg, " ? (")
+        CodeGen_order_node(cg, CodeGen_mut_changed(cg, node, sites[i]))
+        CodeGen_emit(cg, ") : ")
+    end
+    CodeGen_emit(cg, "(")
+    CodeGen_order_node(cg, node)
+    CodeGen_emit(cg, ")")
+    for i in 0 .. sites.length
+        CodeGen_emit(cg, ")")
+    end
+    ms.plain = false
+    return true
+end
+
+// Add to @out every node of the operator tree @node (itself included) that carries an expression mutant.
+fn CodeGen_mut_sites_under(node: *ASTNode, out: *Vec<*ASTNode>)
+    if node == null return end
+    const kind: i64 = ASTNode_mut_kind(node)
+    if ASTNode_mut_id(node) >= 0 and (kind == MUT_SITE_LEXEME or kind == MUT_SITE_OPERAND) out.push(node) end
+    CodeGen_mut_sites_under(node.left, out)
+    CodeGen_mut_sites_under(node.right, out)
+end
+
+@doc(
+    purpose: "A copy of the expression @field(node) with the mutant @field(site) carries applied: @field(site) — @field(node) itself or a node below it — takes its new lexeme (LEXEME) or is replaced by its operand (OPERAND). Only the nodes on the way from @field(node) down to @field(site) are copied; the rest is shared."
+    why: "A copy, so the tree as written is never changed under a reader: the expression a mutant sits in is emitted from its root, which reaches the site through its parent's field, so the path to the site is copied and the copy is emitted."
+)
+fn CodeGen_mut_changed(cg: *CodeGen, node: *ASTNode, site: *ASTNode) -> *ASTNode
+    if node == null return null end
+    if node == site and ASTNode_mut_kind(site) == MUT_SITE_OPERAND return site.right end
+    mut c: *ASTNode = ASTNode.new(cg.arena, node.type, node.lexeme, node.line)
+    raw(c[0]) = raw(node[0])
+    c.kinds = 0   // its subtree is not node's
+    if node == site
+        c.lexeme = site.annex.mut_to
+        return c
+    end
+    if CodeGen_mut_holds(node.left, site) c.left = CodeGen_mut_changed(cg, node.left, site) end
+    if CodeGen_mut_holds(node.right, site) c.right = CodeGen_mut_changed(cg, node.right, site) end
+    return c
+end
+
+// Is @site @node or below it, along left and right?
+fn CodeGen_mut_holds(node: *ASTNode, site: *ASTNode) -> bool
+    if node == null return false end
+    if node == site return true end
+    return CodeGen_mut_holds(node.left, site) or CodeGen_mut_holds(node.right, site)
+end
+
+@doc(
+    purpose: "Emit the statement @field(node) of a schemata build when it carries a statement mutant — REMOVE, or RETURN — and answer true; false when the caller emits it as usual."
+    why: "Both branches are the code generator's own emission of the statement — the second with the statement `skip`ped once so it is emitted as written — so a return's defers, its `ensure` checks and its jump to a post-condition exit are the ones each program has."
+)
+fn CodeGen_mut_stmt(cg: *CodeGen, node: *ASTNode) -> bool
+    mut ms: *MutSchema = cg.site.schema
+    if ms.plain return false end
+    if ms.skip == node
+        ms.skip = null
+        return false
+    end
+    const id: i64 = ASTNode_mut_id(node)
+    if id < 0 return false end
+    const kind: i64 = ASTNode_mut_kind(node)
+    if kind == MUT_SITE_REMOVE
+        CodeGen_indent(cg)
+        CodeGen_emit(cg, "if (!")
+        CodeGen_mut_switch(cg, id)
+        CodeGen_emit_line(cg, ") {")
+        cg.indent_level = cg.indent_level + 1
+        ms.skip = node
+        CodeGen_emit_stmt(cg, node)
+        cg.indent_level = cg.indent_level - 1
+        CodeGen_indent(cg)
+        CodeGen_emit_line(cg, "}")
+        return true
+    end
+    if kind != MUT_SITE_RETURN or node.right == null return false end
+    CodeGen_indent(cg)
+    CodeGen_emit(cg, "if (")
+    CodeGen_mut_switch(cg, id)
+    CodeGen_emit_line(cg, ") {")
+    cg.indent_level = cg.indent_level + 1
+    mut ret: *ASTNode = ASTNode.new(cg.arena, node.type, node.lexeme, node.line)
+    raw(ret[0]) = raw(node[0])
+    ret.kinds = 0   // its subtree is not node's
+    ret.right = CodeGen_mut_literal(cg, node.annex.mut_to, node.right)
+    ms.plain = true
+    CodeGen_emit_stmt(cg, ret)
+    ms.plain = false
+    cg.indent_level = cg.indent_level - 1
+    CodeGen_indent(cg)
+    CodeGen_emit_line(cg, "} else {")
+    cg.indent_level = cg.indent_level + 1
+    ms.skip = node
+    CodeGen_emit_stmt(cg, node)
+    cg.indent_level = cg.indent_level - 1
+    CodeGen_indent(cg)
+    CodeGen_emit_line(cg, "}")
+    return true
+end
+
+@doc(
+    purpose: "The literal node of text @field(text) — a number, `true`/`false`, or a quoted string — standing where @field(written) stood, with its recorded types."
+    why: "The value a RETURN mutant returns is a literal of the function's declared return type (Mutate_return_after), so the record the typechecker made for the expression it replaces is that literal's record too: a stand-in (ASTNode_stand_in) carries it."
+)
+fn CodeGen_mut_literal(cg: *CodeGen, text: string, written: *ASTNode) -> *ASTNode
+    mut t: NodeType = NodeType.NumberLiteral
+    if text.eq("true") or text.eq("false") t = NodeType.Identifier end
+    if text.length > 0 and text[0] == 34 t = NodeType.StringLiteral end
+    return ASTNode_stand_in(cg.arena, written, t, text)
+end
+
+@doc(
+    purpose: "Open the switch of a COND mutant on the `if` @field(node): `(__blitz_mut_on(k) != !!(`, which the caller closes with `))` after the condition; false (nothing emitted) when it carries none."
+    why: "The condition is emitted once, as written, with the switches of the sites inside it; the mutant inverts its value. Equal to `not (c)` when the switch is on and to `c` when it is off."
+)
+fn CodeGen_mut_cond_open(cg: *CodeGen, node: *ASTNode) -> bool
+    const ms: *MutSchema = cg.site.schema
+    if ms.plain or ASTNode_mut_kind(node) != MUT_SITE_COND return false end
+    const id: i64 = ASTNode_mut_id(node)
+    if id < 0 return false end
+    CodeGen_emit(cg, "(")
+    CodeGen_mut_switch(cg, id)
+    CodeGen_emit(cg, " != !!(")
+    return true
+end
+
+@doc(
+    purpose: "Before the first statement of the function body @field(block), emit the return its ENTRY mutant makes there, behind its switch."
+    why: "The body's prologue — parameter copies, `require` checks, `old()` snapshots — is emitted before the block, so the return lands exactly where the mutation walk puts it: the body's first statement."
+)
+fn CodeGen_mut_entry(cg: *CodeGen, block: *ASTNode)
+    mut ms: *MutSchema = cg.site.schema
+    if ms.plain or ASTNode_mut_kind(block) != MUT_SITE_ENTRY return end
+    const id: i64 = ASTNode_mut_id(block)
+    if id < 0 return end
+    mut line: i64 = block.line
+    if block.children.length > 0 line = block.children[0].line end
+    CodeGen_indent(cg)
+    CodeGen_emit(cg, "if (")
+    CodeGen_mut_switch(cg, id)
+    CodeGen_emit_line(cg, ") {")
+    cg.indent_level = cg.indent_level + 1
+    ms.plain = true
+    CodeGen_visit_stmt(cg, ASTNode.new(cg.arena, NodeType.ReturnStmt, "return", line))
+    ms.plain = false
+    cg.indent_level = cg.indent_level - 1
+    CodeGen_indent(cg)
+    CodeGen_emit_line(cg, "}")
+end

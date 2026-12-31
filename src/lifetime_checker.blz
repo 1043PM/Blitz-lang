@@ -1,0 +1,1744 @@
+// =========================================================================
+// lifetime_checker.blz — what a program must do with its arenas, handles,
+// channels and closures, read off its declarations and its calls
+// =========================================================================
+// Each pass here answers one question about the written program: a lifetime
+// annotation that its own signature contradicts (L001), a channel that outlives
+// its task's arena (L002), a spawn's or a closure's capture (L003), an arena or a
+// marked handle that nobody consumes (L004, L016), who says where an allocation
+// goes (L009, L011). None of them follows memory: whether a value is read after
+// the arena it is in was freed is the lifetime model's to say (lc_model.blz,
+// reported by lc_told.blz as L015, L018 and L021).
+//
+// Defines: LifetimeChecker_check, LifetimeChecker_error and the columns every
+//   lifetime diagnostic is recorded in
+// Inbound: every stage that compiles a program (main, api, cert, graph, mutate)
+// =========================================================================
+
+import "src/tc_error_kind.blz"
+import "src/arena_hint.blz"
+import "src/contract_verifier.blz"
+import "src/decl_index.blz"
+import "src/diag_ablate.blz"
+import "src/lc_local.blz"
+import "src/lc_unkept.blz"
+import "src/parser.blz"
+import "src/pkg_qualify.blz"
+import "src/ty.blz"
+
+// Initial capacity of the diagnostic buffers (Vecs — they grow past it).
+const LC_ERROR_CAP: i64 = 64
+
+@doc(
+    purpose: "Accumulator for the arena-lifetime pass: the lifetime hierarchy, error queue, and AI-reparable structured fixes."
+    why: "Errors are values, not panics — the checker collects every L00x violation into parallel arrays (@field(error_messages) @field(error_codes) @field(error_lines)) so the whole file is reported at once instead of aborting on the first. @field(fix_actions) and the fix_* siblings carry a machine-applicable edit (insert-line / replace) so an agent can repair L004 without re-deriving the fix from prose. @field(is_json_mode) suppresses the advisory-only L005-WARN when emitting JSON, where a soft warning would pollute the structured output."
+    why: "A caller's checker receives only the diagnostics: LifetimeChecker_check runs the passes on a checker of its own arena, so after it returns the tables below the diagnostics — declarations, frame facts, summaries, members — are empty."
+)
+struct LifetimeChecker
+    arena: *Arena
+    // Is the program asked about as a text, by `verify`, `cert` and `doc`, whose answer is about each of its functions, and
+    // not as what a build runs (Lcm_may_run)?
+    of_text: bool
+    // What is judged at each call or instance alone and has none in the text (Lcm_note): what `verify` prints beside its
+    // verdict, and what a certificate lists as not checked.
+    notes: Vec<string>
+    // What this pass prints types through (TyPrinter).
+    ty_print: *TyPrinter
+    // The tree of every type spelling this pass has parsed (TySpellings).
+    tys: TySpellings
+    // The program's declarations by name (decl_index.blz), built on first use.
+    decls: *DeclIndex
+    // The instantiations the program performs whose type argument holds an
+    // `Arena` by value, as the typechecker recorded them (ArenaArg); L020 for
+    // each (LcLocal_check_arena_args).
+    arena_args: *Vec<ArenaArg>
+    // The type of each field of each struct type a path is typed through
+    // (LcLocal_field_type), by the struct instance's C symbol and the field.
+    members: HashMap<string, *Ty>
+    has_error: bool
+    is_json_mode: bool         // suppress L005-WARN advisory in JSON mode
+    // The reading of `unkept(...)` this check is under (LcUnkept_reading):
+    // decided once, when the passes start, and read by every walk's context.
+    unkept_reading: i64 = 0
+
+    // Lifetime hierarchy: lifetime_names[i] has parent lifetime_parents[i]
+    // parent == "" means root lifetime
+    lifetime_names: Vec<string>
+    lifetime_parents: Vec<string>
+
+    // Error accumulation. These and the fix_* columns below are ONE set of
+    // parallel columns — every error occupies index i of all eight — so both
+    // writers push to all eight, and their number is the length of any.
+    error_messages: Vec<string>
+    error_lines: Vec<i64>
+    error_codes: Vec<string>
+
+    // AI-reparable JSON structured fixes
+    fix_actions: Vec<string>
+    fix_lines: Vec<i64>
+    fix_olds: Vec<string>
+    fix_news: Vec<string>
+    fix_expls: Vec<string>
+
+end
+
+@doc(
+    purpose: "Construct an empty LifetimeChecker with all accumulator arrays pre-allocated into the given arena."
+    why: "All state lives in @field(arena) — no GC, no malloc. The parallel error/fix columns are Vec, so they are never truncated: the error list is DATA an agent batch-repairs from `--json`, and a partial list that still reports has_error is a report that lies about its own completeness."
+)
+fn LifetimeChecker_new(arena: *Arena) -> LifetimeChecker
+    const cap: i64 = LC_ERROR_CAP
+    return LifetimeChecker {
+        arena: arena,
+        ty_print: TyPrinter_new(arena),
+        tys: TySpellings.new(arena),
+        decls: null,
+        arena_args: null,
+        notes: Vec.new(arena, 2),
+        members: HashMap.new(arena, 64),
+        has_error: false,
+        is_json_mode: false,
+        lifetime_names: Vec.new(arena, cap),
+        lifetime_parents: Vec.new(arena, cap),
+        error_messages: Vec.new(arena, cap),
+        error_lines: Vec.new(arena, cap),
+        error_codes: Vec.new(arena, cap),
+        fix_actions: Vec.new(arena, cap),
+        fix_lines: Vec.new(arena, cap),
+        fix_olds: Vec.new(arena, cap),
+        fix_news: Vec.new(arena, cap),
+        fix_expls: Vec.new(arena, cap)
+    }
+end
+
+// Is the check @field(lc) under the widened reading of `unkept(...)` (LcUnkept_reading)?
+fn LifetimeChecker_unkept_widened(lc: *LifetimeChecker) -> bool
+    return lc.unkept_reading == LC_UNKEPT_WIDENED
+end
+
+fn LifetimeChecker_error(lc: *LifetimeChecker, code: string, msg: string, line: i64)
+    if Ablate_drops(lc.arena, "LifetimeChecker", code) return end
+    LifetimeChecker_put(lc, code, msg, line)
+end
+
+// The error itself, for a caller that has asked Ablate_drops under the name of another stage (LcTold_words).
+fn LifetimeChecker_put(lc: *LifetimeChecker, code: string, msg: string, line: i64)
+    lc.has_error = true
+    // A diagnostic names what the author wrote (pkg_qualify.blz). It is kept
+    // as long as the checker, so its text is copied into the checker's arena:
+    // a message is built from text a walk spelled in its own arena, and
+    // PkgQ_demangle may hand back an operand unchanged.
+    lc.error_messages.push(PkgQ_demangle(lc.arena, msg.clone(lc.arena)))
+    lc.error_lines.push(line)
+    lc.error_codes.push(code.clone(lc.arena))
+    lc.fix_actions.push("")
+    lc.fix_lines.push(0)
+    lc.fix_olds.push("")
+    lc.fix_news.push("")
+    lc.fix_expls.push("")
+end
+
+fn LifetimeChecker_error_with_fix(lc: *LifetimeChecker, code: string, msg: string, line: i64, action: string, fix_line: i64, old_t: string, new_t: string, expl: string)
+    if Ablate_drops(lc.arena, "LifetimeChecker", code) return end
+    lc.has_error = true
+    // Copied into the checker's arena, as LifetimeChecker_error's are.
+    lc.error_messages.push(PkgQ_demangle(lc.arena, msg.clone(lc.arena)))
+    lc.error_lines.push(line)
+    lc.error_codes.push(code.clone(lc.arena))
+    lc.fix_actions.push(action.clone(lc.arena))
+    lc.fix_lines.push(fix_line)
+    lc.fix_olds.push(PkgQ_demangle(lc.arena, old_t.clone(lc.arena)))
+    lc.fix_news.push(PkgQ_demangle(lc.arena, new_t.clone(lc.arena)))
+    lc.fix_expls.push(PkgQ_demangle(lc.arena, expl.clone(lc.arena)))
+end
+
+@doc(
+    purpose: "A lifetime error as `blz run` prints it: its message, then the line it was recorded at when it has one."
+    why: "The line is appended so the message still STARTS with its code. It was recorded and never printed: an L003 in a 300-line file named no line at all. One function for both printers — `blz run` (src/main.blz) and a `rejects` block's verdict (src/rejects.blz) — so the text a test names is the text a person reads."
+)
+fn LifetimeChecker_line_text(arena: *Arena, msg: string, line: i64) -> string
+    if line > 0
+        return f"{msg} (at line {line})"
+    end
+    return msg
+end
+
+// Register a lifetime from a LifetimeDef AST node
+fn LifetimeChecker_register(lc: *LifetimeChecker, node: *ASTNode)
+    lc.lifetime_names.push(node.lexeme)
+    if node.condition != null
+        lc.lifetime_parents.push(ASTNode_condition_name(node))
+    else
+        lc.lifetime_parents.push("")
+    end
+end
+
+// Return the "depth" of a lifetime (0 = root, 1 = child of root, etc.)
+// Higher depth = shorter lived (more nested)
+fn LifetimeChecker_depth(lc: *LifetimeChecker, name: string) -> i64
+    mut depth: i64 = 0
+    mut current: string = name
+
+    // Walk up the parent chain. A chain longer than the number of lifetimes
+    // repeats one — a cycle, where depth has no answer — so that count bounds
+    // the walk; a constant 100 truncated a legitimately deeper chain.
+    loop
+        if depth > lc.lifetime_names.length
+            break
+        end
+        mut found: bool = false
+        for i in 0 .. lc.lifetime_names.length
+            if String.eq(lc.lifetime_names[i], current)
+                if String.eq(lc.lifetime_parents[i], "")
+                    return depth
+                end
+                current = lc.lifetime_parents[i]
+                depth = depth + 1
+                found = true
+            end
+        end
+        if found == false break end
+    end
+    return depth
+end
+
+// Check if lifetime 'a' outlives lifetime 'b' (a is longer-lived or equal)
+// Returns true if 'a' outlives 'b' (a has smaller or equal depth)
+fn LifetimeChecker_outlives(lc: *LifetimeChecker, a: string, b: string) -> bool
+    if a.eq(b)
+        return true
+    end
+    const depth_a: i64 = LifetimeChecker_depth(lc, a)
+    const depth_b: i64 = LifetimeChecker_depth(lc, b)
+    return depth_a <= depth_b
+end
+
+// Check a function definition node for L001 violations
+@doc(
+    purpose: "Signature-level L001 (+ L009): reject storing a shorter-lived value into a longer-lived arena, and reject mixing `allocs` with an explicit `*Arena` param."
+    why: "L001 rules out the classic use-after-free where a `store` parameter's value dies before the arena it is written into — checked against declared lifetime scopes only (no body flow), matching the deliberately conservative signature-contract model. L009 rejects declaring both `allocs` and a `*Arena` parameter because an unqualified allocation would be ambiguous about which arena it targets — a function picks ONE allocation intent."
+)
+fn LifetimeChecker_check_function(lc: *LifetimeChecker, func_node: *ASTNode)
+    // L009: a function picks ONE allocation intent. A function declared `allocs`
+    // (ambient arena injected automatically) must NOT also take an explicit
+    // `*Arena` parameter (caller-supplied arena). Mixing the two is genuinely
+    // ambiguous — which arena does an unqualified allocation target? Reject it here.
+    if func_node.is_allocs
+        for i in 0 .. func_node.children.length
+            mut p9: *ASTNode = func_node.children[i]
+            if Ty_is_arena_ptr(Ty_of_written(lc.arena, p9.condition))
+                mut m9: string = "L009: Function '".concat(lc.arena, func_node.lexeme)
+                m9 = m9.concat(lc.arena, "' is declared `allocs` but also takes an explicit `*Arena` parameter '")
+                m9 = m9.concat(lc.arena, p9.lexeme)
+                m9 = m9.concat(lc.arena, "'. A function picks ONE allocation intent: `allocs` (allocate into the ambient arena, injected automatically) OR an explicit `*Arena` parameter (allocate into a caller-supplied arena) — not both. Fix: drop `allocs` and keep the parameter, OR drop the parameter and use `allocs` (and pass `ambient` wherever a callee takes the arena explicitly — `s.concat(ambient, t)`).")
+                LifetimeChecker_error(lc, "L009", m9, func_node.line)
+                break
+            end
+        end
+    end
+
+    // Look through function parameters for 'store' parameters
+    // If a parameter has is_store=true and has a scope, check that the
+    // arena parameter's scope outlives the stored value's scope
+
+    // First, find the arena parameter (first *Arena parameter with a scope)
+    mut arena_scope: string = ""
+    mut arena_found: bool = false
+    for i in 0 .. func_node.children.length
+        mut param: *ASTNode = func_node.children[i]
+        if param.condition != null
+            if LC_ty_is_arena_type(Ty_of_written(lc.arena, param.condition))
+                if param.condition.scope.eq("") == false
+                    arena_scope = param.condition.scope
+                    arena_found = true
+                end
+            end
+        end
+    end
+    
+    if arena_found == false
+        return
+    end
+    
+    // Now check all 'store' parameters
+    for i in 0 .. func_node.children.length
+        mut param: *ASTNode = func_node.children[i]
+        if param.is_store
+            mut value_scope: string = ""
+            if param.condition != null
+                value_scope = param.condition.scope
+            end
+            
+            if value_scope.eq("") == false
+                // Check L001: value scope must outlive arena scope
+                // If value is shorter-lived (deeper) than arena, that's an error
+                if LifetimeChecker_outlives(lc, value_scope, arena_scope) == false
+                    mut msg: string = "L001: Cannot store @".concat(lc.arena, value_scope)
+                    msg = msg.concat(lc.arena, " value in @")
+                    msg = msg.concat(lc.arena, arena_scope)
+                    msg = msg.concat(lc.arena, " arena (use-after-free risk) in function '")
+                    msg = msg.concat(lc.arena, func_node.lexeme)
+                    msg = msg.concat(lc.arena, "'")
+                    LifetimeChecker_error(lc, "L001", msg, func_node.line)
+                end
+            end
+        end
+    end
+end
+
+// Scan the entire AST for body calls that violate lifetime rules
+@doc(
+    purpose: "Per-function driver for the signature/body checks: L001 signature, L002 spawn-channel + L003 spawn-capture, and L011 spawn-of-allocs."
+    why: "Fans each top-level FunctionDef out to the three body scans. L011 runs here rather than in the per-function spawn pass because it needs the program root to look up whether a spawn target is declared `allocs` — that name→is_allocs resolution isn't visible from a single function node."
+)
+fn LifetimeChecker_check_calls(lc: *LifetimeChecker, tree: *ASTNode)
+    if tree == null return end
+    if tree.type != NodeType.Program return end
+
+    // First pass: map function names to their parameter store/scope metadata
+    // For L001, we need to know which functions have 'store' params with scopes
+    // and what the arena scope is. When we see a call to such a function in a body,
+    // we must check that the passed argument's scope is compatible.
+
+    // For now, the static check on function signatures is sufficient.
+    // The Python checker also only does signature-level checking for L001.
+    const fns: Vec<*ASTNode> = AST_function_likes(lc.arena, tree)
+    for i in 0 .. fns.length
+        mut f: *ASTNode = fns[i]
+        LifetimeChecker_check_function(lc, f)
+        // L002 — channel passed to task in an arena of longer lifetime.
+        LifetimeChecker_check_function_spawns(lc, tree, f)
+        // L011: an `allocs` function cannot be a `spawn` target (its ambient
+        // arena can't be threaded across the task boundary; bump allocators
+        // aren't thread-safe). Needs the program root for the name→is_allocs
+        // lookup, so it runs here, not in the per-function spawn pass above.
+        LifetimeChecker_scan_spawn_allocs(lc, tree, f.body)
+    end
+end
+
+// True when a top-level function named `target` is declared `allocs`. Mirror of
+// codegen's CodeGen_fn_is_allocs, kept here so the lifetime checker does not
+// depend on codegen.
+fn LifetimeChecker_program_fn_is_allocs(lc: *LifetimeChecker, program: *ASTNode, target: string) -> bool
+    if program == null return false end
+    lc.decls = DeclIndex_of(lc.arena, lc.decls, program)
+    const f: Result<*ASTNode> = lc.decls.fns.get(target)
+    if f.ok return f.value.is_allocs end
+    return false
+end
+
+// L011: walk a function body for SpawnExpr nodes whose named-call target is an
+// `allocs` function, and reject. A spawned task runs concurrently with its own
+// arena lifecycle; it cannot receive the parent's injected ambient arena, and
+// the bump allocator behind it is not thread-safe.
+@doc(
+    purpose: "L011: reject a `spawn` whose named target is an `allocs` function."
+    why: "An `allocs` function allocates into the ambient arena injected by its caller, but a spawned task runs concurrently and cannot receive the parent's arena — and the bump allocator behind it is not thread-safe. Firing at spawn time rules out a data race that would otherwise only surface as memory corruption at runtime. Needs @field(program) to resolve the target name to its is_allocs flag."
+)
+fn LifetimeChecker_scan_spawn_allocs(lc: *LifetimeChecker, program: *ASTNode, node: *ASTNode)
+    if node == null return end
+    if AST_may_hold(node, NodeType.SpawnExpr) == false return end
+    if node.type == NodeType.SpawnExpr and node.right != null
+        // The target the typechecker resolved, in whichever spelling it was
+        // written (ASTNode_callee); a function literal names none.
+        mut target: string = LC_callee(node.right)
+        if target.length > 0
+            if LifetimeChecker_program_fn_is_allocs(lc, program, target)
+                mut msg: string = "L011: Function '".concat(lc.arena, target)
+                msg = msg.concat(lc.arena, "' is declared `allocs`, so it cannot be a `spawn` target. An `allocs` function allocates into the ambient arena injected by its caller, but a spawned task runs concurrently and cannot share the parent's arena (bump allocators are not thread-safe). Fix: give the worker its own arena — drop `allocs` and take an explicit `arena: *Arena` parameter, or open a `with arena(...) as a` block inside the worker and allocate from that.")
+                LifetimeChecker_error(lc, "L011", msg, node.line)
+            end
+        end
+    end
+    if node.left != null LifetimeChecker_scan_spawn_allocs(lc, program, node.left) end
+    if node.right != null LifetimeChecker_scan_spawn_allocs(lc, program, node.right) end
+    if node.condition != null LifetimeChecker_scan_spawn_allocs(lc, program, node.condition) end
+    if node.body != null LifetimeChecker_scan_spawn_allocs(lc, program, node.body) end
+    if node.alt_body != null LifetimeChecker_scan_spawn_allocs(lc, program, node.alt_body) end
+    for i in 0 .. node.children.length
+        LifetimeChecker_scan_spawn_allocs(lc, program, node.children[i])
+    end
+end
+
+// L002: walk a function body looking for SpawnExpr nodes and check whether any
+// Channel-typed parameter visible in the enclosing function has a lifetime
+// strictly shorter than the spawn arena's lifetime. When the code later captures
+// that channel inside the task body, the channel would dangle after its arena
+// resets. Signature-level check against parameter lifetimes only.
+@doc(
+    purpose: "L002 + L003 driver for one function: build the arena/channel lifetime map, then scan the body for spawns that outlive a channel or capture a `mut` binding."
+    why: "L002 rules out a channel dangling after the arena it was allocated from resets while a longer-lived spawned task still holds it. The map is seeded from parameter lifetime annotations and extended with every body-local binding that makes a channel, keyed by the field path the channel is stored at, so a locally-created channel inherits its source arena's lifetime and a holder of two keeps them per field — flow-insensitive within the function, so a field ever given a shorter-lived channel is judged as holding it. L003 runs even when there are no arena/channel params, because a `mut`-capture race is independent of channel lifetimes."
+)
+fn LifetimeChecker_check_function_spawns(lc: *LifetimeChecker, program: *ASTNode, func_node: *ASTNode)
+    if func_node.body == null return end
+    // L002 and L003 are both decided at a `spawn`: a body with none has
+    // nothing to check, and its locals' types need not be walked.
+    if LC_has_spawn(func_node.body) == false return end
+
+    // The rows: (binding, field path, lifetime, kind). A parameter's row covers
+    // the whole parameter (path ""); a local's rows are keyed by the field path
+    // its channel is stored at, so a holder of two lifetimes has one row per
+    // field. Rows are pushed, so none is ever dropped.
+    mut param_names: Vec<string> = Vec.new(lc.arena, func_node.children.length + 1)
+    mut param_scopes: Vec<string> = Vec.new(lc.arena, func_node.children.length + 1)
+    mut param_kinds: Vec<string> = Vec.new(lc.arena, func_node.children.length + 1)  // "arena" | "channel" | "carrier"
+    mut param_paths: Vec<string> = Vec.new(lc.arena, func_node.children.length + 1)
+    for i in 0 .. func_node.children.length
+        mut p: *ASTNode = func_node.children[i]
+        if p.condition == null continue end
+        if p.condition.scope.eq("") continue end
+        mut kind: string = ""
+        if LC_ty_is_arena_type(Ty_of_written(lc.arena, p.condition)) kind = "arena" end
+        if LC_type_reaches_channel(lc, program, LC_node_ty(lc, p.condition)) kind = "channel" end
+        if kind.length == 0 continue end
+        LC_row_add(&param_names, &param_scopes, &param_kinds, &param_paths, p.lexeme, p.condition.scope, kind, "")
+    end
+
+    // Body-flow-sensitive L002: every declaration or assignment that makes a
+    // channel (`Channel.new(arena, ...)`, directly or as a struct literal's
+    // field) gives the binding a row at that field's path, with the lifetime of
+    // the arena it was made in (as long as that arena is one of our tracked
+    // params).
+    LifetimeChecker_collect_local_channels(lc, program, func_node, func_node.body, &param_names, &param_scopes, &param_kinds, &param_paths)
+    mut written: LcWrittenPaths = LcWrittenPaths { roots: Vec.new(lc.arena, 16), fields: Vec.new(lc.arena, 16) }
+    LC_collect_written_paths(lc, func_node.body, &written)
+    const param_count: i64 = LC_collect_carriers(lc, program, func_node, &written, &param_names, &param_scopes, &param_kinds, &param_paths)
+
+    if param_count == 0 and func_node.body != null
+        // Even without arena/channel params, we still want to run L003.
+        LifetimeChecker_scan_captures(lc, func_node.body, func_node)
+        return
+    end
+
+    LifetimeChecker_scan_spawns(lc, program, func_node.body, func_node, &param_names, &param_scopes, &param_kinds, &param_paths, param_count)
+    LifetimeChecker_scan_captures(lc, func_node.body, func_node)
+end
+
+// Does the subtree under the non-null @node contain a `spawn`?
+fn LC_has_spawn(node: *ASTNode) -> bool
+    if AST_may_hold(node, NodeType.SpawnExpr) == false return false end
+    if node.type == NodeType.SpawnExpr return true end
+    if node.left != null and LC_has_spawn(node.left) return true end
+    if node.right != null and LC_has_spawn(node.right) return true end
+    if node.condition != null and LC_has_spawn(node.condition) return true end
+    if node.body != null and LC_has_spawn(node.body) return true end
+    if node.alt_body != null and LC_has_spawn(node.alt_body) return true end
+    for i in 0 .. node.children.length
+        if node.children[i] != null and LC_has_spawn(node.children[i]) return true end
+    end
+    return false
+end
+
+// L003: for every SpawnExpr with a FunctionLiteral body inside the enclosing
+// function, inspect each identifier the literal body references. Codegen
+// threads ONLY the enclosing function's parameters into the task wrapper, so
+// every LOCAL the body names — `mut`, `const`, or a `for` binding — is a
+// capture that cannot compile.
+@doc(
+    purpose: "L003: find each `spawn fn() ... end` literal and flag any capture of an outer LOCAL binding — `mut`, `const`, a `for` loop binding, what a pattern binds, or the arena of a `with arena` block."
+    why: "Codegen threads only the enclosing function's PARAMETERS into the synthesized task wrapper, so a captured local resolves to nothing and lands in C as `'x' undeclared` inside a function the author never wrote. Reporting every local kind here keeps the whole rule at the front end instead of splitting it between Blitz and GCC."
+    why: "The `mut` case carries an additional reason to stay rejected even if locals were threaded one day: a spawned task runs concurrently with its spawner, so sharing a `mut` local is a data race — Blitz's concurrency is CSP (values passed as arguments + channels), not shared mutable state."
+    why: "@field(enclosing) supplies the outer scope whose locals are cross-referenced against the literal body, and whose PARAMETERS are the capturable set the check must never flag."
+)
+fn LifetimeChecker_scan_captures(lc: *LifetimeChecker, node: *ASTNode, enclosing: *ASTNode)
+    if node == null return end
+
+    if node.type == NodeType.SpawnExpr and node.right != null and node.right.type == NodeType.FunctionLiteral
+        // For each LOCAL binding of the enclosing function, if the literal
+        // reads its name anywhere in its declaration, emit L003.
+        LifetimeChecker_flag_local_captures(lc, enclosing.body, node.right, node.line, enclosing)
+    end
+
+    if node.left != null LifetimeChecker_scan_captures(lc, node.left, enclosing) end
+    if node.right != null LifetimeChecker_scan_captures(lc, node.right, enclosing) end
+    if node.condition != null LifetimeChecker_scan_captures(lc, node.condition, enclosing) end
+    if node.body != null LifetimeChecker_scan_captures(lc, node.body, enclosing) end
+    if node.alt_body != null LifetimeChecker_scan_captures(lc, node.alt_body, enclosing) end
+    for i in 0 .. node.children.length
+        LifetimeChecker_scan_captures(lc, node.children[i], enclosing)
+    end
+end
+
+// Walk the enclosing function body for LOCAL bindings — `mut`/`const`
+// VariableDecls, `for` loop bindings, a pattern's and a `with arena`'s — and for each check whether the
+// literal body references it.
+fn LifetimeChecker_flag_local_captures(lc: *LifetimeChecker, walk: *ASTNode, lit: *ASTNode, lit_line: i64, enclosing: *ASTNode)
+    if walk == null return end
+    // Do not descend into SpawnExpr subtrees — their local decls belong to
+    // their own scope, not the enclosing function.
+    if walk.type == NodeType.SpawnExpr return end
+
+    if walk.type == NodeType.VariableDecl
+        if walk.scope.eq("mut") or walk.scope.eq("const")
+            LifetimeChecker_report_capture(lc, walk, walk.scope, lit, lit_line, enclosing)
+        end
+    end
+    // A `for` binding is a local too — it lives in the loop's own C scope, so
+    // the task wrapper cannot see it any more than it can see a `const`.
+    if walk.type == NodeType.ForStmt
+        LifetimeChecker_report_capture(lc, walk, "loop", lit, lit_line, enclosing)
+    end
+    // So is what a `match` arm, an `if const` or a `while const` binds, and
+    // the arena a `with arena` block names.
+    if walk.type == NodeType.WithArenaStmt
+        LifetimeChecker_report_capture(lc, walk, "const", lit, lit_line, enclosing)
+    end
+    if walk.type == NodeType.Block and walk.lexeme.eq("case")
+        if walk.left != null and walk.left.type == NodeType.Identifier
+            LifetimeChecker_report_capture(lc, walk.left, "const", lit, lit_line, enclosing)
+        end
+        LifetimeChecker_flag_pattern_captures(lc, walk.condition, lit, lit_line, enclosing)
+    end
+
+    if walk.left != null LifetimeChecker_flag_local_captures(lc, walk.left, lit, lit_line, enclosing) end
+    if walk.right != null LifetimeChecker_flag_local_captures(lc, walk.right, lit, lit_line, enclosing) end
+    if walk.condition != null LifetimeChecker_flag_local_captures(lc, walk.condition, lit, lit_line, enclosing) end
+    if walk.body != null LifetimeChecker_flag_local_captures(lc, walk.body, lit, lit_line, enclosing) end
+    if walk.alt_body != null LifetimeChecker_flag_local_captures(lc, walk.alt_body, lit, lit_line, enclosing) end
+    for i in 0 .. walk.children.length
+        LifetimeChecker_flag_local_captures(lc, walk.children[i], lit, lit_line, enclosing)
+    end
+end
+
+// The names a struct pattern @pat binds, at any depth, each asked as a local.
+fn LifetimeChecker_flag_pattern_captures(lc: *LifetimeChecker, pat: *ASTNode, lit: *ASTNode, lit_line: i64, enclosing: *ASTNode)
+    if pat == null or pat.type != NodeType.FunctionCall return end
+    for i in 0 .. pat.children.length
+        const fi: *ASTNode = pat.children[i]
+        if fi == null or fi.type != NodeType.FieldInit continue end
+        if fi.left != null and fi.left.type == NodeType.Identifier
+            LifetimeChecker_report_capture(lc, fi.left, "const", lit, lit_line, enclosing)
+        end
+        LifetimeChecker_flag_pattern_captures(lc, fi.left, lit, lit_line, enclosing)
+    end
+end
+
+// One candidate local: decide whether the literal really captures it, and if
+// so emit L003 with the fix spelled out in the caller's own names.
+@doc(
+    purpose: "Emit L003 when spawn literal @field(lit) reads the local @field(decl) of @field(enclosing) — when some reference in the literal's declaration resolves to that very declaration."
+    why: "Resolution, not the name: the answer is the lexical walk codegen's capture set uses (AST_scope_walk), so the two cannot disagree. A local the literal's own body shadows is not read where the shadow is in scope, and a contract — which runs before the body declares anything — reads the outer binding. A parameter of the enclosing function shadowed by a nested local used to silence the check outright, and the task then read the PARAMETER (codegen threads parameters by name): the reference now names the binding it reads, so a read of that local is L003 and a read of the parameter is not."
+    why: "@field(kind) selects the head of the message — `mut` also carries the data-race reason, `const` and `loop` are purely about what codegen threads in — while the fix advice is shared, because all three are fixed the same way: move the value across as an argument or a parameter."
+)
+fn LifetimeChecker_report_capture(lc: *LifetimeChecker, decl: *ASTNode, kind: string, lit: *ASTNode, lit_line: i64, enclosing: *ASTNode)
+    const vname: string = decl.lexeme
+    // (The kind of a failure is read where the failure is, which is reported.)
+    if vname.length == 0 or ASTNode_error_kind(decl.right) == ERRK_MATCHED return end
+    mut at: i64 = LifetimeChecker_lit_read_line(lc, enclosing, lit, decl)
+    if at <= 0 return end
+
+    mut fn_name: string = enclosing.lexeme
+    mut msg: string = ""
+    if kind.eq("mut")
+        msg = "L003: Spawn body captures mutable outer binding '".concat(lc.arena, vname)
+        msg = msg.concat(lc.arena, "' in '")
+        msg = msg.concat(lc.arena, fn_name)
+        msg = msg.concat(lc.arena, "'. Sharing a `mut` local with a task that runs concurrently is a data race — and it could not compile anyway. ")
+    elif kind.eq("loop")
+        msg = "L003: Spawn body captures the loop binding '".concat(lc.arena, vname)
+        msg = msg.concat(lc.arena, "' of '")
+        msg = msg.concat(lc.arena, fn_name)
+        msg = msg.concat(lc.arena, "'. ")
+    else
+        msg = "L003: Spawn body captures outer local '".concat(lc.arena, vname)
+        msg = msg.concat(lc.arena, "' in '")
+        msg = msg.concat(lc.arena, fn_name)
+        msg = msg.concat(lc.arena, "'. ")
+    end
+    // Every fix moves the value across as an argument or a parameter, because
+    // a spawn literal is threaded ONLY the enclosing function's parameters.
+    msg = msg.concat(lc.arena, "A spawn body can only see the enclosing function's PARAMETERS; a local is never threaded into the task, so this would reach C as `'")
+    msg = msg.concat(lc.arena, vname)
+    msg = msg.concat(lc.arena, "' undeclared` inside the synthesized task wrapper. Fix: pass the value as an ARGUMENT to a named worker — `spawn(arena) worker(")
+    msg = msg.concat(lc.arena, vname)
+    msg = msg.concat(lc.arena, ")` with `fn worker(x: T) performs sync` — or make it a PARAMETER of '")
+    msg = msg.concat(lc.arena, fn_name)
+    msg = msg.concat(lc.arena, "', which the literal CAN read. A Channel crosses the same way, as the value it is: `spawn(arena) worker(ch)` with `fn worker(ch: Channel<T>) performs sync`, then `ch.send(value)`.")
+    // Reported where the local is USED inside the literal — the line the
+    // author must change — rather than at the `spawn` that opens it.
+    LifetimeChecker_error(lc, "L003", msg, at)
+end
+
+@doc(
+    purpose: "The line of the first reference in spawn literal @field(lit)'s declaration (FnLiteral_part: its `require` chain, body and `ensure` chain) that reads the binding @field(decl) of @field(enclosing), or 0 when none does."
+    why: "A contract runs in the task as its body does, so a local only a `require` reads is captured the same way. Reported where the local is READ inside the literal — the line the author must change — rather than at the `spawn` that opens it."
+)
+fn LifetimeChecker_lit_read_line(lc: *LifetimeChecker, enclosing: *ASTNode, lit: *ASTNode, decl: *ASTNode) -> i64
+    const name: string = decl.lexeme
+    for k in 0 .. FN_LITERAL_PARTS
+        if FnLiteral_part_binds(k, name) continue end
+        mut refs: Vec<*ASTNode> = Vec.new(lc.arena, 4)
+        AST_collect_refs(FnLiteral_part(lit, k), name, &refs)
+        for ri in 0 .. refs.length
+            mut found: Vec<*ASTNode> = Vec.new(lc.arena, 4)
+            if AST_scope_walk(enclosing, refs[ri], lit, name, &found) == false continue end
+            // The literal pushes itself as a marker: the binding just before it
+            // is the one in scope where the literal is written.
+            if found.length >= 2 and found[found.length - 1] == lit and found[found.length - 2] == decl
+                return refs[ri].line
+            end
+        end
+    end
+    return 0
+end
+
+// The `Channel.new` calls a binding makes, each with the field path (relative
+// to the binding's root) its channel is stored at.
+struct LcChannelCalls
+    calls: Vec<*ASTNode>
+    paths: Vec<string>
+end
+
+@doc(
+    purpose: "Every `Channel.new` call that makes a channel the binding @field(node) (a declaration, or an assignment to an access path) carries, keyed by the field path the channel is stored at: the binding's own path extended through the fields of a struct literal (LC_value_sites) down to the call. A call that IS a value site counts as written; a call nested inside another expression counts when the binding's type reaches a channel (LC_type_reaches_channel), or does not resolve."
+    why: "A local channel's lifetime is the arena it is made in, the call's first argument, so the calls are what give a local its channels — all of them: one initializer may make two in arenas of different lifetimes (`Pair2 { a: Channel.new(session, 4), b: Channel.new(req, 4) }`), and each is the lifetime of its own field, not of the holder: `p.a` holds the @session one and `p.b` the @request one, so a spawn handed only `p.a.handle` hands over nothing @request. An assignment initialises a field (`p.a = Channel.new(req, 4)`) or a whole local exactly as a declaration does."
+    why: "Whether the binding CARRIES a channel is the parameter's question, asked of the binding's type as the typechecker recorded it (ASTNode.value_ty on the declaration; the access path's field types for an assignment), so the annotation decides nothing: `mut p = WorkerPool { ch: Channel.new(req, 4) }` is a carrier exactly as its annotated twin is. A type that does not resolve over-answers, as everywhere in L002."
+)
+fn LC_binding_channel_calls(lc: *LifetimeChecker, program: *ASTNode, func_node: *ASTNode, node: *ASTNode) -> LcChannelCalls
+    mut out: LcChannelCalls = LcChannelCalls { calls: Vec.new(lc.arena, 2), paths: Vec.new(lc.arena, 2) }
+    if LC_binding_root(node).length == 0 or node.right == null return out end
+    mut sites: LcSites = LcSites { exprs: Vec.new(lc.arena, 2), paths: Vec.new(lc.arena, 2) }
+    LC_value_sites(lc, node.right, LC_binding_path(lc, node), &sites)
+    mut nested: Vec<*ASTNode> = Vec.new(lc.arena, 2)
+    mut nested_paths: Vec<string> = Vec.new(lc.arena, 2)
+    for s in 0 .. sites.exprs.length
+        if LC_callee(sites.exprs[s]).eq("Channel_new")
+            out.calls.push(sites.exprs[s])
+            out.paths.push(sites.paths[s])
+            continue
+        end
+        mut found: Vec<*ASTNode> = Vec.new(lc.arena, 2)
+        LC_find_channel_calls(sites.exprs[s], &found)
+        for f in 0 .. found.length
+            nested.push(found[f])
+            nested_paths.push(sites.paths[s])
+        end
+    end
+    if nested.length == 0 return out end
+    mut t: *Ty = null
+    if node.type == NodeType.VariableDecl
+        t = LC_decl_ty(lc, node)
+    else
+        t = LC_path_ty(lc, program, func_node, node.left)
+    end
+    if t != null and LC_type_reaches_channel(lc, program, t) == false return out end
+    for f in 0 .. nested.length
+        out.calls.push(nested[f])
+        out.paths.push(nested_paths[f])
+    end
+    return out
+end
+
+// The root name of the binding @field(node) makes — a declaration's name, or
+// the root of the access path an assignment writes — or "" when it makes none.
+fn LC_binding_root(node: *ASTNode) -> string
+    if node == null return "" end
+    if node.type == NodeType.VariableDecl return node.lexeme end
+    if node.type != NodeType.Assignment return "" end
+    const root: *ASTNode = LC_path_root(node.left)
+    if root == null return "" end
+    return root.lexeme
+end
+
+// The field path, under its root, that the binding @field(node) writes: "" for
+// a declaration, `a.b` for the assignment `p.a.b = …`.
+fn LC_binding_path(lc: *LifetimeChecker, node: *ASTNode) -> string
+    if node.type == NodeType.Assignment return LC_path_fields(lc, node.left) end
+    return ""
+end
+
+// The value sites of an expression: the sub-expressions stored at a field path
+// of the value, with that path.
+struct LcSites
+    exprs: Vec<*ASTNode>
+    paths: Vec<string>
+end
+
+@doc(
+    purpose: "Split the value @field(expr) stored at field path @field(base) into the sub-expressions each field of it is initialised from: a struct literal's field `f: e` is the site of `e` at `base.f`, recursively; `alloc` of a literal reads its fields through the pointer it yields, at the same paths; a spread, and every other expression, is one site at @field(base)."
+    why: "The field path a channel lands at is what L002 keys a row by, and a struct literal is the one expression that names it. Anything else — a call, a union constructor, a spread — is the whole value at @field(base), which judges it against every path under it: an over-answer, never a miss."
+)
+fn LC_value_sites(lc: *LifetimeChecker, expr: *ASTNode, base: string, out: *LcSites)
+    if expr == null return end
+    if expr.type == NodeType.AllocExpr and expr.left != null
+        LC_value_sites(lc, expr.left, base, out)
+        return
+    end
+    if expr.type == NodeType.FunctionCall and CV_is_struct_literal_call(expr)
+        for i in 0 .. expr.children.length
+            const c: *ASTNode = expr.children[i]
+            if c.type == NodeType.FieldInit
+                LC_value_sites(lc, c.left, LC_path_join(lc, base, c.lexeme), out)
+            elif c.type == NodeType.SpreadField
+                out.exprs.push(c.left)
+                out.paths.push(base)
+            else
+                out.exprs.push(c)
+                out.paths.push(base)
+            end
+        end
+        return
+    end
+    out.exprs.push(expr)
+    out.paths.push(base)
+end
+
+fn LC_path_join(lc: *LifetimeChecker, base: string, field: string) -> string
+    if base.length == 0 return field end
+    if field.length == 0 return base end
+    return base.concat(lc.arena, ".").concat(lc.arena, field)
+end
+
+// The type of the binding the declaration @field(node) makes: the record the
+// typechecker wrote on it, else the annotation.
+fn LC_decl_ty(lc: *LifetimeChecker, node: *ASTNode) -> *Ty
+    if node.value_ty != null return node.value_ty end
+    return LC_node_ty(lc, node.condition)
+end
+
+// The type a written type node @field(t) spells (ArenaHint_node_ty), parsed
+// through the checker's own table.
+fn LC_node_ty(lc: *LifetimeChecker, t: *ASTNode) -> *Ty
+    return ArenaHint_node_ty(lc.arena, &lc.tys, t)
+end
+
+fn LC_find_channel_calls(node: *ASTNode, out: *Vec<*ASTNode>)
+    if node == null return end
+    if LC_callee(node).eq("Channel_new") out.push(node) end
+    LC_find_channel_calls(node.left, out)
+    LC_find_channel_calls(node.right, out)
+    LC_find_channel_calls(node.condition, out)
+    for i in 0 .. node.children.length
+        LC_find_channel_calls(node.children[i], out)
+    end
+end
+
+@doc(
+    purpose: "Does a value of type @field(t) carry a channel — is its base `Channel`, or does it reach one through the fields and variant payloads of the struct or union it names, by value or behind a pointer, at any depth?"
+    why: "L002 is about a channel outliving the arena it came from, and a parameter carries one whether it IS the channel (`ch: *Channel<i64> @request`) or HOLDS it (`pool: *Pool @request` with a `ch: Channel<i64>` field, spawned with `pool.ch.handle`). The type's name decides neither: `MyChannelPool` holding only scalars carries nothing, and `WorkerPool` holding a channel carries one."
+    why: "A generic's arguments count only where its declaration stores them: its fields are walked with the arguments substituted (Ty_subst), so `Vec<Channel<i64>>` reaches one through `data: *T` and `PoolKey<Conn>` — index, generation, pool_id — does not, whatever `Conn` holds; a phantom `Tag<T>` with no field of type T is the same. A type the program does not declare has no fields to read — the preamble's `Result<T>` is the one such type with arguments — and is taken to hold every argument, the over-answer. A visited set keyed by the whole instance ends a cycle through a pointer field (`struct Node next: *Node end`, `Node<T> { next: *Node<T> }`)."
+)
+fn LC_type_reaches_channel(lc: *LifetimeChecker, program: *ASTNode, t: *Ty) -> bool
+    mut visited: HashMap<string, bool> = HashMap.new(lc.arena, 8)
+    return LC_type_reaches_channel_in(lc, program, t, &visited)
+end
+
+fn LC_type_reaches_channel_in(lc: *LifetimeChecker, program: *ASTNode, t: *Ty, visited: *HashMap<string, bool>) -> bool
+    if t == null or t.base.length == 0 return false end
+    if t.base.eq("Channel") return true end
+    const def: *ASTNode = LC_aggregate_def(lc, program, t)
+    if def == null
+        for i in 0 .. t.args.length
+            if LC_type_reaches_channel_in(lc, program, t.args[i], visited) return true end
+        end
+        return false
+    end
+    const key: string = Ty_canonical(lc.ty_print, lc.arena, Ty_with_ptrs(lc.arena, t, 0))
+    if visited.has(key) return false end
+    visited.insert(key, true)
+    const tys: Vec<*Ty> = LC_member_tys(lc, program, t)
+    for i in 0 .. tys.length
+        if LC_type_reaches_channel_in(lc, program, tys[i], visited) return true end
+    end
+    return false
+end
+
+// The declaration whose children are the members of the aggregate @t names
+// (DeclIndex_aggregate), or null.
+fn LC_aggregate_def(lc: *LifetimeChecker, program: *ASTNode, t: *Ty) -> *ASTNode
+    lc.decls = DeclIndex_of(lc.arena, lc.decls, program)
+    return DeclIndex_aggregate(lc.decls, t)
+end
+
+// The type of each member of the aggregate @t names, as @t instantiates it
+// (ArenaHint_member_tys).
+fn LC_member_tys(lc: *LifetimeChecker, program: *ASTNode, t: *Ty) -> Vec<*Ty>
+    lc.decls = DeclIndex_of(lc.arena, lc.decls, program)
+    return ArenaHint_member_tys(lc.arena, lc.decls, t)
+end
+
+// Append one row; returns the new row count.
+fn LC_row_add(names: *Vec<string>, scopes: *Vec<string>, kinds: *Vec<string>, paths: *Vec<string>,
+              name: string, scope: string, kind: string, path: string) -> i64
+    names.push(name)
+    scopes.push(scope)
+    kinds.push(kind)
+    paths.push(path)
+    return names.length
+end
+
+@doc(
+    purpose: "Add a row for every channel a binding under @field(node) makes (LC_binding_channel_calls) whose arena argument is a tracked arena row: the binding's root, the field path the channel is stored at, and that arena's lifetime — one row per (path, lifetime) of each binding."
+    why: "The row is keyed by the FIELD the channel lives in, so a holder of two lifetimes keeps them apart: a path through `p.a` is judged against `p.a`'s lifetime only, and a path that hands over `p` whole reaches every field under it (LC_paths_related)."
+)
+fn LifetimeChecker_collect_local_channels(lc: *LifetimeChecker, program: *ASTNode, func_node: *ASTNode, node: *ASTNode,
+                                          names: *Vec<string>, scopes: *Vec<string>, kinds: *Vec<string>, paths: *Vec<string>)
+    if node == null return end
+
+    const made: LcChannelCalls = LC_binding_channel_calls(lc, program, func_node, node)
+    const first_row: i64 = names.length
+    for ci in 0 .. made.calls.length
+        mut arena_arg: *ASTNode = LC_call_operand(made.calls[ci], 0)
+        if arena_arg == null continue end
+        // Strip address-of: &arena_local → arena_local
+        if arena_arg.type == NodeType.UnaryOp and arena_arg.lexeme.eq("&") and arena_arg.right != null
+            arena_arg = arena_arg.right
+        end
+        if arena_arg.type != NodeType.Identifier continue end
+        mut scope: string = ""
+        for i in 0 .. first_row
+            if String.eq(names[i], arena_arg.lexeme) and String.eq(kinds[i], "arena")
+                scope = scopes[i]
+                break
+            end
+        end
+        if scope.length == 0 continue end
+        mut seen: bool = false
+        for r in first_row .. names.length
+            if String.eq(scopes[r], scope) and String.eq(paths[r], made.paths[ci]) seen = true end
+        end
+        if seen continue end
+        LC_row_add(names, scopes, kinds, paths, LC_binding_root(node), scope, "channel", made.paths[ci])
+    end
+
+    // Recurse
+    LifetimeChecker_collect_local_channels(lc, program, func_node, node.left, names, scopes, kinds, paths)
+    LifetimeChecker_collect_local_channels(lc, program, func_node, node.right, names, scopes, kinds, paths)
+    LifetimeChecker_collect_local_channels(lc, program, func_node, node.condition, names, scopes, kinds, paths)
+    LifetimeChecker_collect_local_channels(lc, program, func_node, node.body, names, scopes, kinds, paths)
+    LifetimeChecker_collect_local_channels(lc, program, func_node, node.alt_body, names, scopes, kinds, paths)
+    for i in 0 .. node.children.length
+        LifetimeChecker_collect_local_channels(lc, program, func_node, node.children[i], names, scopes, kinds, paths)
+    end
+end
+
+@doc(
+    purpose: "Extend the lifetime rows with every binding whose value is computed from a tracked channel row — `const h = pool.ch.handle`, `h2 = h`, `q = Pair2 { a: p.a, b: p.b }`, `p.a = p.b` — as kind \"carrier\", with that row's lifetime, to a fixpoint; returns the new row count."
+    why: "A handle is a plain i64, so its type cannot say it names a channel: the provenance is the `.handle` read it came from, so a binding computed from what carries a channel carries it too."
+    why: "The new row is keyed by where the value lands: the binding's path extended through the struct literal's fields (LC_value_sites), and — when the source hands over a holder of the channel rather than the channel (`q = p`, with the row at `p.b`) — by the part of the row's path under the source (`q.b`). So copying a holder keeps its fields' lifetimes apart, as making it did."
+    why: "That extension could grow without end through a self-referencing copy (`n.next = n`), so each new path is cut to one segment past the longest prefix it shares with a path written in the function (LC_cut_path). Only written paths are ever judged against a row, and the cut preserves whether each of them is a prefix of, equal to, or apart from the row: the answer is exact, and the set of rows is finite."
+)
+fn LC_collect_carriers(lc: *LifetimeChecker, program: *ASTNode, func_node: *ASTNode, written: *LcWrittenPaths,
+                       names: *Vec<string>, scopes: *Vec<string>, kinds: *Vec<string>, paths: *Vec<string>) -> i64
+    mut binds: Vec<*ASTNode> = Vec.new(lc.arena, 8)
+    LC_collect_bindings(func_node.body, &binds)
+    loop
+        const before: i64 = names.length
+        for d in 0 .. binds.length
+            const b: *ASTNode = binds[d]
+            const target: string = LC_binding_root(b)
+            if target.length == 0 or b.right == null continue end
+            mut sites: LcSites = LcSites { exprs: Vec.new(lc.arena, 2), paths: Vec.new(lc.arena, 2) }
+            LC_value_sites(lc, b.right, LC_binding_path(lc, b), &sites)
+            for s in 0 .. sites.exprs.length
+                mut crossing: Vec<i64> = Vec.new(lc.arena, 2)
+                mut via: Vec<string> = Vec.new(lc.arena, 2)
+                LC_spawn_crossings(lc, program, func_node, sites.exprs[s], names, kinds, paths, names.length, &crossing, &via)
+                for ci in 0 .. crossing.length
+                    const row: i64 = crossing[ci]
+                    const scope: string = scopes[row]
+                    mut path: string = sites.paths[s]
+                    if LC_is_seg_prefix(via[ci], paths[row])
+                        path = LC_path_join(lc, path, LC_path_rest(lc, via[ci], paths[row]))
+                    end
+                    path = LC_cut_path(lc, written, target, path)
+                    mut seen: bool = false
+                    for r in 0 .. names.length
+                        if names[r].eq(target) and scopes[r].eq(scope) and paths[r].eq(path) and kinds[r].eq("arena") == false seen = true end
+                    end
+                    if seen continue end
+                    LC_row_add(names, scopes, kinds, paths, target, scope, "carrier", path)
+                end
+            end
+        end
+        if names.length == before break end
+    end
+    return names.length
+end
+
+// Every VariableDecl and Assignment under @node, spawn subtrees excluded (their
+// bindings belong to the task).
+fn LC_collect_bindings(node: *ASTNode, out: *Vec<*ASTNode>)
+    if node == null return end
+    if node.type == NodeType.SpawnExpr return end
+    if node.type == NodeType.VariableDecl or node.type == NodeType.Assignment out.push(node) end
+    LC_collect_bindings(node.left, out)
+    LC_collect_bindings(node.right, out)
+    LC_collect_bindings(node.condition, out)
+    LC_collect_bindings(node.body, out)
+    LC_collect_bindings(node.alt_body, out)
+    for i in 0 .. node.children.length
+        LC_collect_bindings(node.children[i], out)
+    end
+end
+
+// The maximal access paths written in a function — every one a spawn or a
+// binding can read — as (root, field path) pairs.
+struct LcWrittenPaths
+    roots: Vec<string>
+    fields: Vec<string>
+end
+
+fn LC_collect_written_paths(lc: *LifetimeChecker, node: *ASTNode, out: *LcWrittenPaths)
+    if node == null return end
+    const root: *ASTNode = LC_path_root(node)
+    if root != null
+        out.roots.push(root.lexeme)
+        out.fields.push(LC_path_fields(lc, node))
+        return
+    end
+    LC_collect_written_paths(lc, node.left, out)
+    LC_collect_written_paths(lc, node.right, out)
+    LC_collect_written_paths(lc, node.condition, out)
+    LC_collect_written_paths(lc, node.body, out)
+    LC_collect_written_paths(lc, node.alt_body, out)
+    for i in 0 .. node.children.length
+        LC_collect_written_paths(lc, node.children[i], out)
+    end
+end
+
+@doc(
+    purpose: "Cut the row path @field(path) under @field(root) to one segment past the longest leading run of segments it shares with any path written under that root (@field(written)); a shorter path is returned whole."
+    why: "Every path a row is ever judged against is a written one, and against each of them the cut path answers as the whole one did: a written path that is a prefix of it is no longer than the shared run, a path it is a prefix of shares all of it, and a path it parts from parts at a segment the cut keeps. Bounding rows by the function's own text is what lets LC_collect_carriers reach a fixpoint."
+)
+fn LC_cut_path(lc: *LifetimeChecker, written: *LcWrittenPaths, root: string, path: string) -> string
+    if path.length == 0 return path end
+    const segs: Vec<string> = path.split(lc.arena, ".")
+    mut shared: i64 = 0
+    for w in 0 .. written.roots.length
+        if written.roots[w].eq(root) == false continue end
+        mut k: i64 = 0
+        if written.fields[w].length > 0
+            const wsegs: Vec<string> = written.fields[w].split(lc.arena, ".")
+            for j in 0 .. segs.length
+                if j >= wsegs.length or segs[j].eq(wsegs[j]) == false break end
+                k = j + 1
+            end
+        end
+        if k > shared shared = k end
+    end
+    if shared + 1 >= segs.length return path end
+    mut out: string = segs[0]
+    for i in 1 .. shared + 1
+        out = LC_path_join(lc, out, segs[i])
+    end
+    return out
+end
+
+// Is the field path @p a proper segment prefix of @q (`a` of `a.b`, "" of
+// anything non-empty)?
+fn LC_is_seg_prefix(p: string, q: string) -> bool
+    if p.length >= q.length return false end
+    if p.length == 0 return true end
+    return q.startsWith(p) and q[p.length] == 46
+end
+
+// Do two field paths under one root name overlapping storage — is one a
+// segment prefix of the other, or are they equal?
+fn LC_paths_related(a: string, b: string) -> bool
+    return a.eq(b) or LC_is_seg_prefix(a, b) or LC_is_seg_prefix(b, a)
+end
+
+// The part of @q under its proper segment prefix @p (`b.c` of `a` in `a.b.c`).
+fn LC_path_rest(lc: *LifetimeChecker, p: string, q: string) -> string
+    if p.length == 0 return q end
+    return q.slice(lc.arena, p.length + 1, q.length)
+end
+
+// The field path of an access path under its root (`a.b` of `x.a.b`, "" of `x`).
+fn LC_path_fields(lc: *LifetimeChecker, node: *ASTNode) -> string
+    if node.type == NodeType.Identifier return "" end
+    return LC_path_join(lc, LC_path_fields(lc, node.left), node.right.lexeme)
+end
+
+@doc(
+    purpose: "The tracked channel rows the expression @field(node) carries: each maximal access path in it (`x`, `x.f.g`) rooted at a tracked name, against each row of that name whose field path overlaps it (LC_paths_related), judged by the value the path reads — it carries the row when its type reaches a channel, when it is a `.handle` read off a channel, when the row is a carrier, or when its type does not resolve. @field(via) receives, per row, the field path it crossed through."
+    why: "L002 is about what reaches the task, not what is in scope: `pool.size` hands over an i64 that names nothing, `pool.ch.handle` hands over the channel, and `p.a.handle` hands over the channel in `p.a` and not the one in `p.b`. An unresolved type over-answers: a missed channel is a use-after-free, an extra report is a diagnostic."
+)
+fn LC_spawn_crossings(lc: *LifetimeChecker, program: *ASTNode, func_node: *ASTNode, node: *ASTNode,
+                      names: *Vec<string>, kinds: *Vec<string>, paths: *Vec<string>, count: i64,
+                      out: *Vec<i64>, via: *Vec<string>)
+    if node == null return end
+    const root: *ASTNode = LC_path_root(node)
+    if root != null
+        const fields: string = LC_path_fields(lc, node)
+        for i in 0 .. count
+            if kinds[i].eq("arena") continue end
+            if names[i].eq(root.lexeme) == false continue end
+            if LC_paths_related(fields, paths[i]) == false continue end
+            if LC_path_carries(lc, program, func_node, node, kinds[i])
+                out.push(i)
+                via.push(fields)
+            end
+        end
+        return
+    end
+    LC_spawn_crossings(lc, program, func_node, node.left, names, kinds, paths, count, out, via)
+    LC_spawn_crossings(lc, program, func_node, node.right, names, kinds, paths, count, out, via)
+    LC_spawn_crossings(lc, program, func_node, node.condition, names, kinds, paths, count, out, via)
+    LC_spawn_crossings(lc, program, func_node, node.body, names, kinds, paths, count, out, via)
+    LC_spawn_crossings(lc, program, func_node, node.alt_body, names, kinds, paths, count, out, via)
+    for i in 0 .. node.children.length
+        LC_spawn_crossings(lc, program, func_node, node.children[i], names, kinds, paths, count, out, via)
+    end
+end
+
+// The root Identifier of an access path (`x`, `x.f`, `x?.f.g`), or null when
+// @node is not one.
+fn LC_path_root(node: *ASTNode) -> *ASTNode
+    if node == null return null end
+    if node.type == NodeType.Identifier return node end
+    if node.type == NodeType.BinaryOp and (node.lexeme.eq(".") or node.lexeme.eq("?.")) and node.right != null and node.right.type == NodeType.Identifier
+        return LC_path_root(node.left)
+    end
+    return null
+end
+
+fn LC_path_carries(lc: *LifetimeChecker, program: *ASTNode, func_node: *ASTNode, path: *ASTNode, kind: string) -> bool
+    if kind.eq("carrier") return true end
+    const t: *Ty = LC_path_ty(lc, program, func_node, path)
+    if t == null return true end
+    if LC_type_reaches_channel(lc, program, t) return true end
+    if path.type == NodeType.BinaryOp and path.right.lexeme.eq("handle")
+        const owner: *Ty = LC_path_ty(lc, program, func_node, path.left)
+        if owner == null return true end
+        if owner.base.eq("Channel") return true end
+    end
+    return false
+end
+
+// The type an access path reads: its root binding's declared type, then each
+// field's declared type in turn (a generic's arguments substituted); null when
+// a step does not resolve.
+fn LC_path_ty(lc: *LifetimeChecker, program: *ASTNode, func_node: *ASTNode, path: *ASTNode) -> *Ty
+    if path.type == NodeType.Identifier return LC_binding_ty(lc, func_node, path.lexeme) end
+    const owner: *Ty = LC_path_ty(lc, program, func_node, path.left)
+    if owner == null return null end
+    return LC_field_ty(lc, program, owner, path.right.lexeme)
+end
+
+fn LC_binding_ty(lc: *LifetimeChecker, func_node: *ASTNode, name: string) -> *Ty
+    for i in 0 .. func_node.children.length
+        const p: *ASTNode = func_node.children[i]
+        if p.lexeme.eq(name) and p.condition != null return LC_node_ty(lc, p.condition) end
+    end
+    mut binds: Vec<*ASTNode> = Vec.new(lc.arena, 8)
+    LC_collect_bindings(func_node.body, &binds)
+    for d in 0 .. binds.length
+        if binds[d].type == NodeType.VariableDecl and binds[d].lexeme.eq(name) return LC_decl_ty(lc, binds[d]) end
+    end
+    return null
+end
+
+fn LC_field_ty(lc: *LifetimeChecker, program: *ASTNode, t: *Ty, field: string) -> *Ty
+    const def: *ASTNode = LC_aggregate_def(lc, program, t)
+    if def == null return null end
+    const tys: Vec<*Ty> = LC_member_tys(lc, program, t)
+    for i in 0 .. def.children.length
+        if def.children[i].lexeme.eq(field) return tys[i] end
+    end
+    return null
+end
+
+// Recursive body walker — finds SpawnExpr nodes and evaluates L002 against
+// the parameter lifetime map.
+@doc(
+    purpose: "L002 body walker: at each spawn, flag each tracked channel row that crosses into the task (LC_spawn_crossings) whose lifetime is strictly shorter than the spawn arena's."
+    why: "A channel allocated in a shorter-lived arena captured by a task in a longer-lived arena dangles the moment its source arena resets while the task is still running — the exact cross-lifetime channel use-after-free L002 exists to rule out. Evaluated against the precomputed parameter/local lifetime map so the check stays signature-driven, not a full escape analysis."
+)
+fn LifetimeChecker_scan_spawns(lc: *LifetimeChecker, program: *ASTNode, node: *ASTNode, func_node: *ASTNode,
+                                param_names: *Vec<string>, param_scopes: *Vec<string>,
+                                param_kinds: *Vec<string>, param_paths: *Vec<string>, param_count: i64)
+    if node == null return end
+    if AST_may_hold(node, NodeType.SpawnExpr) == false return end
+
+    if node.type == NodeType.SpawnExpr
+        // Identify the spawn arena's lifetime from its parameter mapping.
+        mut arena_scope: string = ""
+        if node.left != null and node.left.type == NodeType.Identifier
+            for i in 0 .. param_count
+                if String.eq(param_names[i], node.left.lexeme) and String.eq(param_kinds[i], "arena")
+                    arena_scope = param_scopes[i]
+                end
+            end
+        end
+        if arena_scope.length > 0 and node.right != null
+            // Only what CROSSES into the task is judged: each value the spawn
+            // hands over (a call's arguments, a literal's captured parameters),
+            // read as the access path it is written as.
+            mut crossing: Vec<i64> = Vec.new(lc.arena, 2)
+            mut via: Vec<string> = Vec.new(lc.arena, 2)
+            LC_spawn_crossings(lc, program, func_node, node.right, param_names, param_kinds, param_paths, param_count, &crossing, &via)
+            for ci in 0 .. crossing.length
+                const i: i64 = crossing[ci]
+                if LifetimeChecker_outlives(lc, param_scopes[i], arena_scope) == false
+                    mut msg: string = "L002: Channel @".concat(lc.arena, param_scopes[i])
+                    msg = msg.concat(lc.arena, " passed to task in longer-lived arena @")
+                    msg = msg.concat(lc.arena, arena_scope)
+                    msg = msg.concat(lc.arena, " (channel would dangle after its arena resets) in '")
+                    msg = msg.concat(lc.arena, func_node.lexeme)
+                    msg = msg.concat(lc.arena, "' — it crosses through '")
+                    msg = msg.concat(lc.arena, LC_path_join(lc, param_names[i], param_paths[i]))
+                    msg = msg.concat(lc.arena, "'")
+                    LifetimeChecker_error(lc, "L002", msg, node.line)
+                end
+            end
+        end
+    end
+
+    // Recurse
+    LifetimeChecker_scan_spawns(lc, program, node.left, func_node, param_names, param_scopes, param_kinds, param_paths, param_count)
+    LifetimeChecker_scan_spawns(lc, program, node.right, func_node, param_names, param_scopes, param_kinds, param_paths, param_count)
+    LifetimeChecker_scan_spawns(lc, program, node.condition, func_node, param_names, param_scopes, param_kinds, param_paths, param_count)
+    LifetimeChecker_scan_spawns(lc, program, node.body, func_node, param_names, param_scopes, param_kinds, param_paths, param_count)
+    LifetimeChecker_scan_spawns(lc, program, node.alt_body, func_node, param_names, param_scopes, param_kinds, param_paths, param_count)
+    for i in 0 .. node.children.length
+        LifetimeChecker_scan_spawns(lc, program, node.children[i], func_node, param_names, param_scopes, param_kinds, param_paths, param_count)
+    end
+end
+
+// L004: an Arena is a linear handle. Who makes one, gets one from a call or is handed one by value destroys it or hands it on
+// (returns it, passes it by value, stores it where it outlives the body), on every path. The lifetime model says which
+// arenas a path loses (LcmSt.ow, src/lc_model.blz); what is here says it to the author (LC_report_arena_lost).
+
+// Is @field(t) the arena VALUE type?
+//
+// The single place this file asks that question. `Arena` by value is an OWNED
+// handle: whoever holds it must consume it. `*Arena` is a BORROW — the owner
+// is somewhere else, and destroying through a borrow is not this checker's
+// business.
+fn LC_ty_is_arena_value(t: *Ty) -> bool
+    return ArenaHint_ty_is_arena_value(t)
+end
+
+// Is @field(t) an arena at all — the owned value OR a borrow (`Arena`,
+// `*Arena`)? Not an `ArenaChunk`, a type the typechecker knows by name, which a
+// substring test (`contains("Arena")`) once read as the function's arena.
+fn LC_ty_is_arena_type(t: *Ty) -> bool
+    return ArenaHint_ty_is_arena_handle(t)
+end
+
+@doc(
+    purpose: "The DECLARATION a callee name names among the program's function-likes — a plain fn, a generic template's body, an impl method — or null."
+    why: "Every lifetime rule that reads what a callee declares (an `Arena` return, a by-value `Arena` parameter) asks here, so a generic or an impl method is read like a plain fn instead of being invisible to one rule and not another. @field(tree) @field(name)"
+)
+fn LC_callee_decl(lc: *LifetimeChecker, tree: *ASTNode, name: string) -> *ASTNode
+    if tree == null or name.length == 0 return null end
+    lc.decls = DeclIndex_of(lc.arena, lc.decls, tree)
+    return lc.decls.callables.get(name) ?? null
+end
+
+@doc(
+    purpose: "The callee of the first call under @field(node) that hands the bare binding @field(name) to a parameter declared a by-value `Arena` (@field(transfer) true) or an `*Arena` (false); \"\" when there is none."
+    why: "Whether handing an arena over moves it is read off the parameter the argument FILLS — its declared type — never off the argument's spelling. A by-value `Arena` parameter is a transfer: the callee owns the handle, and L004 asks it to consume it. An `*Arena` parameter is a borrow: codegen supplies the `&` for a value arena (the auto-ref), and the caller still owns it. Counting every bare-name argument as a transfer let `use(arena)` into a `*Arena` parameter discharge the obligation, so the arena leaked with no diagnostic. The slot is mapped by LC_call_operand, so every call spelling is read alike; a callee with no declaration this checker can read hands nothing over — the obligation stays."
+)
+fn LC_find_bare_arena_pass(lc: *LifetimeChecker, tree: *ASTNode, node: *ASTNode, name: string, transfer: bool) -> string
+    if node == null return "" end
+    const callee: string = LC_callee(node)
+    if callee.length > 0
+        mut slots: i64 = node.children.length
+        if LC_has_value_receiver(node) slots = slots + 1 end
+        for k in 0 .. slots
+            mut op: *ASTNode = LC_call_operand(node, k)
+            if op == null or op.type != NodeType.Identifier or op.lexeme.eq(name) == false continue end
+            mut d: *ASTNode = LC_callee_decl(lc, tree, callee)
+            if d == null or k >= d.children.length continue end
+            mut p: *ASTNode = d.children[k]
+            if p == null or p.condition == null continue end
+            const pt: *Ty = Ty_of_written(lc.arena, p.condition)
+            if transfer and LC_ty_is_arena_value(pt) return callee end
+            if transfer == false and LC_ty_is_arena_type(pt) and LC_ty_is_arena_value(pt) == false return callee end
+        end
+    end
+    mut r: string = LC_find_bare_arena_pass(lc, tree, node.left, name, transfer)
+    if r.length > 0 return r end
+    r = LC_find_bare_arena_pass(lc, tree, node.right, name, transfer)
+    if r.length > 0 return r end
+    r = LC_find_bare_arena_pass(lc, tree, node.condition, name, transfer)
+    if r.length > 0 return r end
+    r = LC_find_bare_arena_pass(lc, tree, node.body, name, transfer)
+    if r.length > 0 return r end
+    r = LC_find_bare_arena_pass(lc, tree, node.alt_body, name, transfer)
+    if r.length > 0 return r end
+    for i in 0 .. node.children.length
+        r = LC_find_bare_arena_pass(lc, tree, node.children[i], name, transfer)
+        if r.length > 0 return r end
+    end
+    return ""
+end
+
+@doc(
+    purpose: "L004: an Error leaves `main` (@field(who)) on line @field(at), with the arena that binding @field(name) got on @field(line) there, and the cleanup @field(cleanup) registered on it."
+    why: "An end of the process gives back the arena's memory by itself, so an arena is owed there only for what a cleanup would have done: a file it closes, a line it writes. An Error that leaves `main` runs the defers of `main` first, so a `defer` is what to write."
+)
+fn LC_report_cleanup_lost(lc: *LifetimeChecker, who: string, name: string, line: i64, at: i64, cleanup: string)
+    const a: *Arena = lc.arena
+    mut msg: string = "L004: Arena handle '".concat(a, name).concat(a, "' created in '").concat(a, who).concat(a, "'")
+    mut shown: string = name
+    if name.length == 0
+        msg = "L004: the arena made here".clone(a)
+        shown = "a"
+    end
+    msg = msg.concat(a, " is still there where the process ends on line ").concat(a, String.fromInt(a, at)).concat(a, ", so `").concat(a, cleanup).concat(a, "`, which is registered on it, would not run. Fix: ")
+    msg = msg.concat(a, "add `defer ").concat(a, shown).concat(a, ".destroy()` on the next line, where every path runs it, and take out each other `").concat(a, shown).concat(a, ".destroy()` that no new arena for it follows.")
+    LifetimeChecker_error(lc, "L004", msg, line)
+end
+
+@doc(
+    purpose: "L004: the arena that binding @field(name) of @field(func) got on @field(line) is lost on some path: with @field(at), the one that leaves on that line, and with @field(over), where the binding is written over there. @field(done): another path does destroy it or hand it on. @field(some): what destroys it on some of its own paths alone, a call or a destroy, with its line; \"\" for nothing. @field(handed): it is a by-value parameter. @field(tree)"
+    why: "An arena handle is LINEAR: who holds it destroys it or hands it on, on every path, or its memory leaks and no cleanup registered on it runs. Which paths lose one is the lifetime model's to say (LcTold_owed), by the value and through every call; what to write instead is read off the body here. One that nothing consumes gets the canonical `defer`, as an edit a tool can make. One that some path does consume can't take that edit as it stands, so the line that loses it is named."
+)
+fn LC_report_arena_lost(lc: *LifetimeChecker, tree: *ASTNode, func: *ASTNode, who: string, name: string, line: i64, handed: bool, done: bool, over: bool, at: i64, some: string)
+    const a: *Arena = lc.arena
+    mut msg: string = "L004: Arena handle '".concat(a, name).concat(a, "'")
+    if name.length == 0 msg = "L004: the arena made here".clone(a) end
+    if handed
+        msg = msg.concat(a, " arrives by value in '").concat(a, who).concat(a, "' and")
+    else
+        msg = msg.concat(a, " created in '").concat(a, who).concat(a, "'")
+    end
+    const deferred: string = "defer ".concat(a, name).concat(a, ".destroy()")
+    if over
+        msg = msg.concat(a, " is written over on line ").concat(a, String.fromInt(a, at)).concat(a, " while it still holds its arena, which nothing can destroy from there on. Fix: destroy it first (`").concat(a, name).concat(a, ".destroy()`), or give the new arena a binding of its own.")
+        LifetimeChecker_error(lc, "L004", msg, line)
+        return
+    end
+    if some.length > 0 and name.length > 0
+        msg = msg.concat(a, " is not consumed on every path: ").concat(a, some)
+        if some.startsWith("`")
+            msg = msg.concat(a, " destroys it on some of its paths alone, and returns on another with the arena still there. Fix: let it destroy the arena on every path on which it returns, OR take the destroy out of what it runs, and add `").concat(a, deferred)
+        else
+            msg = msg.concat(a, " may be of another arena, by the pointer it goes through. Fix: take it out, and add `").concat(a, deferred)
+        end
+        if handed msg = msg.concat(a, "` at the top of the body.") else msg = msg.concat(a, "` on the next line.") end
+        LifetimeChecker_error(lc, "L004", msg, line)
+        return
+    end
+    if name.length == 0
+        msg = msg.concat(a, " is held by no binding, and is not consumed before function exit. Fix: bind it (`mut a = …`) and add `defer a.destroy()` on the next line, OR return it, OR pass it by value to a function that consumes it.")
+        LifetimeChecker_error(lc, "L004", msg, line)
+        return
+    end
+    if done
+        msg = msg.concat(a, " is not consumed on every path")
+        if at > 0 msg = msg.concat(a, ": the one that leaves on line ").concat(a, String.fromInt(a, at)).concat(a, " neither destroys it nor hands it on") end
+        msg = msg.concat(a, ". Fix: add `").concat(a, deferred)
+        if handed
+            msg = msg.concat(a, "` at the top of the body")
+        else
+            msg = msg.concat(a, "` on the next line")
+        end
+        msg = msg.concat(a, ", where every path runs it, and take out each other `").concat(a, name).concat(a, ".destroy()` that no new arena for it follows, OR, where another path hands it on, destroy it before that line.")
+        LifetimeChecker_error(lc, "L004", msg, line)
+        return
+    end
+    msg = msg.concat(a, " is not consumed before function exit.")
+    if handed msg = msg.concat(a, " A by-value `Arena` parameter TRANSFERS ownership — the caller's obligation ended at the call, so this function owns the handle.") end
+    msg = msg.concat(a, " Fix: add `").concat(a, deferred)
+    if handed
+        msg = msg.concat(a, "` at the top of the body, OR return the arena, OR pass it by value to a function that consumes it.")
+    else
+        msg = msg.concat(a, "` on the next line, OR return the arena, OR pass it by value to a function that consumes it.")
+    end
+    // Handing it to an `*Arena` parameter is legal — the `&` is supplied for a value arena — but it is a borrow, so say why
+    // that call did not discharge the obligation.
+    const borrower: string = LC_find_bare_arena_pass(lc, tree, func.body, name, false)
+    if borrower.length > 0 and handed == false
+        msg = msg.concat(a, " Passing '").concat(a, name).concat(a, "' to '").concat(a, borrower)
+        msg = msg.concat(a, "' does not consume it: that parameter is an `*Arena`, a BORROW (the `&` is supplied for you); only a parameter declared by-value `Arena` takes the handle over.")
+    end
+    // A function whose results can carry an allocation may have created this arena to feed what it returns — then destroying
+    // it is L015 at the return, and the arena belongs to the caller.
+    if handed == false and func.type == NodeType.FunctionDef and func.lexeme.eq("main") == false and func.condition != null and ArenaHint_ret_can_carry(Ty_of_written(a, func.condition))
+        msg = msg.concat(a, " If it holds what '").concat(a, who).concat(a, "' returns, do not destroy it here: ").concat(a, ArenaHint_from_caller(a, who)).concat(a, ".")
+    end
+    LifetimeChecker_error_with_fix(lc, "L004", msg, line, "insert_line", line + 1, "", "    ".concat(a, deferred), "Close the arena before function exit.")
+end
+
+// L016: a handle of a type some declaration says must be RELEASED is released once, or handed on, on every path.
+//
+// The arena rule (L004) for the types the program itself marks: a function declared `@release(h) fn Handle_close(h: Handle)`
+// says that calling it releases the handle it is passed, and that declaration — the parameter's type, read off the mark — is
+// what makes `Handle` a type whose values must be released. Nothing here knows a type by its name: `File` is such a type
+// because std/io.blz marks `File_close`, and a program's own is one the moment it marks its own close. A mark is written, or
+// inferred on a private function whose body passes its handle parameter on, as it came in, to a release parameter
+// (tc_marks.blz).
+//
+// src/lcm_ways.blz answers it: which binding holds which handle on each path, and what a callee leaves of what it is handed. A
+// release ends the handle that the binding holds there. After one, no path releases it again, uses it or hands it back; and no path
+// leaves with one that is neither released nor handed on. Handing on is returning it, storing it in a value of another type or
+// in memory, or passing it to what does.
+// What is here reads the marks and says the findings.
+//
+// What it does not see: a handle that a holder has (`Sink { out: open()? }`, #1968), one in a Result that nobody opens up, and which
+// element of a container a release takes. A File, a Dir and a Process closed twice that way stop at run time.
+
+struct ReleaseSet
+    types: Vec<string>
+    fns: Vec<string>
+    slots: Vec<i64>
+end
+
+@doc(
+    purpose: "The release-marked parameters of the program, as (type base, releasing function, declared slot) triples — read once off the declarations; empty when nothing is marked, so a program that marks nothing pays one parameter walk and no body walk."
+    why: "A mark is read where it is declared and nowhere else: the function that carries `@release(h)` is the release call L016 accepts, the parameter's declared type is the type it obliges, and the slot is where the handle must be passed. A mark on a parameter that is not a by-value struct or union the program declares is E_RELEASE_PARAM here — a pointer is a borrow of a handle someone else holds, and a scalar is no handle — judged with the declarations indexed, which the parser does not have, and said once: where @field(say). @field(tree)"
+)
+fn LC_release_set(lc: *LifetimeChecker, tree: *ASTNode, say: bool) -> *ReleaseSet
+    mut rs: *ReleaseSet = ReleaseSet.alloc(lc.arena)
+    rs.types = Vec.new(lc.arena, 4)
+    rs.fns = Vec.new(lc.arena, 4)
+    rs.slots = Vec.new(lc.arena, 4)
+    const fns: Vec<*ASTNode> = AST_function_likes(lc.arena, tree)
+    for i in 0 .. fns.length
+        mut f: *ASTNode = fns[i]
+        if f.type != NodeType.FunctionDef continue end
+        for k in 0 .. f.children.length
+            mut prm: *ASTNode = f.children[k]
+            if prm == null or ASTNode_releases(prm) == false continue end
+            const t: *Ty = LC_node_ty(lc, prm.condition)
+            mut declared: bool = false
+            if t != null and t.ptrs == 0 and t.args.length == 0
+                declared = (lc.decls.struct_or_union.get(t.base) ?? null) != null
+            end
+            if declared == false and say == false continue end
+            if declared == false
+                mut m: string = "E_RELEASE_PARAM: `@release(".concat(lc.arena, prm.lexeme)
+                m = m.concat(lc.arena, ")` on '").concat(lc.arena, f.lexeme)
+                m = m.concat(lc.arena, "' marks a parameter that is not a by-value struct or union this program declares — a release mark goes on the handle a function releases (`@release(file) fn File_close(file: File)`), and that parameter's type is the one whose values must then be released; a `*T` is a borrow of a handle someone else holds, and a scalar or a generic instance is no handle")
+                LifetimeChecker_error(lc, "E_RELEASE_PARAM", m, f.line)
+                continue
+            end
+            rs.types.push(t.base)
+            rs.fns.push(f.lexeme)
+            rs.slots.push(k)
+        end
+    end
+    return rs
+end
+
+// The index in @rs of the release-marked type @base, or -1.
+fn LC_release_index(rs: *ReleaseSet, base: string) -> i64
+    for i in 0 .. rs.types.length
+        if rs.types[i].eq(base) return i end
+    end
+    return 0 - 1
+end
+
+// A call, in any spelling, that is not a struct literal.
+fn LC_is_plain_call(node: *ASTNode) -> bool
+    if node == null return false end
+    if node.type == NodeType.MethodCall return true end
+    return node.type == NodeType.FunctionCall and node.condition == null
+end
+
+// True if @node calls A release function of the type of entry @ri with the
+// handle @name in the slot its mark names — `h.close()`, `Handle.close(h)`,
+// `Handle_close(h)` alike (the callee the typechecker resolved; the operand by
+// declared slot). Every function that marks a parameter of the type releases
+// it — std's `File_close` and a program's `finish(f: File)` alike, written or
+// inferred — so each entry of the type is asked, not the first one found.
+fn LC_is_release_call_for(rs: *ReleaseSet, ri: i64, node: *ASTNode, name: string) -> bool
+    if LC_is_plain_call(node) == false return false end
+    const callee: string = LC_callee(node)
+    const base: string = rs.types[ri]
+    for j in 0 .. rs.types.length
+        if rs.types[j].eq(base) == false or callee.eq(rs.fns[j]) == false continue end
+        mut arg: *ASTNode = LC_call_operand(node, rs.slots[j])
+        if arg != null and arg.type == NodeType.Identifier and arg.lexeme.eq(name) return true end
+    end
+    return false
+end
+
+// The receiver spelling of the release call for entry @ri on the handle @name:
+// `h.close()` when the function is named `<Type>_<method>` (the receiver form
+// resolves to exactly that symbol), else the prefix form `Handle_close(h)`.
+fn LC_release_call_text(lc: *LifetimeChecker, rs: *ReleaseSet, ri: i64, name: string) -> string
+    const fname: string = rs.fns[ri]
+    const prefix: string = rs.types[ri].concat(lc.arena, "_")
+    if fname.startsWith(prefix) and fname.length > prefix.length
+        const method: string = String.slice(lc.arena, fname, prefix.length, fname.length)
+        return name.concat(lc.arena, ".").concat(lc.arena, method).concat(lc.arena, "()")
+    end
+    return fname.concat(lc.arena, "(").concat(lc.arena, name).concat(lc.arena, ")")
+end
+
+// The `defer` that releases with @field(call) for entry @field(ri), in @field(func_node):
+// a release that returns a Result is consumed as any deferred call's is —
+// `defer h.close()?` where the function can propagate it (a Result return, no
+// return type, `main`, a `test`), `defer _ = h.close()` where it cannot; a
+// bare `defer h.close()` of it is E_UNUSED_RESULT.
+fn LC_release_defer_text(lc: *LifetimeChecker, rs: *ReleaseSet, ri: i64, func_node: *ASTNode, call: string) -> string
+    mut decl: *ASTNode = null
+    if lc.decls != null decl = lc.decls.callables.get(rs.fns[ri]) ?? null end
+    if decl == null or decl.condition == null or Ty_is_result(Ty_of_written(lc.arena, decl.condition)) == false
+        return "defer ".concat(lc.arena, call)
+    end
+    if func_node.lexeme.eq("main") or func_node.condition == null or Ty_is_result(Ty_of_written(lc.arena, func_node.condition))
+        return "defer ".concat(lc.arena, call).concat(lc.arena, "?")
+    end
+    return "defer _ = ".concat(lc.arena, call)
+end
+
+@doc(
+    purpose: "L016: the struct literal @field(lit), on @field(line), takes the fields of a handle of type @field(mark) and writes @field(field), which a release of the type reads."
+    why: "It isn't a release that is missing there, so the words of LC_report_handle_lost would name a call that may stand on the next line (#2183): the literal is a second handle over the fields of the first, and each way of releasing them loses one."
+)
+fn LC_report_literal_over(lc: *LifetimeChecker, mark: string, lit: *ASTNode, field: string, line: i64)
+    const a: *Arena = lc.arena
+    mut from: *ASTNode = null
+    if lit != null
+        for i in 0 .. lit.children.length
+            if lit.children[i].type == NodeType.SpreadField from = lit.children[i].left end
+        end
+    end
+    const named: bool = from != null and from.type == NodeType.Identifier
+    mut first: string = "another handle"
+    if named first = "`".concat(a, from.lexeme).concat(a, "`") end
+    mut msg: string = "L016: this ".concat(a, mark).concat(a, " takes the fields of ").concat(a, first).concat(a, " and writes `").concat(a, field)
+    msg = msg.concat(a, "`, which a release of ").concat(a, mark).concat(a, " reads, or which holds a handle: that is a second handle and no copy, and the literal is judged to lose one of the two, whatever is released after it. Fix: ")
+    if named
+        msg = msg.concat(a, "write each field in place of `...").concat(a, from.lexeme).concat(a, "`, and release both handles.")
+    else
+        msg = msg.concat(a, "bind the handle it takes them from to a name, write each field in place of the `...`, and release both handles.")
+    end
+    msg = msg.concat(a, " A literal that writes no such field is a copy: one handle, released once.")
+    LifetimeChecker_error(lc, "L016", msg, line)
+end
+
+@doc(
+    purpose: "L016: the handle of type @field(mark) that binding @field(name) got on @field(line) in @field(who) is released or handed on nowhere, or not on the path that leaves on line @field(at) (@field(done): another path does); with @field(over), the binding is written over on that line while it holds one. @field(rs)"
+    why: "What L004 says of an arena (LC_report_arena_lost), in the words of the type: the release is the one its mark names, in the form it is deferred in (LC_release_defer_text), and handing it on is what gives it a holder that releases it. Where the path that loses it is a `?` (@field(tried): what it asks, as kept), a `defer` may come too late — a file is closed before it is read — so the three lines that keep the result, release and then ask are said. @field(lent): a holder may keep it, so a `defer` isn't the only thing said. @field(some): the call that gives it up on some of its own paths alone. @field(func)"
+)
+fn LC_report_handle_lost(lc: *LifetimeChecker, rs: *ReleaseSet, func: *ASTNode, mark: string, who: string, name: string, line: i64, done: bool, over: bool, at: i64, tried: string, some: string, answers: bool, lent: bool)
+    const a: *Arena = lc.arena
+    const ri: i64 = LC_release_index(rs, mark)
+    if ri < 0 return end
+    mut shown: string = name
+    if name.length == 0 shown = "h" end
+    const call: string = LC_release_call_text(lc, rs, ri, shown)
+    const deferred: string = LC_release_defer_text(lc, rs, ri, func, call)
+    mut msg: string = "L016: ".concat(a, mark).concat(a, " handle '").concat(a, name).concat(a, "'")
+    if name.length == 0 msg = "L016: the ".concat(a, mark).concat(a, " handle opened here") end
+    if over
+        const pend: i64 = LC_deferred_release(rs, ri, func.body, name)
+        msg = msg.concat(a, " in '").concat(a, who).concat(a, "' is assigned over here while it ")
+        if pend > 0 and pend < at
+            msg = msg.concat(a, "holds a handle the `defer` on line ").concat(a, String.fromInt(a, pend)).concat(a, " is to release: a `defer` reads the binding when it runs, so it would release the new handle and never this one")
+        else
+            msg = msg.concat(a, "may still hold a handle nothing has released or handed on: that handle is dropped here, unreleased")
+        end
+        msg = msg.concat(a, ". Fix: release it before the assignment (`").concat(a, call).concat(a, "`), or bind the new handle to a name of its own.")
+        LifetimeChecker_error(lc, "L016", msg, at)
+        return
+    end
+    msg = msg.concat(a, " taken in '").concat(a, who).concat(a, "' is not released ")
+    if lent
+        // (A `defer` here would release what the holder releases later.)
+        msg = msg.concat(a, "before function exit: nothing calls `").concat(a, call).concat(a, "`, and it was read out of a field, an element or a container. Fix: where this function is the one to release it, add `").concat(a, deferred).concat(a, "` on the next line. Where what it was read out of keeps it, give it no name: use it in place (`s.link.value` after `s.link.ok`, `(m.get(k)?).send(x)`), or take it out of a field's `Result` by a `?`.")
+        LifetimeChecker_error(lc, "L016", msg, line)
+        return
+    end
+    if some.length > 0 and answers
+        // (A channel that is closed, a function that answers an Error before it stores: the `?` after it looks innocent.)
+        msg = msg.concat(a, "on every path: ").concat(a, some).concat(a, " takes it only where it answers Ok, and where it answers an Error the handle is still this function's. Fix: keep the answer, and release the handle on the Error — ")
+        if tried.length > 0
+            const kept: string = tried.slice(a, 6, tried.indexOf(" = "))
+            msg = msg.concat(a, "`").concat(a, tried).concat(a, "`, `if not ").concat(a, kept).concat(a, ".ok ").concat(a, deferred.slice(a, 6, deferred.length)).concat(a, " end`, and only then `").concat(a, kept).concat(a, "?`.")
+        else
+            msg = msg.concat(a, "`if not answer.ok ").concat(a, deferred.slice(a, 6, deferred.length)).concat(a, " end`, with `answer` the Result it returned.")
+        end
+        LifetimeChecker_error(lc, "L016", msg, line)
+        return
+    end
+    if some.length > 0
+        msg = msg.concat(a, "on every path: ").concat(a, some).concat(a, " releases it or hands it on on some of its paths alone, and returns on another with the handle still there. Fix: let it give the handle up on every path on which it returns, OR take the release out of what it runs, and add `").concat(a, deferred).concat(a, "` on the next line.")
+        LifetimeChecker_error(lc, "L016", msg, line)
+        return
+    end
+    if done
+        msg = msg.concat(a, "on every path")
+        if at > 0 msg = msg.concat(a, ": the one that leaves on line ").concat(a, String.fromInt(a, at)).concat(a, " neither releases it nor hands it on") end
+        if tried.length > 0
+            // (A `?` between the open and the release: the release may have to come before the rest, as a file's close does.)
+            msg = msg.concat(a, ": the `?` on it does. Fix: keep the result, release, and only then ask it — `").concat(a, tried).concat(a, "`, `").concat(a, deferred.slice(a, 6, deferred.length)).concat(a, "`, `").concat(a, tried.slice(a, 6, tried.indexOf(" = "))).concat(a, "?` — OR, where nothing has to come after the release, add `").concat(a, deferred).concat(a, "` on the next line and take out each other `").concat(a, call).concat(a, "`.")
+        else
+            msg = msg.concat(a, ". Fix: add `").concat(a, deferred).concat(a, "` on the next line, where every path runs it, and take out each other `").concat(a, call).concat(a, "`, OR, where another path hands it on, release it before that line.")
+        end
+        LifetimeChecker_error(lc, "L016", msg, line)
+        return
+    end
+    msg = msg.concat(a, "before function exit: nothing calls `").concat(a, call)
+    msg = msg.concat(a, "`. Fix: add `").concat(a, deferred)
+    msg = msg.concat(a, "` on the next line, OR return it (bare, or inside `Ok(...)` or a struct that holds it), OR store it where it outlives this function — a struct field, a container or a channel — whose owner then releases it.")
+    LifetimeChecker_error_with_fix(lc, "L016", msg, line, "insert_line", line + 1, "", "    ".concat(a, deferred), "Release the handle before function exit.")
+end
+
+@doc(
+    purpose: "L016: the handle of type @field(mark) that binding @field(name) of @field(who) holds is, on @field(line), used (@field(what) 0) or released (1) after line @field(prior) released it, released after that line handed it on (2), handed on after its release (3) or after another hand-on (4), or released by one operand of a call that uses it by another (5), on a path that reaches this line. @field(rs) @field(func)"
+    why: "A second release is mended by what came first: after a release one of the two goes; after a hand-on the handle is no longer this function's, and the release that is left belongs to what holds it. A use after the release reads what the release has given back."
+)
+fn LC_report_handle_again(lc: *LifetimeChecker, rs: *ReleaseSet, func: *ASTNode, mark: string, who: string, name: string, line: i64, prior: i64, what: i64, both: string)
+    const a: *Arena = lc.arena
+    if what == 5
+        mut two: string = "L016: ".concat(a, mark).concat(a, " handle '").concat(a, name).concat(a, "'")
+        if mark.length == 0 or name.length == 0 two = "L016: a handle" end
+        LifetimeChecker_error(lc, "L016", two.concat(a, " in '").concat(a, who).concat(a, "' reaches this call twice, by two arguments or by one and a closure that captures it: the call releases it by the one and uses it by the other, and which comes first isn't known here — a use after the release reads what that gave back. Fix: hand it once, and let the function that releases it use that one."), line)
+        return
+    end
+    if mark.length == 0
+        // (What the function has is the closure, and the handle is what that captures.)
+        LifetimeChecker_error(lc, "L016", "L016: the closure that '".concat(a, who).concat(a, "' runs here gives up a handle that it captures, and has done so before — a closure runs as often as it is called, and each run gives up the one handle again. Fix: release the handle in the function that holds it, and let the closure only use it."), line)
+        return
+    end
+    mut m: string = "L016: ".concat(a, mark).concat(a, " handle '").concat(a, name).concat(a, "' in '").concat(a, who).concat(a, "'")
+    if name.length == 0 m = "L016: a ".concat(a, mark).concat(a, " handle in '").concat(a, who).concat(a, "'") end
+    const at: string = String.fromInt(a, prior)
+    const ri: i64 = LC_release_index(rs, mark)
+    mut pend: i64 = 0
+    if ri >= 0 and func != null pend = LC_deferred_release(rs, ri, func.body, name) end
+    // (Where the deferred one is the second to run, the one to mend is the one written.)
+    if pend == line and prior > 0 and prior != line and what == 1
+        LC_report_handle_again(lc, rs, func, mark, who, name, prior, line, what, both)
+        return
+    end
+    if what == 0
+        m = m.concat(a, " is used here after line ").concat(a, at).concat(a, " already released it, on a path that reaches this line — what it named is given back, and may be somebody else's by now. Fix: use it before the release, or open another.")
+        LifetimeChecker_error(lc, "L016", m, line)
+        return
+    end
+    if what >= 3
+        m = m.concat(a, " is handed on here ")
+    elif pend == line
+        m = m.concat(a, " is deferred for release here ")
+    else
+        m = m.concat(a, " is released here ")
+    end
+    if pend > 0 and pend != line
+        m = m.concat(a, "while the `defer` on line ").concat(a, String.fromInt(a, pend)).concat(a, " is still to release it when its block ends — the deferred release runs as well, on a handle already given up. Fix: keep the `defer` and remove this, or remove the `defer` and keep this.")
+    elif prior == line or prior == 0
+        m = m.concat(a, "a second time: this line already gave it up, in this expression or on an earlier turn of the loop around it — a handle is given up once, by whoever holds it last. Fix: give it up in one place on this line, outside the loop; where each turn or each place was meant to have a handle of its own, each needs an open of its own.")
+    elif what == 2 or what == 4
+        m = m.concat(a, "after line ").concat(a, at).concat(a, " already handed it on — returned it, stored it or passed it to what keeps it — on a path that reaches this line: what a handle is handed to releases it in its turn, so this gives up a handle that is no longer this function's. Fix: release it through what line ").concat(a, at).concat(a, " handed it to and remove this; or, where this function is the one to release it, do not hand it on at line ").concat(a, at).concat(a, ".")
+    else
+        m = m.concat(a, "after line ").concat(a, at).concat(a, " already released it, on a path that reaches this line — a handle is released once: a second release closes whatever has taken its place since, and what is handed a released handle releases it again. Fix: keep the one that is meant and remove the other; where two handles were meant, each needs an open of its own.")
+    end
+    if both.length > 0
+        m = m.concat(a, " (").concat(a, both).concat(a, " keeps it and hands it back as well, on one of its ways: let it hand back the one it takes out and no other, as in `return v.pop()?`.)")
+    end
+    LifetimeChecker_error(lc, "L016", m, line)
+end
+
+// The line of a `defer` under @field(node) that releases @field(name), a handle of entry @field(ri); 0 for none.
+fn LC_deferred_release(rs: *ReleaseSet, ri: i64, node: *ASTNode, name: string) -> i64
+    if node == null or name.length == 0 return 0 end
+    if node.type == NodeType.DeferStmt
+        if LC_release_call_in(rs, ri, node.right, name) return node.line end
+        return 0
+    end
+    mut got: i64 = LC_deferred_release(rs, ri, node.left, name)
+    if got == 0 got = LC_deferred_release(rs, ri, node.right, name) end
+    if got == 0 got = LC_deferred_release(rs, ri, node.body, name) end
+    if got == 0 got = LC_deferred_release(rs, ri, node.alt_body, name) end
+    for i in 0 .. node.children.length
+        if got == 0 got = LC_deferred_release(rs, ri, node.children[i], name) end
+    end
+    return got
+end
+
+fn LC_release_call_in(rs: *ReleaseSet, ri: i64, node: *ASTNode, name: string) -> bool
+    if node == null return false end
+    if LC_is_release_call_for(rs, ri, node, name) or LC_release_call_in(rs, ri, node.left, name) or LC_release_call_in(rs, ri, node.right, name) return true end
+    for i in 0 .. node.children.length
+        if LC_release_call_in(rs, ri, node.children[i], name) return true end
+    end
+    return false
+end
+
+// A type whose value holds no pointer by construction: a scalar of the one
+// scalar table (Ty_is_scalar), or `void`, which holds nothing at all.
+fn LC_is_scalar_type(t: string) -> bool
+    return Ty_is_scalar(t) or t.eq("void")
+end
+
+fn LC_is_projection(node: *ASTNode) -> bool
+    if node == null or node.type != NodeType.BinaryOp return false end
+    const op: string = node.lexeme
+    return op.eq(".") or op.eq("->") or op.eq("?.") or op.eq("[]")
+end
+
+// Is @field(e) a dereference, `*p`?
+fn LC_is_deref(e: *ASTNode) -> bool
+    return e != null and e.type == NodeType.UnaryOp and e.lexeme.eq("*") and e.right != null
+end
+
+@doc(
+    purpose: "The declaration the call @field(call) names, as the lifetime checker reads it: its own callee (ASTNode_callee); in a generic body, for a call whose receiver is typed by a type parameter — which names none in the template — the declaration its instances name when they all make the same call: one declaration, the receiver in the slot the template's operands put it in (ASTNode_callee_recv), handed one way (ASTNode_inst_recv_how). \"\" otherwise."
+    why: "The checker walks a generic body as its template, where such a call has no callee, and every reader of a call's callee read it as a builtin with no body: its receiver by value and nothing kept, so a callee that keeps the receiver's address, or keeps an operand in the receiver, was not seen to (#908) — while the same body with the type written was L015 (#614). The instances' own record of what each calls (ASTNode_callees_n) is the call's callee set; read whole, a call every instance makes the same way is that call."
+)
+fn LC_callee(call: *ASTNode) -> string
+    const own: string = ASTNode_callee(call)
+    if own.length > 0 return own end
+    const n: i64 = ASTNode_callees_n(call)
+    if n == 0 return own end
+    // DEBT(lc-dependent-callee-set): instances that name different
+    // declarations, put the receiver in different slots, hand it both by
+    // address and by value, or resolve it to different types
+    // (TC_settle_dependent_receivers) are read as a call with no callee — a
+    // builtin that keeps nothing — not as each call they make.
+    const how: i64 = ASTNode_inst_recv_how(call)
+    if how != AST_RECV_BY_ADDRESS and how != AST_RECV_BY_VALUE and how != 0 return own end
+    const first: string = ASTNode_callees_at(call, 0)
+    for c in 0 .. n
+        if ASTNode_callees_at(call, c).eq(first) == false return own end
+        if ASTNode_callees_recv_at(call, c) != ASTNode_callee_recv(call) return own end
+    end
+    return first
+end
+
+// A method call whose receiver is a VALUE (`s.trim(a)`, `v.push(x)`), as
+// opposed to a namespace (`File.read(a, p)`): the receiver is an operand. The
+// typechecker decided which, and recorded the slot the receiver fills
+// (`callee_recv`, -1 for a namespace) — so a `SCREAMING_SNAKE` const receiver
+// is a value here as it is everywhere else, not a namespace by its case.
+fn LC_has_value_receiver(call: *ASTNode) -> bool
+    if call == null or call.type != NodeType.MethodCall return false end
+    if call.left == null return false end
+    return ASTNode_callee_recv(call) >= 0
+end
+
+// The operand that fills declared parameter @slot of @call's callee
+// (ASTNode_call_operand, where the rule and its reasons live).
+fn LC_call_operand(call: *ASTNode, slot: i64) -> *ASTNode
+    return ASTNode_call_operand(call, slot)
+end
+
+// Source text for an operand in a diagnostic: `name`, `a.b`, or a generic
+// phrase when the expression has no short spelling.
+fn LC_expr_text(arena: *Arena, node: *ASTNode) -> string
+    if node == null return "the value" end
+    // A call the compiler emits names what it runs, as written: its lexeme
+    // (TC_emit_call_on).
+    if ASTNode_is_emitted(node) return node.lexeme end
+    // A type's member names itself as written (`Door.Open`), not by the flat
+    // C symbol the typechecker resolved it to (ASTNode.member).
+    if ASTNode_member(node).length > 0 and node.type == NodeType.FunctionCall and node.children.length > 0
+        return ASTNode_member(node).concat(arena, "(…)")
+    end
+    if ASTNode_member(node).length > 0 return ASTNode_member(node) end
+    if node.type == NodeType.Identifier return node.lexeme end
+    if node.type == NodeType.BinaryOp and (node.lexeme.eq(".") or node.lexeme.eq("->"))
+        if node.right != null and node.right.type == NodeType.Identifier
+            const l: string = LC_expr_text(arena, node.left)
+            return l.concat(arena, ".").concat(arena, node.right.lexeme)
+        end
+    end
+    // A dereference names what it reads through (`*p`, `*o.next`, `*pick(…)`),
+    // where that has a spelling.
+    if LC_is_deref(node)
+        const through: string = LC_expr_text(arena, node.right)
+        if through.eq("the value") == false return "*".concat(arena, through) end
+    end
+    // An element names its container (`objs[…]`).
+    if node.type == NodeType.BinaryOp and node.lexeme.eq("[]") and node.left != null
+        return LC_expr_text(arena, node.left).concat(arena, "[…]")
+    end
+    // A dot call names its receiver as written: a value (`s.trim(…)`) or a
+    // type (`Item.alloc(…)`, the namespace form).
+    if node.type == NodeType.MethodCall and node.left != null
+        // A chain's `collect()`, which is a `fold` written out (TC_collect_to_fold).
+        if ASTNode_named_fn(node).length > 0
+            return LC_expr_text(arena, node.left).concat(arena, ".").concat(arena, ASTNode_named_fn(node)).concat(arena, "()")
+        end
+        return LC_expr_text(arena, node.left).concat(arena, ".").concat(arena, node.lexeme).concat(arena, "(…)")
+    end
+    if node.type == NodeType.FunctionCall
+        return ASTNode_callee_text(arena, node).concat(arena, "(…)")
+    end
+    // A literal is its own text (a string literal's lexeme keeps its quotes).
+    if node.type == NodeType.StringLiteral or node.type == NodeType.NumberLiteral return node.lexeme end
+    if node.type == NodeType.AllocExpr return "alloc ".concat(arena, node.lexeme).concat(arena, " {…}") end
+    if node.type == NodeType.InterpolatedString return "the f-string" end
+    return "the value"
+end
+
+// EVIDENCE(arch-lifetime): the local rules are walked from here
+@doc(
+    purpose: "Top-level entry: run the lifetime passes over the program on a checker of the check's own arena, and keep their diagnostics in @field(lc)."
+    why: "Everything the passes build to reach a verdict — the declaration index, frame facts, call summaries, interned paths, escape relations — is read by nothing once the verdict is in, and a caller reads only the diagnostics. Built in the caller's arena it lived as long as the caller: for the compiler's own source that was about 100 MB of main's arena, kept through codegen, where the compile's RSS peaks. So the passes run on a checker made in an arena this call destroys, and the diagnostics are copied into @field(lc)'s arena before it goes."
+)
+fn LifetimeChecker_check(lc: *LifetimeChecker, tree: *ASTNode, arena_args: *Vec<ArenaArg>)
+    if tree == null return end
+    if tree.type != NodeType.Program return end
+    // Chunks of the size @field(lc)'s arena grows by: the chunk pool keeps
+    // them when the check is over, and hands them to that arena when it next
+    // grows, already faulted in.
+    mut work = Arena.new(lc.arena.chunkSize())
+    defer unkept(work.destroy())
+    LifetimeChecker_check_in(lc, tree, arena_args, &work)
+end
+
+// The passes of LifetimeChecker_check on a checker made in @field(work), an
+// arena its caller owns: that checker holds the program's tree.
+fn LifetimeChecker_check_in(lc: *LifetimeChecker, tree: *ASTNode, arena_args: *Vec<ArenaArg>, work: *Arena)
+    mut w: LifetimeChecker = LifetimeChecker.new(work)
+    w.arena_args = arena_args
+    w.decls = DeclIndex_handed(work, lc.decls)
+    w.is_json_mode = lc.is_json_mode
+    LifetimeChecker_run_passes(&w, tree)
+    lc.unkept_reading = w.unkept_reading
+    LifetimeChecker_keep_errors(lc, &w)
+end
+
+// The diagnostics @field(w) recorded, appended to @field(lc)'s columns with
+// their text copied into @field(lc)'s arena: they outlive the arena @field(w)
+// was made in.
+fn LifetimeChecker_keep_errors(lc: *LifetimeChecker, w: *LifetimeChecker)
+    for i in 0 .. w.error_messages.length
+        lc.error_messages.push(w.error_messages[i].clone(lc.arena))
+        lc.error_lines.push(w.error_lines[i])
+        lc.error_codes.push(w.error_codes[i].clone(lc.arena))
+        lc.fix_actions.push(w.fix_actions[i].clone(lc.arena))
+        lc.fix_lines.push(w.fix_lines[i])
+        lc.fix_olds.push(w.fix_olds[i].clone(lc.arena))
+        lc.fix_news.push(w.fix_news[i].clone(lc.arena))
+        lc.fix_expls.push(w.fix_expls[i].clone(lc.arena))
+    end
+    lc.has_error = lc.has_error or w.has_error
+end
+
+@doc(
+    purpose: "Run the lifetime passes over the program — lifetime-decl collection, L001/L002/L003/L009/L011 signatures+bodies, L004 linear arenas and L016 release-marked handles, and the shapes L019 and L020 refuse where they are written."
+    why: "The single ordering of the passes. Lifetime declarations are collected FIRST because the L001 signature check resolves scopes against the hierarchy those decls define. Every pass accumulates into @field(lc) rather than aborting, so one run surfaces all violations."
+)
+fn LifetimeChecker_run_passes(lc: *LifetimeChecker, tree: *ASTNode)
+    // Every question below that reads a type's members (may this binding hold
+    // an arena?) asks the program's declarations, so they are indexed first.
+    lc.decls = DeclIndex_of(lc.arena, lc.decls, tree)
+    // The reading of `unkept(...)` every walk below is under.
+    lc.unkept_reading = LcUnkept_reading(lc.arena, tree)
+    LcUnkept_report_reading(lc)
+
+    // Pass 1: collect lifetime declarations
+    for i in 0 .. tree.children.length
+        if tree.children[i].type == NodeType.LifetimeDef
+            LifetimeChecker_register(lc, tree.children[i])
+        end
+    end
+
+    // Pass 2: check function signatures for L001
+    LifetimeChecker_check_calls(lc, tree)
+
+    // (L004, an arena that a path loses, is the lifetime model's to find: LcTold_owed.)
+
+    // Pass 3b: the same obligation for the types the program marks with
+    // `@release` (L016).
+    // (What owes a release is the lifetime model's to find: LcTold_owed. The marks themselves are judged here.)
+    LC_release_set(lc, tree, true)
+
+    // Pass 3c: shapes refused where they are written (lc_local.blz): an
+    // `Arena` held in, or moved out of, a place that is no binding (L020). (A
+    // cleanup that frees an arena or starts a task, L019: LcTold_cleanups.)
+    LcLocal_check_arena_places(lc, tree)
+    LcLocal_check_arena_moves(lc, tree)
+    LcLocal_check_arena_args(lc)
+end

@@ -1,0 +1,765 @@
+// =========================================================================
+// tc_imports.blz — per-file import scope (R66 P2/P3)
+// =========================================================================
+// A file sees the declarations of THREE places and nothing else: itself, the
+// language prelude (src/prelude.blz — injected by the parser as implicit
+// Import edges), and the files it imports ITSELF. A module's own imports are
+// not re-exported, and a sibling's imports are invisible: whether a file
+// compiles no longer depends on what other files of the program import.
+//
+// The parser leaves one Import node per edge in the importing file's
+// declaration stream — a repeated import too, which the parse cache otherwise
+// swallows — so the edges are read off the tree, never off the order in which
+// files happened to be parsed.
+//
+// Three verdicts, all keyed on the same edge table:
+//   E_NOT_IMPORTED    a name declared in a file this file does not import
+//   E_UNUSED_IMPORT   an import none of whose declarations this file names
+//   E_PRELUDE_IMPORT  an import of a module the prelude already puts in scope
+//
+// A USE is marked wherever the checker resolves a name to a declaration —
+// TC_scope_use is called at the resolution sites (callees, UFCS methods, type
+// names, global identifiers, match patterns, the StringBuilder an f-string
+// and @derive(Show) lower to) rather than by a second walker that would have
+// to re-derive what each position names.
+
+import "src/tc_pattern_names.blz"
+import "src/tc_members.blz"
+import "src/tc_unknown_fn.blz"
+import "src/typechecker.blz"
+import "src/parser.blz"
+import "src/tc_named.blz"
+import "std/hashset.blz"
+import "src/scope.blz"
+import "src/intrinsics.blz"
+import "src/tc_hints.blz"
+import "src/tc_registries.blz"
+import "src/tc_typenames.blz"
+import "src/tc_typeresolve.blz"
+import "src/prelude.blz"
+import "src/pkg.blz"
+import "std/os.blz"
+
+@doc(
+    purpose: "The per-file import graph and the declaring file of every top-level name, for one compilation."
+    why: "A file is an integer here: @field(file_ids) numbers each canonical path once (@field(files) is the way back), and every table a USE reads is keyed by those numbers. A use is asked at every name the checker resolves — about 100 000 times in the self-compile — and a table keyed by path text made each one build `from\\nto` keys and split a `\\n`-joined list: copies of absolute paths, kept for the whole compilation, 233 000 of them, so the checker's memory grew by 233 KB per character of the checkout's path. Keyed by number, a use allocates nothing and costs the same wherever the checkout lives."
+    why: "Edges are parallel columns; @field(out_edges) lists, per importing file, the first edge to each file it imports, so a use marks the edge it travelled after scanning that file's own imports. @field(decl_ids) maps a name to every file that declares it: the FFI redeclaration idiom (`Random_float` in std/io.blz AND std/math.blz, one C body) declares one name in two files, and a use must mark whichever of them the file imports."
+    why: "@field(canon) caches Path_canonical per FileBoundary spelling — a file reaches the checker under the path it was imported by AND under its resolved path, and file identity is the canonical one, exactly as the parser's cache keys it — and @field(spelling_ids) caches the number of that canonical path per spelling, so a use is one lookup. @field(std_prefix) is the canonical std/ directory with its `/`, built once rather than per question."
+)
+struct ImportScope
+    e_from_file: Vec<string>
+    e_from: Vec<string>
+    e_to: Vec<string>
+    e_from_id: Vec<i64>
+    e_to_id: Vec<i64>
+    e_raw: Vec<string>
+    e_line: Vec<i64>
+    e_implicit: Vec<i64>
+    e_used: Vec<i64>
+    out_edges: Vec<Vec<i64>>
+    file_ids: HashMap<string, i64>
+    files: Vec<string>
+    decl_ids: HashMap<string, Vec<i64>>
+    no_files: Vec<i64>
+    canon: HashMap<string, string>
+    spelling_ids: HashMap<string, i64>
+    // The module (directory) of each FileBoundary spelling (TC_module_of_file).
+    modules: HashMap<string, string>
+    // The module qualifier of each FileBoundary spelling (TC_qual_of_file),
+    // read off the program's boundaries the first time one is asked.
+    quals: HashMap<string, string>
+    quals_ready: bool
+    reported: HashMap<string, i64>
+    // The names the LANGUAGE defines — seeded into the root scope before any
+    // file is read (TypeChecker_new) — which are in every file's scope.
+    builtins: HashSet<string>
+    std_dir: string
+    std_prefix: string
+end
+
+fn ImportScope_new(arena: *Arena) -> *ImportScope
+    mut s: *ImportScope = ImportScope.alloc(arena)
+    s.e_from_file = Vec_new<string>(arena, 64)
+    s.e_from = Vec_new<string>(arena, 64)
+    s.e_to = Vec_new<string>(arena, 64)
+    s.e_from_id = Vec_new<i64>(arena, 64)
+    s.e_to_id = Vec_new<i64>(arena, 64)
+    s.e_raw = Vec_new<string>(arena, 64)
+    s.e_line = Vec_new<i64>(arena, 64)
+    s.e_implicit = Vec_new<i64>(arena, 64)
+    s.e_used = Vec_new<i64>(arena, 64)
+    s.out_edges = Vec_new<Vec<i64>>(arena, 64)
+    s.file_ids = HashMap_new<string, i64>(arena, 128)
+    s.files = Vec_new<string>(arena, 64)
+    s.decl_ids = HashMap_new<string, Vec<i64>>(arena, 1024)
+    s.no_files = Vec_new<i64>(arena, 1)
+    s.canon = HashMap_new<string, string>(arena, 64)
+    s.spelling_ids = HashMap_new<string, i64>(arena, 64)
+    s.modules = HashMap_new<string, string>(arena, 64)
+    s.quals = HashMap_new<string, string>(arena, 64)
+    s.quals_ready = false
+    s.reported = HashMap_new<string, i64>(arena, 16)
+    s.builtins = HashSet_new<string>(arena, 64)
+    s.std_dir = ""
+    s.std_prefix = ""
+    const sd: string = Parser_std_dir(arena)
+    if sd.length > 0
+        s.std_dir = Path_canonical(arena, sd) ?? sd
+        s.std_prefix = s.std_dir.concat(arena, "/")
+    end
+    return s
+end
+
+@doc(
+    purpose: "The number of the file whose canonical path is @field(canon), numbered on first sight."
+    why: "Every table a use reads is keyed by it (ImportScope), so the per-use questions compare and hash integers, never path text. @field(tc)"
+)
+fn TC_imports_file_id(tc: *TypeChecker, canon: string) -> i64
+    const hit: Result<i64> = tc.imports.file_ids.get(canon)
+    if hit.ok return hit.value end
+    const id: i64 = tc.imports.files.length
+    tc.imports.files.push(canon)
+    tc.imports.out_edges.push(Vec_new<i64>(tc.arena, 4))
+    tc.imports.file_ids.insert(canon, id)
+    return id
+end
+
+@doc(
+    purpose: "The number of the file a FileBoundary spells @field(file), or -1 for \"\" (a node the checker synthesized outside every file)."
+    why: "One lookup per use once the spelling has been seen: the canonical path is resolved once per spelling (TC_imports_canon), its number once per canonical path."
+)
+@path(file)
+fn TC_imports_spelling_id(tc: *TypeChecker, file: string) -> i64
+    if file.length == 0 return -1 end
+    const hit: Result<i64> = tc.imports.spelling_ids.get(file)
+    if hit.ok return hit.value end
+    const id: i64 = TC_imports_file_id(tc, TC_imports_canon(tc, file))
+    tc.imports.spelling_ids.insert(file, id)
+    return id
+end
+
+@doc(
+    purpose: "The canonical identity of @field(file) (a FileBoundary spelling), computed once per spelling."
+    why: "\"\" for \"\": a node the checker synthesized outside every file is not a use any import could answer for."
+)
+@path(file)
+fn TC_imports_canon(tc: *TypeChecker, file: string) -> string
+    if file.length == 0 return "" end
+    const hit: Result<string> = tc.imports.canon.get(file)
+    if hit.ok return hit.value end
+    // An unresolvable path is its own identity, as in Parser_import_file.
+    const c: string = Path_canonical(tc.arena, file) ?? file
+    tc.imports.canon.insert(file, c)
+    return c
+end
+
+@doc(
+    purpose: "Record an Import edge of the file the collect pass is in."
+    why: "Called from extract_globals, which crosses the FileBoundary markers in order, so the importing file is exactly @field(tc) current_file. Only the FIRST edge between two files is indexed; a second explicit import of the same file is kept as its own row, never marked used, and reported as the repeat it is. @field(node)"
+)
+fn TC_imports_add_edge(tc: *TypeChecker, node: *ASTNode)
+    const from: string = TC_imports_canon(tc, tc.current_file)
+    const to: string = node.lexeme
+    const from_id: i64 = TC_imports_file_id(tc, from)
+    const to_id: i64 = TC_imports_file_id(tc, to)
+    tc.imports.e_from_file.push(tc.current_file)
+    tc.imports.e_from.push(from)
+    tc.imports.e_to.push(to)
+    tc.imports.e_from_id.push(from_id)
+    tc.imports.e_to_id.push(to_id)
+    tc.imports.e_raw.push(node.scope)
+    tc.imports.e_line.push(node.line)
+    mut imp: i64 = 0
+    if node.is_store imp = 1 end
+    tc.imports.e_implicit.push(imp)
+    tc.imports.e_used.push(0)
+    if TC_imports_edge_of(tc, from_id, to_id) < 0
+        tc.imports.out_edges[from_id].push(tc.imports.e_to.length - 1)
+    end
+end
+
+@doc(
+    purpose: "The first edge from file @field(from_id) to file @field(to_id), or -1 when the first does not import the second."
+    why: "Scans the importing file's own first edges (ImportScope.out_edges): a file imports tens of files, and the scan compares integers, so a use costs no allocation and no hashing of path text."
+)
+fn TC_imports_edge_of(tc: *TypeChecker, from_id: i64, to_id: i64) -> i64
+    const outs: Vec<i64> = tc.imports.out_edges[from_id]
+    for k in 0 .. outs.length
+        if tc.imports.e_to_id[outs[k]] == to_id return outs[k] end
+    end
+    return -1
+end
+
+@doc(
+    purpose: "Record that the file the collect pass is in declares @field(name)."
+    why: "The same node shape TypeChecker_register_visibility reads — a GenericDef names its declaration in `body` — plus the members of an `implement` block, which codegen emits under their own mangled names and a caller names directly."
+)
+fn TC_imports_add_decl_name(tc: *TypeChecker, name: string)
+    if name.length == 0 return end
+    const file: i64 = TC_imports_spelling_id(tc, tc.current_file)
+    if file < 0 return end
+    mut ids: Vec<i64> = tc.imports.decl_ids.get(name) ?? Vec_new<i64>(tc.arena, 1)
+    for k in 0 .. ids.length
+        if ids[k] == file return end
+    end
+    ids.push(file)
+    tc.imports.decl_ids.insert(name, ids)
+end
+
+@doc(
+    purpose: "Record the names the language itself defines: everything in the root scope before the first file's declarations are collected, plus the preamble's generic `Result`."
+    why: "`println`, `Arena`, `Ok`, `String_concat` are the preamble's (R66 §1.1) and in every file's scope — including a std/ file, which has no prelude, and including a program that also DECLARES one of them, which is its own diagnostic (a collision) rather than a scope question. Read off the seeded scope rather than listed here, so a builtin added to TypeChecker_new is covered by being added. @field(tc)"
+)
+fn TC_imports_snapshot_builtins(tc: *TypeChecker)
+    mut root: *Scope = tc.current_scope
+    loop
+        if root == null or root.parent == null break end
+        root = root.parent
+    end
+    if root == null return end
+    for i in 0 .. root.symbols.length
+        tc.imports.builtins.insert(root.symbols[i].name)
+    end
+    for gi in 0 .. tc.generics.names.length
+        tc.imports.builtins.insert(tc.generics.names[gi])
+    end
+end
+
+fn TC_imports_register(tc: *TypeChecker, decl: *ASTNode)
+    if decl == null return end
+    if decl.type == NodeType.Import
+        TC_imports_add_edge(tc, decl)
+        return
+    end
+    if decl.type == NodeType.FileBoundary or decl.type == NodeType.AllowDecl or decl.type == NodeType.TestDef return end
+    if decl.type == NodeType.GenericDef
+        if decl.body != null TC_imports_add_decl_name(tc, decl.body.lexeme) end
+        return
+    end
+    if decl.type == NodeType.ImplementDef
+        for m in 0 .. decl.children.length
+            mut meth: *ASTNode = decl.children[m]
+            if meth != null and meth.type == NodeType.FunctionDef TC_imports_add_decl_name(tc, meth.lexeme) end
+        end
+        return
+    end
+    TC_imports_add_decl_name(tc, decl.lexeme)
+end
+
+fn TC_imports_is_type_decl(tc: *TypeChecker, name: string) -> bool
+    if StringSet_contains(tc.structs, name) return true end
+    if StringSet_contains(tc.enums, name) return true end
+    if StringSet_contains(tc.machines, name) return true end
+    if StringSet_contains(tc.unions, name) return true end
+    return GenericTemplateRegistry_struct(tc.generics, name) >= 0
+end
+
+@doc(
+    purpose: "The numbers of the file(s) declaring the name a use spells (TC_imports_file_id), or none when no file of this program declares it."
+    why: "A generic call is asked by its template's name, which its node says: the name of its instance may be another template's own. A use does not always spell a declared name. A name the compiler DERIVES from a type — a variant constructor `Shape_Circle`, a machine event `Door_open`, `Foo_alloc`, `Foo_toString`, `Foo_clone` — belongs to the file declaring that type: its longest prefix before an `_` that names a declared type. A name nothing declares (a preamble builtin, an intrinsic) answers none and is outside this check: E_UNKNOWN_FN owns it. @field(name)"
+)
+fn TC_imports_decl_files_of(tc: *TypeChecker, name: string) -> Vec<i64>
+    if name.length == 0 return tc.imports.no_files end
+    const direct: Result<Vec<i64>> = tc.imports.decl_ids.get(name)
+    if direct.ok return direct.value end
+    const tmpl: string = TC_mangled_type_template(tc, name)
+    if tmpl.length > 0
+        const t2: Result<Vec<i64>> = tc.imports.decl_ids.get(tmpl)
+        if t2.ok return t2.value end
+    end
+    mut k: i64 = name.length - 1
+    loop
+        if k <= 0 break end
+        if name[k] == 95
+            const prefix: string = name.slice(tc.arena, 0, k)
+            if TC_imports_is_type_decl(tc, prefix)
+                const t3: Result<Vec<i64>> = tc.imports.decl_ids.get(prefix)
+                if t3.ok return t3.value end
+            end
+        end
+        k = k - 1
+    end
+    return tc.imports.no_files
+end
+
+@doc(
+    purpose: "The spelling an `import` line naming @field(target) would take in @field(from): `std/<m>.blz` for the stdlib, `<pkg>/<rest>` for an installed package, else a path under one of the import roots — the one the file's own imports are written under — that the parser's own resolution takes to the target."
+    why: "The fix a diagnostic offers has to be a line the author can paste, so every candidate is checked by resolving it from the importing file exactly as the parser will (Parser_import_resolution): one that would reach another file — or none — is never offered. Among those that resolve, a file keeps one convention: the compiler's own src/ files import `src/x.blz` from the working directory, so a missing import there is offered as `src/construct.blz`, while a project that imports its siblings source-relative is offered `helper.blz`. The convention is READ off the file's existing import lines, never off a directory's name; a file with none gets the first root, source-relative."
+)
+fn TC_imports_spelling(tc: *TypeChecker, from: string, target: string) -> string
+    if tc.imports.std_dir.length > 0
+        const sp: string = tc.imports.std_prefix
+        if target.startsWith(sp)
+            return "std/".concat(tc.arena, target.slice(tc.arena, sp.length, target.length))
+        end
+    end
+    const pkg: string = TC_imports_pkg_spelling(tc, target)
+    if pkg.length > 0 return pkg end
+    // One candidate per root the author can write a path under, in the
+    // parser's order; the file's own convention is tried first.
+    mut cands: Vec<string> = Vec.new(tc.arena, 4)
+    const own: i64 = TC_imports_file_root(tc, from)
+    if own > 0 cands.push(TC_imports_root_spelling(tc, own, from, target)) end
+    for r in 1 .. 4
+        cands.push(TC_imports_root_spelling(tc, r, from, target))
+    end
+    for i in 0 .. cands.length
+        if cands[i].length > 0 and TC_imports_resolves(tc, from, cands[i], target) return cands[i] end
+    end
+    return TC_imports_root_spelling(tc, 1, from, target)
+end
+
+// `<pkg>/<rest>` when @target lies in an installed package, else "".
+fn TC_imports_pkg_spelling(tc: *TypeChecker, target: string) -> string
+    const marker: string = "/.blitz/pkg/"
+    const mi: i64 = target.indexOf(marker)
+    if mi < 0 return "" end
+    const tail: string = target.slice(tc.arena, mi + marker.length, target.length)
+    const slash: i64 = tail.indexOf("/")
+    if slash <= 0 return "" end
+    const vdir: string = tail.slice(tc.arena, 0, slash)
+    mut dash: i64 = vdir.length - 1
+    loop
+        if dash <= 0 break end
+        if vdir[dash] == 45 break end
+        dash = dash - 1
+    end
+    if dash <= 0 return "" end
+    return vdir.slice(tc.arena, 0, dash).concat(tc.arena, tail.slice(tc.arena, slash, tail.length))
+end
+
+@doc(
+    purpose: "The path of @field(target) written under import root @field(root) for the file @field(from): 1 relative to its directory, 2 relative to the working directory, 3 relative to `$BLITZ_HOME` — \"\" when the target does not lie under that root."
+)
+fn TC_imports_root_spelling(tc: *TypeChecker, root: i64, from: string, target: string) -> string
+    if root == 1 return TC_imports_relative(tc, from, target) end
+    mut base: string = ""
+    if root == 2 base = Path_canonical(tc.arena, ".") ?? "." end
+    if root == 3
+        const home: string = OS.getenv(tc.arena, "BLITZ_HOME")
+        if home.length > 0 base = Path_canonical(tc.arena, home) ?? home end
+    end
+    if base.length == 0 return "" end
+    const pre: string = base.concat(tc.arena, "/")
+    if target.startsWith(pre) == false return "" end
+    return target.slice(tc.arena, pre.length, target.length)
+end
+
+// @target relative to the directory of @from (both canonical).
+fn TC_imports_relative(tc: *TypeChecker, from: string, target: string) -> string
+    const fparts: Vec<string> = from.split(tc.arena, "/")
+    const tparts: Vec<string> = target.split(tc.arena, "/")
+    mut common: i64 = 0
+    loop
+        if common >= fparts.length - 1 or common >= tparts.length - 1 break end
+        if String.eq(fparts[common], tparts[common]) == false break end
+        common = common + 1
+    end
+    mut out: string = ""
+    for i in common .. fparts.length - 1
+        out = out.concat(tc.arena, "../")
+    end
+    for i in common .. tparts.length
+        out = out.concat(tc.arena, tparts[i])
+        if i < tparts.length - 1 out = out.concat(tc.arena, "/") end
+    end
+    return out
+end
+
+// Does `import "<cand>"` written in @from reach @target, by the parser's roots?
+@path(cand)
+fn TC_imports_resolves(tc: *TypeChecker, from: string, cand: string, target: string) -> bool
+    match Parser_import_resolution(tc.arena, from, cand)
+        case PkgImportOutcome.Resolved(rp) =>
+            return Parser_candidate_exists(tc.arena, rp) and TC_imports_canon(tc, rp).eq(target)
+        case _ =>
+            return false
+    end
+end
+
+@doc(
+    purpose: "The import root (1 source-relative, 2 working directory, 3 `$BLITZ_HOME`) the file @field(from) writes its own imports under — read off its first written import of a file that is neither the stdlib nor a package — or 0 when it writes none."
+    why: "A stdlib or package import has a spelling of its own, so it says nothing about how the file names the rest of the program."
+)
+fn TC_imports_file_root(tc: *TypeChecker, from: string) -> i64
+    for i in 0 .. tc.imports.e_to.length
+        if tc.imports.e_implicit[i] != 0 continue end
+        if String.eq(tc.imports.e_from[i], from) == false continue end
+        const to: string = tc.imports.e_to[i]
+        if tc.imports.std_dir.length > 0 and to.startsWith(tc.imports.std_prefix) continue end
+        if TC_imports_pkg_spelling(tc, to).length > 0 continue end
+        const raw: string = tc.imports.e_raw[i]
+        for r in 1 .. 4
+            if TC_imports_root_spelling(tc, r, from, to).eq(raw) return r end
+        end
+    end
+    return 0
+end
+
+@doc(
+    purpose: "A use of @field(name) by the file the checker is in: legal iff a file declaring it is this file or one it imports (the prelude included) — and then the import it travelled is marked used."
+    why: "The ONE predicate every resolution site asks, so the rule cannot differ between a call, a method, a type and a constant. Reported once per (file, declaring file): one missing import is one fix, however many of its names the file uses. Returns false when it reported."
+    why: "A name no file declares answers true: an intrinsic or a preamble builtin is the language's, and a genuinely unknown name is E_UNKNOWN_FN's to report, not this check's. @field(line)"
+)
+fn TC_scope_use(tc: *TypeChecker, name: string, line: i64) -> bool
+    return TC_scope_use_as(tc, name, "", line)
+end
+
+@doc(
+    purpose: "TC_scope_use for a name the AUTHOR did not write: @field(construct) (\"an f-string\") lowers to it."
+    why: "The rule is the same — the declaring file must be in this file's scope — but the message must name what the author wrote, not a symbol they never typed."
+)
+fn TC_scope_use_as(tc: *TypeChecker, name: string, construct: string, line: i64) -> bool
+    if tc.imports == null return true end
+    if tc.imports.builtins.contains(name) return true end
+    // A type parameter is declared by the template it is written in, so it is
+    // in that template's scope whatever else the program declares under it.
+    if TC_is_type_param(tc, name) return true end
+    const list: Vec<i64> = TC_imports_decl_files_of(tc, name)
+    if list.length == 0 return true end
+    const cur_id: i64 = TC_imports_spelling_id(tc, tc.current_file)
+    if cur_id < 0 return true end
+    mut visible: bool = false
+    for i in 0 .. list.length
+        const f: i64 = list[i]
+        if f == cur_id
+            visible = true
+            continue
+        end
+        const e: i64 = TC_imports_edge_of(tc, cur_id, f)
+        if e >= 0
+            tc.imports.e_used[e] = 1
+            visible = true
+        end
+    end
+    if visible return true end
+    // The report path: once per (file, declaring file), so text is built here.
+    const cur: string = tc.imports.files[cur_id]
+    const target: string = tc.imports.files[list[0]]
+    const key: string = cur.concat(tc.arena, "\n").concat(tc.arena, target)
+    if tc.imports.reported.has(key) return false end
+    tc.imports.reported.insert(key, 1)
+    const spell: string = TC_imports_spelling(tc, cur, target)
+    TCHint_not_imported(tc, name, construct, spell, TC_undeclared_dep(tc, cur, target), line)
+    return false
+end
+
+@doc(
+    purpose: "What the file @field(file) has to import to name the declaration @field(name), as a hint says it (TC_import_line); \"\" when the name is in its scope."
+    why: "For a fix that has the author write a name that isn't in the file yet: it is no use, so no import is marked by it. @field(tc)"
+)
+fn TC_imports_missing(tc: *TypeChecker, name: string, file: string) -> string
+    if tc.imports == null or tc.imports.builtins.contains(name) return "" end
+    const list: Vec<i64> = TC_imports_decl_files_of(tc, name)
+    const cur: i64 = TC_imports_spelling_id(tc, file)
+    if list.length == 0 or cur < 0 return "" end
+    for i in 0 .. list.length
+        if list[i] == cur or TC_imports_edge_of(tc, cur, list[i]) >= 0 return "" end
+    end
+    return TC_import_line(tc, tc.imports.files[cur], tc.imports.files[list[0]])
+end
+
+// The import by which the file @field(from) reaches the file @field(target), as a hint
+// has it written: `import "x.blz"` between backticks, with the dependency it needs.
+fn TC_import_line(tc: *TypeChecker, from: string, target: string) -> string
+    const line: string = "`import \"".concat(tc.arena, TC_imports_spelling(tc, from, target)).concat(tc.arena, "\"`")
+    const dep: string = TC_undeclared_dep(tc, from, target)
+    if dep.length == 0 return line end
+    return line.concat(tc.arena, " (with `").concat(tc.arena, dep).concat(tc.arena, "` under `[deps]` in blitz.toml)")
+end
+
+@doc(
+    purpose: "The line of `[deps]`, `delta = \"0.3.0\"`, that the package of the file @field(target) needs before the file @field(from) can import it; \"\" when the import resolves as it is."
+    why: "What a dependency depends on is installed beside it, and importing it undeclared is refused (N005): an import offered without this line is a fix that the next compile refuses."
+)
+fn TC_undeclared_dep(tc: *TypeChecker, from: string, target: string) -> string
+    const spell: string = TC_imports_pkg_spelling(tc, target)
+    if spell.length == 0 return "" end
+    match Parser_import_resolution(tc.arena, from, spell)
+        case PkgImportOutcome.Bad(_) =>
+            const name: string = spell.slice(tc.arena, 0, spell.indexOf("/"))
+            // (`.blitz/pkg/<name>-<version>/<rest>`.)
+            const until: i64 = target.length - (spell.length - name.length)
+            const dir: string = target.slice(tc.arena, 0, until)
+            const version: string = dir.slice(tc.arena, dir.lastIndexOf("/") + name.length + 2, dir.length)
+            return name.concat(tc.arena, " = \"").concat(tc.arena, version).concat(tc.arena, "\"")
+        case _ =>
+            return ""
+    end
+end
+
+@doc(
+    purpose: "After the whole program is checked: report every import that is a second spelling of the prelude (E_PRELUDE_IMPORT), and every import this file never named anything from (E_UNUSED_IMPORT)."
+    why: "Run after the template instances are walked, because an instance walk resolves names too — a template's body marks the imports of the file that declares it. An explicit import is a prelude spelling exactly when the parser also injected an implicit edge between the same two files, so the verdict reads the edges rather than re-deriving the prelude table here."
+    why: "A prelude edge is never unused — the prelude is the language's, not the file's — and a std/ file is held to the same exactness as any other, since it gets no prelude to fall back on."
+)
+fn TC_check_imports(tc: *TypeChecker)
+    if tc.imports == null return end
+    const prev_file: string = tc.current_file
+    // What a file with a refused name uses is not known, and deleting an import
+    // it uses would break it: only what was refused before these verdicts counts.
+    const refused: i64 = tc.refusals.length
+    const n: i64 = tc.imports.e_to.length
+    // One pass over the edges, keyed by the pair of files they join: whether
+    // the parser injected an implicit edge between them, and the first
+    // explicit edge that did. Each verdict below is then a lookup, where
+    // comparing every edge with every other cost n^2 string comparisons.
+    // A pair of files is one integer: every file is numbered by now, so
+    // `from * files + to` names each pair once.
+    const nf: i64 = tc.imports.files.length
+    mut implicit_pair: HashSet<i64> = HashSet.new(tc.arena, n)
+    mut first_explicit: HashMap<i64, i64> = HashMap.new(tc.arena, n)
+    mut keys: Vec<i64> = Vec.new(tc.arena, n)
+    for k in 0 .. n
+        const key: i64 = tc.imports.e_from_id[k] * nf + tc.imports.e_to_id[k]
+        keys.push(key)
+        if tc.imports.e_implicit[k] != 0
+            implicit_pair.insert(key)
+        elif first_explicit.has(key) == false
+            first_explicit.insert(key, k)
+        end
+    end
+    for i in 0 .. n
+        if tc.imports.e_implicit[i] != 0 continue end
+        const raw: string = tc.imports.e_raw[i]
+        const line: i64 = tc.imports.e_line[i]
+        tc.current_file = tc.imports.e_from_file[i]
+        const prelude: bool = implicit_pair.contains(keys[i])
+        mut first: i64 = first_explicit.get(keys[i]) ?? -1
+        if first == i first = -1 end
+        if prelude
+            TCHint_prelude_import(tc, raw, line)
+            continue
+        end
+        if first >= 0
+            TCHint_duplicate_import(tc, raw, tc.imports.e_line[first], line)
+            continue
+        end
+        // (What a body that was left out names is not known: its file is asked
+        // by itself, tc_named.blz. Nor is what a declaration names that wasn't read.)
+        if tc.named.reach != null and TC_file_is_std(tc, tc.current_file) continue end
+        if tc.imports.e_used[i] == 0 and StdNamed_partial(&tc.named, tc.current_file) == false and TC_import_judged_unused(tc, line) and TC_refused_before(tc, tc.current_file, refused) == false
+            TCHint_unused_import(tc, raw, line)
+        end
+    end
+    tc.current_file = prev_file
+end
+
+// Was something in @field(file) among the first @field(count) refusals?
+fn TC_refused_before(tc: *TypeChecker, file: string, count: i64) -> bool
+    for i in 0 .. count
+        if tc.refusals[i].file.eq(file) return true end
+    end
+    return false
+end
+
+@doc(
+    purpose: "May the import written on @field(line) of the file being checked be reported unused?"
+    why: "Always, except in a `rejects` unit (tc.unit_file): that unit is its file with the file's `test` blocks blanked, so an import only those blocks use looks unused in it while the file, whole, compiled without the report. The file's own imports are then judged only where the block's body wrote them — the lines `unit_from .. unit_to`; every other file's imports are judged as always."
+)
+fn TC_import_judged_unused(tc: *TypeChecker, line: i64) -> bool
+    if tc.unit_file.length == 0 or tc.current_file.eq(tc.unit_file) == false return true end
+    return line >= tc.unit_from and line <= tc.unit_to
+end
+
+// --- The three verdicts' wording (kept beside the rule they report) ---
+
+fn TCHint_not_imported(tc: *TypeChecker, name: string, construct: string, spell: string, dep: string, line: i64)
+    if TC_name_refused(tc, name) return end
+    const imp: string = "import \"".concat(tc.arena, spell).concat(tc.arena, "\"")
+    mut msg: string = "E_NOT_IMPORTED: "
+    if construct.length > 0
+        msg = msg.concat(tc.arena, construct).concat(tc.arena, " lowers to '").concat(tc.arena, name)
+        msg = msg.concat(tc.arena, "', declared in ").concat(tc.arena, spell)
+    else
+        msg = msg.concat(tc.arena, "'").concat(tc.arena, TC_member_display(tc, name))
+        msg = msg.concat(tc.arena, "' is declared in ").concat(tc.arena, spell)
+    end
+    msg = msg.concat(tc.arena, ", which this file does not import.")
+    mut expl: string = "A file sees the prelude (".concat(tc.arena, Prelude_names(tc.arena)).concat(tc.arena, " — and std/test in a file with `test` blocks) and the files it imports ITSELF; what another file imports is not in its scope. Add `")
+    if TC_imports_cur_is_std(tc)
+        expl = "A std/ module gets no prelude: it imports exactly what it uses. Add `"
+    end
+    expl = expl.concat(tc.arena, imp).concat(tc.arena, "` to this file")
+    if dep.length > 0 expl = expl.concat(tc.arena, ", and `").concat(tc.arena, dep).concat(tc.arena, "` under `[deps]` in blitz.toml") end
+    expl = expl.concat(tc.arena, ".")
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_insert(), 1, "", imp, expl)
+end
+
+// Is the file the checker is in part of std/ — the one place without a prelude?
+fn TC_imports_cur_is_std(tc: *TypeChecker) -> bool
+    return TC_file_is_std(tc, tc.current_file)
+end
+
+// Is @field(file) part of std/?
+@path(file)
+fn TC_file_is_std(tc: *TypeChecker, file: string) -> bool
+    if tc.imports == null or tc.imports.std_dir.length == 0 return false end
+    return TC_imports_canon(tc, file).startsWith(tc.imports.std_prefix)
+end
+
+// @field(file) as a diagnostic names it: a std/ file as `std/<name>`, a file
+// under the working directory relative to it, anything else as written.
+@path(file)
+fn TC_display_file(tc: *TypeChecker, file: string) -> string
+    const canon: string = TC_imports_canon(tc, file)
+    if TC_file_is_std(tc, file)
+        return "std/".concat(tc.arena, canon.slice(tc.arena, tc.imports.std_prefix.length, canon.length))
+    end
+    const pre: string = (Path_canonical(tc.arena, ".") ?? ".").concat(tc.arena, "/")
+    if canon.startsWith(pre) return canon.slice(tc.arena, pre.length, canon.length) end
+    return file
+end
+
+fn TCHint_unused_import(tc: *TypeChecker, raw: string, line: i64)
+    const imp: string = "import \"".concat(tc.arena, raw).concat(tc.arena, "\"")
+    mut msg: string = "E_UNUSED_IMPORT: ".concat(tc.arena, imp)
+    msg = msg.concat(tc.arena, " — this file names nothing that module declares.")
+    const expl: string = "An import is the file's statement of what it depends on, so one it does not use is a false statement. Delete the line."
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_replace(), line, imp, "", expl)
+end
+
+fn TCHint_duplicate_import(tc: *TypeChecker, raw: string, first_line: i64, line: i64)
+    const imp: string = "import \"".concat(tc.arena, raw).concat(tc.arena, "\"")
+    mut msg: string = "E_UNUSED_IMPORT: ".concat(tc.arena, imp)
+    msg = msg.concat(tc.arena, " repeats the import on line ").concat(tc.arena, String.fromInt(tc.arena, first_line))
+    msg = msg.concat(tc.arena, " of the same file.")
+    const expl: string = "A file is imported once; the repeat adds nothing to its scope. Delete this line."
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_replace(), line, imp, "", expl)
+end
+
+fn TCHint_prelude_import(tc: *TypeChecker, raw: string, line: i64)
+    const imp: string = "import \"".concat(tc.arena, raw).concat(tc.arena, "\"")
+    mut msg: string = "E_PRELUDE_IMPORT: ".concat(tc.arena, imp)
+    msg = msg.concat(tc.arena, " — that module is in the prelude, so it is already in scope in every file.")
+    const expl: string = "The prelude (".concat(tc.arena, Prelude_names(tc.arena)).concat(tc.arena, " — and std/test in a file with `test` blocks) is imported by the language, not by the file; writing it again is a second spelling of the same scope. Delete the line.")
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_replace(), line, imp, "", expl)
+end
+
+@doc(
+    purpose: "Is @field(name) bound by a scope nested inside the global one — a parameter, local or binding that shadows any global of that name?"
+    why: "A use of a global is a use of its file's import; a local of the same name is not. Walks every scope but the root, so the common case — a local found near the top — costs what the lookup that found it cost."
+)
+fn TC_is_local_name(tc: *TypeChecker, name: string) -> bool
+    mut curr: *Scope = tc.current_scope
+    loop
+        if curr == null or curr.parent == null return false end
+        for i in 0 .. curr.symbols.length
+            if String.eq(curr.symbols[i].name, name) return true end
+        end
+        curr = curr.parent
+    end
+end
+
+@doc(
+    purpose: "Mark the names a match pattern spells — a variant, a constant, a struct pattern's type at any depth — as uses."
+    why: "Only the names that DENOTE a declaration: the pattern's own name, and the type of a struct pattern nested in a field. A binding introduced by the pattern (`r` in `Shape.Circle(r)`, `y` in `Point { x: 0, y }`) is a new local, and treating it as a use would report a global of the same name in some other file. @field(pat)"
+)
+fn TC_scope_use_pattern(tc: *TypeChecker, pat: *ASTNode, line: i64)
+    if pat == null return end
+    if pat.type == NodeType.Identifier
+        // (What names a value was used where it was checked as one.)
+        if TC_pattern_reads(tc, pat) == false TC_scope_use(tc, pat.lexeme, line) end
+        return
+    end
+    if pat.type == NodeType.FunctionCall
+        TC_scope_use(tc, pat.lexeme, line)
+        for i in 0 .. pat.children.length
+            mut fi: *ASTNode = pat.children[i]
+            if fi != null and fi.type == NodeType.FieldInit and fi.left != null and fi.left.type == NodeType.FunctionCall
+                TC_scope_use_pattern(tc, fi.left, line)
+            end
+        end
+    end
+end
+
+@doc(
+    purpose: "The std/ module that declares @field(name) — `std/<m>.blz` — read off the std/ directory on disk, or \"\" when none does."
+    why: "The fix for a name the PROGRAM never loaded has to name a module the program does not yet contain, so it cannot come from the parsed tree. Read live off the directory, the same source Parser_std_import_hint lists modules from, never off a hand-kept table that a renamed or added module would leave behind. Only a line that BEGINS a declaration counts (`fn`, `generic fn`, `struct`, `generic struct`, `union`, `enum`, `machine`, `const`, each optionally `pub`), so a mention in a comment or a call does not."
+    why: "Asked only on an error path, so the scan is not cached."
+)
+fn TC_std_module_declaring(tc: *TypeChecker, name: string) -> string
+    if tc.imports == null return "" end
+    return Std_module_declaring(tc.arena, tc.imports.std_dir, name)
+end
+
+@doc(
+    purpose: "A construct the author wrote (@field(construct)) lowers to the std/ declaration @field(tname): it must be in this file's scope like any name the author wrote."
+    why: "An f-string and @derive(Show) build their text in a StringBuilder, a Blitz struct in std/string.blz — so the file that writes one depends on std/string.blz as surely as a file that names it. In every non-std file the prelude answers; in a std/ file, which imports exactly what it uses, the import has to be there."
+    why: "When NO file of the program declares @field(tname) the per-file question has nothing to compare against, and the emitted C would name a type nothing defines — the GCC failure R37 F22 found. The module to import is then read off std/ on disk (TC_std_module_declaring), so this is the one place the requirement is judged and nothing downstream has to guess."
+)
+fn TC_require_lowered(tc: *TypeChecker, tname: string, construct: string, line: i64)
+    if tc.imports == null return end
+    if TC_imports_decl_files_of(tc, tname).length > 0
+        TC_scope_use_as(tc, tname, construct, line)
+        return
+    end
+    const cur: string = TC_imports_canon(tc, tc.current_file)
+    const key: string = cur.concat(tc.arena, "\n?").concat(tc.arena, tname)
+    if tc.imports.reported.has(key) return end
+    tc.imports.reported.insert(key, 1)
+    mut spell: string = TC_std_module_declaring(tc, tname)
+    if spell.length == 0 spell = "std/" end
+    TCHint_not_imported(tc, tname, construct, spell, "", line)
+end
+
+@doc(
+    purpose: "E_NOT_IMPORTED for a name @field(name) nothing in the program declares but a std/ module does — answers true when the name is such a one (and the import was reported, here or earlier on this file), false when no std/ module declares it."
+    why: "A name in a module this file does not import is one situation, whatever position it is written in, so it is one code: a receiver call (`n.sqrt()`) already answered E_NOT_IMPORTED, while the same module's `Dir.create(...)`, `abs(...)` or `HashSet` answered E_UNKNOWN_FN / E_UNKNOWN_TYPE with the import only in the hint — an agent keying on the code got the wrong one. The unknown-name reports ask this first, so each position gets the import verdict. Reported once per (file, module), as TC_scope_use reports one missing import once."
+)
+fn TC_report_std_unimported(tc: *TypeChecker, name: string, line: i64) -> bool
+    mut sym: string = name
+    mut call: string = ""
+    mut m: string = TC_std_module_declaring(tc, name)
+    if m.length == 0 and tc.imports != null and TC_respelled_fn_name(tc, name).length == 0
+        sym = Prelude_std_respelled(tc.arena, tc.imports.std_dir, name)
+        m = TC_std_module_declaring(tc, sym)
+        call = "`".concat(tc.arena, TC_std_written(tc, sym)).concat(tc.arena, "(...)`")
+    end
+    if m.length == 0 return false end
+    const cur: string = TC_imports_canon(tc, tc.current_file)
+    const key: string = cur.concat(tc.arena, "\n?").concat(tc.arena, m)
+    if tc.imports.reported.has(key) return true end
+    tc.imports.reported.insert(key, 1)
+    TCHint_not_imported(tc, sym, call, m, "", line)
+    return true
+end
+
+// A std/ function's name as it is written: `Buffer_peekU8` is `Buffer.peekU8`.
+fn TC_std_written(tc: *TypeChecker, name: string) -> string
+    const cut: i64 = name.indexOf("_")
+    if cut <= 0 or name[0] < 65 or name[0] > 90 return name end
+    return name.slice(tc.arena, 0, cut).concat(tc.arena, ".").concat(tc.arena, name.slice(tc.arena, cut + 1, name.length))
+end
+
+@doc(
+    purpose: "An intrinsic call (@field(name)) depends on every std/ function its lowering emits: each must be in this file's scope."
+    why: "std/hashmap.blz writes `__key_hash(key)` and codegen emits `String_keyHash(...)` for a string key — a dependency of hashmap on std/string.blz that no name in its source spells. The callees are read off the intrinsic table (src/intrinsics.blz), the same row codegen reads the emitted name from, so the requirement cannot name one function while the lowering calls another."
+)
+fn TC_require_intrinsic_lowerings(tc: *TypeChecker, name: string, line: i64)
+    for i in 0 .. tc.intrinsics.length
+        if tc.intrinsics[i].name.eq(name)
+            for j in 0 .. tc.intrinsics[i].std_calls.length
+                const call: IntrinsicCall = tc.intrinsics[i].std_calls[j]
+                TC_require_lowered(tc, call.callee, TC_intrinsic_display(tc, name, call.branch), line)
+            end
+            return
+        end
+    end
+end
+
+fn TC_intrinsic_display(tc: *TypeChecker, name: string, branch: string) -> string
+    return "`".concat(tc.arena, name).concat(tc.arena, "` on a ").concat(tc.arena, branch).concat(tc.arena, " key")
+end
+
+@doc(
+    purpose: "The import advice for a name nothing in the program declares: the std/ module that declares it, when one does, else the general rule."
+    why: "E_UNKNOWN_FN and E_UNKNOWN_TYPE used to say \"stdlib is never auto-imported\" and name std/string and std/vec as examples — both now in the prelude, so the advice was false for the modules it named and silent about the one actually missing. The module is read off std/ on disk (TC_std_module_declaring), so `Pool_new` answers std/pool.blz and `HashSet` answers std/hashset.blz without a table here. @field(name)"
+)
+fn TC_unknown_name_import_hint(tc: *TypeChecker, name: string) -> string
+    const m: string = TC_std_module_declaring(tc, name)
+    if m.length > 0
+        return "It is declared in ".concat(tc.arena, m).concat(tc.arena, ", which this file does not import — add `import \"").concat(tc.arena, m).concat(tc.arena, "\"`.")
+    end
+    return "Check the spelling, or add the `import` for the file that declares it (the prelude — ".concat(tc.arena, Prelude_names(tc.arena)).concat(tc.arena, " — is in scope without one).")
+end

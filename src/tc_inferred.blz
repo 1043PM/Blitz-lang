@@ -1,0 +1,316 @@
+// =========================================================================
+// tc_inferred.blz — the whole-program inferences, and the checks that read them
+// =========================================================================
+// Defines: HeldKind, HeldCtx, HeldCheck, TC_hold, TC_infer_from_bodies, TC_judge_cleanups,
+//          TC_unasked_run
+// Inbound: TypeChecker_visit (the Program arm), TypeChecker_check_call_effects,
+//          TC_check_unused_result, TypeChecker_const_arg_at.
+//
+// Four summaries are inferred over the whole program, each a fixpoint over the
+// call graph: which parameters a function writes through (tc_immutability.blz),
+// what it performs (tc_effects.blz), what its Error can report
+// (tc_failure.blz), and which marks a private function's parameters carry
+// (tc_marks.blz). An edge of that graph is the callee the BODY PASS resolved
+// and recorded on the call (ASTNode_callee): a receiver call's callee is read
+// off the receiver's TYPE, and only the body pass, which holds the scope, can
+// type a field, an index, a call result or a local.
+//
+// So the inferences run once every body has been walked as written, and the
+// checks that read their answers — E001, E_UNUSED_RESULT, the const-receiver
+// check, and the grant and release checks on a parameter mark — are HELD when the walk meets them, with the context they report in,
+// and run as soon as the answers exist. A file's `allow` set is then checked
+// against every un-annotated function's inferred row (TC_check_module_allows),
+// a check that has nothing to hold: the row did not exist during the walk. A
+// generic instance walk runs after that, so it checks at once.
+// =========================================================================
+
+import "src/grant.blz"
+import "src/parser.blz"
+import "src/tc_arena_cleanups.blz"
+import "src/tc_address.blz"
+import "src/ty.blz"
+import "src/tc_call.blz"
+import "src/tc_closure.blz"
+import "src/tc_closure_types.blz"
+import "src/tc_effects.blz"
+import "src/tc_error_judge.blz"
+import "src/tc_error_sets.blz"
+import "src/tc_failure.blz"
+import "src/tc_immutability.blz"
+import "src/tc_inst_effects.blz"
+import "src/tc_marks.blz"
+import "src/tc_result_fields.blz"
+import "src/tc_templates.blz"
+import "src/tc_unreachable.blz"
+import "src/typechecker.blz"
+import "std/os.blz"
+
+enum HeldKind
+    Effect
+    // (Of a call that the emission makes: by the name it is emitted with.)
+    EmitEffect
+    Result
+    ConstArg
+    ResultArg
+    ConstBack
+    Borrow
+    CopyWrite
+    GrantValue
+    GrantParam
+    Cleanups
+    ErrorMatch
+    EnumMatch
+    Unreachable
+    Wrapped
+end
+
+@doc(
+    purpose: "The context a held check reports in: the enclosing function and its declared effects (E001 names both), the file and module the locus names, and the capture buffer of the template walk it was met in — a held check met inside a `generic fn` template is reported with the template's other diagnostics, named the same way. @field(capture)"
+    why: "Recorded once and shared by every check met in it (HeldCtx_current): snapshotted onto each check, these five fields were 72 of a check's 144 bytes, copied 65,000 times on the self-compile for some 2,500 contexts — 14 MB of the peak with the buffers a doubling Vec strands (#254). A check refers to its context; the context is what changes rarely."
+)
+struct HeldCtx
+    func: string
+    func_effects: string
+    file: string
+    module: string
+    capture: *DiagBuffer
+    // The generic instance the check was met in (TC_instance_walk): its type
+    // parameters, their bindings, the walk's key and its memo id, and the
+    // body — null and "" outside one. An instance walk runs before inference
+    // (TC_walk_template_instances), so its checks are held like the template
+    // walk's and run in its bindings.
+    generic_params: string
+    inst: *TyBindings
+    inst_key: string
+    inst_walk: i64
+    fn_node: *ASTNode
+end
+
+@doc(
+    purpose: "One check met by the body pass whose answer depends on an inferred summary, with everything it needs to run and report later."
+    why: "@field(ctx) is the context it reports in, shared with the checks met in the same function. @field(name) is the callee as the body pass resolved it; @field(detail), @field(reason) and @field(slot) carry the const-receiver check's binding, why it is immutable, and the slot it is handed to; for a Result's payload (ResultArg), @field(detail) and @field(reason) are the report's two halves; a write through what a call handed back (ConstBack) is the @field(slot)-th of TypeChecker.const_backs, and a closure that is lent an address (Borrow) the @field(slot)-th argument of @field(node)."
+)
+struct HeldCheck
+    kind: HeldKind
+    node: *ASTNode
+    name: string
+    detail: string
+    reason: string
+    slot: i64
+    ctx: *HeldCtx
+end
+
+// Does @field(ctx) describe the context the pass is in now?
+fn HeldCtx_is_current(tc: *TypeChecker, ctx: *HeldCtx) -> bool
+    if ctx.capture != tc.capture return false end
+    if ctx.func.eq(tc.current_func) == false return false end
+    if ctx.file.eq(tc.current_file) == false return false end
+    if ctx.module.eq(tc.current_module) == false return false end
+    if ctx.inst != tc.inst or ctx.inst_walk != tc.inst_walk or ctx.fn_node != tc.current_fn_node return false end
+    return ctx.func_effects.eq(tc.current_func_effects)
+end
+
+// The context to hold a check in: the last held check's when the pass is
+// still in it, else a new record of where the pass is now.
+fn HeldCtx_current(tc: *TypeChecker) -> *HeldCtx
+    if tc.held.length > 0
+        mut last: *HeldCtx = tc.held[tc.held.length - 1].ctx
+        if HeldCtx_is_current(tc, last) return last end
+    end
+    mut ctx: *HeldCtx = HeldCtx.alloc(tc.arena)
+    ctx.func = tc.current_func
+    ctx.func_effects = tc.current_func_effects
+    ctx.file = tc.current_file
+    ctx.module = tc.current_module
+    ctx.capture = tc.capture
+    ctx.generic_params = tc.generic_params
+    ctx.inst = tc.inst
+    ctx.inst_key = tc.inst_key
+    ctx.inst_walk = tc.inst_walk
+    ctx.fn_node = tc.current_fn_node
+    return ctx
+end
+
+@doc(
+    purpose: "Hold one check until the inferred summaries exist, snapshotting the context it reports in."
+    why: "Called only while `tc.inferred` is false: during the as-written walk of the bodies and every generic instance walk, both of which run before inference."
+)
+fn TC_hold(tc: *TypeChecker, kind: HeldKind, node: *ASTNode, name: string, detail: string, reason: string, slot: i64)
+    tc.held.push(HeldCheck {
+        kind: kind,
+        node: node,
+        name: name,
+        detail: detail,
+        reason: reason,
+        slot: slot,
+        ctx: HeldCtx_current(tc)
+    })
+end
+
+@doc(
+    purpose: "Run every held check in the order the body pass met it, each in the context it was met in."
+    why: "Each check reads tc.current_func / current_func_effects / current_file / capture exactly as it would have during the walk, so the diagnostic text, its locus and its routing (straight out, or into a template walk's buffer) are what an immediate check would have produced. The context is restored afterwards."
+)
+fn TC_run_held(tc: *TypeChecker)
+    // (What the program as written calls of a generic is read by AddrUnit_makes.)
+    const made: i64 = TC_mark_inst_calls(tc, 0, 0)
+    TC_run_held_of(tc, HeldRound.First)
+    TC_unmark_inst_calls(tc, 0, made)
+end
+
+// When a held check is run: with the summaries, `First`; the ones that read an effect
+// row again when the frees have changed it, `Rows`; the ones that ask which functions
+// were refused once all else is reported, `Last`.
+enum HeldRound
+    First
+    Rows
+    Last
+end
+
+// The held checks of the round @field(round).
+fn TC_run_held_of(tc: *TypeChecker, round: HeldRound)
+    const prev_func: string = tc.current_func
+    const prev_eff: string = tc.current_func_effects
+    const prev_perf: bool = tc.current_func_has_performs
+    const prev_file: string = tc.current_file
+    const prev_module: string = tc.current_module
+    const prev_cap: *DiagBuffer = tc.capture
+    const prev_params: string = tc.generic_params
+    const prev_inst: *TyBindings = tc.inst
+    const prev_key: string = tc.inst_key
+    const prev_walk: i64 = tc.inst_walk
+    const prev_fn_node: *ASTNode = tc.current_fn_node
+    for i in 0 .. tc.held.length
+        const h: HeldCheck = tc.held[i]
+        if round == HeldRound.Rows and h.kind != HeldKind.Effect and h.kind != HeldKind.EmitEffect and h.kind != HeldKind.Cleanups continue end
+        if (round == HeldRound.Last) != (h.kind == HeldKind.Unreachable) continue end
+        tc.generic_params = h.ctx.generic_params
+        tc.inst = h.ctx.inst
+        tc.inst_key = h.ctx.inst_key
+        tc.inst_walk = h.ctx.inst_walk
+        tc.current_fn_node = h.ctx.fn_node
+        tc.current_func = h.ctx.func
+        tc.current_func_effects = h.ctx.func_effects
+        // An effect row is held only for a function that declares one.
+        tc.current_func_has_performs = h.kind == HeldKind.Effect or h.kind == HeldKind.EmitEffect or h.kind == HeldKind.Cleanups
+        tc.current_file = h.ctx.file
+        tc.current_module = h.ctx.module
+        tc.capture = h.ctx.capture
+        match h.kind
+            case HeldKind.Effect   => TC_check_effect_row(tc, h.node, h.name)
+            case HeldKind.EmitEffect => TC_check_effect_row(tc, h.node, TC_effect_key(tc, h.name))
+            case HeldKind.Result   =>
+                tc.closure_named = h.detail
+                TC_check_dropped_result(tc, h.node, h.name, h.slot == 1)
+                tc.closure_named = ""
+            case HeldKind.ConstArg => TC_judge_const_arg(tc, h.detail, h.name, h.reason, h.slot, h.node.line)
+            case HeldKind.ResultArg => TC_judge_result_arg(tc, h.name, h.detail, h.reason, h.slot, h.node.line)
+            case HeldKind.ConstBack => TC_judge_const_back(tc, h.slot)
+            case HeldKind.Borrow => TC_judge_closure_borrow(tc, h.node, h.slot)
+            case HeldKind.CopyWrite => TC_judge_copy_write(tc, h.node, h.name, h.slot)
+            case HeldKind.GrantValue => TC_judge_held_grant_value(tc, h.node, h.name, h.slot, h.detail)
+            case HeldKind.GrantParam => TC_judge_mark_edge(tc, h.slot)
+            case HeldKind.Cleanups => TC_check_cleanups(tc, h.node)
+            case HeldKind.ErrorMatch =>
+                mut held: *ASTNode = h.node
+                TC_judge_error_match(tc, held, h.slot == 1)
+            case HeldKind.EnumMatch => TC_judge_enum_match(tc, h.node, h.name)
+            case HeldKind.Unreachable => TC_judge_unreachable(tc, h.node, h.slot)
+            case HeldKind.Wrapped =>
+                if TC_dropped_why(tc, TC_closure_only_call(h.node), h.name).length == 0 TC_report_wrap(tc, h.node, h.detail) end
+        end
+    end
+    tc.current_func = prev_func
+    tc.current_func_effects = prev_eff
+    tc.current_func_has_performs = prev_perf
+    tc.current_file = prev_file
+    tc.current_module = prev_module
+    tc.capture = prev_cap
+    tc.generic_params = prev_params
+    tc.inst = prev_inst
+    tc.inst_key = prev_key
+    tc.inst_walk = prev_walk
+    tc.current_fn_node = prev_fn_node
+end
+
+@doc(
+    purpose: "After the as-written walk of every body: infer the four whole-program summaries from the callees it recorded, then run the checks it held, and the whole-program checks that read the finished rows — a file's `allow`, the build target's effects, and the grant every entry point needs (R73 D1, Grant_check_entries)."
+    why: "The four summaries are independent of one another; what is load-bearing is that every body — the as-written walk and every generic instance walk (TC_walk_template_instances) — has recorded its calls before any of them is inferred, since an instance names callees its template cannot (ASTNode_callees_n), and that all four precede the held checks, among them the instance walks' own, which run in each instance's bindings (HeldCtx). The instances' diagnostics are compared with the template walks' afterwards, when both include the held ones (TC_report_template_instances). @field(tree)"
+)
+fn TC_infer_from_bodies(tc: *TypeChecker, tree: *ASTNode)
+    TypeChecker_mutparams_fixpoint(tc, tree)
+    TypeChecker_infer_effects(tc, tree)
+    TC_infer_event_failures(tc, tree)
+    TC_infer_error_sets(tc, tree)
+    TC_infer_marks(tc)
+    tc.inferred = true
+    TC_run_held(tc)
+    TC_check_fn_error_sets(tc)
+    TC_check_module_allows(tc, tree)
+    TC_check_target_effects(tc, tree)
+    Grant_check_entries(tc, tree)
+end
+
+// Hold E001 for the cleanups that the frees of the function or `test` block
+// @field(node), which declares its row, run (TC_check_cleanups).
+fn TC_hold_cleanups(tc: *TypeChecker, node: *ASTNode)
+    if tc.current_func_has_performs == false return end
+    TC_cleanup_table(tc)
+    if tc.cleanup_all.length > 0 TC_hold(tc, HeldKind.Cleanups, node, "", "", "", 0) end
+end
+
+// E001 for each cleanup the frees of @field(node) run, in the instance being
+// checked: none before the lifetime model has said which.
+fn TC_check_cleanups(tc: *TypeChecker, node: *ASTNode)
+    const of: Vec<i64> = TC_cleanup_runs_of(tc, TC_run_unit(tc, node))
+    for i in 0 .. of.length
+        const run: CleanupRun = tc.cleanup_runs[of[i]]
+        if run.walk != tc.inst_walk continue end
+        tc.cleanup_runs[of[i]].row = true
+        TC_check_effect_row(tc, run.site, TC_effect_key(tc, run.callee))
+    end
+end
+
+@doc(
+    purpose: "The effects again, with the cleanups the program's frees run (tc.cleanup_runs) among the calls: every row inferred anew, and the checks an effect row decides — E001, E002, E_TARGET_EFFECT, E_GRANT_REQUIRED — asked of them."
+    why: "Which cleanups a free runs is the lifetime model's to say, and it reads a program whose types are checked, so the first inference is made without them. It runs only where a free runs one: any other program's rows are the ones it has."
+    why: "The first pass found nothing, or the program would not have come here, and a row only grows by an edge: so what is reported now is of a cleanup, and is reported once. A dropped Result is not asked again: what its function fails with doesn't follow from what it performs. @field(tree)"
+)
+fn TC_judge_cleanups(tc: *TypeChecker, tree: *ASTNode)
+    if tc.cleanup_runs.length == 0 return end
+    TC_forget_instance_effects(tc)
+    // (A graph asked for before has none of these calls: Grant_graph.)
+    tc.grant_graphs = Vec.new(tc.arena, 2)
+    TypeChecker_infer_effects(tc, tree)
+    TC_run_held_of(tc, HeldRound.Rows)
+    TC_check_module_allows(tc, tree)
+    TC_check_target_effects(tc, tree)
+    Grant_check_entries(tc, tree)
+    TC_report_template_instances(tc)
+end
+
+@doc(
+    purpose: "The first cleanup run (tc.cleanup_runs) that performs something and that no reader took: no edge of the graph, or no check of the row that its function declares; -1 for none. Under BLITZ_TRACE_EFFECT_EDGES, a RUN line for each run too, of the function that is charged with it."
+    why: "A run is matched to an instance, and where the two didn't meet the program would be accepted with nothing said: LcTold_effects refuses it. One put on the wrong function is taken by it, so nothing is unasked: tools/lint_effect_edges.sh holds each RUN to the C, where the function it names has to lead to a free."
+)
+fn TC_unasked_run(tc: *TypeChecker) -> i64
+    const traced: bool = OS.getenv(tc.arena, "BLITZ_TRACE_EFFECT_EDGES").length > 0
+    // The units that declare a row: each of their walks has held a check.
+    mut held: HashMap<string, bool> = HashMap.new(tc.arena, 16)
+    for i in 0 .. tc.held.length
+        if tc.held[i].kind == HeldKind.Cleanups held.insert(TC_run_unit(tc, tc.held[i].node), true) end
+    end
+    mut lost: i64 = -1
+    for i in 0 .. tc.cleanup_runs.length
+        const run: CleanupRun = tc.cleanup_runs[i]
+        // (A `test` block's own arena is freed by the harness, and its name is no C function's.)
+        if traced and run.unit.startsWith("test ") == false eprintln("RUN ".concat(tc.arena, run.unit).concat(tc.arena, " ").concat(tc.arena, run.callee)) end
+        if lost >= 0 or TypeChecker_get_effects(tc, run.callee).length == 0 continue end
+        // A function that declares its row is no unit of the inference: the check of its row is the one reader.
+        // Nor is a `test` block that declares none: what it reaches is read where it is asked (TC_reach_row).
+        mut taken: bool = run.edge or run.unit.startsWith("test ")
+        if held.has(run.unit) taken = run.row end
+        if taken == false lost = i end
+    end
+    return lost
+end

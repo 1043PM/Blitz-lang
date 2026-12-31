@@ -1,0 +1,1061 @@
+import "src/tc_templates.blz"
+import "src/verifier.blz"
+import "src/codegen.blz"
+import "src/decl_index.blz"
+import "src/codegen_symprobe.blz"
+import "src/json_emit.blz"
+import "src/parser.blz"
+import "src/std_unread.blz"
+import "src/tc_named.blz"
+import "src/typechecker.blz"
+import "std/os.blz"
+
+// The compiler's own grant (R73 D1: a program that writes says where).
+// Every file it writes is one its invoker names, or one beside it: the C of
+// `-o` / the output argument, `--trace-file`, the file `graph patch` rewrites
+// (and its `.tmp~` lock), `testgen`'s output, `blitz.toml` / `blitz.lock` and
+// the package tree `install` resolves into, `keygen`'s key, `registry-add`'s
+// log, `spec lock`'s file, the results `mutate` saves in the user's cache directory,
+// `fleet`'s run directory, BLITZ_DIAG_LOG. None of those is a directory this
+// source can name, so the width is the whole filesystem — said here, and
+// printed as such in src/cert.json, instead of left implied. The effects are
+// the ones `main` performs (src/cert.json), since a file's `allow` binds every
+// function in it.
+allow env, proc, rng, stdio, time, unsafe
+allow fs path("**")
+
+// Tiny bootstrap arena used only for the --arena-mb= pre-scan; discarded
+// once the real arena is created.
+const BOOTSTRAP_ARENA_SIZE: i64 = 64 * 1024
+
+// The main arena grows by chunks of this size; 1 MB = 1024 * 1024 bytes. Every
+// page of a chunk is marked when the chunk is taken, used or not, so a small
+// program pays for the size of one. The compiler's own source, which fills
+// hundreds, takes the same instructions at 1 MB as at 32, and less memory at 4.
+const ARENA_MB_BASE: i64 = 1024 * 1024
+const ARENA_MB_DEFAULT: i64 = 4
+
+// Default state-machine product-automaton exploration budget (per compose block).
+const VERIFY_LIMIT_DEFAULT: i64 = 50000
+
+import "src/lc_unkept.blz"
+import "src/lifetime_checker.blz"
+import "src/lc_told.blz"
+import "src/vir_lower.blz"
+import "src/contract_verifier.blz"
+import "src/api.blz"
+import "src/graph.blz"
+import "src/testgen.blz"
+import "src/doc_emit.blz"
+import "src/graph_query.blz"
+import "src/graph_surface.blz"
+import "src/fleet.blz"
+import "src/pkg.blz"
+import "src/pkg_cli.blz"
+import "src/trace_mode.blz"
+import "src/tc_trace.blz"
+import "src/tc_ffi.blz"
+import "src/diag_ablate.blz"
+import "src/diag_codes.blz"
+import "src/spec_lock.blz"
+import "src/error_collector.blz"
+import "src/spec_cli.blz"
+import "src/cert.blz"
+import "src/mutate.blz"
+import "src/rejects.blz"
+import "src/cli_flags.blz"
+
+fn Main_count(arena: *Arena, n: i64, noun: string) -> string
+    if n == 1 return f"1 {noun}" end
+    return f"{n} {noun}s"
+end
+
+@doc(
+    purpose: "The one line `blz verify` prints when every check passed: what was checked, and what each checker concluded."
+    why: "Success used to print nothing, which a reader cannot tell from a verifier that never ran. Every summary of a program's contracts counts the same buckets (ContractVerifier.own_status, the clause rows recorded for the program's own files): proven, checked at runtime, caller-enforced, and vacuous when there is one, so the parts sum to the clause count — counting the C001/C002 notes left every `require` out, since a require has no note of its own. Each caller-enforced clause is then accounted for where it is checked, at each call: the call-site obligations, proven or checked at runtime. Every composition it counts was explored to the end: one stopped at --verify-limit is V004-PARTIAL, an error in verify mode, so this line is never printed for it."
+)
+fn Main_verify_verdict(arena: *Arena, input_file: string, report: *VerifyReport, cv: *ContractVerifier, unkept_widened: bool) -> string
+    const proven: i64 = cv.own_status[0]
+    const runtime: i64 = cv.own_status[1]
+    const caller: i64 = cv.own_status[2]
+    const vacuous: i64 = cv.own_status[3]
+    const machines: string = Main_count(arena, report.machine_names.length, "state machine")
+    const composes: string = Main_count(arena, report.compose_names.length, "composition")
+    const clauses: string = Main_count(arena, proven + runtime + caller + vacuous, "contract clause")
+    mut vac: string = ""
+    if vacuous > 0 vac = f", {vacuous} vacuous" end
+    const sites: string = Main_count(arena, cv.own_sites[0] + cv.own_sites[1], "call-site obligation")
+    return f"OK: {input_file} verified: {machines}, {composes}, {clauses} ({proven} proven, {runtime} checked at runtime, {caller} caller-enforced{vac}), {sites} ({cv.own_sites[0]} proven, {cv.own_sites[1]} checked at runtime), no lifetime errors{LcUnkept_verdict_tail(unkept_widened)}"
+end
+
+@doc(
+    purpose: "Print one line of the verifier/lifetime/contract textual report — to stdout when `blz verify` IS the report, to stderr everywhere else (run/test/testgen)."
+    why: "`blz verify <file>` is a report command (docs/ai/CLI.md): its stdout is the point, so its lines stay there exactly as before. `blz run`/`blz test` compile these same checks on the way to running or testing the program, and until now their informational notes (`C001: Proven...`, `C002: Runtime check...`) and any verifier/lifetime diagnostic shared the program's own stdout — so `blz run foo.blz | diff expected.txt` compared the compiler's chatter against the program's output, not the output alone. One switch, read off @field(is_verify_mode), instead of a duplicated print at every call site."
+)
+fn Main_report_line(is_verify_mode: bool, line: string)
+    if is_verify_mode
+        println(line)
+    else
+        eprintln(line)
+    end
+end
+
+@doc(
+    purpose: "Check the value of `--trace=<mode>[:<target>]`: a bare mode returns the TRACE_* bits it enables; `<mode>:<target>` — the flag form of a `trace <mode> <target>` declaration — records the mode and the target in @field(target_modes) / @field(targets) and returns 0, the target being judged once the program is known (TC_trace_target_problem). Error carries the E_TRACE_MODE (or, for a colon with nothing after it, E_TRACE_TARGET) message."
+    why: "One mode per flag, the way a program declares one per `trace` line — so `--trace=machines,contracts` is an error that spells the repeated form from the author's own modes, rather than a second spelling of it. A list with an unknown mode in it reports that mode instead, since repeating the flag would not fix it. A target scopes the mode exactly as the declaration's does (R76 V1): the same table names the mode, and the same check judges the target."
+)
+fn Main_trace_flag(arena: *Arena, value: string, target_modes: *Vec<string>, targets: *Vec<string>) -> Result<i64>
+    const colon: i64 = value.indexOf(":")
+    if colon >= 0
+        const mode: string = value.slice(arena, 0, colon)
+        const target: string = value.slice(arena, colon + 1, value.length)
+        if TraceMode_parse(mode) == 0 return Error(UsageError.BadFlag, TraceMode_unknown(arena, mode)) end
+        if target.length == 0
+            return Error(UsageError.BadFlag, f"E_TRACE_TARGET: `--trace={value}` names no target after the colon. Write `--trace={mode}` for the whole program, or `--trace={mode}:<name>` for one declaration.")
+        end
+        target_modes.push(mode)
+        targets.push(target)
+        return Ok(0)
+    end
+    if value.contains(",")
+        const modes: Vec<string> = value.split(arena, ",")
+        mut sb = StringBuilder.new(arena, 64)
+        for i in 0 .. modes.length
+            if TraceMode_parse(modes[i]) == 0
+                return Error(UsageError.BadFlag, TraceMode_unknown(arena, modes[i]))
+            end
+            if i > 0 sb.append(" ") end
+            sb.append("--trace=")
+            sb.append(modes[i])
+        end
+        return Error(UsageError.BadFlag, f"E_TRACE_MODE: --trace takes one mode per flag; write {sb.build()}. The modes are: {TraceMode_list(arena)}")
+    end
+    const bits: i64 = TraceMode_parse(value)
+    if bits == 0 return Error(UsageError.BadFlag, TraceMode_unknown(arena, value)) end
+    return Ok(bits)
+end
+
+@doc(
+    purpose: "The E_TRACE_FILE message when @field(path), the value of `--trace-file=<path>`, cannot be the trace file: it names something that is not a regular file, or a file that cannot be made; \"\" otherwise — and then the file exists, made here when it did not."
+    why: "The trace file is a REGULAR file (R76 V1): one that never waits for a reader, so a slow consumer cannot stop the program — a FIFO, a socket or a device would. The flag's value is judged where every flag's value is, by the compiler, so `blz` keeps no second check; what is left to the driver is truncating the file before the program runs, which a file this check has seen cannot refuse."
+)
+@path(path)
+fn Main_trace_file_problem(arena: *Arena, path: string) -> string
+    const st: Result<FileStat> = File.stat(arena, path)
+    if st.ok
+        if st.value.isFile return "" end
+        return f"E_TRACE_FILE: '{path}' is not a regular file, so it cannot be the trace file: a FIFO, a socket or a device waits for its reader, and the trace must not. Name a file path."
+    end
+    const made: Result<File> = File.openAppend(arena, path)
+    if made.ok == false
+        return f"E_TRACE_FILE: the trace file '{path}' cannot be made: {made.error}"
+    end
+    const f: File = made.value
+    const closed: Result<void> = f.close()
+    if closed.ok == false
+        return f"E_TRACE_FILE: the trace file '{path}' cannot be made: {closed.error}"
+    end
+    return ""
+end
+
+@doc(
+    purpose: "Does the program @field(ast) declare a `trace <mode>` line (one that turns a trace on in source)?"
+    why: "`--trace-file` without anything traced would make an empty file and nothing more: the writer is compiled only into a traced program, so even the stop record would not reach it (CodeGen_generate_preamble). A trace declaration is the one other thing that turns a trace on, so it is what this reads before E_TRACE_FILE says nothing is traced."
+)
+fn Main_program_traces(ast: *ASTNode) -> bool
+    for i in 0 .. ast.children.length
+        if ast.children[i].type == NodeType.TraceDecl return true end
+    end
+    return false
+end
+
+@doc(
+    purpose: "Report the usage error @field(msg) — `E_CODE: text` — on stderr, or as a JSON error object under --json, and exit 1."
+    why: "A mistyped command line is rejected before a byte is compiled or written, so the caller never goes on to link an output this invocation did not produce."
+)
+fn Main_usage_fail(is_json_mode: bool, msg: string)
+    if is_json_mode
+        // Every usage message starts `E_CODE:`; the code is also its own key.
+        mut scratch = Arena.new(256)
+        defer scratch.destroy()
+        API_emitUsageError(&scratch, msg)
+    else
+        eprintln(msg)
+    end
+    exit(1)
+end
+
+@doc(
+    purpose: "What the switches @field(sw) are to the command @field(command): refuse it and exit 1 (as JSON under @field(json)), or, for one that @field(says) may go on, say on stderr that they are on. Nothing, with none on."
+    why: "A command whose answer is kept or believed refuses, since nobody who reads it later can see the variable (src/diag_ablate.blz, THE RULE OF A SWITCH); one that makes a program, or shows a source's text, goes on and says it once. A value that means nothing stops both."
+)
+fn Main_switch(arena: *Arena, sw: Switches, command: string, says: bool, json: bool)
+    if says and sw.wrong.length == 0
+        if sw.says.length > 0 eprintln(f"note: switch: {sw.says}: what it doesn't tell may be there") end
+        return
+    end
+    const refusal: string = Main_switch_refusal(arena, sw, command)
+    if refusal.length == 0 return end
+    // (To whoever sends the document to a file, too.)
+    if json eprintln(refusal) end
+    Main_usage_fail(json, refusal)
+end
+
+fn Main_switch_refusal(arena: *Arena, sw: Switches, command: string) -> string
+    if sw.wrong.length > 0 return sw.wrong end
+    if sw.says.length == 0 return "" end
+    return f"E_ENV_SWITCH: `{command}` answers for the program, and {sw.says}, so it gives no answer. Unset the variable."
+end
+
+// Is `--json` among the arguments? (Of a command that reads its own: asked before it does.)
+fn Main_json_asked(arena: *Arena) -> bool
+    for i in 1 .. OS.argCount()
+        if OS.getArg(arena, i).eq("--json") return true end
+    end
+    return false
+end
+
+// EVIDENCE(arch-entry): the subcommands are dispatched here
+// EVIDENCE(src-entry): the subcommands are dispatched here
+fn main()
+    // Pre-pass: scan argv for --arena-mb=N before allocating the main arena.
+    // Uses a tiny bootstrap arena that is discarded once the main arena exists.
+    mut bootstrap_arena = Arena.new(BOOTSTRAP_ARENA_SIZE)
+    defer bootstrap_arena.destroy()
+    mut arena_mb: i64 = ARENA_MB_DEFAULT
+    // The one flag read before the argument loop, because it sizes the arena
+    // that loop allocates in. It is matched and checked exactly as the loop
+    // does; a bad value is left for the loop to report.
+    const arena_flag: string = "--arena-mb=<n>"
+    for pi in 1 .. OS.argCount()
+        const parg: string = OS.getArg(&bootstrap_arena, pi)
+        if Cli_flag_match(&bootstrap_arena, "blitzc", parg).eq(arena_flag)
+            const key_len: i64 = Cli_flag_key(&bootstrap_arena, arena_flag).length
+            const pv: Result<i64> = Cli_int_flag(&bootstrap_arena, arena_flag, parg.slice(&bootstrap_arena, key_len, parg.length), true)
+            if pv.ok arena_mb = pv.value end
+        end
+    end
+
+    mut arena_size: i64 = ARENA_MB_BASE * arena_mb
+    mut arena = Arena.new(arena_size)
+    defer arena.destroy()
+
+    // `--version` / `version`: print and exit before any other dispatch.
+    // The line lives in src/pkg.blz (Blitz_version) so the manifest
+    // language-line check reads the same source of truth; the build identity
+    // after `+` is what the driver linked in (Blitz_build_id).
+    if OS.argCount() > 1
+        const vcmd: string = OS.getArg(&arena, 1)
+        if vcmd.eq("--version") or vcmd.eq("version")
+            const vargs: CliArgs = Cli_parse(&arena, "version", 2)
+            const vproblem: string = Cli_problem(&arena, &vargs, 0, "nothing")
+            if Cli_refuses(&arena, vproblem) Main_usage_fail(false, vproblem) end
+            println(f"blitz {Blitz_build_id(&arena)}")
+            arena.reset()
+            exit(0)
+        end
+        // `gcc-report <log>`: re-enter the api-mode emitter for the ONE stage
+        // that runs outside this process. The launcher captures GCC's output
+        // and feeds it back so `--json` reports a backend failure in the same
+        // shape as every in-process phase. Always exits non-zero — it is only
+        // ever invoked on a failed build.
+        if vcmd.eq("gcc-report")
+            const gargs: CliArgs = Cli_parse(&arena, "gcc-report", 2)
+            const gproblem: string = Cli_problem(&arena, &gargs, 1, "[<gcc.log>]")
+            if Cli_refuses(&arena, gproblem) Main_usage_fail(false, gproblem) end
+            mut gcc_log: string = ""
+            if gargs.positionals.length > 0
+                gcc_log = gargs.positionals[0]
+            end
+            API_emitGccReport(&arena, gcc_log)
+            arena.reset()
+            exit(1)
+        end
+    end
+
+    // The switches of the environment, asked once, before any command that reads a program.
+    const switches: Switches = Switch_on(&arena)
+
+    if OS.argCount() > 1
+        const vcmd: string = OS.getArg(&arena, 1)
+        // `pkg <plan|check-tarball|check-layout|write-lock>` — the binary
+        // half of the `blitz install` driver loop (src/pkg_cli.blz).
+        if vcmd.eq("pkg")
+            Main_switch(&arena, switches, "pkg", true, false)
+            const pkg_rc: i64 = PkgCli_main(&arena)
+            arena.reset()
+            exit(pkg_rc)
+        end
+    end
+
+    // `graph dump|patch` subcommand. Dispatched BEFORE the generic arg loop
+    // because --op values contain spaces that the loop would mangle.
+    if OS.argCount() > 1
+        const cmd1: string = OS.getArg(&arena, 1)
+        if cmd1.eq("fleet")
+            Main_switch(&arena, switches, "fleet", false, Main_json_asked(&arena))
+            const fleet_rc: i64 = Fleet_main(&arena)
+            arena.reset()
+            exit(fleet_rc)
+        end
+        // `spec pin|status` (src/spec_cli.blz) and `cert [diff]` (src/cert.blz):
+        // their items and paths are free arguments the generic loop below
+        // would take for files, so they dispatch here, like `graph`.
+        if cmd1.eq("spec")
+            Main_switch(&arena, switches, "spec", false, Main_json_asked(&arena))
+            const spec_rc: i64 = SpecLock_main(&arena)
+            arena.reset()
+            exit(spec_rc)
+        end
+        if cmd1.eq("cert")
+            Main_switch(&arena, switches, "cert", false, true)
+            const cert_rc: i64 = Cert_main(&arena)
+            arena.reset()
+            exit(cert_rc)
+        end
+        // `mutate` (src/mutate.blz): its `--decl` ids and `--file` paths are
+        // free arguments, so it dispatches here too.
+        if cmd1.eq("mutate")
+            Main_switch(&arena, switches, "mutate", false, Main_json_asked(&arena))
+            const mutate_rc: i64 = Mutate_main(&arena)
+            arena.reset()
+            exit(mutate_rc)
+        end
+        // `mutant`: the child half of `mutate`, one mutant's build to C.
+        if cmd1.eq("mutant")
+            Main_switch(&arena, switches, "mutant", false, false)
+            const mutant_rc: i64 = Mutate_mutant_main(&arena)
+            arena.reset()
+            exit(mutant_rc)
+        end
+        if cmd1.eq("graph")
+            // `graph query` (Round 21) needs typecheck + contract data that the
+            // Round-19 dump/patch protocol doesn't, so it dispatches separately.
+            if OS.argCount() > 2
+                const cmd2: string = OS.getArg(&arena, 2)
+                if cmd2.eq("query")
+                    Main_switch(&arena, switches, "graph query", false, true)
+                    const q_rc: i64 = GraphQuery_main(&arena)
+                    arena.reset()
+                    exit(q_rc)
+                end
+                // `graph surface` takes any number of files and prints lines,
+                // not the dump/patch JSON envelope.
+                if cmd2.eq("surface")
+                    Main_switch(&arena, switches, "graph surface", false, false)
+                    const s_rc: i64 = GraphSurface_main(&arena)
+                    arena.reset()
+                    exit(s_rc)
+                end
+                // `dump` is the text's own index: nothing in it is a finding.
+                Main_switch(&arena, switches, "graph ".concat(&arena, cmd2), cmd2.eq("dump"), true)
+            end
+            const graph_rc: i64 = Graph_main(&arena)
+            arena.reset()
+            exit(graph_rc)
+        end
+    end
+
+    mut is_json_mode = false
+    // `--checked`: compile for the checked build (TypeChecker.ptr_checked).
+    mut ptr_checked = false
+    mut is_api_mode = false
+    mut is_verify_mode = false
+    mut is_testgen_mode = false
+    mut is_doc_mode = false
+    // `run` builds an executable and runs it; plain compile may be handed a
+    // definitions-only module (the shipped-.blz gate compiles every one).
+    mut is_run_mode = false
+    // TRACE_* bits (src/trace_mode.blz), one per `--trace=<mode>` flag; and the
+    // targets of the `--trace=<mode>:<target>` flags, judged once the program
+    // is typechecked (the mode of each in trace_target_modes).
+    mut trace_modes: i64 = 0
+    mut trace_target_modes: Vec<string> = Vec.new(&arena, 4)
+    mut trace_targets: Vec<string> = Vec.new(&arena, 4)
+    // `--trace-file=<path>`: the file the program's trace records go to, which
+    // the driver passes to the binary in BLITZ_TRACE_FILE; "" is stderr.
+    mut trace_file: string = ""
+    mut task_grace_ms: i64 = TASK_GRACE_MS_DEFAULT
+    mut task_stack_kb: i64 = TASK_STACK_KB_DEFAULT
+    // Bound on per-compose-block product-state exploration. Hit without finding
+    // a violation and the result is V004-PARTIAL: an error in verify mode (and
+    // under BLITZ_VERIFY_STRICT=1), a warning in a build (Verifier_partial_fails).
+    mut verify_limit: i64 = VERIFY_LIMIT_DEFAULT
+    // The `--target=` the program is built for; "" is native (src/effect_kinds.blz).
+    mut target: string = ""
+    mut input_file = ""
+    mut out_file = "output.c"
+    mut testgen_out = ""
+
+    // Parse arguments. Every one is a mode word, a flag from the flag table
+    // (src/cli_flags.blz) with a value it takes, or a file the mode reads or
+    // writes; anything else is a usage error, reported after the loop (which is
+    // where --json is known) before anything is read or written. The first one
+    // wins.
+    mut usage_error: string = ""
+    mut positionals: Vec<string> = Vec.new(&arena, 4)
+    const cl: CliArgs = Cli_parse(&arena, "blitzc", 1)
+    for pi in 0 .. cl.positionals.length
+        const word: string = cl.positionals[pi]
+        match word
+            case "api"     => is_api_mode = true
+            case "verify"  => is_verify_mode = true
+            case "testgen" => is_testgen_mode = true
+            case "doc"     => is_doc_mode = true
+            case "run"     => is_run_mode = true
+            case _         => positionals.push(word)
+        end
+    end
+    for fi in 0 .. cl.flags.length
+        const spelling: string = cl.flags[fi]
+        const value: string = cl.values[fi]
+        mut problem: string = cl.problems[fi]
+        if problem.length == 0
+            // EVIDENCE(machines-no-accept-flag): the flag table: the verifier has this limit and no flag that accepts a partial result
+            match spelling
+                case "--json" =>
+                    is_json_mode = true
+                case "--checked" =>
+                    ptr_checked = true
+                case "--trace=<mode>" =>
+                    const t: Result<i64> = Main_trace_flag(&arena, value, &trace_target_modes, &trace_targets)
+                    match t
+                        case Ok(bits)   => trace_modes = trace_modes | bits
+                        case Error(msg) => problem = msg
+                    end
+                case "--trace-file=<path>" =>
+                    if value.length == 0
+                        problem = f"E_FLAG_VALUE: {spelling} takes a path, not ''"
+                    else
+                        const why: string = Main_trace_file_problem(&arena, value)
+                        if why.length > 0
+                            problem = why
+                        else
+                            trace_file = value
+                        end
+                    end
+                case "--task-grace-ms=<n>" =>
+                    const n: Result<i64> = Cli_int_flag(&arena, spelling, value, false)
+                    match n
+                        case Ok(v)      => task_grace_ms = v
+                        case Error(msg) => problem = msg
+                    end
+                case "--task-stack-kb=<n>" =>
+                    const n: Result<i64> = Cli_int_flag(&arena, spelling, value, false)
+                    match n
+                        case Ok(v)      => task_stack_kb = v
+                        case Error(msg) => problem = msg
+                    end
+                case "--verify-limit=<n>" =>
+                    const n: Result<i64> = Cli_int_flag(&arena, spelling, value, true)
+                    match n
+                        case Ok(v)      => verify_limit = v
+                        case Error(msg) => problem = msg
+                    end
+                case "--arena-mb=<n>" =>
+                    // Applied by the pre-scan at the top of main; checked here.
+                    const n: Result<i64> = Cli_int_flag(&arena, spelling, value, true)
+                    if n.ok == false problem = n.error end
+                case "--target=<triple>" =>
+                    const t: Result<string> = Cli_target_flag(&arena, value)
+                    match t
+                        case Ok(v)      => target = v
+                        case Error(msg) => problem = msg
+                    end
+                case _ =>
+                    // A spelling the flag table lists and this match does not
+                    // handle: a defect in the compiler, not in the call.
+                    problem = f"E_UNKNOWN_FLAG: internal: blitzc lists '{spelling}' but has no handler for it"
+            end
+        end
+        if problem.length > 0 and usage_error.length == 0 and Ablate_drops_msg(&arena, "Main", problem) == false
+            usage_error = problem
+        end
+    end
+
+    // A positional the mode has no use for: `api` reads stdin, `verify` and
+    // `doc` report on one file, and everything else takes an input and an
+    // output. A third positional used to overwrite the output path, and a
+    // second one in `verify` was ignored.
+    mut max_positionals: i64 = 2
+    if is_api_mode
+        max_positionals = 0
+    elif is_verify_mode or is_doc_mode
+        max_positionals = 1
+    end
+    if usage_error.length == 0 and positionals.length > max_positionals
+        const extra: string = positionals[max_positionals]
+        mut extra_msg: string
+        if max_positionals == 0
+            extra_msg = f"E_EXTRA_ARG: unexpected argument '{extra}': blitzc api reads its requests from stdin and takes no file"
+        elif max_positionals == 1
+            extra_msg = f"E_EXTRA_ARG: unexpected argument '{extra}': this mode reads one file, '{positionals[0]}', and writes none"
+        else
+            extra_msg = f"E_EXTRA_ARG: unexpected argument '{extra}': blitzc takes one input and one output, and '{positionals[0]}' and '{positionals[1]}' are already given"
+        end
+        if Ablate_drops_msg(&arena, "Main", extra_msg) == false
+            usage_error = extra_msg
+        end
+    end
+    if usage_error.length > 0
+        Main_usage_fail(is_json_mode, usage_error)
+    end
+    if positionals.length > 0 input_file = positionals[0] end
+    if positionals.length > 1 out_file = positionals[1] end
+
+    // API mode: enter JSON stdin/stdout loop
+    if is_api_mode
+        API_run(&arena, Main_switch_refusal(&arena, switches, "api"))
+        arena.reset()
+        exit(0)
+    end
+
+    // `verify` goes on to tell what it finds, and gives no verdict (below); its document is one.
+    if is_doc_mode
+        Main_switch(&arena, switches, "doc", false, is_json_mode)
+    elif is_testgen_mode
+        Main_switch(&arena, switches, "testgen", false, is_json_mode)
+    elif is_verify_mode and is_json_mode
+        Main_switch(&arena, switches, "verify --json", false, true)
+    else
+        Main_switch(&arena, switches, "", true, is_json_mode)
+    end
+
+    if input_file.eq("")
+        if is_json_mode == false
+            eprintln("Usage: blitzc [run|api|verify|testgen] <file.blz> [output] [--json]")
+        else
+            print("{")
+            JSON_emitToolIdent()
+            println("\"success\":false,\"error\":\"No input file provided\"}")
+        end
+        exit(1)
+    end
+
+    // The input positional must name a regular file — this is what covers
+    // an unrecognized bare word in a subcommand position, without a special
+    // list of blitz.sh-only verbs: `test`, `run`, etc. resolve to a directory
+    // or to nothing on disk, and the regular-file check rejects both the same
+    // way it would reject any other non-file path.
+    // A path that could not be examined is reported with the system's reason
+    // (`cannot stat '<path>': Permission denied`), not as "not a regular file".
+    const input_is_file: Result<bool> = File.isFile(&arena, input_file)
+    if input_is_file.ok == false or input_is_file.value == false
+        mut input_why: string = "not a regular file"
+        if input_is_file.ok == false input_why = input_is_file.error end
+        if is_json_mode == false
+            eprint("cannot read input '")
+            eprint(input_file)
+            eprint("': ")
+            eprintln(input_why)
+        else
+            print("{")
+            JSON_emitToolIdent()
+            print("\"success\":false,\"error\":{\"type\":\"IOError\",\"message\":\"cannot read input '")
+            print(input_file)
+            print("': ")
+            JSON_printEscaped(input_why)
+            println("\"}}")
+        end
+        exit(1)
+    end
+
+    // The output must never land on the input path — a mismatched positional
+    // (a wrapper's own verb resolving as `input_file`, `out_file` left at its
+    // default, or two explicit args typed the same) would otherwise overwrite
+    // the source it just parsed.
+    if out_file.eq(input_file)
+        if is_json_mode == false
+            eprint("refusing to write output over input '")
+            eprint(input_file)
+            eprintln("'")
+        else
+            print("{")
+            JSON_emitToolIdent()
+            print("\"success\":false,\"error\":{\"type\":\"IOError\",\"message\":\"refusing to write output over input '")
+            print(input_file)
+            println("'\"}}")
+        end
+        exit(1)
+    end
+
+    mut result = File.read(&arena, input_file)
+    if result.ok == false
+        if is_json_mode == false
+            eprintln("Failed to read file: ")
+            eprintln(input_file)
+        else
+            print("{")
+            JSON_emitToolIdent()
+            print("\"success\":false,\"error\":{\"type\":\"IOError\",\"message\":\"Failed to read file '")
+            print(input_file)
+            println("'\"}}")
+        end
+        exit(1)
+    end
+
+    const ask: MainAsk = MainAsk {
+        input_file: input_file,
+        out_file: out_file,
+        is_json_mode: is_json_mode,
+        is_verify_mode: is_verify_mode,
+        is_testgen_mode: is_testgen_mode,
+        is_doc_mode: is_doc_mode,
+        is_run_mode: is_run_mode,
+        ptr_checked: ptr_checked,
+        trace_modes: trace_modes,
+        trace_file: trace_file,
+        task_grace_ms: task_grace_ms,
+        task_stack_kb: task_stack_kb,
+        verify_limit: verify_limit,
+        target: target,
+        switches: switches,
+    }
+    mut done: bool = false
+    mut all: string = Main_reads_all(&arena, &ask)
+    if trace_targets.length > 0 all = "traces" end
+    if all.length > 0 Ways_note(&arena, "whole", all)
+    else
+        mut first: Arena = Arena.new(arena_size)
+        defer first.destroy()
+        done = Main_compile(&first, ask, result.value, Vec.new(&first, 0), Vec.new(&first, 0), true)?
+    end
+    if done == false Main_compile(&arena, ask, result.value, trace_target_modes, trace_targets, false)? end
+    arena.reset()
+end
+
+@doc(
+    purpose: "One compile that the command line asks for: its files, its mode, and what its flags say."
+)
+struct MainAsk
+    input_file: string
+    out_file: string
+    is_json_mode: bool
+    is_verify_mode: bool
+    is_testgen_mode: bool
+    is_doc_mode: bool
+    is_run_mode: bool
+    ptr_checked: bool
+    trace_modes: i64
+    trace_file: string
+    task_grace_ms: i64
+    task_stack_kb: i64
+    verify_limit: i64
+    target: string
+    switches: Switches
+end
+
+// EVIDENCE(src-std-switch): BLITZ_STD_DECLS=all turns the partial reading off
+@doc(
+    purpose: "Why the compile @field(ask) reads all of std/ at once, in a word; \"\" where it begins with one that reads of std/ what the program reaches (src/std_unread.blz)."
+    why: "What describes a program (a document, a certificate, tests made from it, a trace of it) may speak of all that it brings in, and a switch that takes findings away, plants a fault or prints is asked about a whole compile. BLITZ_STD_DECLS=all turns the reading of a part off."
+    why: "A word, and not a yes: the suite holds each of its programs to the way that a person's compile takes, and a switch in its own environment once took all of them another (Ways_note)."
+)
+fn Main_reads_all(arena: *Arena, ask: *MainAsk) -> string
+    if ask.is_doc_mode or ask.is_testgen_mode or ask.is_json_mode return "describes" end
+    if ask.trace_modes != 0 or ask.trace_file.length > 0 return "traces" end
+    if ask.switches.says.length > 0 return "switch" end
+    // (The note on it, LcUnkept_report_reading, is said on the way too.)
+    if OS.getenv(arena, "BLITZ_UNKEPT_HANDLES").length > 0 return "unkept" end
+    if OS.getenv(arena, "BLITZ_STD_NAMED").length > 0 or Switch_prints(arena) return "switch" end
+    if OS.getenv(arena, "BLITZ_STD_DECLS").eq("all") return "switch" end
+    return ""
+end
+
+// Does a part compile give way to one that reads everything, now that it has read the program up to @field(where), and found it wrong
+// or not? BLITZ_STD_DECLS=check says on stderr why: the name that was asked for, or the function that asked for a list; that
+// the program declares a word of std/'s (TC_std_says); or that it tells the refusal itself (test/api_test_std_decls.sh).
+// EVIDENCE(src-std-switch): BLITZ_STD_DECLS=check writes why a compile started over
+fn Main_gives_way(r: *StdReach, wrong: bool, where: string) -> bool
+    const over: bool = StdReach_gives_way(r, wrong)
+    const ask: string = OS.getenv(r.arena, "BLITZ_STD_DECLS")
+    if over Ways_note(r.arena, "again", where) end
+    if (over or wrong) and (ask.eq("check") or r.lost >= 0)
+        mut why: string = "told\t".concat(r.arena, where)
+        if over why = "renames\t".concat(r.arena, where) end
+        if r.over.length > 0 why = "asked\t".concat(r.arena, r.over) end
+        eprintln("STDDECLS ".concat(r.arena, why))
+    end
+    return over
+end
+
+// What a part compile had to tell until now, in the order of a compile that reads everything.
+fn Main_tell_held(held: Vec<string>, is_verify_mode: bool)
+    for i in 0 .. held.length
+        Main_report_line(is_verify_mode, held[i])
+    end
+end
+
+// A part compile found the program wrong, and nothing it asked was answered by what it left out: say what it found.
+fn Main_told(tc: *TypeChecker, held: Vec<string>)
+    Main_tell_held(held, false)
+    ErrorList_tell(tc.errors, "SemanticError", "  hint: ")
+    exit(1)
+end
+
+// EVIDENCE(arch-stages): the stages are called here in order, and each stage before codegen exits on its errors
+// EVIDENCE(src-order): parser, typechecker and the three verifiers are called in this order before codegen
+@doc(
+    purpose: "Compile @field(source), as @field(ask) says; false, with nothing told and nothing answered, where the compile has to be made with everything read."
+    why: "With @field(first), only what the program reaches of std/ is read (src/std_unread.blz). What a compile tells may be about, or may list, a declaration that such a one never read. So it holds what it has to tell, and where a question that it asked would have had another answer it gives way, at once, to the compile that reads everything. What codegen refuses is left to that one too: its questions are of what is emitted, all of it. So the two can differ in time alone."
+)
+fn Main_compile(arena: *Arena, ask: MainAsk, source: string, trace_target_modes: Vec<string>, trace_targets: Vec<string>, first: bool) -> Result<bool>
+    mut part: bool = first
+    const is_json_mode: bool = ask.is_json_mode
+    mut out_file: string = ask.out_file
+    // What a part compile has to tell of a program that is good, for its end.
+    mut held: Vec<string> = Vec.new(arena, 0)
+    mut p: Parser = Parser_new_program(arena, source, is_json_mode, ask.input_file)
+    // What runs or judges a program goes by what is in it; what describes one
+    // (a certificate, `doc`) speaks of std/ too.
+    // EVIDENCE(src-std-kept): naming decides for none of doc, testgen and --json
+    const by_name: bool = ask.is_doc_mode == false and ask.is_testgen_mode == false and is_json_mode == false
+    mut unread: UnreadBodies = UnreadBodies.new(arena)
+    if by_name and OS.getenv(arena, "BLITZ_STD_NAMED").eq("all") == false p.prelude.unread = &unread end
+    if part
+        p.prelude.reach = StdReach.new(arena, OS.getenv(arena, "BLITZ_STD_DECLS"))
+        // (The parser holds the first token already: `machine`.)
+        StdReach_token(&p)
+    end
+    mut ast: *ASTNode = Parser_parseProgram(&p)
+    // (Everything was read after all: StdReach.whole. This compile is the one that tells.)
+    if part and p.prelude.reach.whole.length > 0 part = false end
+    if part Ways_note(arena, "part", "")
+    elif first Ways_note(arena, "whole", p.prelude.reach.whole) end
+    if unread.all.length > 0 Ways_note(arena, "left", "") else Ways_note(arena, "read", "") end
+
+    if p.has_error and Ablate_drops(arena, "Main", "S001") == false
+        // JSON mode routes through the api-mode emitter — one shape for both
+        // entry points, so an agent parses `run --json` exactly like `api`.
+        if is_json_mode
+            API_emitErrorReport("syntax", "e_syntax_", p.errors)
+        end
+        exit(1)
+    end
+
+    // A trace file for a program that traces nothing would hold nothing, ever:
+    // the writer is compiled only into a traced program.
+    if ask.trace_file.length > 0 and ask.trace_modes == 0 and trace_targets.length == 0 and Main_program_traces(ast) == false
+        const nothing: string = f"E_TRACE_FILE: --trace-file={ask.trace_file} names a file for the trace, and nothing is traced. Add --trace=<mode> (or --trace=<mode>:<name>), or a `trace <mode>` line to the program."
+        if Ablate_drops_msg(arena, "Main", nothing) == false
+            Main_usage_fail(is_json_mode, nothing)
+        end
+    end
+
+    mut tc: TypeChecker = TypeChecker.new(arena, is_json_mode or part)
+    tc.ptr_checked = ask.ptr_checked
+    tc.target = ask.target
+    tc.named.on = by_name
+    tc.named.unread = p.prelude.unread
+    if part TC_reach_std(&tc, p.prelude.reach) end
+    TypeChecker_check(&tc, ast)
+    if part
+        if Main_gives_way(p.prelude.reach, tc.has_error, "names") return Ok(false) end
+        if tc.has_error Main_told(&tc, held) end
+    end
+    // The program's shape is final from here on: summarize each subtree's node
+    // kinds for the verifiers' and codegen's walks (AST_mark_kinds).
+    AST_mark_kinds(ast)
+    if tc.has_error and Ablate_drops(arena, "Main", "T001") == false
+        if is_json_mode
+            API_emitErrorReport("typecheck", "e_sem_", tc.errors)
+        end
+        exit(1)
+    end
+    // What foreign C can read of the program's memory holds addresses
+    // (tc_ffi.blz). The walk reads every type a program can declare or name;
+    // a type the typechecker did not record fails closed: the whole unit is
+    // emitted without pointer tags.
+    if tc.ptr_checked and TC_extern_reach(&tc, ast) == false
+        tc.ptr_checked = false
+        tc.extern_aggs = null
+        tc.extern_elems = null
+    end
+    // A flag's target is judged as a declaration's is, now that the program's
+    // declarations are known; the first that would trace nothing is reported
+    // as the command-line error it is.
+    for ti in 0 .. trace_targets.length
+        const target_problem: string = TC_trace_target_problem(&tc, trace_target_modes[ti], trace_targets[ti], true)
+        if target_problem.length > 0 and Ablate_drops_msg(arena, "Main", target_problem) == false
+            Main_usage_fail(is_json_mode, target_problem)
+        end
+    end
+
+    // Static verification: State Machine Verifier
+    mut verifier: Verifier = Verifier.new(arena, Verifier_partial_fails(arena, ask.is_verify_mode))
+    const t_verify_start: i64 = Time.monotonicMillis()
+    Verifier_check(&verifier, ast, ask.verify_limit)
+    const verify_time_ms: i64 = Time.monotonicMillis() - t_verify_start
+    // Print every notice/error in textual mode. A notice (a V004-PARTIAL
+    // warning in a build) lives in the same buffer but doesn't set has_error,
+    // so compilation proceeds.
+    // `blz verify`'s own report IS this text — it stays on stdout there, same
+    // as before. Every OTHER mode that reaches this point (run/test/testgen)
+    // is compiling on the way to something else, and these informational
+    // lines are the compiler's chatter, not that something else's output —
+    // so they go to stderr, which is what makes `blz run foo.blz | diff`
+    // (or any other stdout consumer of the PROGRAM's own output) reliable.
+    if is_json_mode == false
+        for vi in 0 .. verifier.error_messages.length
+            if part held.push(verifier.error_messages[vi]) else Main_report_line(ask.is_verify_mode, verifier.error_messages[vi]) end
+        end
+    end
+
+    // Static verification: Lifetime Checker.
+    // In JSON mode it runs even when the verifier already failed, so the report
+    // carries every static-verification error in ONE object (the api-mode
+    // shape). Textual mode keeps stopping at the first failing checker.
+    // BLITZ_VIR lowers every body (vir_lower.blz) and prints its counts; it changes nothing.
+    const vir_mode: string = OS.getenv(arena, "BLITZ_VIR")
+    if vir_mode.length > 0 Vir_run(arena, &tc, ast, vir_mode, false) end
+    mut lc: LifetimeChecker = LifetimeChecker.new(arena)
+    lc.is_json_mode = is_json_mode
+    lc.decls = DeclIndex_handed(arena, tc.decls)
+    lc.of_text = ask.is_verify_mode or ask.is_doc_mode
+    if verifier.has_error == false or is_json_mode
+        LifetimeChecker_check(&lc, ast, TC_arena_args(&tc))
+        LcTold_judge(arena, &tc, ast, &lc)
+    end
+    if verifier.has_error or lc.has_error
+        if part
+            // (What codegen says of it, LcTold_judge having asked it, a compile of everything tells.)
+            if ErrorList_count(tc.errors) > 0 StdReach_list(p.prelude.reach, "CodeGen") end
+            if Main_gives_way(p.prelude.reach, true, "lifetimes") return Ok(false) end
+            Main_tell_held(held, ask.is_verify_mode)
+        end
+        if is_json_mode
+            API_emitVerifyReport(&verifier, &lc, null)
+        else
+            // Each lifetime error with the line it was recorded at.
+            for li in 0 .. lc.error_messages.length
+                Main_report_line(ask.is_verify_mode, LifetimeChecker_line_text(arena, lc.error_messages[li], lc.error_lines[li]))
+            end
+        end
+        exit(1)
+    end
+
+    // Static verification: Contract Verifier. A vacuous clause
+    // (E_CONTRACT_VACUOUS) is an error where the product is a verdict and a
+    // warning where it is a program to run — the same split as V004-PARTIAL,
+    // decided by the same function.
+    mut cv: ContractVerifier = ContractVerifier.new(arena, Verifier_partial_fails(arena, ask.is_verify_mode))
+    ContractVerifier_check(&cv, ast, tc.instances, tc.effects_reg)
+
+    // The spec lock (src/spec_lock.blz): a pinned contract clause or test
+    // block that changed, or is gone, refuses the program in every mode —
+    // before `doc`, `testgen`, the verdict and codegen alike — so the
+    // implementer's only way past it is to make the code meet the pinned
+    // specification.
+    mut sl: SpecLock = SpecLock_check(arena, &cv, ast, ask.input_file)
+    if sl.has_error
+        if part
+            if Main_gives_way(p.prelude.reach, true, "pins") return Ok(false) end
+            Main_tell_held(held, ask.is_verify_mode)
+        end
+        if is_json_mode
+            API_emitErrorReport("spec", "e_spec_", sl.errors)
+        else
+            for si in 0 .. ErrorList_count(sl.errors)
+                Main_report_line(ask.is_verify_mode, sl.errors.messages[si])
+            end
+        end
+        exit(1)
+    end
+
+    if cv.error_messages.length > 0
+        if is_json_mode == false
+            for ci in 0 .. cv.error_messages.length
+                if part held.push(cv.error_messages[ci]) else Main_report_line(ask.is_verify_mode, cv.error_messages[ci]) end
+            end
+        end
+    end
+    // The call-site obligations are the report's, not a build's: one per call
+    // of a function with a `require` (ContractVerifier_site).
+    if ask.is_verify_mode and is_json_mode == false
+        for si in 0 .. cv.site_notes.length
+            if Ablate_drops(arena, "ContractVerifier", cv.site_note_codes[si]) == false
+                if part held.push(cv.site_notes[si]) else println(cv.site_notes[si]) end
+            end
+        end
+    end
+    if cv.has_error
+        if part
+            if Main_gives_way(p.prelude.reach, true, "contracts") return Ok(false) end
+            Main_tell_held(held, ask.is_verify_mode)
+        end
+        if is_json_mode
+            API_emitVerifyReport(&verifier, &lc, &cv)
+        end
+        exit(1)
+    end
+
+    // Doc mode: project the verification certificate into a behavioral document.
+    if ask.is_doc_mode
+        DocEmit_generate(arena, ast, &cv, verifier.report, &tc, ask.input_file, LcUnkept_not_checked(LifetimeChecker_unkept_widened(&lc)))
+        arena.reset()
+        exit(0)
+    end
+
+    // TestGen mode: generate test file from state machines
+    if ask.is_testgen_mode
+        if out_file.eq("output.c")
+            out_file = "testgen_output.blz"
+        end
+        mut tg_r: Result<TestGen> = TestGen.new(arena, out_file, is_json_mode)
+        if tg_r.ok == false
+            if is_json_mode
+                print("{")
+                JSON_emitToolIdent()
+                JSON_emitKeyBool("success", false)
+                print(",\"error\":{")
+                JSON_emitKeyStr("type", "IOError")
+                print(",")
+                JSON_emitKeyStr("message", tg_r.error)
+                println("}}")
+            else
+                eprintln(tg_r.error)
+            end
+            exit(1)
+        end
+        mut tg: TestGen = tg_r.value
+        TestGen_generate(&tg, ast)
+        TestGen_close(&tg)?
+        // Every file testgen writes compiles: when one could not be made to,
+        // each is removed and the first failure reported — never a file left
+        // behind to fail when it is run, nor some modules' tests without the
+        // others'.
+        mut gate: Result<void> = Ok()
+        for fi in 0 .. tg.files.length
+            if gate.ok gate = TestGen_verify(arena, tg.files[fi]) end
+        end
+        if gate.ok == false
+            mut msg: string = f"testgen: the generated tests do not compile, so {out_file} was not written: {gate.error}"
+            for fi in 0 .. tg.files.length
+                const rm: Result<void> = File.remove(tg.files[fi])
+                if rm.ok == false msg = f"{msg} (and {tg.files[fi]} could not be removed: {rm.error})" end
+            end
+            if is_json_mode
+                print("{")
+                JSON_emitToolIdent()
+                JSON_emitKeyBool("success", false)
+                print(",\"error\":{")
+                JSON_emitKeyStr("type", "TestGenError")
+                print(",")
+                JSON_emitKeyStr("message", msg)
+                println("}}")
+            else
+                eprintln(msg)
+            end
+            exit(1)
+        end
+        if is_json_mode
+            TestGen_emit_json_full(&tg, ast)
+        else
+            print("Generated ")
+            print(tg.test_names.length)
+            print(" tests -> ")
+            for fi in 0 .. tg.files.length
+                if fi > 0 print(", ") end
+                print(tg.files[fi])
+            end
+            if tg.left_out.length > 0 print(f" ({tg.left_out.length} left out, each with its reason in the file)") end
+            println("")
+        end
+        arena.reset()
+        exit(0)
+    end
+
+    // Verify mode: every check ran and passed. The report says so — one JSON
+    // document under --json, one verdict line otherwise — so success is an
+    // answer, not an empty stdout that reads the same as a crash.
+    // EVIDENCE(src-verify-stops): verify mode ends here, before codegen
+    if ask.is_verify_mode
+        if part and Main_gives_way(p.prelude.reach, false, "verify") return Ok(false) end
+        Main_tell_held(held, true)
+        if is_json_mode
+            API_emitCertificate("verify", ask.input_file, &verifier, &cv, &tc, &sl, verify_time_ms, &lc)
+        else
+            for ni in 0 .. lc.notes.length
+                println("note: ".concat(arena, lc.notes[ni]))
+            end
+            const no_verdict: string = Main_switch_refusal(arena, ask.switches, "verify")
+            if no_verdict.length > 0
+                println(no_verdict)
+                exit(1)
+            end
+            println(Main_verify_verdict(arena, ask.input_file, verifier.report, &cv, LifetimeChecker_unkept_widened(&lc)))
+        end
+        arena.reset()
+        exit(0)
+    end
+
+    if ask.is_verify_mode == false
+        // `run` is the one mode that is certain to LINK and EXECUTE the result.
+        if ask.is_run_mode
+            TypeChecker_check_entry_point(&tc, ast)
+        end
+        if part
+            if Main_gives_way(p.prelude.reach, tc.has_error, "entry") return Ok(false) end
+            if tc.has_error Main_told(&tc, held) end
+        end
+        if tc.has_error and Ablate_drops(arena, "Main", "T001") == false
+            if is_json_mode
+                API_emitErrorReport("typecheck", "e_sem_", tc.errors)
+            end
+            exit(1)
+        end
+        // The `test "..." rejects "..."` blocks are judged now that the file
+        // itself is clean: each one's unit is compiled and its verdict is what
+        // the block's test function returns (src/rejects.blz).
+        Rejects_evaluate(arena, ast, ask.input_file, source, ask.verify_limit)
+        mut cg: CodeGen = CodeGen.new(arena, &tc, out_file, ask.trace_modes, ask.task_grace_ms, ask.task_stack_kb, Parser_source_bytes(&p))
+        // A `--trace=<mode>:<ask.target>` scopes its mode exactly as the
+        // declaration does (CodeGen_generate's pre-pass adds those).
+        for ti in 0 .. trace_targets.length
+            cg.trace_target_bits.push(TraceMode_parse(trace_target_modes[ti]))
+            cg.trace_target_names.push(trace_targets[ti])
+        end
+        // The units are the program's this command was given, and of no other it
+        // compiles on the way: a `rejects` block, a probe.
+        cg.site.units.dir = OS.getenv(arena, "BLITZ_UNITS_DIR")
+        CodeGen_generate(&cg, ast)
+        if part
+            // (What codegen refuses, a compile of everything tells.)
+            if cg.has_error StdReach_list(p.prelude.reach, "CodeGen") end
+            if Main_gives_way(p.prelude.reach, false, "C")
+                // (Nothing of this one is written: the other one opens the file anew.)
+                cg.file.close()?
+                return Ok(false)
+            end
+        end
+        CodeGen_close(&cg)?
+        if part
+            // (A refusal that is planted, for test/api_test_std_decls.sh: no program has one here today.)
+            if OS.getenv(arena, "BLITZ_STD_DECLS").eq("refuse") CodeGen_error(&cg, 0, "internal: a refusal of the finished unit, planted by BLITZ_STD_DECLS=refuse", "") end
+            // What asks the finished unit may refuse too, and is told as codegen's refusals are: by the compile
+            // of everything, which writes the file anew.
+            if cg.has_error StdReach_list(p.prelude.reach, "CodeGen_close") end
+            if Main_gives_way(p.prelude.reach, false, "unit") return Ok(false) end
+        end
+        // The symbol probe (src/codegen_symprobe.blz): with BLITZ_SYMBOL_PROBE
+        // set, every name the emitted unit uses is asked of codegen's registries.
+        const symprobe: string = OS.getenv(arena, "BLITZ_SYMBOL_PROBE")
+        if symprobe.length > 0 and cg.has_error == false
+            CodeGen_symbol_probe_run(&cg, symprobe, out_file)?
+        end
+        if part
+            Main_tell_held(held, false)
+        end
+        // Codegen reports hard errors (e.g. f-string with no ambient Arena).
+        // Surface them as a non-zero exit so the harness doesn't proceed to a
+        // guaranteed-broken GCC build.
+        if cg.has_error
+            if is_json_mode
+                API_emitErrorReport("codegen", "e_cg_", tc.errors)
+            end
+            exit(1)
+        end
+    end
+
+    return Ok(true)
+end

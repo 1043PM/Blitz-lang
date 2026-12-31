@@ -1,0 +1,840 @@
+// =========================================================================
+// lcm_renew.blz — a loop that stores a field of every element of a Vec: after it no
+// object there is of the elements' kind holds what the field held before
+// =========================================================================
+// `level.reset()` and then `for i in 0 .. men.length` with `men[i].room = …` is how a program
+// goes on with objects that outlive an arena. The lifetime model holds the objects of a site as
+// two nodes, the newest and the older ones, and a store to one of several replaces nothing, so
+// it said that some element still leads to the arena's old memory. This file finds such loops in the lowered
+// body, before any walk (LcmRenew_find), and at the walk takes the old edges out where the loop is
+// entered (LcmRenew_apply).
+//
+// WHAT IS ASKED of a loop, a field f and a site S of the body, which makes one T a time:
+//   1. The loop counts `i` from 0 by 1 to the length of `v: Vec<*T>`, read as it is entered, and
+//      the test at its head is the one way on to what follows it (LcmRenew_loop, _bound, _counts).
+//   2. Every way through its body, up to the next turn, stores f of what `v[i]` points to, by that
+//      name or by a local that this turn read from `v[i]` (LcmRenew_stores, _each_turn).
+//   3. Nothing in the loop changes which elements v has, and nothing reads what f held: not by the
+//      name of the field, by a copy of a whole T, by an address of the field that was taken before,
+//      nor in a callee that can reach a T. It frees nothing and starts no task (LcmRenew_quiet,
+//      _calls_ok), and no task that runs beside it, nor C, has a T of S (LcmRenew_clear).
+//   4. As it is entered, every object that this run of the body made at S is an element of v
+//      (LcmRenew_all_in): followed from the start of the body, over each way there is. An object is made:
+//      all but the newest. It is pushed: all. v is handed to a callee that does more than read it, its address is
+//      taken, or it is stored in: not known, from there on. A push that an arena refuses leaves the object out, so a
+//      program that asks an arena to refuse has no such loop (LcmRenew_push_may_fail).
+//
+// WHY IT IS RIGHT. Let the loop end by its head, with i = n = v.length. By 3 v had the same n
+// elements at each turn. By 1 and 2 turn k stored f of v[k], so each of the n had f stored in the
+// loop. By 4 those are all the objects there are of S, by whatever other name: the nodes of S are of this run
+// of the body alone (what an earlier or an outer run made is its caller's memory, or a callee's). So what f
+// holds in each was stored by a statement of the loop, and the walk has that edge, since it comes
+// after the edges were taken out. If n is 0 there is no object of S.
+//
+// Between the entry and the end, an element not come to yet still holds the old value, and the
+// state says that it doesn't. That is wrong of memory that nothing reads until it is stored over,
+// by 3. A stop in the loop ends the program, and runs no cleanup. What the state is used for besides reads is
+// which objects a root still reaches (Lcm_live): what is reached by an old f alone is never read again either.
+// An old value held anywhere else, in a local or another object, has an edge of its own, and it stays.
+//
+// WHICH EDGES are f's. The graph has one edge from an object to another, whichever member holds
+// the pointer. Of a site's newest object the path knows where it was stored (LcmSt.gp). Else its type says:
+// where no other member of a T can lead to such an object (Lcm_value_leads), the edge is f's. If one can, the
+// edge stays: `a: *Room` beside `b: *Room` is refused.
+//
+// THE STATE. A path knows the edges of a site's older objects one by one from the loop on
+// (LcmSt.kn), as it does the newest one's. For that they are nodes of their own, in no class
+// (Lcm_classable). Where two paths meet, both must know them.
+import "src/ty.blz"
+import "src/vir.blz"
+import "src/lc_model.blz"
+import "src/lcm_ask.blz"
+import "src/lcm_reach.blz"
+
+// One such loop and one field: @field(blk) is the block that enters the loop,
+// @field(v) the Vec, @field(tid) the type of what its elements point to,
+// @field(path) the field's member path, @field(sites) a statement of each site
+// all of whose objects are elements of the Vec there, @field(calls) the calls
+// of the loop.
+struct LcmRenew
+    blk: i64
+    v: i64
+    tid: i64
+    path: i64
+    sites: Vec<i64>
+    calls: Vec<i64>
+end
+
+// What is known of a site's objects at a point of the body (LcmRenew_step).
+const LCM_RN_NONE: i64 = 0
+const LCM_RN_ALL: i64 = 1
+const LCM_RN_BUT: i64 = 2
+const LCM_RN_NO: i64 = 3
+
+fn LcmRenew_op(b: *VirBody, s: i64, k: i64) -> i64
+    return b.pool[b.s_a0[s] + k]
+end
+
+// The local that operand @field(o) copies whole; -1 for any other operand.
+fn LcmRenew_whole(b: *VirBody, o: i64) -> i64
+    if o < 0 or b.o_kind[o] != VIR_O_COPY or b.p_kind[b.o_a[o]] != 0 return -1 end
+    return b.p_local[b.o_a[o]]
+end
+
+// The local that statement @field(s) stores whole; -1 where it stores none.
+fn LcmRenew_def(b: *VirBody, s: i64) -> i64
+    const d: i64 = b.s_dst[s]
+    if d < 0 or b.p_kind[d] != 0 return -1 end
+    return b.p_local[d]
+end
+
+fn LcmRenew_is_const(b: *VirBody, o: i64, text: string) -> bool
+    return b.o_kind[o] == VIR_O_CONST and b.o_text[o].eq(text)
+end
+
+// Is the address of local @field(l), or of a part of it, taken?
+fn LcmRenew_addressed(b: *VirBody, l: i64) -> bool
+    for o in 0 .. b.o_kind.length
+        if b.o_kind[o] == VIR_O_ADDR and b.p_local[b.o_a[o]] == l and LcmRenew_through(b, b.o_a[o]) == false return true end
+    end
+    return false
+end
+
+// Does place @field(p) go through a pointer?
+fn LcmRenew_through(b: *VirBody, p: i64) -> bool
+    mut q: i64 = p
+    loop
+        if b.p_kind[q] == 0 return false end
+        if b.p_kind[q] == VIR_P_DEREF return true end
+        q = b.p_parent[q]
+    end
+end
+
+// Is place @field(p) `l[i]`, an element of local @field(l) at the value of local @field(i)?
+fn LcmRenew_element(b: *VirBody, p: i64, l: i64, i: i64) -> bool
+    if b.p_kind[p] != VIR_P_INDEX or b.p_kind[b.p_parent[p]] != 0 or b.p_local[p] != l return false end
+    return LcmRenew_whole(b, b.p_arg[p]) == i
+end
+
+fn LcmRenew_place_ty(sh: *LcmProg, b: *VirBody, p: i64) -> *Ty
+    const k: i64 = b.p_kind[p]
+    if k == 0 return Lcm_local_ty(sh, b, b.p_local[p]) end
+    const at: *Ty = LcmRenew_place_ty(sh, b, b.p_parent[p])
+    if at == null return null end
+    if k == VIR_P_FIELD return Lcm_member(sh, sh.pa, at, b.p_text[p]) end
+    if k == VIR_P_DEREF or k == VIR_P_INDEX
+        if at.ptrs > 0 return Lcm_pointee(sh, sh.pa, at) end
+        if k == VIR_P_INDEX and at.base.eq("Vec") and at.args.length == 1 return at.args[0] end
+        if k == VIR_P_INDEX and at.base.eq("string") return Ty_named(sh.pa, "u8") end
+    end
+    return null
+end
+
+// Does a value of type @field(ty) hold a value of the first type of @field(olds) within it?
+fn LcmRenew_holds(sh: *LcmProg, t: *Arena, ty: *Ty, olds: *Vec<i64>) -> bool
+    return LcmRenew_leads(sh, t, ty, olds, false)
+end
+
+// Marks a pointer of a struct of std/'s: it leads to a buffer, never into another object (Lcm_buffer).
+const LCM_RN_BUFFER: i64 = 1099511627776
+
+// The same, or, with @field(far), does it lead by its pointers to one, or into one, at a part of the field: to a
+// value of any type of @field(olds) (LcmRenew_old)? A type that nothing describes may.
+fn LcmRenew_leads(sh: *LcmProg, t: *Arena, ty: *Ty, olds: *Vec<i64>, far: bool) -> bool
+    mut todo: Vec<i64> = Vec.new(t, 8)
+    todo.push(Lcm_tid(sh, sh.pa, ty))
+    mut at: i64 = 0
+    loop
+        if at >= todo.length return false end
+        const tid: i64 = todo[at] % LCM_RN_BUFFER
+        const buffer: bool = todo[at] >= LCM_RN_BUFFER
+        const x: *Ty = sh.btys[tid]
+        if x == null or tid == olds[0] return true end
+        at = at + 1
+        if x.ptrs > 0
+            const to: i64 = Lcm_tid(sh, sh.pa, Lcm_pointee(sh, sh.pa, x))
+            if far and buffer == false and Lcm_listed(olds, to) return true end
+            if far Lcm_add_uniq(&todo, to) end
+            continue
+        end
+        // (A text leads to bytes.)
+        if x.base.eq("string") or Lcm_scalar(x) or Lcm_is_arena(x) or sh.ask.isTag(x.base) continue end
+        if Ty_is_result(x)
+            if x.args.length == 0 return true end
+            Lcm_add_uniq(&todo, Lcm_tid(sh, sh.pa, x.args[0]))
+            continue
+        end
+        const def: *AskShape = sh.ask.shape(x)
+        if def == null or def.is_union return true end
+        const own: bool = sh.ask.stdStruct(x).length > 0
+        mut ms: Vec<*Ty> = Lcm_member_tys(sh, sh.pa, x)
+        for i in 0 .. ms.length
+            mut m: i64 = Lcm_tid(sh, sh.pa, ms[i])
+            if own and ms[i] != null and ms[i].ptrs > 0 and Lcm_is_arena_ptr(ms[i]) == false m = m + LCM_RN_BUFFER end
+            Lcm_add_uniq(&todo, m)
+        end
+    end
+end
+
+// The types of the memory that holds the old value while the loop runs: @field(tid)'s, whose field @field(name) it is,
+// and those that the field holds by value, itself first of them. Empty where the field's is not known.
+fn LcmRenew_old(sh: *LcmProg, t: *Arena, tid: i64, name: string) -> Vec<i64>
+    mut out: Vec<i64> = Vec.new(t, 4)
+    const ty: *Ty = Lcm_member(sh, sh.pa, sh.btys[tid], name)
+    if ty == null return out end
+    out.push(tid)
+    const within: Vec<i64> = Lcm_ty_within(sh, t, Lcm_tid(sh, sh.pa, ty))
+    for i in 0 .. within.length
+        if within[i] == 0 return Vec.new(t, 1) end
+        Lcm_add_uniq(&out, within[i])
+    end
+    return out
+end
+
+// The blocks a run of @field(b) can go to from @field(from) without entering one of
+// @field(stop), @field(from) among them where it is none of those.
+fn LcmRenew_reach(b: *VirBody, t: *Arena, from: i64, stop: *Vec<bool>) -> Vec<bool>
+    mut met: Vec<bool> = Vec.filled(t, b.b_first.length, false)
+    mut todo: Vec<i64> = Vec.new(t, 8)
+    if stop[from] == false
+        met[from] = true
+        todo.push(from)
+    end
+    mut at: i64 = 0
+    loop
+        if at >= todo.length return met end
+        const u: i64 = todo[at]
+        at = at + 1
+        const succ: Vec<i64> = LcmRenew_succ(b, t, u)
+        for k in 0 .. succ.length
+            if met[succ[k]] or stop[succ[k]] continue end
+            met[succ[k]] = true
+            todo.push(succ[k])
+        end
+    end
+end
+
+fn LcmRenew_succ(b: *VirBody, t: *Arena, u: i64) -> Vec<i64>
+    mut out: Vec<i64> = Vec.new(t, 2)
+    if b.b_term[u] == VIR_T_GOTO or b.b_term[u] == VIR_T_SWITCH out.push(b.b_t0[u]) end
+    if b.b_term[u] == VIR_T_SWITCH out.push(b.b_t1[u]) end
+    return out
+end
+
+// Every loop of @field(b) that stores a field of each element of a Vec, a record a field.
+fn LcmRenew_find(sh: *LcmProg, b: *VirBody, a: *Arena) -> Vec<*LcmRenew>
+    mut out: Vec<*LcmRenew> = Vec.new(a, 0)
+    // (C that may give memory another type. Kept without a proof: programs were tried without this line and none got
+    // through, and that is all.)
+    if sh.ask.is(ASK_C_RETYPES) return out end
+    for h in 0 .. b.b_first.length
+        if b.b_term[h] != VIR_T_SWITCH or b.b_n[h] != 1 continue end
+        const s: i64 = b.b_first[h]
+        if b.s_kind[s] != VIR_S_ASSIGN or b.s_sub[s] != VIR_R_BINARY or b.s_text[s].eq("<") == false continue end
+        const i: i64 = LcmRenew_whole(b, LcmRenew_op(b, s, 0))
+        const n: i64 = LcmRenew_whole(b, LcmRenew_op(b, s, 1))
+        if i < 0 or n < 0 or LcmRenew_def(b, s) < 0 or b.b_op[h] < 0 or LcmRenew_whole(b, b.b_op[h]) != LcmRenew_def(b, s) continue end
+        mut sc = Arena.new(65536)
+        LcmRenew_loop(sh, b, a, &sc, h, i, n, &out)
+        sc.destroy()
+    end
+    return out
+end
+
+// The loop with head @field(h), which tests `i < n`.
+fn LcmRenew_loop(sh: *LcmProg, b: *VirBody, a: *Arena, t: *Arena, h: i64, i: i64, n: i64, out: *Vec<*LcmRenew>)
+    const nb: i64 = b.b_first.length
+    mut stop: Vec<bool> = Vec.filled(t, nb, false)
+    stop[h] = true
+    const start: i64 = b.b_t0[h]
+    const body: Vec<bool> = LcmRenew_reach(b, t, start, &stop)
+    // (A `break`: what follows it would be of the body, where any read of the field is refused, LcmRenew_quiet.)
+    if body[b.b_t1[h]] return end
+    // What enters the head: the ends of the turns, and a block from outside. Were there two of those, one is left, and the
+    // way from the other still brings the edges to the head. Where a body is split by a flag (lcm_split.blz) a loop is two, and a
+    // turn that sets the flag leaves for the other: it ends no turn of this one, so it isn't asked for the store. What holds
+    // the rule there is the body, all that a turn can reach: a read of the field, a free or a return in it ends the rule.
+    mut pre: i64 = -1
+    mut turns: Vec<i64> = Vec.new(t, 2)
+    for u in 0 .. nb
+        const succ: Vec<i64> = LcmRenew_succ(b, t, u)
+        for k in 0 .. succ.length
+            if succ[k] != h continue end
+            if body[u]
+                turns.push(u)
+            else
+                pre = u
+            end
+        end
+        if body[u] and (b.b_term[u] == VIR_T_RETURN or b.b_term[u] == VIR_T_NONE) return end
+    end
+    if pre < 0 or turns.length == 0 return end
+    const v: i64 = LcmRenew_bound(b, pre, i, n)
+    if v < 0 or b.l_kind[v] != VIR_L_LOCAL or Lcm_vec_known(b.l_ty[v]) == false or b.l_ty[v].args[0].ptrs != 1 return end
+    if LcmRenew_counts(b, &body, &turns, i, n) == false return end
+    const ty: *Ty = Lcm_pointee(sh, sh.pa, b.l_ty[v].args[0])
+    const tid: i64 = Lcm_tid(sh, sh.pa, ty)
+    // The fields it stores of `v[i]`.
+    mut done: Vec<i64> = Vec.new(t, 2)
+    for s in 0 .. b.s_kind.length
+        const d: i64 = b.s_dst[s]
+        if body[b.s_block[s]] == false or d < 0 or b.p_kind[d] != VIR_P_FIELD continue end
+        const path: i64 = Lcm_path(sh, ".".concat(sh.pa, b.p_text[d]))
+        if Lcm_listed(&done, path) continue end
+        if LcmRenew_stores(b, t, &body, start, s, v, i, b.p_text[d]) == false continue end
+        done.push(path)
+        if LcmRenew_each_turn(b, t, &body, start, &turns, h, v, i, b.p_text[d]) == false continue end
+        const olds: Vec<i64> = LcmRenew_old(sh, t, tid, b.p_text[d])
+        if olds.length == 0 or LcmRenew_quiet(sh, b, t, &body, h, v, &olds, b.p_text[d]) == false continue end
+        const r: *LcmRenew = LcmRenew.alloc(a)
+        r.blk = pre
+        r.v = v
+        r.tid = tid
+        r.path = path
+        r.sites = Vec.new(a, 2)
+        r.calls = Vec.new(a, 2)
+        LcmRenew_sites(sh, b, t, r)
+        if r.sites.length == 0 continue end
+        for x in 0 .. b.s_kind.length
+            if body[b.s_block[x]] and b.s_kind[x] == VIR_S_CALL r.calls.push(x) end
+        end
+        out.push(r)
+    end
+end
+
+// The Vec whose length block @field(pre) ends by reading into @field(n), with `i = 0`.
+fn LcmRenew_bound(b: *VirBody, pre: i64, i: i64, n: i64) -> i64
+    // (The edges go at its end, so it leads to the loop and nowhere else.)
+    if b.b_n[pre] < 2 or b.b_term[pre] != VIR_T_GOTO return -1 end
+    const s1: i64 = b.b_first[pre] + b.b_n[pre] - 1
+    const s0: i64 = s1 - 1
+    if LcmRenew_def(b, s1) != i or b.s_sub[s1] != VIR_R_USE or b.s_n[s1] != 1 or LcmRenew_is_const(b, LcmRenew_op(b, s1, 0), "0") == false return -1 end
+    if LcmRenew_def(b, s0) != n or b.s_kind[s0] != VIR_S_ASSIGN or b.s_sub[s0] != VIR_R_USE or b.s_n[s0] != 1 return -1 end
+    const o: i64 = LcmRenew_op(b, s0, 0)
+    if b.o_kind[o] != VIR_O_COPY return -1 end
+    const p: i64 = b.o_a[o]
+    if b.p_kind[p] != VIR_P_FIELD or b.p_text[p].eq("length") == false or b.p_kind[b.p_parent[p]] != 0 return -1 end
+    return b.p_local[p]
+end
+
+// In the loop, is @field(i) stored by `i = i + 1` alone, once at the end of each turn, and @field(n) never?
+fn LcmRenew_counts(b: *VirBody, body: *Vec<bool>, turns: *Vec<i64>, i: i64, n: i64) -> bool
+    if LcmRenew_addressed(b, i) or LcmRenew_addressed(b, n) return false end
+    mut steps: i64 = 0
+    for s in 0 .. b.s_kind.length
+        if body[b.s_block[s]] == false continue end
+        const d: i64 = LcmRenew_def(b, s)
+        if d == n return false end
+        if d != i continue end
+        if Lcm_listed(turns, b.s_block[s]) == false or b.s_kind[s] != VIR_S_ASSIGN or b.s_sub[s] != VIR_R_BINARY or b.s_text[s].eq("+") == false return false end
+        if s != b.b_first[b.s_block[s]] + b.b_n[b.s_block[s]] - 1 return false end
+        if LcmRenew_whole(b, LcmRenew_op(b, s, 0)) != i or LcmRenew_is_const(b, LcmRenew_op(b, s, 1), "1") == false return false end
+        steps = steps + 1
+    end
+    return steps == turns.length
+end
+
+// Does statement @field(s) of the loop store field @field(name) of what `v[i]` points
+// to: `v[i].f = …`, or `m.f = …` where this turn read @field(m) from `v[i]`?
+fn LcmRenew_stores(b: *VirBody, t: *Arena, body: *Vec<bool>, start: i64, s: i64, v: i64, i: i64, name: string) -> bool
+    if b.s_kind[s] != VIR_S_ASSIGN and b.s_kind[s] != VIR_S_CALL return false end
+    const d: i64 = b.s_dst[s]
+    if d < 0 or b.p_kind[d] != VIR_P_FIELD or b.p_text[d].eq(name) == false or b.p_kind[b.p_parent[d]] != VIR_P_DEREF return false end
+    const q: i64 = b.p_parent[b.p_parent[d]]
+    if LcmRenew_element(b, q, v, i) return true end
+    if b.p_kind[q] != 0 return false end
+    const m: i64 = b.p_local[q]
+    if LcmRenew_addressed(b, m) return false end
+    mut reads: Vec<bool> = Vec.filled(t, b.b_first.length, false)
+    mut here: bool = false
+    for x in 0 .. b.s_kind.length
+        if body[b.s_block[x]] == false or LcmRenew_def(b, x) != m continue end
+        if b.s_kind[x] != VIR_S_ASSIGN or b.s_sub[x] != VIR_R_USE or b.s_n[x] != 1 return false end
+        const o: i64 = LcmRenew_op(b, x, 0)
+        if b.o_kind[o] != VIR_O_COPY or LcmRenew_element(b, b.o_a[o], v, i) == false return false end
+        if b.s_block[x] == b.s_block[s]
+            if x < s here = true end
+        else
+            reads[b.s_block[x]] = true
+        end
+    end
+    if here return true end
+    for u in 0 .. body.length
+        if body[u] == false reads[u] = true end
+    end
+    return LcmRenew_reach(b, t, start, &reads)[b.s_block[s]] == false
+end
+
+// Does every way through the loop's body, from @field(start) to the end of a turn, pass such a store?
+fn LcmRenew_each_turn(b: *VirBody, t: *Arena, body: *Vec<bool>, start: i64, turns: *Vec<i64>, h: i64, v: i64, i: i64, name: string) -> bool
+    mut stop: Vec<bool> = Vec.filled(t, b.b_first.length, false)
+    stop[h] = true
+    for s in 0 .. b.s_kind.length
+        if body[b.s_block[s]] and stop[b.s_block[s]] == false and LcmRenew_stores(b, t, body, start, s, v, i, name) stop[b.s_block[s]] = true end
+    end
+    const met: Vec<bool> = LcmRenew_reach(b, t, start, &stop)
+    for k in 0 .. turns.length
+        if met[turns[k]] return false end
+    end
+    return true
+end
+
+// While the loop runs, an element not come to yet holds what it held. Does nothing in the
+// loop read that, free an arena, start a task, or change which elements the Vec has?
+fn LcmRenew_quiet(sh: *LcmProg, b: *VirBody, t: *Arena, body: *Vec<bool>, h: i64, v: i64, olds: *Vec<i64>, name: string) -> bool
+    for u in 0 .. b.b_first.length
+        if body[u] and b.b_term[u] == VIR_T_SWITCH and b.b_op[u] >= 0 and LcmRenew_reads(sh, b, t, b.b_op[u], olds, name) return false end
+    end
+    for s in 0 .. b.s_kind.length
+        if body[b.s_block[s]] == false continue end
+        const k: i64 = b.s_kind[s]
+        if k == VIR_S_DEAD continue end
+        if k != VIR_S_ASSIGN and k != VIR_S_CALL and k != VIR_S_ASSERT and k != VIR_S_ASSUME return false end
+        const use: i64 = LcmRenew_use(sh, b, t, s, v)
+        if use != LCM_RN_USE_NONE return false end
+        const d: i64 = b.s_dst[s]
+        if d >= 0
+            const dt: *Ty = LcmRenew_place_ty(sh, b, d)
+            // (A local that takes what a call hands back, of no type here, as `println`'s: by what the call is handed.)
+            if dt == null and (k != VIR_S_CALL or b.p_kind[d] != 0) return false end
+            if dt != null and LcmRenew_holds(sh, t, dt, olds) return false end
+            if b.p_kind[d] != 0 and LcmRenew_steps(sh, b, t, b.p_parent[d], olds, name) return false end
+            if b.p_kind[d] == VIR_P_INDEX and LcmRenew_reads(sh, b, t, b.p_arg[d], olds, name) return false end
+        end
+        for x in 0 .. b.s_n[s]
+            const o: i64 = LcmRenew_op(b, s, x)
+            if LcmRenew_reads(sh, b, t, o, olds, name) return false end
+            if k != VIR_S_CALL or b.o_kind[o] == VIR_O_CONST or b.o_kind[o] == VIR_O_GLOBAL continue end
+            // (What a callee can reach, it may read.)
+            const ot: *Ty = LcmRenew_place_ty(sh, b, b.o_a[o])
+            if ot == null or LcmRenew_leads(sh, t, ot, olds, true) return false end
+        end
+        // (An intrinsic, as `println`, reads what it is handed and runs nothing; an iterator's chain runs its closures.)
+        const named: bool = b.s_sub[s] == VIR_C_DIRECT or (b.s_sub[s] == VIR_C_INTRINSIC and b.s_text[s].startsWith("iter.") == false)
+        if k == VIR_S_CALL and named == false return false end
+    end
+    return true
+end
+
+// Does operand @field(o) read field @field(name) of a value of the first type of @field(olds), or such a value whole?
+fn LcmRenew_reads(sh: *LcmProg, b: *VirBody, t: *Arena, o: i64, olds: *Vec<i64>, name: string) -> bool
+    if b.o_kind[o] == VIR_O_CONST or b.o_kind[o] == VIR_O_GLOBAL return false end
+    if b.o_kind[o] != VIR_O_COPY and b.o_kind[o] != VIR_O_ADDR return true end
+    const p: i64 = b.o_a[o]
+    if LcmRenew_steps(sh, b, t, p, olds, name) return true end
+    if b.o_kind[o] == VIR_O_ADDR return false end
+    const ty: *Ty = LcmRenew_place_ty(sh, b, p)
+    // (A member no declaration lists holds no struct: a Result's error text.)
+    return ty != null and LcmRenew_holds(sh, t, ty, olds)
+end
+
+// Does place @field(p) go through field @field(name) of a value of the first type of
+// @field(olds), or through a pointer to a part of one (LcmRenew_old)?
+fn LcmRenew_steps(sh: *LcmProg, b: *VirBody, t: *Arena, p: i64, olds: *Vec<i64>, name: string) -> bool
+    mut q: i64 = p
+    loop
+        if b.p_kind[q] == 0 return false end
+        if b.p_kind[q] == VIR_P_INDEX and LcmRenew_reads(sh, b, t, b.p_arg[q], olds, name) return true end
+        if b.p_kind[q] == VIR_P_FIELD and b.p_text[q].eq(name)
+            const at: *Ty = LcmRenew_place_ty(sh, b, b.p_parent[q])
+            if at == null or Lcm_tid(sh, sh.pa, at) == olds[0] return true end
+        end
+        if b.p_kind[q] == VIR_P_DEREF or b.p_kind[q] == VIR_P_INDEX
+            const at: *Ty = LcmRenew_place_ty(sh, b, b.p_parent[q])
+            if at == null return true end
+            const to: i64 = Lcm_tid(sh, sh.pa, Lcm_pointee(sh, sh.pa, at))
+            if at.ptrs > 0 and to != olds[0] and Lcm_listed(olds, to) return true end
+        end
+        q = b.p_parent[q]
+    end
+end
+
+// What place @field(p) is of the Vec that is local @field(v), or, with @field(far), that @field(v) points to.
+const LCM_RN_P_APART: i64 = 0    // no part of it
+const LCM_RN_P_NAME: i64 = 1     // the pointer to it
+const LCM_RN_P_WHOLE: i64 = 2
+const LCM_RN_P_LENGTH: i64 = 3   // its length, or its capacity
+const LCM_RN_P_ELEMENT: i64 = 4
+const LCM_RN_P_BEYOND: i64 = 5   // of the object that an element points to
+const LCM_RN_P_BUFFER: i64 = 6   // any other
+
+fn LcmRenew_part(b: *VirBody, t: *Arena, p: i64, v: i64, far: bool) -> i64
+    if b.p_local[p] != v return LCM_RN_P_APART end
+    mut way: Vec<i64> = Vec.new(t, 4)
+    mut q: i64 = p
+    loop
+        if b.p_kind[q] == 0 break end
+        way.push(q)
+        q = b.p_parent[q]
+    end
+    mut n: i64 = way.length
+    if far
+        if n == 0 return LCM_RN_P_NAME end
+        if b.p_kind[way[n - 1]] != VIR_P_DEREF return LCM_RN_P_BUFFER end
+        n = n - 1
+    end
+    if n == 0 return LCM_RN_P_WHOLE end
+    if b.p_kind[way[n - 1]] == VIR_P_FIELD
+        const name: string = b.p_text[way[n - 1]]
+        if n == 1 and (name.eq("length") or name.eq("capacity")) return LCM_RN_P_LENGTH end
+        if n == 1 or name.eq("data") == false return LCM_RN_P_BUFFER end
+        n = n - 1
+    elif b.p_kind[way[n - 1]] != VIR_P_INDEX
+        return LCM_RN_P_BUFFER
+    end
+    if b.p_kind[way[n - 1]] != VIR_P_INDEX and b.p_kind[way[n - 1]] != VIR_P_DEREF return LCM_RN_P_BUFFER end
+    if n == 1 return LCM_RN_P_ELEMENT end
+    if b.p_kind[way[n - 2]] != VIR_P_DEREF return LCM_RN_P_BUFFER end
+    return LCM_RN_P_BEYOND
+end
+
+// What statement @field(s) does with that Vec.
+const LCM_RN_USE_NONE: i64 = 0   // nothing that changes which elements it has, or lets another do so
+const LCM_RN_USE_PUSH: i64 = 1   // `v.push(x)`
+const LCM_RN_USE_NEW: i64 = 2    // `v = Vec.new(…)`
+const LCM_RN_USE_ANY: i64 = 3    // anything else
+
+fn LcmRenew_use(sh: *LcmProg, b: *VirBody, t: *Arena, s: i64, v: i64) -> i64
+    return LcmRenew_use_in(sh, b, t, s, v, false, null)
+end
+
+// The same, of the Vec that @field(v) is or, with @field(far), points to. Each parameter of a callee
+// that is handed it is put in @field(on), where it is not null, as (body, slot, 1 where it is a pointer).
+fn LcmRenew_use_in(sh: *LcmProg, b: *VirBody, t: *Arena, s: i64, v: i64, far: bool, on: *Vec<i64>) -> i64
+    if b.s_kind[s] == VIR_S_UNSUPPORTED return LCM_RN_USE_ANY end
+    mut use: i64 = LCM_RN_USE_NONE
+    const d: i64 = b.s_dst[s]
+    if d >= 0
+        const part: i64 = LcmRenew_part(b, t, d, v, far)
+        if part == LCM_RN_P_WHOLE and far == false and LcmRenew_new_vec(b, s)
+            use = LCM_RN_USE_NEW
+        elif part != LCM_RN_P_APART and part != LCM_RN_P_BEYOND
+            return LCM_RN_USE_ANY
+        end
+    end
+    for x in 0 .. b.s_n[s]
+        const o: i64 = LcmRenew_op(b, s, x)
+        // (A closure is a body of its own by now, and a Vec that it captures an operand by address. One that is still a
+        // literal is not judged: Lcm_operand.)
+        if b.o_kind[o] != VIR_O_COPY and b.o_kind[o] != VIR_O_ADDR continue end
+        const part: i64 = LcmRenew_part(b, t, b.o_a[o], v, far)
+        if part == LCM_RN_P_APART or part == LCM_RN_P_BEYOND continue end
+        const addr: bool = b.o_kind[o] == VIR_O_ADDR
+        if addr == false and (part == LCM_RN_P_LENGTH or part == LCM_RN_P_ELEMENT) continue end
+        if (part != LCM_RN_P_WHOLE and part != LCM_RN_P_NAME) or (addr and part == LCM_RN_P_NAME) return LCM_RN_USE_ANY end
+        if addr == false and b.s_kind[s] == VIR_S_ASSERT continue end
+        if addr and far == false and x == 0 and Lcm_calls(b, s, "Vec_push")
+            use = LCM_RN_USE_PUSH
+            continue
+        end
+        // A callee that only reads it, by whatever way it is handed on.
+        if b.s_kind[s] != VIR_S_CALL or b.s_sub[s] != VIR_C_DIRECT return LCM_RN_USE_ANY end
+        mut by_ptr: i64 = 0
+        if addr or part == LCM_RN_P_NAME by_ptr = 1 end
+        const bi: i64 = Lcm_find_at(sh, b, s)
+        if on != null
+            LcmRenew_hand(on, bi, x, by_ptr)
+        elif LcmRenew_only_reads(sh, t, bi, x, by_ptr) == false
+            return LCM_RN_USE_ANY
+        end
+    end
+    return use
+end
+
+fn LcmRenew_hand(on: *Vec<i64>, bi: i64, slot: i64, by_ptr: i64)
+    for i in 0 .. on.length / 3
+        if on[3 * i] == bi and on[3 * i + 1] == slot and on[3 * i + 2] == by_ptr return end
+    end
+    on.push(bi)
+    on.push(slot)
+    on.push(by_ptr)
+end
+
+// Does body @field(bi) only read the Vec that it is handed in slot @field(slot): its length and its
+// elements, there and in each callee that it hands it on to? It keeps no other name of it either.
+fn LcmRenew_only_reads(sh: *LcmProg, t: *Arena, bi: i64, slot: i64, by_ptr: i64) -> bool
+    const of: string = LcmReach_nameOf(sh, bi)
+    const told: Result<i64> = sh.ask.answered("only reads", of, slot * 2 + by_ptr)
+    if told.ok return told.value == 1 end
+    return sh.ask.foundFlag("only reads", of, slot * 2 + by_ptr, LcmRenew_onlyReadsOf(sh, t, bi, slot, by_ptr))
+end
+
+fn LcmRenew_onlyReadsOf(sh: *LcmProg, t: *Arena, bi: i64, slot: i64, by_ptr: i64) -> bool
+    mut on: Vec<i64> = Vec.new(t, 6)
+    LcmRenew_hand(&on, bi, slot, by_ptr)
+    mut at: i64 = 0
+    loop
+        if at >= on.length return true end
+        if on[at] < 0 return false end
+        const b: *VirBody = sh.bodies[on[at]]
+        if b == null or b.complete == false return false end
+        const l: i64 = LcmRenew_slot(b, on[at + 1])
+        if l < 0 return false end
+        for s in 0 .. b.s_kind.length
+            if LcmRenew_use_in(sh, b, t, s, l, on[at + 2] == 1, &on) != LCM_RN_USE_NONE return false end
+        end
+        at = at + 3
+    end
+end
+
+// The local that operand @field(slot) of a call is in the callee; -1 where there is none.
+fn LcmRenew_slot(b: *VirBody, slot: i64) -> i64
+    mut n: i64 = 0
+    for l in 0 .. b.l_kind.length
+        const k: i64 = b.l_kind[l]
+        if k != VIR_L_AMBIENT and k != VIR_L_PARAM and k != VIR_L_CAPTURE continue end
+        if n == slot return l end
+        n = n + 1
+    end
+    return -1
+end
+
+// Does statement @field(s) store a Vec that was made empty for it?
+fn LcmRenew_new_vec(b: *VirBody, s: i64) -> bool
+    if Lcm_calls(b, s, "Vec_new") return true end
+    if b.s_kind[s] != VIR_S_ASSIGN or b.s_sub[s] != VIR_R_USE or b.s_n[s] != 1 return false end
+    const o: i64 = LcmRenew_op(b, s, 0)
+    const m: i64 = LcmRenew_whole(b, o)
+    if m < 0 or b.l_kind[m] != VIR_L_TEMP return false end
+    for x in 0 .. b.s_kind.length
+        if LcmRenew_def(b, x) == m and Lcm_calls(b, x, "Vec_new") == false return false end
+    end
+    mut uses: i64 = 0
+    for x in 0 .. b.o_kind.length
+        if (b.o_kind[x] == VIR_O_COPY or b.o_kind[x] == VIR_O_ADDR) and b.p_local[b.o_a[x]] == m uses = uses + 1 end
+    end
+    return uses == 1
+end
+
+// What names the site of statement @field(s) (Lcm_s_key).
+fn LcmRenew_key(b: *VirBody, s: i64) -> i64
+    if b.s_orig.length == 0 return s end
+    return b.s_orig[s]
+end
+
+// Does statement @field(s) make one object of type @field(tid)?
+fn LcmRenew_makes(sh: *LcmProg, b: *VirBody, t: *Arena, s: i64, tid: i64) -> bool
+    if b.s_dst[s] < 0 return false end
+    const made: bool = (b.s_kind[s] == VIR_S_ASSIGN and b.s_sub[s] == VIR_R_ALLOC) or (b.s_kind[s] == VIR_S_CALL and b.s_sub[s] == VIR_C_DIRECT and sh.ask.isAlloc(t, b.s_text[s]))
+    if made == false return false end
+    const dt: *Ty = LcmRenew_place_ty(sh, b, b.s_dst[s])
+    return dt != null and dt.ptrs == 1 and Lcm_tid(sh, sh.pa, Lcm_pointee(sh, sh.pa, dt)) == tid
+end
+
+fn LcmRenew_sites(sh: *LcmProg, b: *VirBody, t: *Arena, r: *LcmRenew)
+    mut met: Vec<i64> = Vec.new(t, 2)
+    for s in 0 .. b.s_kind.length
+        if LcmRenew_makes(sh, b, t, s, r.tid) == false or Lcm_listed(&met, LcmRenew_key(b, s)) continue end
+        met.push(LcmRenew_key(b, s))
+        if LcmRenew_all_in(sh, b, t, r, LcmRenew_key(b, s)) r.sites.push(s) end
+    end
+end
+
+// At the end of block `r.blk`, is every object that this run of the body made at site
+// @field(key) an element of `r.v`? Followed from the start of the body: NONE, none was made;
+// ALL, each is; BUT, each but the newest, which each local of the list holds; NO, not known.
+fn LcmRenew_all_in(sh: *LcmProg, b: *VirBody, t: *Arena, r: *LcmRenew, key: i64) -> bool
+    const nb: i64 = b.b_first.length
+    mut at: Vec<i64> = Vec.filled(t, nb, -1)
+    mut held: Vec<Vec<i64>> = Vec.new(t, nb)
+    for u in 0 .. nb
+        Vec_push<Vec<i64>>(&held, Vec.new(t, 0))
+    end
+    at[0] = LCM_RN_NONE
+    mut todo: Vec<i64> = Vec.new(t, nb)
+    todo.push(0)
+    mut q: i64 = 0
+    loop
+        if q >= todo.length break end
+        const u: i64 = todo[q]
+        q = q + 1
+        mut hs: Vec<i64> = Lcm_copy(t, &held[u])
+        const k: i64 = LcmRenew_step(sh, b, t, r, key, u, at[u], &hs)
+        if u == r.blk and k == LCM_RN_NO return false end
+        const succ: Vec<i64> = LcmRenew_succ(b, t, u)
+        for e in 0 .. succ.length
+            const w: i64 = succ[e]
+            if LcmRenew_join(t, &at, &held, w, k, &hs) todo.push(w) end
+        end
+    end
+    // (The last pass over the block is of what every way to it says.)
+    if at[r.blk] < 0 return false end
+    mut hs: Vec<i64> = Lcm_copy(t, &held[r.blk])
+    const k: i64 = LcmRenew_step(sh, b, t, r, key, r.blk, at[r.blk], &hs)
+    return k == LCM_RN_NONE or k == LCM_RN_ALL
+end
+
+// The fact of block @field(w) joined with @field(k) and @field(hs); did it change?
+fn LcmRenew_join(t: *Arena, at: *Vec<i64>, held: *Vec<Vec<i64>>, w: i64, k: i64, hs: *Vec<i64>) -> bool
+    const was: i64 = at[w]
+    if was < 0
+        at[w] = k
+        held[w] = Lcm_copy(t, hs)
+        return true
+    end
+    if was == LCM_RN_BUT and k == LCM_RN_BUT
+        mut both: Vec<i64> = Vec.new(t, 2)
+        for i in 0 .. held[w].length
+            if Lcm_listed(hs, held[w][i]) both.push(held[w][i]) end
+        end
+        if both.length == held[w].length return false end
+        held[w] = both
+        return true
+    end
+    if k <= was return false end
+    at[w] = k
+    held[w] = Lcm_copy(t, hs)
+    return true
+end
+
+fn LcmRenew_step(sh: *LcmProg, b: *VirBody, t: *Arena, r: *LcmRenew, key: i64, u: i64, k0: i64, hs: *Vec<i64>) -> i64
+    mut k: i64 = k0
+    for i in 0 .. b.b_n[u]
+        const s: i64 = b.b_first[u] + i
+        if k == LCM_RN_NO return k end
+        const use: i64 = LcmRenew_use(sh, b, t, s, r.v)
+        if use == LCM_RN_USE_ANY return LCM_RN_NO end
+        if use == LCM_RN_USE_NEW and k != LCM_RN_NONE return LCM_RN_NO end
+        if use == LCM_RN_USE_PUSH
+            const m: i64 = LcmRenew_whole(b, LcmRenew_op(b, s, 1))
+            if k == LCM_RN_BUT and m >= 0 and Lcm_listed(hs, m)
+                k = LCM_RN_ALL
+                hs.truncate(0)
+            end
+        end
+        const d: i64 = LcmRenew_def(b, s)
+        if LcmRenew_key(b, s) == key and LcmRenew_makes(sh, b, t, s, r.tid)
+            if k == LCM_RN_BUT return LCM_RN_NO end
+            k = LCM_RN_BUT
+            hs.truncate(0)
+            if d >= 0 and LcmRenew_addressed(b, d) == false hs.push(d) end
+            continue
+        end
+        if k != LCM_RN_BUT or d < 0 continue end
+        mut newest: bool = false
+        if b.s_kind[s] == VIR_S_ASSIGN and b.s_sub[s] == VIR_R_USE and b.s_n[s] == 1
+            const m: i64 = LcmRenew_whole(b, LcmRenew_op(b, s, 0))
+            newest = m >= 0 and Lcm_listed(hs, m) and LcmRenew_addressed(b, d) == false
+        end
+        const x: i64 = Lcm_index_of(hs, d)
+        if newest and x < 0 hs.push(d) end
+        if newest == false and x >= 0 hs.removeAt(x) end
+    end
+    return k
+end
+
+// --- at the walk -----------------------------------------------------------
+
+// The walk leaves block @field(blk): the loops it enters store their field of every
+// object there is of their sites, so in the state what it held is gone.
+fn LcmRenew_apply(f: *LcmF, sh: *LcmProg, t: *Arena, st: *LcmSt, blk: i64)
+    for i in 0 .. f.renews.length
+        const r: *LcmRenew = f.renews[i]
+        if r.blk != blk or LcmRenew_calls_ok(f, sh, r) == false continue end
+        for w in 0 .. f.bs_kind.length
+            if LcmRenew_of(f, r, w) LcmRenew_clear(f, sh, t, st, r, w) end
+        end
+    end
+end
+
+// Is base @field(w) the objects of one of record @field(r)'s sites?
+fn LcmRenew_of(f: *LcmF, r: *LcmRenew, w: i64) -> bool
+    if (f.bs_kind[w] != LCM_O and f.bs_kind[w] != LCM_OO) or f.site_by[f.bs_a[w]] != LCM_BY_STMT return false end
+    const key: i64 = Lcm_s_key(f, f.site_s[f.bs_a[w]])
+    for i in 0 .. r.sites.length
+        if Lcm_s_key(f, r.sites[i]) == key return true end
+    end
+    return false
+end
+
+fn LcmRenew_named(f: *LcmF, w: i64) -> bool
+    for i in 0 .. f.renews.length
+        if LcmRenew_of(f, f.renews[i], w) return true end
+    end
+    return false
+end
+
+// Does no callee of the loop free an arena of its caller's, whose cleanups may read an element?
+fn LcmRenew_calls_ok(f: *LcmF, sh: *LcmProg, r: *LcmRenew) -> bool
+    if LcmRenew_push_may_fail(sh) return false end
+    for i in 0 .. r.calls.length
+        const bi: i64 = Lcm_find_at(sh, sh.bodies[f.bi], r.calls[i])
+        if bi < 0 continue end
+        const sum: *LcmSum = Lcm_sum_of(f, sh, bi)
+        if sum == null continue end
+        if sum.judged == false or sum.frees.length > 0 or sum.ran.length > 0 return false end
+    end
+    return true
+end
+
+// May a push leave its Vec as it was: does the program ask an arena anywhere to say so
+// (OomPolicy.Fail), where it would stop?
+fn LcmRenew_push_may_fail(sh: *LcmProg) -> bool
+    const told: Result<i64> = sh.ask.answered("push fails", "", 0)
+    if told.ok return told.value == 1 end
+    if sh.push_fails == 0
+        sh.push_fails = 1
+        for i in 0 .. sh.bodies.length
+            const b: *VirBody = sh.bodies[i]
+            if b == null continue end
+            for s in 0 .. b.s_kind.length
+                if b.s_kind[s] == VIR_S_CALL and b.s_text[s].eq("Arena_setOomPolicy") sh.push_fails = 2 end
+            end
+        end
+    end
+    return sh.ask.foundFlag("push fails", "", 0, sh.push_fails == 2)
+end
+
+fn LcmRenew_clear(f: *LcmF, sh: *LcmProg, t: *Arena, st: *LcmSt, r: *LcmRenew, w: i64)
+    const c: i64 = f.bs_first[w]
+    if c < 0 or Lcm_rep(f, sh, t, c) != c or f.cl_size[c] != 1 or f.c_path[c] != 0 or f.c_tid[c] != r.tid or Lcm_known_ty(f, sh, c) == null return end
+    // A task that runs beside the loop may have read the field, or read it now, and use what it held after the arena is
+    // reset. So may C that was handed an object. (What C keeps is kept without a proof: programs were tried without it and
+    // none got through, and that is all.)
+    if st.ck.length > 0 or Lcm_task_reaches(f, sh, t, st, w) return end
+    const newest: bool = f.bs_kind[w] == LCM_O
+    const by_path: bool = newest and Lcm_row_whole(st, c) == false
+    const row: Vec<i64> = Lcm_h_out(f, c)
+    mut ks: Vec<i64> = Vec.new(t, 4)
+    mut ps: Vec<i64> = Vec.new(t, 4)
+    for i in 0 .. row.length
+        const d: i64 = row[i]
+        if Lcm_one_gone(f, sh, t, st, c, d) continue end
+        const k: i64 = c * LCM_CELL_SHIFT + d
+        mut p: i64 = 0
+        const g: i64 = Lcm_lower(&st.gk, k)
+        if by_path and g < st.gk.length and st.gk[g] == k p = st.gp[g] end
+        if p > 0 and Lcm_path_under(sh, p - 1, r.path) continue end
+        if LcmRenew_there_only(f, sh, t, d, r) continue end
+        ks.push(k)
+        ps.push(p)
+    end
+    Lcm_one_made(st, c)
+    for i in 0 .. ks.length
+        const g: i64 = Lcm_lower(&st.gk, ks[i])
+        st.gk.insertAt(g, ks[i])
+        st.gp.insertAt(g, ps[i])
+    end
+    if newest == false Lcm_ins(&st.kn, c) end
+    Lcm_row_cap(st, c)
+    st.ver = st.ver + 1
+end
+
+// Is a pointer to @field(d) in an object of record @field(r)'s type at its field and at no other? What
+// @field(d) is, its maker says, and what each other member of the object leads to, its type ("what a
+// pointer leads to, by its type", lc_model.blz).
+fn LcmRenew_there_only(f: *LcmF, sh: *LcmProg, t: *Arena, d: i64, r: *LcmRenew) -> bool
+    const ty: *Ty = sh.btys[r.tid]
+    const def: *AskShape = sh.ask.shape(ty)
+    if def == null or def.is_union return false end
+    mut ms: Vec<*Ty> = Lcm_member_tys(sh, t, ty)
+    for i in 0 .. def.names.length
+        if def.there[i] == false or i >= ms.length return false end
+        if Lcm_path(sh, ".".concat(sh.pa, def.names[i])) == r.path continue end
+        const x: i64 = Lcm_tid(sh, sh.pa, ms[i])
+        // (A number leads nowhere.)
+        if sh.btys[x] != null and Lcm_holds_none(sh, t, x) continue end
+        if Lcm_value_leads(f, sh, t, x, d) return false end
+    end
+    return true
+end

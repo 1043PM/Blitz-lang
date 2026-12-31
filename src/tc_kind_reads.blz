@@ -1,0 +1,944 @@
+// =========================================================================
+// tc_kind_reads.blz — a Result read by the kinds that are named
+// =========================================================================
+// `if const Error(K.A, e) = r … end` has read the `K.A` of `r` and nothing else of it.
+// Where the author wrote no `else`, the kinds that are left are read by what else reads
+// that value, or by nobody: then the failure passes without a word, and it is
+// E_UNUSED_RESULT, as it is of a Result that nothing reads (tc_must_read.blz).
+//
+// It is asked of the value and its ways on, never of a name: a new assignment ends the
+// value, a copy goes on with it, and what is written after a `return` reads nothing. So
+// one walk of each function, in the order that it runs, carries what each local holds:
+//
+//   - which local's value it is (its own, or the one that it was copied from);
+//   - the kinds of it that every way in has read, or that it can't be of here; and beside
+//     them those that are read once the written rest is over that this stands in, whose
+//     author took all that nobody in it reads by kinds;
+//   - the matches that wait for somebody to read what they left of it (KindPend).
+//
+// `r.ok` and `r.value` read nothing of the rest: they say that it failed, and not with
+// what. An `else`, a `case _`, an `Error(e)`, `r.error` and whatever takes `r` whole do.
+// Another match by kinds takes over what waits: what neither names is asked of the last.
+//
+// The state is one row of numbers, written in place with a journal, so that a branch
+// costs what it changes: a way is taken back, and joined with the other from its writes.
+//
+// Defines: KindWalk_unit, TC_rest_is_read, TC_report_unread_kinds
+
+import "src/ast_flow.blz"
+import "src/parser.blz"
+import "src/tc_error_kind.blz"
+import "src/tc_error_sets.blz"
+import "src/tc_hints.blz"
+import "src/tc_error_judge.blz"
+import "src/ty.blz"
+import "src/typechecker.blz"
+
+// All the kinds of one word of a mask.
+const KINDS_ALL: i64 = ((1 << (ERRS_WORD - 1)) - 1) * 2 + 1
+
+// What a place of the row holds that is no local's owner (KindWalk.whose): a word of the
+// kinds that are read, or whether a match waits.
+const SLOT_READ: i64 = -1
+const SLOT_WAITS: i64 = -2
+
+// A write to the row: the place @field(slot) had, or has on a way, @field(value).
+struct KindWrite
+    slot: i64
+    value: i64
+end
+
+// The match @field(m) may wait on the value of a local: @field(slot) says whether it does.
+struct KindPend
+    m: i64
+    slot: i64
+    next: i64
+end
+
+@doc(
+    purpose: "A loop that is walked, or a closure's body, which runs any number of times: where the journal was at its head (@field(mark)), the ways that leave it (@field(breaks)) and that come back to it (@field(nexts)), and how many `defer`s and written rests were open around it."
+    why: "A `return` in a closure ends one run of it, as `continue` ends a turn."
+)
+struct KindLoop
+    mark: i64
+    closure: bool
+    defers: i64
+    rests: i64
+    breaks: Vec<Vec<KindWrite>>
+    nexts: Vec<Vec<KindWrite>>
+end
+
+// What the head of the loop @field(body) was found to hold: a loop around it comes to it
+// again, and starts from there.
+struct KindHead
+    body: *ASTNode
+    way: Vec<KindWrite>
+end
+
+@doc(
+    purpose: "The walk of one function. @field(of) is a binding's local by its id, 1 + its place, and @field(base) the first of a local's places in the row @field(at): whose value it has (0, its own, or 1 + the other), then the words of its read kinds, and then those of what is read at the end of the written rest (the same words outside of one). @field(live) is false after what never completes."
+)
+struct KindWalk
+    tc: *TypeChecker
+    g: *ErrSets
+    of: Vec<i64>
+    base: Vec<i64>
+    waits: Vec<i64>
+    pends: Vec<KindPend>
+    at: Vec<i64>
+    // What each place holds: whose value this local has, or SLOT_READ, or SLOT_WAITS.
+    whose: Vec<i64>
+    log: Vec<KindWrite>
+    live: bool
+    loops: Vec<KindLoop>
+    heads: Vec<KindHead>
+    defers: Vec<*ASTNode>
+    deferred: bool
+    // The locals that some match with a written rest is on, whose rest is walked.
+    rests: Vec<i64>
+    // The locals that were made copies.
+    copies: Vec<i64>
+    // Which places a pass has met, and what they hold on the other way.
+    stamp: Vec<i64>
+    epoch: i64
+    other: Vec<i64>
+end
+
+fn KindWalk_slot(w: *KindWalk, whose: i64) -> i64
+    w.at.push(0)
+    w.whose.push(whose)
+    w.stamp.push(0)
+    w.other.push(0)
+    return w.at.length - 1
+end
+
+// The local of the binding @field(id), which gets one here; -1 for no binding.
+fn KindWalk_track(w: *KindWalk, id: i64) -> i64
+    if id <= 0 return -1 end
+    loop
+        if w.of.length > id break end
+        w.of.push(0)
+    end
+    if w.of[id] > 0 return w.of[id] - 1 end
+    const b: i64 = w.base.length
+    w.base.push(KindWalk_slot(w, b))
+    for k in 0 .. 2 * w.g.words
+        KindWalk_slot(w, SLOT_READ)
+    end
+    w.waits.push(-1)
+    w.of[id] = b + 1
+    return b
+end
+
+// The local that the expression @field(e) names, or -1.
+fn KindWalk_named(w: *KindWalk, e: *ASTNode) -> i64
+    if e == null or e.type != NodeType.Identifier or e.binding_id <= 0 or e.binding_id >= w.of.length return -1 end
+    return w.of[e.binding_id] - 1
+end
+
+fn KindWalk_set(w: *KindWalk, slot: i64, value: i64)
+    if w.at[slot] == value return end
+    w.log.push(KindWrite { slot: slot, value: w.at[slot] })
+    w.at[slot] = value
+end
+
+// The local that the value of the local @field(b) is told of.
+fn KindWalk_owner(w: *KindWalk, b: i64) -> i64
+    const whose: i64 = w.at[w.base[b]]
+    if whose == 0 return b end
+    return whose - 1
+end
+
+// Let the match @field(m) wait on the value that is the local @field(b)'s own.
+fn KindWalk_wait(w: *KindWalk, b: i64, m: i64)
+    mut p: i64 = w.waits[b]
+    loop
+        if p < 0 break end
+        const q: KindPend = w.pends[p]
+        if q.m == m
+            KindWalk_set(w, q.slot, 1)
+            return
+        end
+        p = q.next
+    end
+    const slot: i64 = KindWalk_slot(w, SLOT_WAITS)
+    w.pends.push(KindPend { m: m, slot: slot, next: w.waits[b] })
+    w.waits[b] = w.pends.length - 1
+    KindWalk_set(w, slot, 1)
+end
+
+// Who takes what waits on a value: nobody, for this is no way for it to come; somebody
+// who reads it whole; or a match by kinds, by its place.
+const KIND_GONE: i64 = -2
+const KIND_READ: i64 = -1
+
+// No match waits on the value that is the local @field(b)'s own any more: @field(by) says why.
+fn KindWalk_settle(w: *KindWalk, b: i64, by: i64)
+    mut p: i64 = w.waits[b]
+    loop
+        if p < 0 break end
+        const q: KindPend = w.pends[p]
+        p = q.next
+        if w.at[q.slot] == 0 continue end
+        KindWalk_set(w, q.slot, 0)
+        if by == KIND_GONE continue end
+        if by == KIND_READ
+            w.g.matches[q.m].read = true
+        else
+            w.g.handed.push(KindHand { from: q.m, to: by })
+        end
+    end
+end
+
+// The value that is the local @field(b)'s own has nothing left to read.
+fn KindWalk_read_all(w: *KindWalk, b: i64)
+    for k in 1 .. 2 * w.g.words + 1
+        KindWalk_set(w, w.base[b] + k, KINDS_ALL)
+    end
+end
+
+// Something reads the whole value of the local @field(b).
+fn KindWalk_whole(w: *KindWalk, b: i64)
+    const h: i64 = KindWalk_owner(w, b)
+    KindWalk_settle(w, h, KIND_READ)
+    KindWalk_read_all(w, h)
+end
+
+// The value of the local @field(b) is none that is left to read here.
+fn KindWalk_none(w: *KindWalk, b: i64)
+    const h: i64 = KindWalk_owner(w, b)
+    KindWalk_settle(w, h, KIND_GONE)
+    KindWalk_read_all(w, h)
+end
+
+// The local @field(b) is about to lose the value that is its own: each copy of it goes on
+// with that value as its own.
+fn KindWalk_leave(w: *KindWalk, b: i64)
+    for i in 0 .. w.copies.length
+        const c: i64 = w.copies[i]
+        if c == b or w.at[w.base[c]] != b + 1 continue end
+        KindWalk_settle(w, c, KIND_GONE)
+        mut p: i64 = w.waits[b]
+        loop
+            if p < 0 break end
+            const q: KindPend = w.pends[p]
+            if w.at[q.slot] != 0 KindWalk_wait(w, c, q.m) end
+            p = q.next
+        end
+        for k in 1 .. 2 * w.g.words + 1
+            KindWalk_set(w, w.base[c] + k, w.at[w.base[b] + k])
+        end
+        KindWalk_set(w, w.base[c], 0)
+    end
+end
+
+// The local @field(b) gets a value that nobody has read.
+fn KindWalk_fresh(w: *KindWalk, b: i64)
+    if b < 0 return end
+    KindWalk_leave(w, b)
+    KindWalk_settle(w, b, KIND_GONE)
+    for k in 0 .. 2 * w.g.words + 1
+        KindWalk_set(w, w.base[b] + k, 0)
+    end
+end
+
+// The local @field(b) gets the value of the local @field(from).
+fn KindWalk_copy(w: *KindWalk, b: i64, from: i64)
+    const h: i64 = KindWalk_owner(w, from)
+    if b < 0 or h == KindWalk_owner(w, b) return end
+    KindWalk_leave(w, b)
+    mut known: bool = false
+    for i in 0 .. w.copies.length
+        if w.copies[i] == b known = true end
+    end
+    if known == false w.copies.push(b) end
+    KindWalk_set(w, w.base[b], h + 1)
+end
+
+// What was written since the journal had @field(mark) entries, each place once, with what
+// it holds now.
+fn KindWalk_way(w: *KindWalk, mark: i64) -> Vec<KindWrite>
+    mut out: Vec<KindWrite> = Vec_new<KindWrite>(w.tc.arena, 4)
+    w.epoch = w.epoch + 2
+    for i in mark .. w.log.length
+        const s: i64 = w.log[i].slot
+        if w.stamp[s] == w.epoch continue end
+        w.stamp[s] = w.epoch
+        out.push(KindWrite { slot: s, value: w.at[s] })
+    end
+    return out
+end
+
+// Does a place hold another value than when the journal had @field(mark) entries?
+fn KindWalk_moved(w: *KindWalk, mark: i64) -> bool
+    w.epoch = w.epoch + 2
+    for i in mark .. w.log.length
+        const l: KindWrite = w.log[i]
+        if w.stamp[l.slot] != w.epoch and w.at[l.slot] != l.value return true end
+        w.stamp[l.slot] = w.epoch
+    end
+    return false
+end
+
+fn KindWalk_undo(w: *KindWalk, mark: i64)
+    loop
+        if w.log.length <= mark break end
+        const l: KindWrite = w.log[w.log.length - 1]
+        w.at[l.slot] = l.value
+        w.log.truncate(w.log.length - 1)
+    end
+end
+
+// What the place @field(slot) holds on the way that is joined (KindWalk_join).
+fn KindWalk_there(w: *KindWalk, slot: i64) -> i64
+    if w.stamp[slot] >= w.epoch return w.other[slot] end
+    return w.at[slot]
+end
+
+@doc(
+    purpose: "What the local @field(b) holds after two ways that gave it two values: one of its own, with what both have @field(read) of theirs, and what @field(waits) on either."
+)
+struct KindMet
+    b: i64
+    read: Vec<i64>
+    waits: Vec<i64>
+end
+
+fn KindWalk_meet(w: *KindWalk, b: i64) -> KindMet
+    mut met: KindMet = KindMet { b: b, read: Vec_new<i64>(w.tc.arena, 2 * w.g.words), waits: Vec_new<i64>(w.tc.arena, 1) }
+    const here: i64 = KindWalk_owner(w, b)
+    mut there: i64 = KindWalk_there(w, w.base[b]) - 1
+    if there < 0 there = b end
+    for k in 1 .. 2 * w.g.words + 1
+        met.read.push(w.at[w.base[here] + k] & KindWalk_there(w, w.base[there] + k))
+    end
+    mut p: i64 = w.waits[here]
+    loop
+        if p < 0 break end
+        const q: KindPend = w.pends[p]
+        if w.at[q.slot] != 0 met.waits.push(q.m) end
+        p = q.next
+    end
+    p = w.waits[there]
+    loop
+        if p < 0 break end
+        const q: KindPend = w.pends[p]
+        if KindWalk_there(w, q.slot) != 0 met.waits.push(q.m) end
+        p = q.next
+    end
+    return met
+end
+
+@doc(
+    purpose: "Join the way @field(way), what was written along it since the journal had @field(mark) entries, with the state as it is: another way from the same place, or none where that never completes."
+    why: "A kind is read where both ways have read it, and a match waits where it does on either: what one of them does with the rest is somebody that read it. The places that neither way wrote are the same on both, so none of them is looked at."
+)
+fn KindWalk_join(w: *KindWalk, mark: i64, way: *Vec<KindWrite>)
+    if w.live == false
+        KindWalk_undo(w, mark)
+        for i in 0 .. way.length
+            KindWalk_set(w, way[i].slot, way[i].value)
+        end
+        w.live = true
+        return
+    end
+    w.epoch = w.epoch + 2
+    mut places: Vec<i64> = Vec_new<i64>(w.tc.arena, way.length + 4)
+    for i in 0 .. way.length
+        w.stamp[way[i].slot] = w.epoch
+        w.other[way[i].slot] = way[i].value
+        places.push(way[i].slot)
+    end
+    // (What this way alone wrote is on the other as it was. The journal is left with each
+    // place once, so that a join around this one doesn't read it all again.)
+    mut kept: i64 = mark
+    for i in mark .. w.log.length
+        const l: KindWrite = w.log[i]
+        if w.stamp[l.slot] > w.epoch continue end
+        if w.stamp[l.slot] != w.epoch
+            w.other[l.slot] = l.value
+            places.push(l.slot)
+        end
+        w.stamp[l.slot] = w.epoch + 1
+        w.log[kept] = l
+        kept = kept + 1
+    end
+    w.log.truncate(kept)
+    mut met: Vec<KindMet> = Vec_new<KindMet>(w.tc.arena, 1)
+    for i in 0 .. places.length
+        const s: i64 = places[i]
+        if w.whose[s] >= 0 and w.at[s] != w.other[s] met.push(KindWalk_meet(w, w.whose[s])) end
+    end
+    for i in 0 .. places.length
+        const s: i64 = places[i]
+        if w.whose[s] >= 0 continue end
+        // (A word of kinds is joined by what both have, and 1 for a match that waits by either.)
+        if w.whose[s] == SLOT_WAITS
+            KindWalk_set(w, s, w.at[s] | w.other[s])
+        else
+            KindWalk_set(w, s, w.at[s] & w.other[s])
+        end
+    end
+    for i in 0 .. met.length
+        const b: i64 = met[i].b
+        KindWalk_settle(w, b, KIND_GONE)
+        KindWalk_set(w, w.base[b], 0)
+        for k in 0 .. 2 * w.g.words
+            KindWalk_set(w, w.base[b] + 1 + k, met[i].read[k])
+        end
+        for k in 0 .. met[i].waits.length
+            KindWalk_wait(w, b, met[i].waits[k])
+        end
+    end
+end
+
+// The end of the written rests that are open beyond the first @field(down): what nobody in
+// one has read by kinds, its author took.
+fn KindWalk_close_rests(w: *KindWalk, down: i64)
+    for i in down .. w.rests.length
+        KindWalk_taken(w, w.rests[i])
+    end
+    if down > 0 or w.rests.length == 0 return end
+    // (A copy may have the value by now, where the local got a new one in there.)
+    for i in 0 .. w.copies.length
+        KindWalk_taken(w, w.copies[i])
+    end
+end
+
+fn KindWalk_taken(w: *KindWalk, b: i64)
+    const at: i64 = w.base[KindWalk_owner(w, b)] + 1
+    for k in at .. at + w.g.words
+        KindWalk_set(w, k, w.at[k + w.g.words])
+    end
+end
+
+// Run the `defer`s that are open beyond the first @field(down), the last first.
+fn KindWalk_run_defers(w: *KindWalk, down: i64)
+    if w.deferred return end
+    w.deferred = true
+    mut i: i64 = w.defers.length
+    loop
+        if i <= down or w.live == false break end
+        i = i - 1
+        KindWalk_walk(w, w.defers[i].right)
+    end
+    w.deferred = false
+end
+
+// Control leaves for the end of the loop @field(l), or for its next turn.
+fn KindWalk_jump(w: *KindWalk, l: i64, next: bool)
+    KindWalk_run_defers(w, w.loops[l].defers)
+    KindWalk_close_rests(w, w.loops[l].rests)
+    const way: Vec<KindWrite> = KindWalk_way(w, w.loops[l].mark)
+    if next
+        w.loops[l].nexts.push(way)
+    else
+        w.loops[l].breaks.push(way)
+    end
+    w.live = false
+end
+
+fn KindWalk_return(w: *KindWalk)
+    mut l: i64 = w.loops.length - 1
+    loop
+        if l < 0 or w.loops[l].closure break end
+        l = l - 1
+    end
+    if l >= 0
+        KindWalk_jump(w, l, true)
+        return
+    end
+    KindWalk_run_defers(w, 0)
+    w.live = false
+end
+
+@doc(
+    purpose: "Walk @field(body), which runs any number of times, until its head holds nothing new; @field(maybe) says that it may run no time, or stop after any turn, as a `for` and a closure do, and a `loop` doesn't."
+    why: "Each turn starts with what any turn before it left, and that only grows: a kind is read by fewer ways, a match waits on more. A loop inside another starts from what its head was found to hold, so a nest of them costs their turns once, and not once for each turn around them."
+)
+fn KindWalk_turns(w: *KindWalk, body: *ASTNode, maybe: bool, closure: bool)
+    const start: i64 = w.log.length
+    mut known: i64 = -1
+    for i in 0 .. w.heads.length
+        if w.heads[i].body == body known = i end
+    end
+    if known >= 0 KindWalk_join(w, start, &w.heads[known].way) end
+    w.loops.push(KindLoop { mark: 0, closure: closure, defers: w.defers.length, rests: w.rests.length, breaks: Vec_new<Vec<KindWrite>>(w.tc.arena, 1), nexts: Vec_new<Vec<KindWrite>>(w.tc.arena, 1) })
+    const l: i64 = w.loops.length - 1
+    loop
+        const mark: i64 = w.log.length
+        w.loops[l].mark = mark
+        w.loops[l].breaks.truncate(0)
+        w.loops[l].nexts.truncate(0)
+        KindWalk_walk(w, body)
+        if w.live KindWalk_jump(w, l, true) end
+        KindWalk_undo(w, mark)
+        w.live = true
+        for i in 0 .. w.loops[l].nexts.length
+            KindWalk_join(w, mark, &w.loops[l].nexts[i])
+        end
+        if KindWalk_moved(w, mark) == false break end
+    end
+    if w.loops[l].nexts.length > 0
+        const head: KindHead = KindHead { body: body, way: KindWalk_way(w, start) }
+        if known >= 0 w.heads[known] = head else w.heads.push(head) end
+    end
+    const mark: i64 = w.log.length
+    w.live = maybe
+    for i in 0 .. w.loops[l].breaks.length
+        KindWalk_join(w, mark, &w.loops[l].breaks[i])
+    end
+    w.loops.truncate(l)
+end
+
+fn KindWalk_closure(w: *KindWalk, f: *ASTNode)
+    for i in 0 .. f.children.length
+        const p: i64 = KindWalk_track(w, f.children[i].binding_id)
+        if p < 0 continue end
+        KindWalk_fresh(w, p)
+        KindWalk_read_all(w, p)
+    end
+    const deferred: bool = w.deferred
+    w.deferred = false
+    KindWalk_turns(w, f.body, true, true)
+    w.deferred = deferred
+end
+
+// What the condition @field(cond) says when it holds of the local @field(b): 1 that the
+// Result is an `Ok`, -1 that it is when the condition doesn't hold, 0 nothing.
+fn KindWalk_says_ok(w: *KindWalk, cond: *ASTNode, b: *i64) -> i64
+    if cond == null return 0 end
+    if cond.type == NodeType.UnaryOp and cond.lexeme.eq("not") return 0 - KindWalk_says_ok(w, cond.right, b) end
+    if cond.type != NodeType.BinaryOp return 0 end
+    if cond.lexeme.eq("==") and cond.right.type == NodeType.Identifier
+        if cond.right.lexeme.eq("false") return 0 - KindWalk_says_ok(w, cond.left, b) end
+        if cond.right.lexeme.eq("true") return KindWalk_says_ok(w, cond.left, b) end
+    end
+    if cond.lexeme.eq(".") == false or cond.right.lexeme.eq("ok") == false return 0 end
+    *b = KindWalk_named(w, cond.left)
+    if *b < 0 return 0 end
+    return 1
+end
+
+// Walk @field(a) on one way, and @field(b), when the first isn't taken, on the other;
+// @field(ok) says on which of them the local @field(on) holds an `Ok` (KindWalk_says_ok).
+fn KindWalk_fork(w: *KindWalk, a: *ASTNode, b: *ASTNode, ok: i64, on: i64)
+    const mark: i64 = w.log.length
+    if ok > 0 KindWalk_none(w, on) end
+    KindWalk_walk(w, a)
+    const live: bool = w.live
+    const way: Vec<KindWrite> = KindWalk_way(w, mark)
+    KindWalk_undo(w, mark)
+    w.live = true
+    if ok < 0 KindWalk_none(w, on) end
+    KindWalk_walk(w, b)
+    if live KindWalk_join(w, mark, &way) end
+end
+
+// Is the pattern @field(pat) one that takes every failure that is left?
+fn KindWalk_takes_rest(pat: *ASTNode) -> bool
+    if pat == null or pat.type != NodeType.Identifier return false end
+    return pat.lexeme.eq("_") or (pat.lexeme.eq("Error") and pat.children.length == 0)
+end
+
+@doc(
+    purpose: "Do failures of several kinds come to the arm @field(arm)? Those that do are put into the mask @field(comes): what it names, or for one that takes the rest everything, without what the arms before it have @field(taken); and they are taken from here on."
+    why: "One with a guard takes nothing: the arms after it get the same kinds. The rest that nobody wrote has nobody in it to ask."
+)
+fn KindWalk_comes(w: *KindWalk, arm: *ASTNode, taken: i64, comes: i64) -> bool
+    const g: *ErrSets = w.g
+    const words: i64 = g.words
+    for k in 0 .. words
+        g.masks[comes * words + k] = 0
+    end
+    if arm.scope.eq(UNWRITTEN_ARM) return false end
+    mut names: bool = ErrSets_arm_kinds(w.tc, g, arm.condition, comes)
+    for j in 0 .. arm.children.length
+        if ErrSets_arm_kinds(w.tc, g, arm.children[j], comes) names = true end
+    end
+    const rest: bool = KindWalk_takes_rest(arm.condition)
+    mut some: i64 = 0
+    for k in 0 .. words
+        mut own: i64 = g.masks[comes * words + k]
+        if rest own = KINDS_ALL end
+        const left: i64 = own - (own & g.masks[taken * words + k])
+        g.masks[comes * words + k] = left
+        if (names or rest) and arm.right == null g.masks[taken * words + k] = g.masks[taken * words + k] | own end
+        if left != 0 some = some + 1 end
+        if left != 0 and (left & (left - 1)) != 0 some = some + 1 end
+    end
+    return some > 1
+end
+
+@doc(
+    purpose: "Walk the `match` @field(n), `if const` and `while const` among them."
+    why: "An arm that one kind comes to has read it, and an `Ok` is no failure, so nothing is left there. One that several come to, by name or as the rest that somebody wrote, took them for whatever is in it: another match in it is asked for those that it doesn't name. The rest that nobody wrote is where this one waits. One that names `Ok` alone says nothing of a failure, as `r.ok` doesn't."
+)
+fn KindWalk_match(w: *KindWalk, n: *ASTNode)
+    mut b: i64 = -1
+    if n.condition.type == NodeType.Identifier and Ty_is_result(n.condition.value_ty)
+        b = KindWalk_track(w, n.condition.binding_id)
+    else
+        KindWalk_walk(w, n.condition)
+        if w.live == false return end
+    end
+    const open: bool = n.children.length > 0 and n.children[n.children.length - 1].scope.eq(UNWRITTEN_ARM)
+    mut asked: i64 = ERRK_HELD - 1 - ASTNode_error_kind(n)
+    if asked < 0 or asked >= w.g.matches.length or w.g.matches[asked].node != n asked = -1 end
+    if b >= 0
+        const h: i64 = KindWalk_owner(w, b)
+        if open and asked >= 0
+            KindWalk_settle(w, h, asked)
+            const words: i64 = w.g.words
+            if w.g.matches[asked].before < 0
+                w.g.matches[asked].before = ErrSets_mask(w.g)
+                w.g.waiting.push(asked)
+                for k in 0 .. words
+                    w.g.masks[w.g.matches[asked].before * words + k] = KINDS_ALL
+                end
+            end
+            for k in 0 .. words
+                const at: i64 = w.g.matches[asked].before * words + k
+                const read: i64 = w.at[w.base[h] + 1 + k]
+                w.g.masks[at] = w.g.masks[at] & read
+                // (What is left here is asked of this one, and no more of a rest around it.)
+                KindWalk_set(w, w.base[h] + 1 + words + k, read)
+            end
+        elif open == false or KindWalk_takes_rest(n.children[0].condition)
+            KindWalk_settle(w, h, KIND_READ)
+        end
+    end
+    const mark: i64 = w.log.length
+    mut ways: Vec<Vec<KindWrite>> = Vec_new<Vec<KindWrite>>(w.tc.arena, n.children.length)
+    // The kinds that the arms so far have taken, and those that come to this one.
+    mut taken: i64 = -1
+    mut comes: i64 = -1
+    if b >= 0
+        taken = ErrSets_mask(w.g)
+        comes = ErrSets_mask(w.g)
+    end
+    for i in 0 .. n.children.length
+        const arm: *ASTNode = n.children[i]
+        const held: i64 = w.rests.length
+        const several: bool = b >= 0 and KindWalk_comes(w, arm, taken, comes)
+        if several
+            const at: i64 = w.base[KindWalk_owner(w, b)] + 1
+            for k in 0 .. w.g.words
+                KindWalk_set(w, at + k, w.at[at + k] | (KINDS_ALL - w.g.masks[comes * w.g.words + k]))
+                KindWalk_set(w, at + w.g.words + k, KINDS_ALL)
+            end
+            w.rests.push(b)
+        elif b >= 0 and (arm.scope.eq(UNWRITTEN_ARM) == false or KindWalk_takes_rest(n.children[0].condition))
+            KindWalk_none(w, b)
+        elif b >= 0 and asked >= 0
+            const h: i64 = KindWalk_owner(w, b)
+            for k in 0 .. 2 * w.g.words
+                const at: i64 = w.base[h] + 1 + k
+                KindWalk_set(w, at, w.at[at] | w.g.masks[w.g.matches[asked].covered * w.g.words + k % w.g.words])
+            end
+            KindWalk_wait(w, h, asked)
+        end
+        const copied: i64 = w.copies.length
+        mut e: i64 = -1
+        if arm.left != null and arm.left.type == NodeType.Identifier
+            e = KindWalk_track(w, arm.left.binding_id)
+            if b >= 0 and arm.condition.type == NodeType.Identifier and ASTNode_condition_name(arm).eq("Error")
+                KindWalk_copy(w, e, b)
+            else
+                KindWalk_fresh(w, e)
+            end
+        end
+        KindWalk_walk(w, arm.right)
+        KindWalk_walk(w, arm.body)
+        if w.live
+            KindWalk_close_rests(w, held)
+            KindWalk_fresh(w, e)
+            ways.push(KindWalk_way(w, mark))
+        end
+        // (What the arm binds ends with it: it is no copy to look after.)
+        if w.copies.length > copied and w.copies[copied] == e w.copies.removeAt(copied) end
+        w.rests.truncate(held)
+        KindWalk_undo(w, mark)
+        w.live = true
+    end
+    w.live = false
+    for i in 0 .. ways.length
+        KindWalk_join(w, mark, &ways[i])
+    end
+end
+
+// The local @field(b) gets the value of the expression @field(e), which was walked unless
+// it names another local.
+fn KindWalk_give(w: *KindWalk, b: i64, e: *ASTNode)
+    const from: i64 = KindWalk_named(w, e)
+    if from >= 0 and b >= 0
+        KindWalk_copy(w, b, from)
+    else
+        KindWalk_walk(w, e)
+        KindWalk_fresh(w, b)
+    end
+end
+
+fn KindWalk_walk(w: *KindWalk, n: *ASTNode)
+    if n == null or w.live == false return end
+    const t: NodeType = n.type
+    if t == NodeType.Identifier
+        if n.binding_id <= 0 and (n.lexeme.eq("break") or n.lexeme.eq("continue"))
+            if w.loops.length > 0 KindWalk_jump(w, w.loops.length - 1, n.lexeme.eq("continue")) end
+            return
+        end
+        const b: i64 = KindWalk_named(w, n)
+        if b >= 0 KindWalk_whole(w, b) end
+        return
+    end
+    if t == NodeType.Block
+        const open: i64 = w.defers.length
+        for i in 0 .. n.children.length
+            KindWalk_walk(w, n.children[i])
+        end
+        if w.live KindWalk_run_defers(w, open) end
+        w.defers.truncate(open)
+        return
+    end
+    if t == NodeType.DeferStmt
+        w.defers.push(n)
+        return
+    end
+    if t == NodeType.VariableDecl
+        KindWalk_give(w, KindWalk_track(w, n.binding_id), n.right)
+        return
+    end
+    if t == NodeType.Assignment
+        const b: i64 = KindWalk_named(w, n.left)
+        if b < 0 KindWalk_walk(w, n.left) end
+        KindWalk_give(w, b, n.right)
+        return
+    end
+    if t == NodeType.IfStmt
+        KindWalk_walk(w, n.condition)
+        if w.live == false return end
+        mut on: i64 = -1
+        const ok: i64 = KindWalk_says_ok(w, n.condition, &on)
+        KindWalk_fork(w, n.body, n.alt_body, ok, on)
+        return
+    end
+    if t == NodeType.MatchStmt
+        KindWalk_match(w, n)
+        return
+    end
+    if t == NodeType.LoopStmt or t == NodeType.ForStmt
+        KindWalk_walk(w, n.left)
+        KindWalk_walk(w, n.right)
+        if w.live KindWalk_turns(w, n.body, t == NodeType.ForStmt, false) end
+        return
+    end
+    if t == NodeType.FunctionLiteral
+        KindWalk_closure(w, n)
+        return
+    end
+    if t == NodeType.ReturnStmt
+        KindWalk_walk(w, n.right)
+        if w.live KindWalk_return(w) end
+        return
+    end
+    if t == NodeType.BinaryOp and n.lexeme.eq(".")
+        // What a Result's `ok` and `value` say is not which failure it is.
+        if (n.right.lexeme.eq("ok") or n.right.lexeme.eq("value")) and KindWalk_named(w, n.left) >= 0 return end
+        KindWalk_walk(w, n.left)
+        return
+    end
+    if t == NodeType.BinaryOp and (n.lexeme.eq("and") or n.lexeme.eq("or") or n.lexeme.eq("??"))
+        KindWalk_walk(w, n.left)
+        if w.live == false return end
+        mut on: i64 = -1
+        mut ok: i64 = KindWalk_says_ok(w, n.left, &on)
+        if n.lexeme.eq("or") ok = 0 - ok elif n.lexeme.eq("??") ok = 0 end
+        KindWalk_fork(w, n.right, null, ok, on)
+        return
+    end
+    if ASTNode_kind_condition_is_type(t) == false KindWalk_walk(w, n.condition) end
+    KindWalk_walk(w, n.left)
+    KindWalk_walk(w, n.right)
+    for i in 0 .. n.children.length
+        KindWalk_walk(w, n.children[i])
+    end
+    KindWalk_walk(w, n.body)
+    KindWalk_walk(w, n.alt_body)
+    if w.live == false return end
+    if t == NodeType.UnaryOp and n.lexeme.eq("?") and w.defers.length > 0 and w.deferred == false
+        // (Its failure leaves, and runs what was deferred.)
+        const mark: i64 = w.log.length
+        KindWalk_return(w)
+        KindWalk_undo(w, mark)
+        w.live = true
+    end
+    if AST_always_exits(n) w.live = false end
+end
+
+@doc(
+    purpose: "Walk the declaration @field(unit), whose matches are those of @field(g) from @field(first) on: note of each one that reads a local by kinds and has no written rest what was read before it (`before`), whether something reads what it leaves (`read`), and which others take that over (`handed`)."
+    why: "Done where the matches were noted, since the number that says which is which is written over by the next walk of the same tree."
+)
+fn KindWalk_unit(tc: *TypeChecker, g: *ErrSets, unit: *ASTNode, first: i64)
+    mut any: bool = false
+    for i in first .. g.matches.length
+        if g.matches[i].unwritten and g.matches[i].node.condition.type == NodeType.Identifier any = true end
+    end
+    if any == false return end
+    const arena: *Arena = tc.arena
+    mut w: KindWalk = KindWalk { tc: tc, g: g, of: Vec_new<i64>(arena, 16), base: Vec_new<i64>(arena, 8), waits: Vec_new<i64>(arena, 8), pends: Vec_new<KindPend>(arena, 8), at: Vec_new<i64>(arena, 32), whose: Vec_new<i64>(arena, 32), log: Vec_new<KindWrite>(arena, 32), live: true, loops: Vec_new<KindLoop>(arena, 2), heads: Vec_new<KindHead>(arena, 2), defers: Vec_new<*ASTNode>(arena, 2), deferred: false, rests: Vec_new<i64>(arena, 2), copies: Vec_new<i64>(arena, 2), stamp: Vec_new<i64>(arena, 32), epoch: 0, other: Vec_new<i64>(arena, 32) }
+    if unit.type == NodeType.FunctionDef
+        // (Whoever gives a parameter has read it by giving it.)
+        for i in 0 .. unit.children.length
+            const p: i64 = KindWalk_track(&w, unit.children[i].binding_id)
+            if p >= 0 KindWalk_read_all(&w, p) end
+        end
+    end
+    KindWalk_walk(&w, unit.body)
+end
+
+@doc(
+    purpose: "Of each match that waits, once the sets are known: whether what it leaves is read (`read`), by somebody who takes the value whole or by matches that name the rest between them, and else the last match that it comes to (`last`), which is the one to be told of."
+    why: "Matches in a loop hand the rest to each other, so none of them answers for it: what is handed around is read where a way leads to somebody who reads it, and is told once, at the last. One whose rest goes to another, that hands nothing back, is never told: it is the other that loses it."
+)
+fn KindReads_settle(tc: *TypeChecker, g: *ErrSets)
+    const n: i64 = g.matches.length
+    mut head: Vec<i64> = Vec_new<i64>(tc.arena, n)
+    mut next: Vec<i64> = Vec_new<i64>(tc.arena, g.handed.length)
+    for i in 0 .. n
+        head.push(-1)
+    end
+    for k in 0 .. g.waiting.length
+        const i: i64 = g.waiting[k]
+        const m: ErrMatch = g.matches[i]
+        if m.read continue end
+        ErrSets_mask_add(g, m.before, m.covered)
+        const budget: i64 = ErrSets_budget(g)
+        if budget >= 0 and Ty_names_result_void(m.node.condition.value_ty) ErrSets_mask_put(g, m.before, budget) end
+        if ErrSets_given(g, m.from) >= 0 or ErrSets_has(g, m.from, ERRS_UNLISTED) or ErrSets_has(g, m.from, ERRS_TEXT) continue end
+        mut asked: ErrMatch = m
+        asked.covered = m.before
+        g.matches[i].read = ErrSets_uncovered(g, &asked, g.whose.get(m.file) ?? "") < 0
+    end
+    for i in 0 .. g.handed.length
+        next.push(head[g.handed[i].to])
+        head[g.handed[i].to] = i
+    end
+    mut queue: Vec<i64> = Vec_new<i64>(tc.arena, n)
+    for k in 0 .. g.waiting.length
+        if g.matches[g.waiting[k]].read queue.push(g.waiting[k]) end
+    end
+    KindReads_back(g, &queue, &head, &next)
+    // The order that a walk back along what was handed is done with each: whoever is done
+    // last, of those that are left, comes to no other that is told (but to one that comes
+    // back to it), so it is one to be told of, for all that come to it.
+    mut done: Vec<i64> = Vec_new<i64>(tc.arena, n)
+    mut path: Vec<i64> = Vec_new<i64>(tc.arena, 8)
+    mut met: Vec<bool> = Vec_new<bool>(tc.arena, n)
+    mut at: Vec<i64> = Vec_new<i64>(tc.arena, n)
+    for i in 0 .. n
+        met.push(g.matches[i].read)
+        at.push(head[i])
+    end
+    mut k: i64 = g.waiting.length
+    loop
+        if path.length == 0
+            if k == 0 break end
+            k = k - 1
+            if met[g.waiting[k]] continue end
+            met[g.waiting[k]] = true
+            path.push(g.waiting[k])
+        end
+        const m: i64 = path[path.length - 1]
+        const h: i64 = at[m]
+        if h < 0
+            done.push(m)
+            path.truncate(path.length - 1)
+            continue
+        end
+        at[m] = next[h]
+        const from: i64 = g.handed[h].from
+        if met[from] continue end
+        met[from] = true
+        path.push(from)
+    end
+    k = done.length
+    loop
+        if k == 0 break end
+        k = k - 1
+        if g.matches[done[k]].last >= 0 continue end
+        g.matches[done[k]].last = done[k]
+        queue.truncate(0)
+        queue.push(done[k])
+        KindReads_back(g, &queue, &head, &next)
+    end
+end
+
+// Say of each match that comes to one of @field(queue) what is said of that one, back along
+// what was handed: @field(head) is the first of what each was handed, @field(next) the one
+// after each. A match is met once.
+fn KindReads_back(g: *ErrSets, queue: *Vec<i64>, head: *Vec<i64>, next: *Vec<i64>)
+    mut at: i64 = 0
+    loop
+        if at == queue.length break end
+        const m: i64 = queue[at]
+        at = at + 1
+        mut h: i64 = head[m]
+        loop
+            if h < 0 break end
+            const from: i64 = g.handed[h].from
+            h = next[h]
+            if g.matches[from].read or g.matches[from].last >= 0 continue end
+            g.matches[from].read = g.matches[m].read
+            g.matches[from].last = g.matches[m].last
+            queue.push(from)
+        end
+    end
+end
+
+@doc(
+    purpose: "Is what the match @field(node) leaves without an arm read elsewhere, or told of at another match? What was read before it is added to what @field(m) covers, @field(at) being its place."
+    why: "A call's Result has no name, so nothing else reads it. A local's is read on some way on from here, or not at all (KindWalk). One that no way comes to loses nothing."
+    why: "A `Result<void>` whose Error is an arena's budget may be dropped by a bare call (TC_dropped_why), so that kind may be left here."
+)
+fn TC_rest_is_read(tc: *TypeChecker, node: *ASTNode, m: *ErrMatch, at: i64) -> bool
+    const g: *ErrSets = tc.error_sets
+    if g.settled == false
+        g.settled = true
+        KindReads_settle(tc, g)
+    end
+    if node.condition.type == NodeType.Identifier
+        if m.before < 0 or g.matches[at].read return true end
+        m.covered = m.before
+        return g.matches[at].last != at
+    end
+    const own: i64 = m.covered
+    m.covered = ErrSets_mask(g)
+    ErrSets_mask_add(g, m.covered, own)
+    const budget: i64 = ErrSets_budget(g)
+    if budget >= 0 and Ty_names_result_void(node.condition.value_ty) ErrSets_mask_put(g, m.covered, budget) end
+    return false
+end
+
+@doc(
+    purpose: "E_UNUSED_RESULT for the `if const` or the `while const` @field(node), which reads its Result by the kinds that it names, where an Error of @field(left), which nothing reads, comes from @field(way) (\"\" where that isn't known)."
+)
+fn TC_report_unread_kinds(tc: *TypeChecker, node: *ASTNode, left: string, way: string)
+    const arena: *Arena = tc.arena
+    const of: string = TC_hint_text(tc, node.condition, "<the Result>")
+    const arm: *ASTNode = node.children[0]
+    mut named: string = TC_kinds_written(tc, arm.condition)
+    if arm.left != null named = f"{named}, {arm.left.lexeme}" end
+    mut from: string = ""
+    if way.length > 0 from = f", which comes from {way}" end
+    const local: bool = node.condition.type == NodeType.Identifier
+    if ASTNode_is_while_match(node)
+        mut then: string = f"Read it after the loop: `{of}?` hands the failure on; or `match {of}` with the arms `case Ok =>`, `case Error({named}) =>` and `case Error(e) =>`."
+        if local == false then = f"Write a `loop` in its place with one statement in it: `match {of}` with the arms `case Ok => break`, `case Error({named}) =>`, whose body is what this loop does, and `case Error(e) =>`, which ends with `break` once it has read `e`." end
+        TypeChecker_error_with_fix(tc, f"E_UNUSED_RESULT: this `while const` reads only the kinds that it names, and any other failure ends the loop as `Ok` does. Nothing after the loop reads an Error of {left}{from}, so it passes without a word.", node.line, TCHintAction_hint(), node.line, "", "", then)
+        return
+    end
+    mut also: string = ""
+    if local also = f" (`{of}.ok` says that it failed, and not with what: `{of}.error` and `{of}?` read it.)" end
+    TypeChecker_error_with_fix(tc, f"E_UNUSED_RESULT: this `if const` reads only the kinds that it names, and has no `else`. Nothing reads an Error of {left}{from}, so it passes without a word.", node.line, TCHintAction_hint(), node.line, "", "", f"Write an `else` for everything that is left, `Ok` included; or take every failure, `if const Error(e) = {of}`; or write `match {of}` with the arms `case Ok =>`, `case Error({named}) =>` and `case Error(e) =>`.{also}")
+end

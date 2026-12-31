@@ -1,0 +1,1042 @@
+// src/tc_hints.blz — TypeChecker error + autofix builders
+//
+// Centralizes every `TypeChecker_error_with_fix` call so error copy and fix
+// templates don't leak as magic strings across typechecker.blz. Each public
+// function in this module takes just the minimal context (tc pointer + the
+// concrete names/values that appear in the error) and handles the message
+// construction + fix emission internally.
+//
+// JSON consumers (IDEs, agents) read the fix fields from `blitz api`.
+// Non-JSON mode falls back to a plain SemanticError print.
+//
+// It imports what it names, like every file: a file sees the prelude and its
+// own imports, nothing its importer imports.
+
+import "src/tc_error_kind.blz"
+import "src/contract_verifier.blz"
+import "src/std_unread.blz"
+import "src/tc_imports.blz"
+import "src/tc_members.blz"
+import "src/tc_registries.blz"
+import "src/foreign_prior.blz"
+import "src/tc_call.blz"
+import "src/tc_callform.blz"
+import "src/tc_clone.blz"
+import "src/tc_operators.blz"
+import "src/tc_overflow.blz"
+import "src/parser.blz"
+import "src/tc_typeresolve.blz"
+import "src/ty.blz"
+import "src/tc_visibility.blz"
+import "src/typechecker.blz"
+
+// --- Common action labels (helpers rather than module constants — Blitz does
+// not support top-level `const` declarations) ---
+fn TCHintAction_insert() -> string return "insert" end
+fn TCHintAction_replace() -> string return "replace" end
+fn TCHintAction_hint() -> string return "hint" end
+
+// --- Undeclared identifier (E_UNDECLARED) ---
+// Emitted when an identifier is referenced without a prior declaration.
+fn TCHint_undeclared_identifier(tc: *TypeChecker, name: string, line: i64)
+    if TC_report_pkg_private(tc, name, line) return end
+    if TC_report_std_unimported(tc, name, line) return end
+    // A name another language taught (`console`) answers from the
+    // foreign-prior table with the Blitz form, not with "declare it".
+    const prior: string = ForeignPrior_name(tc.arena, PriorSite.Name, name)
+    if prior.length > 0
+        TypeChecker_error(tc, prior, line)
+        return
+    end
+    // `case` in expression position is the row of a table-driven test, which
+    // the parser lowers to CASE_BINDING. Undeclared, it was written outside a
+    // `cases [ … ]` test, and the author wrote `case`: the compiler's own name
+    // for it never reaches the message.
+    if name.eq(CASE_BINDING)
+        TypeChecker_error(tc, "E_UNDECLARED: `case` names the row of a table-driven test, and no `cases [ … ]` declares one here — write the rows in the test's header, `test \"square is exact\" cases [ SqCase { input: 5, want: 25 } ]`, and read them as `case.input`; a `match` arm's `case` begins with `case <pattern> =>`", line)
+        return
+    end
+    mut msg: string = "E_UNDECLARED: Use of undeclared identifier: ".concat(tc.arena, name)
+    mut new_decl: string = "mut ".concat(tc.arena, name)
+    new_decl = new_decl.concat(tc.arena, " = ...")
+    const expl: string = "Variables must be explicitly declared before use. Add a 'mut' or 'const' declaration earlier in the scope, or check for typos."
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_insert(), line, "", new_decl, expl)
+end
+
+// --- Assignment to undeclared (E_UNDECLARED) ---
+fn TCHint_assignment_undeclared(tc: *TypeChecker, name: string, line: i64)
+    mut msg: string = "E_UNDECLARED: Assignment to undeclared variable: ".concat(tc.arena, name)
+    const expl: string = "Variables must be explicitly declared before assignment."
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_insert(), line, "", "mut ", expl)
+end
+
+// --- Unknown generic template (G002) ---
+// Lists available generic templates as a discovery hint.
+fn TCHint_unknown_generic(tc: *TypeChecker, base: string, line: i64)
+    StdReach_list(tc.named.reach, "TCHint_unknown_generic")
+    mut msg: string = "E_TARG_COUNT: '".concat(tc.arena, base)
+    msg = msg.concat(tc.arena, "' is not a generic type, so it takes no type arguments")
+    mut hint: string = "No generic with this name is declared. Available generics: "
+    if tc.generics.names.length == 0
+        hint = hint.concat(tc.arena, "(none in this compilation unit)")
+    else
+        for gi in 0 .. tc.generics.names.length
+            if gi > 0 hint = hint.concat(tc.arena, ", ") end
+            hint = hint.concat(tc.arena, tc.generics.names[gi])
+        end
+    end
+    hint = hint.concat(tc.arena, ". Did you forget to import the file that declares it?")
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_hint(), line, base, "", hint)
+end
+
+// --- Generic arg-count mismatch (G001) ---
+// Suggests the correct arity template, e.g. "Vec<_>" or "HashMap<_, _>".
+fn TCHint_generic_arg_count(tc: *TypeChecker, base: string, expected: i64, actual: i64, line: i64)
+    mut msg: string = "E_TARG_COUNT: generic '".concat(tc.arena, base)
+    msg = msg.concat(tc.arena, "' expects ")
+    msg = msg.concat(tc.arena, String.fromInt(tc.arena, expected))
+    msg = msg.concat(tc.arena, " type argument(s), got ")
+    msg = msg.concat(tc.arena, String.fromInt(tc.arena, actual))
+    // Build correct-arity template
+    mut template: string = base.concat(tc.arena, "<")
+    for tpi in 0 .. expected
+        if tpi > 0 template = template.concat(tc.arena, ", ") end
+        template = template.concat(tc.arena, "_")
+    end
+    template = template.concat(tc.arena, ">")
+    mut expl: string = "Replace with the correct arity: ".concat(tc.arena, template)
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_replace(), line, "", template, expl)
+end
+
+// --- Effect not in allowed set (E001 / E002) ---
+// Offers to extend the allowed set with the missing effect.
+fn TCHint_effect_not_allowed(tc: *TypeChecker, msg: string, allowed: string, missing: string, line: i64)
+    mut new_allow: string = allowed
+    if new_allow.length > 0
+        new_allow = new_allow.concat(tc.arena, ", ")
+    end
+    new_allow = new_allow.concat(tc.arena, missing)
+    mut expl: string = "Either extend the allowed set to '".concat(tc.arena, new_allow)
+    expl = expl.concat(tc.arena, "' or remove this effect from the callee.")
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_replace(), line, allowed, new_allow, expl)
+end
+
+// --- Capability path violation (E003) ---
+// Names the grants that refused the value and why, and offers the line that admits it.
+@doc(
+    purpose: "E003: the compile-time value @field(value) passed for a parameter its callee's declaration marks `@<kind>` is outside every `<kind>(...)` grant of the file @field(current_file); @field(refusal) names each grant tried and why it refuses the value (TC_grant_refusal), and the fix grants @field(granted) — a pattern the matcher admits for the value (TC_grant_pattern), or none when no pattern does."
+    why: "One message for every grant kind, so a kind added to Cap_is_kind is reported like the ones before it. The fix names the effect the grant kind constrains (@field(effect), Cap_effect), because that is the `allow` line the grant belongs on, and it is a line on its own: a file's `allow` lines combine, one pattern to a grant. @field(kind) @field(line)"
+)
+fn TCHint_capability(tc: *TypeChecker, kind: string, effect: string, value: string, refusal: string, granted: string, current_file: string, line: i64)
+    const arena: *Arena = tc.arena
+    const msg: string = f"E003: {kind} '{value}' not allowed by the grants of '{current_file}' {refusal}"
+    // A program named by no absolute path: the fix is in the value.
+    if kind.eq("exec") and (value.length == 0 or value[0] != 47)
+        const named: string = "Name the program by its absolute path (`command -v` prints where it is on the machine it will run on) and grant that path with `allow proc exec(\"…\")`; an argument is a `c.arg(…)` of its own. `Command.find(arena, name)` looks a name up on the PATH."
+        TypeChecker_error_with_fix(tc, msg, line, TCHintAction_hint(), line, "", "", named)
+        return
+    end
+    if granted.length == 0
+        const none: string = f"No `{kind}(...)` pattern admits '{value}': a value holding a NUL byte is refused by every grant. Pass a value a grant can name."
+        TypeChecker_error_with_fix(tc, msg, line, TCHintAction_hint(), line, "", "", none)
+        return
+    end
+    const new_allow: string = f"allow {effect} {kind}(\"{granted}\")"
+    mut expl: string = f"Add `{new_allow}` on a line of its own — it admits '{value}', and a file's `allow` lines combine. Keep the whitelist as tight as the task allows."
+    if kind.eq("exec")
+        expl = f"Add `{new_allow}` on a line of its own: it names the program by its absolute path (`command -v` prints where it is on the machine it will run on), and a file's `allow` lines combine. Keep the whitelist as tight as the task allows."
+    end
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_insert(), line, "", new_allow, expl)
+end
+
+@doc(
+    purpose: "E_GRANT_UNMARKED: the parameter @field(param) of the `pub` function @field(fn_name) reaches the @field(kind) parameter of @field(callee) as it came in, without a mark of its own."
+    why: "Whatever the function's callers pass flows straight into a governed argument. A private function carries the mark by inference (TC_infer_marks); a `pub` one's marks are its published surface — what a caller in another module reads on the page and `graph surface` prints — so they are written, and the message names the exact mark to write. Marking the parameter moves the obligation to the callers, where a literal is checked against their grant and a computed value at run time. @field(line)"
+)
+fn TCHint_grant_unmarked(tc: *TypeChecker, param: string, fn_name: string, kind: string, callee: string, line: i64)
+    mut msg: string = "E_GRANT_UNMARKED: `".concat(tc.arena, param)
+    msg = msg.concat(tc.arena, "` is a parameter of the `pub` function '").concat(tc.arena, fn_name)
+    msg = msg.concat(tc.arena, "' and reaches the ").concat(tc.arena, kind)
+    msg = msg.concat(tc.arena, " parameter of '").concat(tc.arena, callee)
+    msg = msg.concat(tc.arena, "' as it came in; a `pub` function's marks are its published surface, so they are written — mark `").concat(tc.arena, param)
+    msg = msg.concat(tc.arena, "` with @").concat(tc.arena, kind)
+    msg = msg.concat(tc.arena, "(").concat(tc.arena, param)
+    msg = msg.concat(tc.arena, "), so the callers of '").concat(tc.arena, fn_name)
+    msg = msg.concat(tc.arena, "' are checked")
+    TypeChecker_error(tc, msg, line)
+end
+
+@doc(
+    purpose: "E_GRANT_UNMARKED: the parameter @field(param) of @field(fn_name), which carries the grant kind @field(has), also reaches the @field(kind) parameter of @field(callee) as it came in."
+    why: "A parameter carries one grant kind — a grant judges the text against the patterns of one resource — so no mark makes both uses checked: the value the callers pass for the second one would go unjudged. The fix splits the parameter, one per resource. @field(line)"
+)
+fn TCHint_grant_conflict(tc: *TypeChecker, param: string, fn_name: string, has: string, kind: string, callee: string, line: i64)
+    mut msg: string = "E_GRANT_UNMARKED: `".concat(tc.arena, param)
+    msg = msg.concat(tc.arena, "` is a parameter of '").concat(tc.arena, fn_name)
+    msg = msg.concat(tc.arena, "' that carries @").concat(tc.arena, has)
+    msg = msg.concat(tc.arena, "(").concat(tc.arena, param)
+    msg = msg.concat(tc.arena, ") and also reaches the ").concat(tc.arena, kind)
+    msg = msg.concat(tc.arena, " parameter of '").concat(tc.arena, callee)
+    msg = msg.concat(tc.arena, "' as it came in; a parameter carries one grant kind, so the callers of '").concat(tc.arena, fn_name)
+    msg = msg.concat(tc.arena, "' would pass the ").concat(tc.arena, kind)
+    msg = msg.concat(tc.arena, " unjudged — take it as a parameter of its own")
+    TypeChecker_error(tc, msg, line)
+end
+
+@doc(
+    purpose: "E_RELEASE_UNMARKED: the handle parameter @field(param) of the `pub` function @field(fn_name) reaches the release parameter of @field(callee) as it came in, without `@release` of its own."
+    why: "The function releases the handle its caller passes, but nothing says so on its declaration, so the caller still holds the obligation (L016) and could only discharge it by releasing the handle a second time. A private function carries the mark by inference (TC_infer_marks); a `pub` one's marks are its published surface, so the message names the mark to write. @field(line)"
+)
+fn TCHint_release_unmarked(tc: *TypeChecker, param: string, fn_name: string, callee: string, line: i64)
+    mut msg: string = "E_RELEASE_UNMARKED: `".concat(tc.arena, param)
+    msg = msg.concat(tc.arena, "` is a parameter of the `pub` function '").concat(tc.arena, fn_name)
+    msg = msg.concat(tc.arena, "' and reaches the release parameter of '").concat(tc.arena, callee)
+    msg = msg.concat(tc.arena, "' as it came in, so '").concat(tc.arena, fn_name)
+    msg = msg.concat(tc.arena, "' releases the handle its caller passes; a `pub` function's marks are its published surface, so they are written — mark `").concat(tc.arena, param)
+    msg = msg.concat(tc.arena, "` with @release(").concat(tc.arena, param)
+    msg = msg.concat(tc.arena, "), or its callers keep an obligation (L016) they could only discharge by releasing the handle twice")
+    TypeChecker_error(tc, msg, line)
+end
+
+// --- Match: an arm that names nothing (E_ARM_UNKNOWN) ---
+@doc(
+    purpose: "E_ARM_UNKNOWN: a match arm whose bare name @field(pattern) is declared nowhere. @field(scrutinee_type) is the scrutinee's type base and @field(state_machine) the machine whose `.state` it reads (\"\" when neither names a declaration)."
+    why: "The suggestion is read off the declaration of the type the scrutinee has, because each kind takes its own arm: a union variant with a payload is `case U.V(<binding>) =>`, one without is `case U.V =>`, an enum member `case E.M =>`, a machine state `case M.S =>`. A hint that offered one spelling for all of them — `(<binding>)` on a variant with nothing to bind, `i64.Open(...)` for a machine state — sent the author from this rejection to the next."
+    why: "A name the type does not declare gets the list of arms it does, in the same spellings, so a misspelled or foreign name is answered with what to write instead."
+)
+fn TCHint_match_unknown_pattern(tc: *TypeChecker, pattern: string, scrutinee_type: string, state_machine: string, line: i64)
+    mut msg: string = "E_ARM_UNKNOWN: use of undeclared identifier '".concat(tc.arena, pattern)
+    msg = msg.concat(tc.arena, "' in match case.")
+    mut expl: string = "A match arm names a member of its scrutinee's type as `<Type>.<Member>` (e.g. `case Status.Ok =>`). Otherwise, declare the identifier before the match."
+    mut owner: string = scrutinee_type
+    mut kind: string = TypeChecker_decl_kind(tc, owner)
+    if state_machine.length > 0
+        owner = state_machine
+        kind = "machine"
+    end
+    if kind.eq("union") or kind.eq("enum") or kind.eq("machine")
+        const members: Vec<string> = TCHint_arm_members(tc, owner, kind)
+        const full: string = owner.concat(tc.arena, "_").concat(tc.arena, pattern)
+        mut found: bool = false
+        for i in 0 .. members.length
+            if members[i].eq(full) found = true end
+        end
+        if found
+            expl = "Match-arm members are fully qualified `<Type>.<Member>`: write `".concat(tc.arena, TCHint_arm_spelling(tc, owner, full, kind))
+            expl = expl.concat(tc.arena, "`.")
+        else
+            mut noun: string = "variant"
+            if kind.eq("enum") noun = "member" end
+            if kind.eq("machine") noun = "state" end
+            expl = "`".concat(tc.arena, owner)
+            expl = expl.concat(tc.arena, "` has no ").concat(tc.arena, noun).concat(tc.arena, " `")
+            expl = expl.concat(tc.arena, pattern)
+            expl = expl.concat(tc.arena, "`. Its arms are: ")
+            for i in 0 .. members.length
+                if i > 0 expl = expl.concat(tc.arena, ", ") end
+                expl = expl.concat(tc.arena, "`").concat(tc.arena, TCHint_arm_spelling(tc, owner, members[i], kind)).concat(tc.arena, "`")
+            end
+            expl = expl.concat(tc.arena, ".")
+        end
+    end
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_hint(), line, pattern, "", expl)
+end
+
+@doc(
+    purpose: "Every member of @field(owner), a declaration of kind @field(kind) (`union`, `enum` or `machine`), by its flat name (`Shape_Circle`), in declaration order."
+    why: "Read off the declaration each kind has — the variant registry for a union, the EnumDef's members, the MachineDef's states — so the arms listed are exactly the ones the checker accepts."
+)
+fn TCHint_arm_members(tc: *TypeChecker, owner: string, kind: string) -> Vec<string>
+    mut out: Vec<string> = Vec.new(tc.arena, 8)
+    if kind.eq("union")
+        for v in 0 .. tc.union_variants_reg.variants.length
+            if String.eq(tc.union_variants_reg.parents[v], owner)
+                out.push(tc.union_variants_reg.variants[v])
+            end
+        end
+        return out
+    end
+    mut def: *ASTNode = null
+    if kind.eq("enum") def = TC_enum_lookup(tc, owner) end
+    if kind.eq("machine") def = TC_machine_lookup(tc, owner) end
+    if def == null return out end
+    for i in 0 .. def.children.length
+        mut c: *ASTNode = def.children[i]
+        if c == null continue end
+        if kind.eq("machine") and c.type != NodeType.Identifier continue end
+        out.push(owner.concat(tc.arena, "_").concat(tc.arena, c.lexeme))
+    end
+    return out
+end
+
+// The arm that matches @field(owner)'s member @field(flat): `case Shape.Circle(<binding>) =>`
+// for a union variant with a payload, `case Shape.Empty =>` for every other.
+fn TCHint_arm_spelling(tc: *TypeChecker, owner: string, flat: string, kind: string) -> string
+    mut shown: string = flat
+    if flat.startsWith(owner.concat(tc.arena, "_"))
+        shown = owner.concat(tc.arena, ".").concat(tc.arena, flat.slice(tc.arena, owner.length + 1, flat.length))
+    end
+    mut arm: string = "case ".concat(tc.arena, shown)
+    if kind.eq("union") and TC_union_payload_type_node(tc, flat) != null
+        arm = arm.concat(tc.arena, "(<binding>)")
+    end
+    return arm.concat(tc.arena, " =>")
+end
+
+// A match pattern shaped like a qualified enum/machine-state constant
+// (`<owner>_<word>`), where `owner` really is the scrutinee's enum or
+// machine but `<word>` names none of its declared members/states — a typo,
+// not a real spelling this file's grammar could confuse with anything else.
+fn TCHint_match_unknown_enum_member(tc: *TypeChecker, pattern: string, owner: string, line: i64)
+    mut msg: string = "E_UNKNOWN_MEMBER: Use of undeclared identifier '".concat(tc.arena, pattern)
+    msg = msg.concat(tc.arena, "' in match case — '")
+    msg = msg.concat(tc.arena, owner)
+    msg = msg.concat(tc.arena, "' has no such member.")
+    mut expl: string = "Match a real member with the dot form `case ".concat(tc.arena, owner)
+    expl = expl.concat(tc.arena, ".<Member> =>` — check the declared name's spelling.")
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_hint(), line, pattern, "", expl)
+end
+
+// --- Match: non-exhaustive ---
+fn TCHint_match_non_exhaustive(tc: *TypeChecker, missing_variants: string, line: i64)
+    mut msg: string = "E_MATCH_EXHAUSTIVE: Match is not exhaustive: ".concat(tc.arena, missing_variants)
+    msg = msg.concat(tc.arena, " are unhandled.")
+    mut expl: string = "Add a case arm for each missing variant (".concat(tc.arena, missing_variants)
+    expl = expl.concat(tc.arena, "), or add `case _ =>` to catch remaining variants.")
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_insert(), line, "", "case _ => ...", expl)
+end
+
+// --- Match: a scrutinee of an open type without `case _` ---
+fn TCHint_match_open(tc: *TypeChecker, type_name: string, is_struct: bool, asked: string, line: i64)
+    mut msg: string = "E_MATCH_EXHAUSTIVE: Match on a '".concat(tc.arena, type_name)
+    msg = msg.concat(tc.arena, "' is not exhaustive: its values are an open set, so only an unguarded `case _` covers the rest.")
+    mut expl: string = "Add `case _ =>` as the last arm, empty where there is nothing to do. This holds whether the arms are literals, ranges, named constants or `null`."
+    if is_struct expl = "Add `case _ =>` as the last arm, empty where there is nothing to do, or a pattern that compares no field and only binds them." end
+    if asked.length > 0 expl = "Ask the one question with an `if`: `if ".concat(tc.arena, asked).concat(tc.arena, " == null … end`. Or add `case _ =>` as the last arm, empty where there is nothing to do.") end
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_insert(), line, "", "case _ => ...", expl)
+end
+
+// The same for one whose arms name members of more fields than the search looks through (COVER_LOOKS): whether a value has no arm isn't
+// known, and the text says that.
+fn TCHint_match_too_many(tc: *TypeChecker, type_name: string, line: i64)
+    mut msg: string = "E_MATCH_EXHAUSTIVE: Match on a '".concat(tc.arena, type_name)
+    msg = msg.concat(tc.arena, "' has too many combinations of its fields to look through, so whether each has an arm isn't known.")
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_insert(), line, "", "case _ => ...",
+        "Add `case _ =>` as the last arm, also where the arms take every combination already.")
+end
+
+// --- Assignment to an immutable binding (E_ASSIGN_CONST) ---
+// `reason` is the symbol's imm_reason: WHY the binding is immutable. The fix
+// differs per kind and naming the wrong one costs the author a second error —
+// `const` becomes `mut`, but the parser rejects `for mut i` outright, so a
+// for-binding has no mut form at all and needs a fresh local instead.
+fn TCHint_assignment_constant(tc: *TypeChecker, name: string, reason: string, line: i64)
+    mut msg: string = "E_ASSIGN_CONST: cannot assign to '".concat(tc.arena, name)
+    msg = msg.concat(tc.arena, "' — it is an immutable binding.")
+    mut expl: string = ""
+    if reason.eq("for")
+        expl = "A for-loop binding rebinds on every iteration, and `for mut i` is rejected by the parser — there is no mutable form. Declare a `mut` local before the loop (to carry state across iterations) or inside the body (to vary it within one)."
+    elif reason.eq("pattern")
+        expl = "A pattern binding is immutable. The mutable form is the `if mut`/`while mut` pattern statement (`if mut Option.Some(v) = opt`) — a `case` arm has no `mut` payload spelling, so inside a `match` copy the binding into a `mut` local instead."
+    elif reason.eq("state")
+        expl = "A machine state (`Machine.State`) is a constant, not a variable. Drive the machine with its events (`t.go()`), which is what changes its `state` field."
+    else
+        expl = "Constants are immutable. To modify this variable, declare it with `mut` instead of `const`."
+    end
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_hint(), line, "", "", expl)
+end
+
+// A write that lands inside the binding's OWN storage (`p.x = 1`), as opposed
+// to a write to the binding itself. Same rule, same code — the wording differs
+// because the reader is looking at a field, and because the pointer carve-out
+// is the thing they need told: it is the reason this is not simply "const
+// means nothing may change".
+fn TCHint_assignment_const_storage(tc: *TypeChecker, name: string, reason: string, line: i64)
+    mut msg: string = "E_ASSIGN_CONST: cannot write into '".concat(tc.arena, name)
+    msg = msg.concat(tc.arena, "' — it is an immutable binding, and this write lands in its own storage.")
+    mut expl: string = ""
+    if reason.eq("pattern")
+        expl = "A pattern binding is immutable. Use the `if mut`/`while mut` form (`if mut Option.Some(v) = opt`), or copy the value into a `mut` local and write to that. A `const` protects what it NAMES, to any depth — a binding that IS a pointer is the exception, since it names the pointer and not the pointee."
+    else
+        expl = "Declare it with `mut` instead of `const`, or copy it into a `mut` local. A `const` protects what it NAMES, to any depth — so a pointer FIELD it owns is protected too. The exception is a `const` that IS a pointer: it names the pointer, not the pointee, so `const p: *Node` with `p.id = 1` stays legal (C's `T* const`)."
+    end
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_hint(), line, "", "", expl)
+end
+
+
+// Handing an immutable binding to a slot the callee writes through. Same code
+// as a direct write, because it is the same rule reached through a call: the
+// author sees `v.push(7)` and not the assignment inside, so the message names
+// the callee that does the writing.
+fn TCHint_const_receiver(tc: *TypeChecker, name: string, callee: string, reason: string, line: i64)
+    mut msg: string = "E_ASSIGN_CONST: cannot pass '".concat(tc.arena, name)
+    msg = msg.concat(tc.arena, "' to '")
+    msg = msg.concat(tc.arena, callee)
+    msg = msg.concat(tc.arena, "' — it is an immutable binding and that call writes through it.")
+    mut expl: string = ""
+    if reason.eq("for")
+        expl = "A for-loop binding rebinds on every iteration and has no mutable form. Declare a `mut` local and pass that instead."
+    elif reason.eq("pattern")
+        expl = "A pattern binding is immutable. Use the `if mut`/`while mut` form, or copy the value into a `mut` local and pass that."
+    else
+        expl = "Declare it with `mut` instead of `const`. Whether a call writes through its argument is read off what the callee does — its body; for a machine event, the transition, which moves the machine; for an FFI or `@extern` declaration, the pointers its `@writes(...)` marks name — not its signature, so a reading op on the same type (`v.at(0)`, `h.get(k)`) stays legal on a `const`."
+    end
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_hint(), line, "", "", expl)
+end
+
+// --- Unknown callee (E_UNKNOWN_FN) ---
+// The callee resolves to nothing: not a declared `fn`, not a local holding a
+// closure, and not one of the names codegen synthesizes (variant constructors,
+// machine events, @derive helpers, generic instantiations). `suggestion` is the
+// nearest declared function name, or "" when nothing was close enough — an
+// empty suggestion falls back to the missing-import reading, which is the other
+// half of this error's population.
+// @members says what the name's type declares, or is "".
+fn TCHint_unknown_fn(tc: *TypeChecker, name: string, suggestion: string, members: string, line: i64)
+    if TC_report_pkg_private(tc, name, line) return end
+    if TC_report_std_unimported(tc, name, line) return end
+    // `Err(…)`, `printf(…)`, `len(s)`, `String_len(s)`, `Vector_new()`: a name
+    // another language taught answers from the foreign-prior table with the
+    // Blitz form. A spelling suggestion would name the nearest DECLARED name,
+    // which for a foreign word is a coincidence (`String_len` → `String_new`).
+    const prior: string = ForeignPrior_name(tc.arena, PriorSite.Name, name)
+    if prior.length > 0
+        TypeChecker_error(tc, prior, line)
+        return
+    end
+    mut msg: string = "E_UNKNOWN_FN: no function named '".concat(tc.arena, name)
+    msg = msg.concat(tc.arena, "' is in scope.")
+    mut expl: string = ""
+    if suggestion.length > 0
+        expl = "Did you mean '".concat(tc.arena, suggestion)
+        expl = expl.concat(tc.arena, "'? ")
+    end
+    expl = expl.concat(tc.arena, members).concat(tc.arena, TC_unknown_name_import_hint(tc, name))
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_hint(), line, name, suggestion, expl)
+end
+
+// --- Unknown member of a namespace (E_UNKNOWN_FN, namespace population) ---
+// `File.open(...)` where `File` declares `openWrite` and `openAppend`: the
+// answer is the members the namespace has, rendered with their parameters.
+// `calls` is already quoted and joined; `first` is the full name of the first,
+// which the machine-readable fix carries.
+fn TCHint_unknown_fn_members(tc: *TypeChecker, name: string, owner: string, calls: string, first: string, line: i64)
+    if TC_report_pkg_private(tc, name, line) return end
+    if TC_report_std_unimported(tc, name, line) return end
+    const prior: string = ForeignPrior_name(tc.arena, PriorSite.Name, name)
+    if prior.length > 0
+        TypeChecker_error(tc, prior, line)
+        return
+    end
+    mut msg: string = "E_UNKNOWN_FN: no function named '".concat(tc.arena, name)
+    msg = msg.concat(tc.arena, "' is in scope. Did you mean ").concat(tc.arena, calls).concat(tc.arena, "?")
+    const expl: string = "`".concat(tc.arena, owner).concat(tc.arena, "` declares the members named above, shown with their parameters.")
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_hint(), line, name, first, expl)
+end
+
+// --- Unknown callee, but the mainstream name IS real here — as a FIELD
+// (E_UNKNOWN_FN, field-shaped population) ---
+// `Vec_len`/`String_len`/`HashMap_size`/`HashMap_count` and their siblings are
+// never a call in Blitz: the receiver carries a real `length` field, so the fix
+// is to read it, not to guess a similarly-spelled function that doesn't exist
+// either. `field` is always "length" today (TC_owner_method_field_synonym's one
+// answer), threaded through rather than hardcoded so a second field synonym
+// needs no new hint function.
+fn TCHint_unknown_fn_is_field(tc: *TypeChecker, name: string, field: string, line: i64)
+    // The foreign-prior table answers first, on every unknown-callee path, so
+    // one spelling gets one message whichever hint would otherwise have run.
+    const prior: string = ForeignPrior_name(tc.arena, PriorSite.Name, name)
+    if prior.length > 0
+        TypeChecker_error(tc, prior, line)
+        return
+    end
+    mut msg: string = "E_UNKNOWN_FN: no function named '".concat(tc.arena, name)
+    msg = msg.concat(tc.arena, "' is in scope.")
+    mut expl: string = "'".concat(tc.arena, field)
+    expl = expl.concat(tc.arena, "' is a FIELD here, not a method — read it directly off the receiver (`recv.")
+    expl = expl.concat(tc.arena, field)
+    expl = expl.concat(tc.arena, "`), with no call and no parentheses.")
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_hint(), line, name, field, expl)
+end
+
+// --- Unknown callee, but it's a MACHINE constructor that doesn't exist
+// (E_UNKNOWN_FN, machine-constructor population) ---
+// `Turnstile.new(...)` / `Turnstile_new(...)`: a machine has no constructor at
+// all — it is initialized with a struct literal naming its first state, the
+// same as any other struct. `machine` is the registered machine name
+// (TC_machine_new_synonym's one answer), so the suggested literal is
+// copy-pasteable rather than a generic "construct it somehow".
+fn TCHint_unknown_fn_is_machine_ctor(tc: *TypeChecker, name: string, machine: string, line: i64)
+    mut msg: string = "E_UNKNOWN_FN: no function named '".concat(tc.arena, name)
+    msg = msg.concat(tc.arena, "' is in scope.")
+    mut expl: string = "A machine has no constructor — it is a struct with a `state` field, initialized with a struct literal: `mut t = ".concat(tc.arena, machine)
+    expl = expl.concat(tc.arena, " { state: ")
+    expl = expl.concat(tc.arena, machine)
+    expl = expl.concat(tc.arena, ".<FirstState> }` (pick the state you want it to start in).")
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_hint(), line, name, "", expl)
+end
+
+// --- Naming a private declaration from outside its module (E_PRIVATE) ---
+// The module is DISPLAYED by its last path component. Internally it is a
+// canonical absolute directory (module identity is file identity), but printing
+// that would put the build machine's home directory into a diagnostic — and
+// therefore into any golden that pins one, which would then pass only on the
+// machine that recorded it.
+fn TCHint_private(tc: *TypeChecker, name: string, module: string, line: i64)
+    if TC_name_refused(tc, name) return end
+    mut shown: string = module
+    mut cut: i64 = -1
+    for i in 0 .. module.length
+        const c: i64 = module[i]
+        if c == 47 or c == 92
+            cut = i
+        end
+    end
+    if cut >= 0
+        shown = module.slice(tc.arena, cut + 1, module.length)
+    end
+    // A union's variant or a machine's state is named the way it is written.
+    mut msg: string = "E_PRIVATE: '".concat(tc.arena, TC_member_display(tc, name))
+    msg = msg.concat(tc.arena, "' is private to module '")
+    msg = msg.concat(tc.arena, shown)
+    msg = msg.concat(tc.arena, "'.")
+    const expl: string = "Blitz is private-by-default and a module is a DIRECTORY. Either mark the declaration `pub` (making it part of that module's API surface, so `blz doc` publishes it and consumers may depend on it), or move the caller into the same directory."
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_hint(), line, name, "pub ", expl)
+end
+
+// --- `??` on a payload-less Result (E_COALESCE_VOID) ---
+fn TCHint_coalesce_void(tc: *TypeChecker, left: *ASTNode, line: i64)
+    const msg: string = "E_COALESCE_VOID: '??' needs a value to substitute, and Result<void> has none."
+    const arena: *Arena = tc.arena
+    const f: string = ContractVerifier_postfix_operand(arena, left)
+    const expl: string = f"It carries a failure and nothing else. `{f}?` on a line of its own propagates the failure, `if const Error(e) = {f} … end` handles it here, and `_ = {f}` drops it on purpose."
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_hint(), line, "??", "?", expl)
+end
+
+// --- Address of a call result (E_ADDR_OF_CALL) ---
+fn TCHint_addr_of_call(tc: *TypeChecker, line: i64)
+    const msg: string = "E_ADDR_OF_CALL: cannot take the address of a call result."
+    const expl: string = "A call's value has no storage to point at. Bind it first, then take the address of the binding: `const v = f(...)` on its own line, then `&v` — which also makes the lifetime of what the pointer refers to visible at the call site."
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_hint(), line, "&", "", expl)
+end
+
+// --- An arena with no place, where a `*Arena` is declared (E_ADDR_OF_CALL) ---
+fn TCHint_arena_without_place(tc: *TypeChecker, e: *ASTNode)
+    const src: string = ContractVerifier_expr_str(tc.arena, e)
+    const msg: string = "E_ADDR_OF_CALL: a `*Arena` is declared here, and `".concat(tc.arena, src).concat(tc.arena, "` makes an `Arena` that nothing holds, so it has no address to give.")
+    const expl: string = "Bind it first: `mut a = ".concat(tc.arena, src).concat(tc.arena, "` on its own line, with `defer a.destroy()`, then give `&a`. A function that makes an arena for its caller returns the `Arena` itself, not a pointer to it.")
+    TypeChecker_error_with_fix(tc, msg, e.line, TCHintAction_hint(), e.line, "", "", expl)
+end
+
+// --- Address of any other value (E_ADDR_OF_VALUE) ---
+fn TCHint_addr_of_value(tc: *TypeChecker, e: *ASTNode, line: i64)
+    const src: string = ContractVerifier_expr_str(tc.arena, e)
+    mut what: string = TC_value_kind_text(tc, e)
+    if TC_is_union_tag(tc, e)
+        what = "a union's tag, which is read and never held"
+    elif e.type == NodeType.BinaryOp and e.lexeme.eq(".") and TC_is_bare_name(tc, e) == false
+        what = "a field of a temporary value"
+    end
+    const msg: string = "E_ADDR_OF_VALUE: `&".concat(tc.arena, TC_whole_text(tc, e)).concat(tc.arena, "` takes the address of ").concat(tc.arena, what).concat(tc.arena, ", which has no storage to point at.")
+    const expl: string = "Bind it first, then take the address of the binding: `const v = ".concat(tc.arena, src).concat(tc.arena, "` on its own line, then `&v`. `&` takes a place (a binding, a field, an element, a dereference) or a struct literal.")
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_hint(), line, "&", "", expl)
+end
+
+// --- A method that writes the copy it is called on (E_ADDR_OF_VALUE) ---
+fn TCHint_copy_write(tc: *TypeChecker, e: *ASTNode, callee: string, line: i64)
+    const src: string = ContractVerifier_expr_str(tc.arena, e)
+    mut msg: string = "E_ADDR_OF_VALUE: `".concat(tc.arena, callee).concat(tc.arena, "` writes the value it is called on, and `").concat(tc.arena, src)
+    msg = msg.concat(tc.arena, "` is a copy that nothing holds, so what it writes is lost.")
+    const expl: string = "Call it on the value itself: its field, its element, or a pointer to it (`b.list.push(x)`, `m.ref(k)?.push(x)`). To change the copy, bind it first: `mut v = ".concat(tc.arena, src).concat(tc.arena, "` on its own line, then call it on `v`.")
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_hint(), line, "", "", expl)
+end
+
+// --- `main` cannot return a Result (E_MAIN_RESULT) ---
+fn TCHint_main_result_return(tc: *TypeChecker, line: i64)
+    const msg: string = "E_MAIN_RESULT: 'main' cannot return a Result."
+    const expl: string = "`main` lowers to C's `int main(...)`, so there is nowhere for a Result to go. Two forms already cover it: declare `fn main() -> i64` and `return` an exit code, or write a plain `fn main()` and use `?` — a failing `?` in main exits non-zero after running the defers."
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_hint(), line, "Result", "i64", expl)
+end
+
+// --- A call to `main` (E_MAIN_ENTRY) ---
+@doc(
+    purpose: "Reject a call to `main`, as a plain call or a `spawn` target (E_MAIN_ENTRY)."
+    why: "`main` is the program's entry point: its C function is the process's `int main(int, char**)`, and the program's start makes its ambient arena before running it and destroys it after. A call from the program has neither the process's arguments nor that arena to give it — it reached GCC as `too few arguments to function 'main'`. What two places need is a function each calls."
+)
+fn TCHint_main_call(tc: *TypeChecker, line: i64)
+    const msg: string = "E_MAIN_ENTRY: `main` is the program's entry point — the program's start runs it once, and nothing in the program calls it."
+    const expl: string = "Move what both places need into a function of its own, and call that from `main` and from here."
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_hint(), line, "main", "", expl)
+end
+
+// --- A `pub` declaration exposing a private one (E_PRIV_LEAK) ---
+// Distinct from E_PRIVATE: nothing is being named from the wrong place. The
+// declaration is reachable and the type is not, so the call is unwritable by
+// anyone the `pub` was for.
+fn TCHint_priv_leak(tc: *TypeChecker, owner: string, leaked: string, line: i64)
+    mut msg: string = "E_PRIV_LEAK: public '".concat(tc.arena, owner)
+    msg = msg.concat(tc.arena, "' exposes private '")
+    msg = msg.concat(tc.arena, leaked)
+    msg = msg.concat(tc.arena, "'.")
+    const expl: string = "A consumer outside the module can reach the declaration but cannot name what it needs, so the call cannot be written. Either mark the exposed declaration `pub` too, or keep both private by dropping `pub` from the exposing one."
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_hint(), line, leaked, "pub ", expl)
+end
+
+// What to do where @field(actual) and the declared @field(declared) are two instantiations of one generic.
+fn TCHint_instances_differ(tc: *TypeChecker, declared: *Ty, actual: *Ty) -> string
+    mut adv: string = "Two instantiations of the generic `".concat(tc.arena, declared.base)
+    adv = adv.concat(tc.arena, "` are two different types, and nothing converts one into the other. Pass a `")
+    adv = adv.concat(tc.arena, Ty_source(tc.arena, Ty_pointee(tc.arena, declared)))
+    adv = adv.concat(tc.arena, "`, or change the declaration to `")
+    adv = adv.concat(tc.arena, Ty_source(tc.arena, Ty_pointee(tc.arena, actual)))
+    return adv.concat(tc.arena, "`.")
+end
+
+// The end of an advice that gives an i64, for an integer slot @field(slot): the step from there where an i64 may not fit.
+fn TCHint_from_i64(tc: *TypeChecker, slot: string) -> string
+    if TC_int_conv_preserves("i64", slot) return "." end
+    return ". That i64 goes into the slot by `checked(n)`, an Error where it doesn't fit `".concat(tc.arena, slot).concat(tc.arena, "`.")
+end
+
+// --- Shared: what to DO about a scalar-conversion mismatch ---
+// The same three pairs mean the same thing wherever a value meets a declared
+// type — a declaration (T047), an argument (E_ARG_TYPE), a return (T048) — so
+// the advice is written once. Two of them were already duplicated across two
+// builders; the float-into-integer case is the third, and it is the one that
+// most needs to name its escape hatch, because the check that produces it is
+// new and the author has no prior for `.toInt()`.
+//
+// Returns "" for a pair it does not answer, so each caller keeps its own
+// default for everything else.
+@doc(
+    purpose: "The fix-explanation for a scalar conversion mismatch, or \"\" when this pair is not one."
+    why: "One home for advice that three diagnostics give, so it cannot drift between them — the same reason the float-literal classification has one predicate."
+)
+fn TCHint_convert_advice(tc: *TypeChecker, declared: *Ty, actual: *Ty) -> string
+    // Two instantiations of one generic: `Vec<i64>` is not `Vec<string>`, and
+    // nothing converts one into the other.
+    if declared != null and actual != null and declared.base.eq(actual.base) and declared.args.length > 0 and actual.args.length > 0
+        if TC_type_args_agree(tc, declared, actual) == false return TCHint_instances_differ(tc, declared, actual) end
+    end
+    // Two pointers to different types: the pointee is a type, so there is no
+    // conversion to reach for, and the fixes are the ones that make the types
+    // agree — or `ptr`, the one slot that takes a pointer to anything.
+    if declared != null and actual != null and declared.ptrs > 0 and actual.ptrs > 0
+        if TC_same_type(tc, Ty_pointee(tc.arena, declared), Ty_pointee(tc.arena, actual)) == false
+            mut adv: string = "A pointer meets a pointer slot only when both point at the same type, and Blitz has no pointer cast: this one points at `"
+            adv = adv.concat(tc.arena, Ty_source(tc.arena, Ty_pointee(tc.arena, actual)))
+            adv = adv.concat(tc.arena, "` and the slot at `")
+            adv = adv.concat(tc.arena, Ty_source(tc.arena, Ty_pointee(tc.arena, declared)))
+            adv = adv.concat(tc.arena, "`. Pass a `")
+            adv = adv.concat(tc.arena, Ty_source(tc.arena, declared))
+            adv = adv.concat(tc.arena, "`, or declare the slot `")
+            adv = adv.concat(tc.arena, Ty_source(tc.arena, actual))
+            return adv.concat(tc.arena, "` — or `ptr` (the untyped pointer) where a pointer to anything is meant.")
+        end
+    end
+    // The scalar cases below are about plain names: a pointer to a number is
+    // not a number.
+    const dn: string = Ty_plain_name(declared)
+    const an: string = Ty_plain_name(actual)
+    if an.eq("string") and Ty_is_float(dn)
+        return "Parse it first — `s.toFloat()` returns `Result<f64>`; consume with `?` or `??`."
+    end
+    if an.eq("string") and TypeChecker_binop_numeric(dn)
+        return "Parse it first — `s.toInt()` returns `Result<i64>`; consume with `?` or `??`".concat(tc.arena, TCHint_from_i64(tc, dn))
+    end
+    if dn.eq("string") and Ty_is_float(an)
+        return "Convert it first with `String.fromFloat(arena, x)`."
+    end
+    if dn.eq("string") and Ty_int_width(an) > 0 and TC_int_conv_preserves(an, "i64") == false
+        return "Convert it first with `f\"{n}\"`: `String.fromInt` takes an `i64`, which can't hold every value of this one."
+    end
+    if TypeChecker_binop_numeric(an) and dn.eq("string")
+        return "Convert it first with `String.fromInt(arena, n)`."
+    end
+    if Ty_is_float(an) and TypeChecker_binop_numeric(dn) and Ty_is_float(dn) == false
+        return "A float does not fit an integer slot: the fraction would be discarded with no diagnostic (`const x: i64 = 1.5` bound 1, and `const x: u8 = 300.9` bound 44), and in C converting a value whose integral part does not fit is undefined. Truncate explicitly — `toInt_f64(x)` (import \"std/math.blz\") returns `Result<i64>` and reports NaN and out-of-range; consume with `?` or `??`".concat(tc.arena, TCHint_from_i64(tc, dn))
+    end
+    // A slot the language types `bool` — an `if`/`elif` condition, a match
+    // guard, a `require`/`ensure`/struct-`invariant` predicate — met a value
+    // that is not one. Blitz has no truthy/falsy coercion (unlike C, which is
+    // exactly the coercion this whole check exists to stop reaching GCC), so
+    // the fix is always an explicit comparison; which one depends on what the
+    // value actually is.
+    if dn.eq("bool") and an.eq("bool") == false
+        const k: string = TC_operand_kind_ty(tc, actual)
+        if k.eq("int") or k.eq("float")
+            return "Blitz has no truthy/falsy numbers — compare it explicitly: `n != 0`."
+        end
+        if k.eq("pointer") or k.eq("null")
+            return "Blitz has no truthy/falsy pointers — test it explicitly: `p != null`."
+        end
+        if k.eq("result")
+            return "A `Result` is not a bool — read whether it succeeded: `r.ok`."
+        end
+    end
+    return ""
+end
+
+// The advice for a value that meets a `Result` slot: build one. A
+// `Result<void>` carries nothing, so its success case is `Ok()` — "wrap it"
+// would tell the author to put the value inside a Result that has no room for it.
+fn TCHint_wrap_result(tc: *TypeChecker, declared: *Ty) -> string
+    if Ty_names_result_void(Ty_pointee(tc.arena, declared))
+        return "A `Result<void>` carries no value: `Ok()` is the success case, `".concat(tc.arena, TC_error_form(tc)).concat(tc.arena, "` the failure one.")
+    end
+    return "Wrap it: `Ok(...)` builds the success case, `".concat(tc.arena, TC_error_form(tc)).concat(tc.arena, "` the failure one.")
+end
+
+// --- Annotated declaration vs initializer (T047) ---
+// The message used to be assembled at the call site with no explanation. It now
+// lives here so it can say what to DO, and so the Result case — by far the most
+// common way to trip this, now that the check sees it at all — points at the
+// operators that exist for exactly this.
+fn TCHint_decl_type(tc: *TypeChecker, var_name: string, declared: *Ty, actual: *Ty, line: i64)
+    mut msg: string = "T047: '".concat(tc.arena, var_name)
+    msg = msg.concat(tc.arena, "' is declared ")
+    msg = msg.concat(tc.arena, TC_ty_display(tc, declared))
+    msg = msg.concat(tc.arena, " but its initializer is ")
+    msg = msg.concat(tc.arena, TC_ty_display(tc, actual))
+    msg = msg.concat(tc.arena, ".")
+    mut expl: string = "Blitz does not convert between unrelated types implicitly."
+    if Ty_base_name(actual).eq("Result")
+        expl = "A `Result<T>` is not a T — it is the value OR an error. Unwrap it: `?` propagates the error to the caller (whose return type must also be `Result<U>`), `??` substitutes a default, or `match` handles both arms."
+    end
+    if Ty_base_name(declared).eq("Result")
+        expl = TCHint_wrap_result(tc, declared)
+    end
+    const conv: string = TCHint_convert_advice(tc, declared, actual)
+    if conv.length > 0
+        expl = conv
+    end
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_hint(), line, "", "", expl)
+end
+
+// --- Returned expression vs declared return type (T048) ---
+// Assembled here, like its two siblings, so the conversion advice reaches the
+// third position too. A `return` was the one place that stated the mismatch and
+// then said nothing about what to do with it.
+fn TCHint_return_type(tc: *TypeChecker, fn_name: string, declared: *Ty, actual: *Ty, line: i64)
+    mut msg: string = "T048: '".concat(tc.arena, fn_name)
+    msg = msg.concat(tc.arena, "' is declared to return ")
+    msg = msg.concat(tc.arena, TC_ty_display(tc, declared))
+    msg = msg.concat(tc.arena, " but this returns ")
+    msg = msg.concat(tc.arena, TC_ty_display(tc, actual))
+    msg = msg.concat(tc.arena, ".")
+    if tc.closure_depth > 0 and tc.closure_named.length > 0
+        // No `return` of the author's: the one value is what the function gives.
+        msg = "T048: `".concat(tc.arena, tc.closure_named).concat(tc.arena, "` returns ").concat(tc.arena, TC_ty_display(tc, actual))
+        msg = msg.concat(tc.arena, ", and the parameter it fills takes a function that returns ").concat(tc.arena, TC_ty_display(tc, declared)).concat(tc.arena, ".")
+    end
+    mut expl: string = "Blitz does not convert between unrelated types implicitly."
+    if Ty_base_name(declared).eq("Result")
+        expl = TCHint_wrap_result(tc, declared)
+    end
+    const conv: string = TCHint_convert_advice(tc, declared, actual)
+    if conv.length > 0
+        expl = conv
+    end
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_hint(), line, "", "", expl)
+end
+
+// --- Struct-literal field value vs declared field type (T053) ---
+// The FOURTH position a value meets a declared type, and the last one that was
+// unchecked: `P { n: 2.7 }` bound 2 in silence while the same value bound to an
+// annotated local, passed as an argument or returned was rejected. A field
+// declaration is an annotation like any other, so it gets the same predicate
+// and the same advice.
+fn TCHint_field_init_type(tc: *TypeChecker, sname: string, field: string, declared: *Ty, actual: *Ty, line: i64)
+    mut msg: string = "T053: field '".concat(tc.arena, field)
+    msg = msg.concat(tc.arena, "' of '")
+    msg = msg.concat(tc.arena, sname)
+    msg = msg.concat(tc.arena, "' is declared ")
+    msg = msg.concat(tc.arena, TC_ty_display(tc, declared))
+    msg = msg.concat(tc.arena, " but this value is ")
+    msg = msg.concat(tc.arena, TC_ty_display(tc, actual))
+    msg = msg.concat(tc.arena, ".")
+    mut expl: string = "Blitz does not convert between unrelated types implicitly."
+    if Ty_base_name(declared).eq("Result")
+        expl = TCHint_wrap_result(tc, declared)
+    end
+    const conv: string = TCHint_convert_advice(tc, declared, actual)
+    if conv.length > 0
+        expl = conv
+    end
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_hint(), line, "", "", expl)
+end
+
+// --- Assignment target vs assigned value (T054) ---
+// The FIFTH position, and the one that had no check at all: `x = 1.5` on an
+// `x: i64` bound 1, and `x = "str"` reached GCC as "incompatible types when
+// assigning" pointing at lib/preamble.h — runtime internals, for a mistake on
+// the author's own line.
+fn TCHint_assign_type(tc: *TypeChecker, declared: *Ty, actual: *Ty, line: i64)
+    mut msg: string = "T054: this assignment target is ".concat(tc.arena, TC_ty_display(tc, declared))
+    msg = msg.concat(tc.arena, " but the value is ")
+    msg = msg.concat(tc.arena, TC_ty_display(tc, actual))
+    msg = msg.concat(tc.arena, ".")
+    mut expl: string = "Blitz does not convert between unrelated types implicitly."
+    const conv: string = TCHint_convert_advice(tc, declared, actual)
+    if conv.length > 0
+        expl = conv
+    end
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_hint(), line, "", "", expl)
+end
+
+// --- A slot whose type the LANGUAGE fixes (T055) ---
+// The five positions above are all slots an AUTHOR declared a type for. A
+// language-fixed slot — a `for` range bound, an index, a range-pattern endpoint
+// — has a declared type too; nobody was asking about it. `for i in 0 .. 2.7`
+// ran and printed 0 1 2, and `v.data[2.7]` reached GCC pointing at the
+// expansion of `println`. The slot is NAMED in the message because, unlike a
+// declaration, there is no identifier for the author to look up.
+fn TCHint_fixed_slot_type(tc: *TypeChecker, slot: string, declared: *Ty, actual: *Ty, line: i64)
+    mut msg: string = "T055: ".concat(tc.arena, slot)
+    msg = msg.concat(tc.arena, " is ")
+    msg = msg.concat(tc.arena, TC_ty_display(tc, declared))
+    msg = msg.concat(tc.arena, " but the value is ")
+    msg = msg.concat(tc.arena, TC_ty_display(tc, actual))
+    msg = msg.concat(tc.arena, ".")
+    mut expl: string = "The language fixes this slot's type, so it is not the author's to choose."
+    const conv: string = TCHint_convert_advice(tc, declared, actual)
+    if conv.length > 0
+        expl = conv
+    end
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_hint(), line, "", "", expl)
+end
+
+// The same for a pattern, named by @field(what), that is of the type @field(want) where the `match` is on @field(scrutinee), of
+// the type @field(t). Where that is a pointer to one, the mend is to match what it points at.
+fn TCHint_pattern_type(tc: *TypeChecker, what: string, want: *Ty, t: *Ty, scrutinee: *ASTNode, line: i64)
+    if t.ptrs != 1 or t.base.eq(want.base) == false
+        TCHint_fixed_slot_type(tc, what, want, t, line)
+        return
+    end
+    mut value: string = "*".concat(tc.arena, ContractVerifier_expr_str(tc.arena, scrutinee))
+    if scrutinee.type == NodeType.UnaryOp and scrutinee.lexeme.eq("&") value = ContractVerifier_expr_str(tc.arena, scrutinee.right) end
+    mut m: string = "T055: ".concat(tc.arena, what).concat(tc.arena, " is ").concat(tc.arena, TC_ty_display(tc, want))
+    m = m.concat(tc.arena, " but the value is ").concat(tc.arena, TC_ty_display(tc, t)).concat(tc.arena, ".")
+    TypeChecker_error_with_fix(tc, m, line, TCHintAction_hint(), line, "", "", "`match` never reads through a pointer. Match what it points at: `match ".concat(tc.arena, value).concat(tc.arena, "`."))
+end
+
+// T055 for the pattern @field(text) in a `match` on @field(scrutinee), a machine's value or a pointer to one, of type @field(t). The
+// dot reads the state through a pointer as well.
+fn TCHint_pattern_of_machine(tc: *TypeChecker, text: string, t: *Ty, scrutinee: *ASTNode, line: i64)
+    const name: string = TC_ty_display(tc, Ty_with_ptrs(tc.arena, t, 0))
+    mut of: *ASTNode = scrutinee
+    if scrutinee.type == NodeType.UnaryOp and scrutinee.lexeme.eq("*") and scrutinee.left != null of = scrutinee.left end
+    mut msg: string = "T055: a match on the machine '".concat(tc.arena, name).concat(tc.arena, "' is tested by the pattern '").concat(tc.arena, text)
+    msg = msg.concat(tc.arena, "', and a machine's value is told by its `state`.")
+    const how: string = "Match the state: `match ".concat(tc.arena, ContractVerifier_expr_str(tc.arena, of)).concat(tc.arena, ".state`.")
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_hint(), line, "", "", how)
+end
+
+// --- A slot's value with no value or no type (E_VOID_VALUE, E_TYPE_UNRESOLVED) ---
+// @field(t) is `void` for a call that returns none, null for an expression the
+// checker cannot type (TC_check_slot_value); @field(declared) is the slot's type, or
+// null where the value is read by no slot: what a `match` reads, a builtin's argument.
+fn TCHint_slot_value_untyped(tc: *TypeChecker, e: *ASTNode, t: *Ty, declared: *Ty)
+    // Reported at the call (E_UFCS_CLOSURE).
+    if ASTNode_has_closure_arg(e) and TC_receiver_is_param(tc, e) return end
+    const src: string = ContractVerifier_expr_str(tc.arena, e)
+    mut into: string = "a value is read here"
+    if declared != null into = "a `".concat(tc.arena, TC_ty_display(tc, declared)).concat(tc.arena, "` is declared here") end
+    const try_void: bool = e.type == NodeType.UnaryOp and e.lexeme.eq("?") and TC_is_result_void(TC_canonical_value_type(tc, e.right))
+    if t != null or try_void or TC_call_returns_none(tc, e)
+        mut v: string = "E_VOID_VALUE: ".concat(tc.arena, into).concat(tc.arena, ", and `").concat(tc.arena, src)
+        mut how: string = "Call it on a line of its own, and give the slot a value of its own type."
+        if try_void
+            v = v.concat(tc.arena, "` has no value: the Result it reads is a `Result<void>`, a success or a failure and nothing more.")
+            how = "Write the `?` on a line of its own, and give the slot a value of its own type; to return a value beside the failure, declare the function `-> Result<T>`."
+        else
+            v = v.concat(tc.arena, "` returns nothing.")
+        end
+        TypeChecker_error_with_fix(tc, v, e.line, TCHintAction_hint(), e.line, "", "", how)
+        return
+    end
+    mut m: string = "E_TYPE_UNRESOLVED: ".concat(tc.arena, into).concat(tc.arena, ", and `").concat(tc.arena, src)
+    mut fix: string = "Write a value whose type is known where it is made: a binding, a field or a call that declares one."
+    const kind: string = TC_named_type_kind(tc, e)
+    if kind.length > 0
+        m = m.concat(tc.arena, "` is the name of a type, not a value of one.")
+        fix = "A value of a type is built: a struct's is `Name { field: value }`, an enum's or a machine state's `Name.Member`, a union's `Name.Variant(payload)`."
+    elif e.type == NodeType.Identifier and e.lexeme.eq("_")
+        m = m.concat(tc.arena, "` names no value.")
+        fix = "`_` is the pattern that matches anything (`case _ =>`) and the target that drops a Result (`_ = f()`). Neither can be read: bind the value to a name."
+    else
+        m = m.concat(tc.arena, "` has no type the checker can tell, so nothing says it fits.")
+    end
+    TypeChecker_error_with_fix(tc, m, e.line, TCHintAction_hint(), e.line, "", "", fix)
+end
+
+// Is @field(e) a call of a function registered with no return, as the runtime's
+// `a.destroy()` is?
+fn TC_call_returns_none(tc: *TypeChecker, e: *ASTNode) -> bool
+    mut name: string = ""
+    if e.type == NodeType.FunctionCall name = e.lexeme end
+    if e.type == NodeType.MethodCall name = TC_ufcs_call_name(tc, e) end
+    return name.length > 0 and FnSigRegistry_has(tc.fn_sigs, name) and FnSigRegistry_ret(tc.fn_sigs, name) == null
+end
+
+// The kind of declaration a bare name denotes when it is a TYPE's and no
+// binding has it ("struct", "scalar", ...), or "" for any other expression.
+fn TC_named_type_kind(tc: *TypeChecker, e: *ASTNode) -> string
+    if e.type != NodeType.Identifier or TC_ident_is_binding(tc, e) return "" end
+    if TypeChecker_is_scalar_field_type(e.lexeme) return "scalar" end
+    return TC_type_decl_kind(tc, e.lexeme)
+end
+
+// --- `??` on a left side that can never be missing (E_COALESCE_LHS) ---
+// The neighbour of E_COALESCE_VOID: that one has a Result whose payload does
+// not exist, this one has no failure channel at all. `2.7 ?? 1` reached GCC
+// inside BLITZ_COALESCE_PTR — a macro the author never wrote — because the
+// lowering picks its branch from the LHS type and had no branch for "neither".
+fn TCHint_coalesce_lhs(tc: *TypeChecker, actual: *Ty, line: i64)
+    mut msg: string = "E_COALESCE_LHS: '??' substitutes for a value that may be MISSING, and ".concat(tc.arena, TC_ty_display(tc, actual))
+    msg = msg.concat(tc.arena, " is always present.")
+    const expl: string = "The left side of `??` must be a `Result<T>` (substitute for the error) or a pointer (substitute for null). Drop the `??`, or make the left side fallible."
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_hint(), line, "", "", expl)
+end
+
+// --- Argument type mismatch (E_ARG_TYPE) ---
+// Positions are reported 1-based: an author counts arguments from one, and the
+// message is read next to the call as written, not next to the AST.
+// Inside an instance walk both sides already name the instance's types
+// (`Vec<string>*`, not the template's `Vec<T>*`): each was read into them once,
+// where it was written (TC_inst_ty), so it is not substituted again here.
+fn TCHint_arg_type(tc: *TypeChecker, callee: string, idx: i64, arg: *ASTNode, declared: *Ty, actual: *Ty, line: i64)
+    // A closure parameter's type is the phantom `__fn_type__`, which names no
+    // signature: the message reads the signature the callee's declaration writes.
+    const closure_slot: bool = declared != null and Ty_is_fn_phantom(declared.base)
+    mut shown: string = TC_ty_display(tc, declared)
+    if closure_slot
+        const w: string = TC_closure_param_source(tc, callee, idx)
+        if w.length > 0 shown = w end
+    end
+    // `displace(place, v)` hands its callee `v` first (Parser_displaceForm).
+    mut at: i64 = idx + 1
+    if callee.eq("displace") at = 2 - idx end
+    mut msg: string = "E_ARG_TYPE: argument ".concat(tc.arena, String.fromInt(tc.arena, at))
+    msg = msg.concat(tc.arena, " of '")
+    msg = msg.concat(tc.arena, callee)
+    msg = msg.concat(tc.arena, "' is declared '")
+    msg = msg.concat(tc.arena, shown)
+    msg = msg.concat(tc.arena, "' but got '")
+    msg = msg.concat(tc.arena, TC_ty_display(tc, actual))
+    msg = msg.concat(tc.arena, "'")
+    mut expl: string = "Blitz does not convert between strings, booleans, and numbers implicitly."
+    const conv: string = TCHint_convert_advice(tc, declared, actual)
+    if conv.length > 0
+        expl = conv
+    end
+    if closure_slot and Ty_names_fn_phantom(actual)
+        expl = "A closure fills a closure parameter only with the parameter's signature exactly — the same parameter types in the same order, and the same return — because the callee calls it with values of those types. Change the closure's parameters or return to the declared ones."
+    end
+    // Two DECLARED types that are simply different declarations. The default
+    // explanation is about numeric/string conversion and reads as nonsense next
+    // to `declared 'Foo*' but got 'Bar*'` — the author converted nothing and
+    // there is no conversion to reach for.
+    const db: string = Ty_base_name(declared)
+    const ab: string = Ty_base_name(actual)
+    const dp: bool = declared != null and declared.ptrs > 0
+    const ap: bool = actual != null and actual.ptrs > 0
+    const dk: string = TC_type_decl_kind(tc, db)
+    const ak: string = TC_type_decl_kind(tc, ab)
+    // Same declaration on both sides: the mismatch is the POINTER, not the type.
+    // Saying "'P' is a struct and 'P' is a different struct" is worse than the
+    // generic explanation it replaced — the emission gate caught it on
+    // test_argtype_ptr_bad, where the old and new hints differed.
+    // Nor is it where the type arguments differ: the address of a `Vec<i64>` is no `*Vec<string>`.
+    const instances: bool = db.eq(ab) and TC_type_args_agree(tc, declared, actual) == false
+    if instances
+        expl = TCHint_instances_differ(tc, declared, actual)
+    elif db.eq(ab) and ap and dp == false
+        expl = "'".concat(tc.arena, db)
+        expl = expl.concat(tc.arena, "' is declared BY VALUE here, and a pointer does not satisfy a value slot — Blitz has no auto-deref. Pass the value itself, or declare the parameter `*")
+        expl = expl.concat(tc.arena, db)
+        expl = expl.concat(tc.arena, "`.")
+    elif db.eq(ab) and dp and ap == false
+        // The reverse: a value where a pointer is declared. Only an `Arena`
+        // value is auto-referenced (CodeGen_autoref_arena_arg), and that case
+        // never reaches here — so the `&` is the author's to write.
+        expl = "'".concat(tc.arena, db)
+        expl = expl.concat(tc.arena, "' is declared as a POINTER here, and a value does not satisfy a pointer slot — only an `Arena` value is auto-referenced. Pass its address (`&x`), or declare the parameter by value.")
+    elif dk.length > 0 and ak.length > 0 and db.eq(ab) == false
+        expl = "'".concat(tc.arena, db)
+        expl = expl.concat(tc.arena, "' is a ")
+        expl = expl.concat(tc.arena, dk)
+        expl = expl.concat(tc.arena, " and '")
+        expl = expl.concat(tc.arena, ab)
+        expl = expl.concat(tc.arena, "' is a different ")
+        expl = expl.concat(tc.arena, ak)
+        expl = expl.concat(tc.arena, " — Blitz types are nominal, so there is no conversion between them. Pass a value of the declared type, or change the parameter.")
+    end
+    if closure_slot
+        expl = "A `fn(...) -> R` parameter takes a closure literal written at the call (`fn(x) return x + 1 end`), or the name of a function or of a closure parameter of your own. A value is not a function, so there would be nothing to call."
+        if arg != null and arg.type == NodeType.Identifier and TC_callee_decl(tc, arg.lexeme) != null
+            expl = "`".concat(tc.arena, arg.lexeme).concat(tc.arena, "` is a local or a parameter here, and it hides the function '").concat(tc.arena, arg.lexeme).concat(tc.arena, "': rename it, and the name is the function's again.")
+        elif arg != null and arg.type == NodeType.FunctionCall and arg.children.length == 0 and UnionVariantRegistry_parent(tc.union_variants_reg, arg.lexeme).length > 0
+            // The bare name of a variant that carries a payload (E_VARIANT_PAYLOAD).
+            const made: string = ASTNode_member(arg)
+            expl = "`".concat(tc.arena, made).concat(tc.arena, "` builds a value and is no function of its own: write the closure that builds it, `fn(x) return ").concat(tc.arena, made).concat(tc.arena, "(x) end`.")
+        end
+    end
+    // The call is the one a function's name stands for: there is no argument of
+    // the author's to change.
+    if tc.closure_depth > 0 and tc.closure_named.length > 0
+        expl = "To hand `".concat(tc.arena, tc.closure_named).concat(tc.arena, "` another value, write the closure that makes it: `fn(x) return ").concat(tc.arena, tc.closure_named).concat(tc.arena, "(...) end`. ").concat(tc.arena, expl)
+    end
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_hint(), line, "", "", expl)
+end
+
+@doc(
+    purpose: "The closure type parameter @field(idx) of the function @field(callee) declares, as its author writes it (`fn(i64, *Node) -> bool`); \"\" when the callee has no declaration to read or that parameter is not a closure."
+    why: "The signature registry holds a closure parameter as the phantom type, which carries no signature, so a message that names the slot reads the written type off the declaration."
+)
+fn TC_closure_param_source(tc: *TypeChecker, callee: string, idx: i64) -> string
+    const d: *ASTNode = TC_callee_decl(tc, callee)
+    if d == null or idx < 0 or idx >= d.children.length or d.children[idx] == null return "" end
+    return TC_fn_type_source(tc, d.children[idx].condition)
+end
+
+// The closure type the written type node @field(t) spells, as its author writes
+// it: `fn(T1, T2) -> R`, a closure parameter of one written the same way; ""
+// for a node that is not a closure type.
+fn TC_fn_type_source(tc: *TypeChecker, t: *ASTNode) -> string
+    if ASTNode_is_fn_type(t) == false return "" end
+    mut out: string = "fn("
+    for i in 0 .. t.children.length
+        if i > 0 out = out.concat(tc.arena, ", ") end
+        const c: *ASTNode = t.children[i]
+        if ASTNode_is_fn_type(c)
+            out = out.concat(tc.arena, TC_fn_type_source(tc, c))
+        else
+            out = out.concat(tc.arena, Ty_source(tc.arena, TC_denotes(tc, c)))
+        end
+    end
+    out = out.concat(tc.arena, ")")
+    if t.condition != null
+        out = out.concat(tc.arena, " -> ").concat(tc.arena, Ty_source(tc.arena, TC_denotes(tc, t.condition)))
+    end
+    return out
+end
+
+// --- Arithmetic operand type mismatch (T044) ---
+// `n + "oops"`, `s - 1`, `flag * 2` — arithmetic is defined on numeric types
+// only. Blitz has NO string '+' (String_concat / f-strings are the one way to
+// concatenate, Golden Rule #6), so the '+'-with-string case gets a targeted
+// fix hint instead of the generic message.
+fn TCHint_binop_type_mismatch(tc: *TypeChecker, op: string, lt: string, rt: string, line: i64)
+    mut msg: string = "T044: arithmetic operator '".concat(tc.arena, op)
+    msg = msg.concat(tc.arena, "' requires numeric operands, got '")
+    msg = msg.concat(tc.arena, lt)
+    msg = msg.concat(tc.arena, "' and '")
+    msg = msg.concat(tc.arena, rt)
+    msg = msg.concat(tc.arena, "'")
+    mut expl: string = "Arithmetic (+, -, *, /, %) is defined on numeric types only (i64, f64, ...)."
+    if op.eq("+") and (lt.eq("string") or rt.eq("string"))
+        expl = "Blitz does not concatenate strings with '+'. Use `a.concat(arena, b)` or an f-string `f\"{a}{b}\"`; convert numbers first with `String.fromInt(arena, n)`."
+    end
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_hint(), line, "", "", expl)
+end

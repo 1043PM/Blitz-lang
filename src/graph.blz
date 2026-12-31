@@ -1,0 +1,2082 @@
+// --- `blitz graph dump|patch` — CAS-preconditioned, transactionally
+// verified, decl-granularity text patching for AI agents. ---
+//
+// Design lock: R19
+//
+// TEXT is the source of truth; the
+// graph is a derived view + patch protocol. Untouched decls stay byte-identical
+// (the splicer never regenerates code). Node IDs are semantic paths
+// (`fn:factorial`), not content hashes. CAS at two grains (per-decl `expect=`
+// hash + optional whole-file hash). A patch lands ONLY if the full pipeline
+// passes: parse → typecheck → V/L/C verifiers → codegen probe.
+//
+// Lock protocol: `<file>.tmp~` is created with File_createExclusive at
+// patch start — the tmp file IS the lock. File_rename over the target commits
+// and releases it; every failure path removes it (defer). Locks older than
+// 300 s are considered stale (crashed patcher) and broken with a fresh create.
+
+import "std/crypto.blz"
+import "src/cg_probe.blz"
+import "src/json_emit.blz"
+import "src/diag_ablate.blz"
+import "src/parser.blz"
+import "src/tc_templates.blz"
+import "src/typechecker.blz"
+import "src/codegen.blz"
+import "src/verifier.blz"
+import "src/lifetime_checker.blz"
+import "src/lc_told.blz"
+import "src/contract_verifier.blz"
+import "src/error_collector.blz"
+import "src/lexer.blz"
+import "std/os.blz"
+import "std/process.blz"
+import "src/cli_flags.blz"
+
+allow env, fs, time, unsafe
+allow proc exec("/usr/bin/gcc")
+allow proc exec("/usr/lib/gcc/**")
+allow proc exec("/usr/libexec/gcc/**")
+
+// The C flags that are part of Blitz's semantics (-fwrapv: signed overflow
+// wraps instead of being undefined behaviour; -ffp-contract=off: a float
+// multiply and add are two roundings in every build). The twin of BLZ_CSEM in
+// tools/cflags.sh, which every gcc invocation in the launcher and tools passes;
+// tools/lint_cflags.sh fails `blz check` when the two copies disagree. The gate
+// below only runs -fsyntax-only, where the flag changes nothing, but it is a
+// compilation of emitted C and the rule has no exemptions to remember.
+const BLZ_CSEM: string = "-fwrapv -ffp-contract=off"
+
+// ── Data shapes ────────────────────────────────────────────────────────────
+
+// A file split on '\n'. Lines KEEP any trailing '\r' so Graph_join_lines
+// round-trips byte-identically; hashing strips '\r' for CRLF stability.
+
+@doc(
+    purpose: "A file (or payload) as a line array, splittable and re-joinable byte-for-byte."
+    why: "Lines retain their trailing '\\r' so a join round-trips the exact original bytes — CRLF files patch without silent LF conversion. Hashing strips '\\r' separately so the content hash stays EOL-independent. @field(items) @field(length)"
+)
+struct GraphLines
+    items: Vec<string>
+    length: i64
+end
+
+@doc(
+    purpose: "One indexed top-level decl: its semantic id, line span, and content hash."
+    why: "The id (@field(id), e.g. \"fn:factorial\") is a SEMANTIC path, not a content hash, so an agent's cached id survives edits. @field(hash) is the CAS token an agent presents as expect= to prove it read the current version. @field(dup) flags a colliding id so a patch refuses rather than splice the wrong one."
+)
+struct GraphDecl
+    id: string
+    kind: string
+    name: string
+    line: i64
+    end_line: i64
+    hash: string
+    sig: string
+    dup: bool
+    // Whether the declaration carries `pub`. Emitted so an agent can read a
+    // file's API surface without re-deriving it from `sig` text — the whole
+    // point of the graph being a structured view rather than a grep.
+    is_pub: bool
+    // A function's parameter marks as written on its declaration, one per
+    // (annotation, parameter), `\n`-joined: `@path(path)`, `@writes(path)`,
+    // `@host(peer)`, `@release(file)`. "" for every other decl. Emitted as the
+    // `marks` array, so an agent reads which parameter a grant governs, and
+    // which file the function writes, off the index rather than the text.
+    marks: string
+end
+
+@doc(
+    purpose: "The derived view of a file: its lines, a whole-file hash, and every top-level decl."
+    why: "Text is the source of truth — this index is a query/patch VIEW over @field(lines), never a regenerable AST. @field(file_hash) is the coarse-grain CAS token (whole-file precondition); per-decl hashes are the fine grain. @field(parse_ok)/@field(errors) let a caller reject an unparseable target before any patch."
+)
+struct GraphIndex
+    file_path: string
+    file_hash: string
+    lines: GraphLines
+    decls: Vec<GraphDecl>
+    parse_ok: bool
+    errors: *ErrorList
+end
+
+@doc(
+    purpose: "One parsed patch operation — a verb, its target/anchor, CAS token, and resolved span."
+    why: "Carries the CAS precondition (@field(expect)) an agent must supply for replace/delete, so a stale edit is refused before any byte moves. @field(anchor) is a computed sort key that lets ops apply bottom-up (later spans first) so earlier line numbers stay valid across a multi-op transaction. @field(err) is a parse-error channel so a malformed opspec fails the whole batch, never applies partially."
+)
+struct GraphOp
+    verb: string          // replace | insert | delete
+    target: string        // replace/delete: decl id
+    after: string         // insert: anchor decl id ("" with append)
+    append: bool
+    expect: string        // required h16 for replace/delete
+    payload_path: string
+    payload_lines: GraphLines
+    has_payload: bool
+    op_index: i64
+    anchor: i64           // sort key: start_line (replace/delete) or anchor end_line (insert)
+    start_line: i64
+    end_line: i64
+    err: string           // opspec parse error ("" = ok)
+    rejected: bool        // --partial: precondition/docs rejection (op excluded, txn continues)
+    rej_phase: string
+    rej_code: string
+    rej_msg: string
+    rej_line: i64
+    cand_start: i64       // post-splice span in the candidate (1-based; 0/-1 = no lines)
+    cand_end: i64
+end
+
+@doc(
+    purpose: "One structured gate diagnostic: stage prefix, code, message, candidate line, optional fix, and the op it blames."
+    why: "The gate used to print JSON directly, which made per-op culprit attribution and quiet re-verification (--partial isolation) impossible. Collected form first, emission second. @field(op) is the attributed op_index (-1 = global/interaction — no single op's span or decl name explains it)."
+)
+struct GateError
+    prefix: string        // id prefix: g_parse_ | g_sem_ | g_v_ | g_l_ | g_c_ | g_cg_ | g_gcc_ | g_sh_ | g_pre_
+    code: string
+    message: string
+    line: i64
+    // The file the diagnostic is in, when the stage recorded it ("": unknown).
+    file: string
+    // The diagnostic's explanation as the compiler prints it on a `hint:` line,
+    // whether or not it comes with an applicable edit (has_fix).
+    hint: string
+    // What the human printer appends to the message on its line ("": nothing).
+    tail: string
+    has_fix: bool
+    fix_action: string
+    fix_line: i64
+    fix_old: string
+    fix_new: string
+    fix_expl: string
+    op: i64
+end
+
+@doc(
+    purpose: "The outcome of one full-pipeline verification of a candidate: pass/fail, failing stage, and collected diagnostics."
+    why: "Return-value form of the transactional gate so callers choose what to do with a failure: the default path prints it (same JSON as always), the --partial path stays quiet and uses it to isolate which op broke the build."
+)
+struct GateResult
+    ok: bool
+    phase: string         // parse | typecheck | verify | codegen | gate
+    errors: Vec<GateError>
+end
+
+@doc(
+    purpose: "Per-op verdict of a --partial transaction: applied, rejected (with the errors that prove it), or skipped on conflict."
+    why: "The fleet contract: N agents submit ops, each gets back ITS verdict instead of one shared all-or-nothing failure. status 'rejected' = the op fails alone; 'skipped_conflict' = it verifies alone but breaks the build only in combination with an earlier-accepted op (e.g. two agents adding the same helper)."
+)
+struct OpOutcome
+    op_index: i64
+    status: string        // applied | rejected | skipped_conflict
+    phase: string
+    errors: Vec<GateError>
+end
+
+// ── Small helpers ──────────────────────────────────────────────────────────
+
+fn Graph_empty_lines(arena: *Arena) -> GraphLines
+    return GraphLines { items: Vec.filled(arena, 1, ""), length: 0 }
+end
+
+@path(path)
+fn Graph_rm_quiet(path: string)
+    mut r: Result<void> = File.remove(path)
+    if r.ok
+        return
+    end
+end
+
+// defer-target: remove the tmp/lock file unless it was already released — by
+// the commit rename consuming it, or by the dry-run early removal. Guarded by
+// a flag so a freshly-acquired lock from a RACING patcher is never deleted
+// after ours is gone.
+@path(path)
+fn Graph_rm_unless(path: string, released: *bool)
+    if raw(released[0])
+        return
+    end
+    Graph_rm_quiet(path)
+end
+
+fn Graph_strip_cr(arena: *Arena, s: string) -> string
+    const l: i64 = s.length
+    if l > 0 and s[l - 1] == 13
+        return s.slice(arena, 0, l - 1)
+    end
+    return s
+end
+
+// 16-hex content hash: SHA-1 truncated to 64 bits. CAS against staleness;
+// stronger than checksum-grade djb2 at zero extra FFI cost.
+@doc(
+    purpose: "The 16-hex CAS token for a piece of text: SHA-1 truncated to 64 bits."
+    why: "This is the compare-and-swap identity an agent presents as expect= — a collision would let a stale edit land, so SHA-1 (not a checksum-grade djb2) buys 64 bits of collision resistance at no extra FFI cost. Callers hash a CR-stripped span, so the token is identical for the same content under LF or CRLF."
+)
+fn Graph_hash16(arena: *Arena, text: string) -> string
+    const hex: string = Crypto.sha1Hex(arena, text)
+    if hex.length < 16
+        return hex
+    end
+    return hex.slice(arena, 0, 16)
+end
+
+fn Graph_split_lines(arena: *Arena, source: string) -> GraphLines
+    const len: i64 = source.length
+    mut n: i64 = 0
+    for i in 0 .. len
+        if source[i] == 10
+            n = n + 1
+        end
+    end
+    mut items: Vec<string> = Vec.filled(arena, n + 2, "")
+    mut count: i64 = 0
+    mut start: i64 = 0
+    for i in 0 .. len
+        if source[i] == 10
+            items[count] = source.slice(arena, start, i)
+            count = count + 1
+            start = i + 1
+        end
+    end
+    items[count] = source.slice(arena, start, len)
+    count = count + 1
+    return GraphLines { items: items, length: count }
+end
+
+fn Graph_join_lines(arena: *Arena, items: *Vec<string>, count: i64) -> string
+    mut sb: StringBuilder = StringBuilder.new(arena, 4096)
+    for i in 0 .. count
+        if i > 0
+            sb.appendChar(10)
+        end
+        sb.append(items[i])
+    end
+    return sb.build()
+end
+
+// Canonical text of a 1-based inclusive line span: '\r'-stripped lines joined
+// with '\n'. This is what gets hashed — identical for LF and CRLF files.
+@doc(
+    purpose: "Canonical text of a 1-based inclusive line span: CR-stripped, '\\n'-joined."
+    why: "Feeds Graph_hash16 as the thing actually hashed. Stripping '\\r' here makes a decl's CAS token EOL-independent — the same decl in an LF checkout and a CRLF checkout produces the same expect= hash, so an agent's cached tokens survive a line-ending change it never made."
+)
+fn Graph_span_canonical(arena: *Arena, items: *Vec<string>, count: i64, start_line: i64, end_line: i64) -> string
+    mut sb: StringBuilder = StringBuilder.new(arena, 256)
+    const s0: i64 = start_line - 1
+    for li in s0 .. end_line
+        if li > s0
+            sb.appendChar(10)
+        end
+        if li >= 0 and li < count
+            sb.append(Graph_strip_cr(arena, items[li]))
+        end
+    end
+    return sb.build()
+end
+
+// ── Node identity: kind + name → "kind:name" ───────────────────────────────
+
+// One row of the id-kind table: a top-level node type and the kind its
+// semantic id carries.
+struct GraphIdKind
+    node: NodeType
+    kind: string
+end
+
+@doc(
+    purpose: "Row @field(i) of the id-kind table — every kind a semantic id can carry, with the node type that carries it; the row past the last has an empty kind."
+    why: "The one place the kinds are written: Graph_kind_of names a node by it, and Graph_id_kind_len accepts a prefix as a kind only when it is a row here, so the id `graph dump` emits and the id `graph query`/`graph patch` read back cannot disagree."
+)
+fn Graph_id_kind_at(i: i64) -> GraphIdKind
+    match i
+        case 0 => return GraphIdKind { node: NodeType.FunctionDef, kind: "fn" }
+        case 1 => return GraphIdKind { node: NodeType.StructDef, kind: "struct" }
+        case 2 => return GraphIdKind { node: NodeType.UnionDef, kind: "union" }
+        case 3 => return GraphIdKind { node: NodeType.EnumDef, kind: "enum" }
+        case 4 => return GraphIdKind { node: NodeType.MachineDef, kind: "machine" }
+        case 5 => return GraphIdKind { node: NodeType.ComposeDef, kind: "compose" }
+        case 6 => return GraphIdKind { node: NodeType.ResourceDef, kind: "resource" }
+        case 7 => return GraphIdKind { node: NodeType.ProtocolDef, kind: "protocol" }
+        case 8 => return GraphIdKind { node: NodeType.ImplementDef, kind: "impl" }
+        case 9 => return GraphIdKind { node: NodeType.TestDef, kind: "test" }
+        case 10 => return GraphIdKind { node: NodeType.LifetimeDef, kind: "lifetime" }
+        case 11 => return GraphIdKind { node: NodeType.AllowDecl, kind: "allow" }
+        case 12 => return GraphIdKind { node: NodeType.TraceDecl, kind: "trace" }
+        case 13 => return GraphIdKind { node: NodeType.Import, kind: "import" }
+        case 14 => return GraphIdKind { node: NodeType.GenericDef, kind: "generic" }
+        case 15 => return GraphIdKind { node: NodeType.VariableDecl, kind: "const" }
+        case _ => return GraphIdKind { node: NodeType.Program, kind: "" }
+    end
+end
+
+fn Graph_kind_of(node: *ASTNode) -> string
+    // A generic is named by what it wraps; only a bodiless one is "generic".
+    if node.type == NodeType.GenericDef and node.body != null
+        return Graph_kind_of(node.body)
+    end
+    // A file-scope binding parses as the same VariableDecl a local does, its
+    // `const`/`mut` in `scope`. Only a `const` is a declaration: a module-scoped
+    // `mut` is E_GLOBAL_MUT, so it has no kind and Graph_build_index refuses it.
+    if node.type == NodeType.VariableDecl and node.scope.eq("const") == false
+        return ""
+    end
+    mut i: i64 = 0
+    loop
+        const row: GraphIdKind = Graph_id_kind_at(i)
+        if row.kind.length == 0 return "" end
+        if row.node == node.type return row.kind end
+        i = i + 1
+    end
+end
+
+@doc(
+    purpose: "The G013 refusal for a top-level node @field(c) the id-kind table gives no kind: a module-scoped `mut`, or a form the table lacks a row for."
+    why: "The two causes need different fixes — the author's (`mut` cannot be module-scoped) and the compiler's (Graph_id_kind_at is missing a row) — so the message says which it is."
+)
+fn Graph_unindexed_message(arena: *Arena, c: *ASTNode) -> string
+    if c.type == NodeType.VariableDecl
+        return f"G013: `mut {c.lexeme}` at file scope is not a declaration the index can name — a module-scoped value is a `const` (E_GLOBAL_MUT)"
+    end
+    return f"G013: the index has no kind for the top-level declaration `{c.lexeme}` — Graph_id_kind_at needs a row for its node type"
+end
+
+fn Graph_name_of(arena: *Arena, node: *ASTNode) -> string
+    if node.type == NodeType.GenericDef
+        if node.body != null
+            return Graph_name_of(arena, node.body)
+        end
+        return node.lexeme
+    end
+    if node.type == NodeType.TestDef
+        // TestDef lexeme keeps the C-quoted form — strip for the id
+        return TestDef_id(arena, node.lexeme)
+    end
+    if node.type == NodeType.AllowDecl
+        // lexeme is the file path (would collide) — name by the effects list instead
+        return node.scope
+    end
+    if node.type == NodeType.TraceDecl
+        // lexeme is the category — qualify with the target when present
+        if node.scope.length > 0
+            mut t: string = node.lexeme.concat(arena, ":")
+            return t.concat(arena, node.scope)
+        end
+        return node.lexeme
+    end
+    return node.lexeme
+end
+
+// Visibility of a top-level decl node. Reads the marker off the node the
+// PARSER stamped it on: for a `pub generic fn`, that is the GenericDef wrapper,
+// not the inner declaration whose name is used elsewhere. Same asymmetry
+// TypeChecker_register_visibility handles, in the other direction.
+fn Graph_decl_is_pub(c: *ASTNode) -> bool
+    if c == null return false end
+    return c.is_pub
+end
+
+// ── Index builder ──────────────────────────────────────────────────────────
+
+@doc(
+    purpose: "The parameter marks of the declaration @field(c) — `@path(p)`, `@writes(p)`, `@host(p)`, `@release(p)`, `@keeps(p)`, `@keeps_forever(p)`, `@frees(p)`, `@until(p)`, `@takes(p)` in parameter order, then `@writes(none)`, `@keeps(none)`, `@frees(none)`, `@from(none)` when the declaration says it — `\n`-joined; \"\" when it is no function or marks nothing."
+    why: "Read off the parameter nodes the parser marked (ASTNode_grant, ASTNode_writes, ASTNode_releases), not off the annotation text: a mark the parser refused (E_GRANT_PARAM, E_WRITES_PARAM) is on no parameter and is not printed, so the index never claims more than the declaration says. A `generic fn` is read through its wrapper."
+)
+fn Graph_param_marks(arena: *Arena, c: *ASTNode) -> string
+    mut f: *ASTNode = c
+    if f != null and f.type == NodeType.GenericDef f = f.body end
+    if f == null or f.type != NodeType.FunctionDef return "" end
+    mut marks: Vec<string> = Vec.new(arena, 4)
+    for i in 0 .. f.children.length
+        const prm: *ASTNode = f.children[i]
+        if prm == null continue end
+        const shown: string = AST_written_name(arena, prm.lexeme)
+        if ASTNode_grant(prm).length > 0
+            marks.push(f"@{ASTNode_grant(prm)}({shown})")
+        end
+        if ASTNode_writes(prm) marks.push(f"@writes({shown})") end
+        if ASTNode_releases(prm) marks.push(f"@release({shown})") end
+        if ASTNode_keeps_forever(prm)
+            marks.push(f"@keeps_forever({shown})")
+        elif ASTNode_keeps(prm)
+            marks.push(f"@keeps({shown})")
+        end
+        if ASTNode_frees(prm) marks.push(f"@frees({shown})") end
+        if ASTNode_until(prm) marks.push(f"@until({shown})") end
+        if ASTNode_takes(prm) marks.push(f"@takes({shown})") end
+    end
+    if ASTNode_writes_none(f) marks.push("@writes(none)") end
+    if ASTNode_keeps_said(f) and ASTNode_marks_none(f, true) marks.push("@keeps(none)") end
+    if ASTNode_frees_said(f) and ASTNode_marks_none(f, false) marks.push("@frees(none)") end
+    if ASTNode_from_none(f) marks.push("@from(none)") end
+    mut sb = StringBuilder.new(arena, 32)
+    for i in 0 .. marks.length
+        if i > 0 sb.append("\n") end
+        sb.append(marks[i])
+    end
+    return sb.build()
+end
+
+fn Graph_push_decl(arena: *Arena, idx: *GraphIndex, kind: string, name: string, start_line: i64, end_line: i64, is_pub: bool, marks: string)
+    mut id: string = kind.concat(arena, ":")
+    id = id.concat(arena, name)
+    const canon: string = Graph_span_canonical(arena, &idx.lines.items, idx.lines.length, start_line, end_line)
+    mut sig: string = ""
+    const si: i64 = start_line - 1
+    if si >= 0 and si < idx.lines.length
+        sig = String.trim(arena, Graph_strip_cr(arena, idx.lines.items[si]))
+    end
+    const d: GraphDecl = GraphDecl {
+        id: id,
+        kind: kind,
+        name: name,
+        line: start_line,
+        end_line: end_line,
+        hash: Graph_hash16(arena, canon),
+        sig: sig,
+        dup: false,
+        is_pub: is_pub,
+        marks: marks
+    }
+    idx.decls.push(d)
+end
+
+fn Graph_sort_decls(data: *GraphDecl, len: i64)
+    for i in 1 .. len
+        mut j: i64 = i
+        loop
+            if j <= 0 break end
+            mut a: GraphDecl = raw(data[j])
+            mut b: GraphDecl = raw(data[j - 1])
+            if a.line < b.line
+                raw(data[j]) = b
+                raw(data[j - 1]) = a
+                j = j - 1
+            else
+                break
+            end
+        end
+    end
+end
+
+fn Graph_mark_dups(data: *GraphDecl, len: i64)
+    for i in 0 .. len
+        for j in 0 .. len
+            if i != j
+                mut a: GraphDecl = raw(data[i])
+                mut b: GraphDecl = raw(data[j])
+                if a.id.eq(b.id)
+                    a.dup = true
+                    raw(data[i]) = a
+                end
+            end
+        end
+    end
+end
+
+// Parse `source` (as `file_path`) and index its top-level decls. Imports are
+// indexed by a per-line lexer scan, NOT from the AST — the parser inlines and
+// dedupes imports (a repeated import returns no node at all), while every
+// physical `import "..."` line in THIS file is a patchable decl.
+@doc(
+    purpose: "Parse a source file and build its decl index — the queryable/patchable view."
+    why: "Two attribution subtleties the code can't advertise: (1) imports are indexed by a per-line lexer scan, not the AST, because the parser inlines and dedupes imports (a repeated import yields no node), yet every physical import line in THIS file must stay a patchable decl; (2) the AST walk honors FileBoundary markers so only decls of @field(file_path) are indexed — an inlined imported file's decls are skipped. @field(source) is the exact bytes hashed."
+)
+@path(file_path)
+fn Graph_build_index(arena: *Arena, source: string, file_path: string) -> GraphIndex
+    mut idx: GraphIndex = GraphIndex {
+        file_path: file_path,
+        file_hash: Graph_hash16(arena, source),
+        lines: Graph_split_lines(arena, source),
+        decls: Vec.new(arena, 32),
+        parse_ok: true,
+        errors: null
+    }
+    // EVIDENCE(src-tools): graph dump parses with the same parser
+    mut p: Parser = Parser_new_program(arena, source, true, file_path)
+    mut ast: *ASTNode = Parser_parseProgram(&p)
+    idx.errors = p.errors
+    if p.has_error
+        idx.parse_ok = false
+        return idx
+    end
+
+    // Import lines via lexer scan (single-line by grammar; // comments are
+    // skipped by the lexer, so commented-out imports never false-positive).
+    for li in 0 .. idx.lines.length
+        const raw: string = Graph_strip_cr(arena, idx.lines.items[li])
+        if raw.length == 0 continue end
+        mut lx: Lexer = Lexer.new(arena, raw)
+        const t1: Token = Lexer_nextToken(&lx)
+        if t1.type == TokenType.Keyword and t1.lexeme.eq("import")
+            const t2: Token = Lexer_nextToken(&lx)
+            if t2.type == TokenType.String
+                const ipath: string = Lexer_literalValue(arena, t2.lexeme)
+                Graph_push_decl(arena, &idx, "import", ipath, li + 1, li + 1, false, "")
+            end
+        end
+    end
+
+    // AST walk with FileBoundary attribution: only decls of THIS file.
+    mut current_file: string = file_path
+    for ci in 0 .. ast.children.length
+        const c: *ASTNode = ast.children[ci]
+        if c.type == NodeType.FileBoundary
+            current_file = c.lexeme
+            continue
+        end
+        if current_file.eq(file_path) == false continue end
+        if ASTNode_span_start(c) == 0 continue end
+        const kind: string = Graph_kind_of(c)
+        if kind.length == 0
+            // A top-level node of this file the index cannot name. Skipping it
+            // is how every `const` went missing from the index: the dump said
+            // nothing, and a query or a patch could not see the declaration.
+            // So the index fails instead, as a parse failure does, and every
+            // consumer — dump, patch, fleet — refuses it naming the line.
+            if Ablate_drops(arena, "Graph", "G013") == false
+                ErrorList_add(arena, idx.errors, Graph_unindexed_message(arena, c), ASTNode_span_start(c), file_path)
+                idx.parse_ok = false
+            end
+            continue
+        end
+        if kind.eq("import") continue end
+        Graph_push_decl(arena, &idx, kind, Graph_name_of(arena, c), ASTNode_span_start(c), ASTNode_end_line(c), Graph_decl_is_pub(c), Graph_param_marks(arena, c))
+    end
+
+    Graph_sort_decls(idx.decls.data, idx.decls.length)
+    Graph_mark_dups(idx.decls.data, idx.decls.length)
+    return idx
+end
+
+fn Graph_find_decl(idx: *GraphIndex, id: string) -> i64
+    for i in 0 .. idx.decls.length
+        mut d: GraphDecl = idx.decls[i]
+        if d.id.eq(id)
+            return i
+        end
+    end
+    return -1
+end
+
+// Same-kind id list for G002 hints ("did you mean…").
+fn Graph_hint_ids(arena: *Arena, idx: *GraphIndex, kind: string) -> string
+    mut sb: StringBuilder = StringBuilder.new(arena, 128)
+    mut first: bool = true
+    for i in 0 .. idx.decls.length
+        mut d: GraphDecl = idx.decls[i]
+        if d.kind.eq(kind)
+            if first == false
+                sb.append(", ")
+            end
+            sb.append(d.id)
+            first = false
+        end
+    end
+    return sb.build()
+end
+
+// ── JSON emission ──────────────────────────────────────────────────────────
+
+fn Graph_emit_decls_json(idx: *GraphIndex)
+    print("\"decls\":[")
+    for i in 0 .. idx.decls.length
+        if i > 0
+            print(",")
+        end
+        mut d: GraphDecl = idx.decls[i]
+        print("{")
+        JSON_emitKeyStr("id", d.id)
+        print(",")
+        JSON_emitKeyStr("kind", d.kind)
+        print(",")
+        JSON_emitKeyStr("name", d.name)
+        print(",")
+        JSON_emitKeyInt("line", d.line)
+        print(",")
+        JSON_emitKeyInt("end_line", d.end_line)
+        print(",")
+        JSON_emitKeyStr("hash", d.hash)
+        print(",")
+        JSON_emitKeyStr("sig", d.sig)
+        print(",")
+        JSON_emitKeyBool("is_pub", d.is_pub)
+        if d.marks.length > 0
+            print(",\"marks\":[")
+            const marks: Vec<string> = d.marks.split(idx.decls.arena, "\n")
+            for mi in 0 .. marks.length
+                if mi > 0 print(",") end
+                print("\"")
+                JSON_printEscaped(marks[mi])
+                print("\"")
+            end
+            print("]")
+        end
+        if d.dup
+            print(",")
+            JSON_emitKeyBool("dup", true)
+        end
+        print("}")
+    end
+    print("]")
+end
+
+// Compact post-patch delta (the DEFAULT success body). Emits only decls whose
+// CONTENT changed — added, content-changed, or removed — vs the pre-patch
+// index. This is sufficient for the agent to keep patching: the content hash is
+// line-independent (hashed over the CR-stripped span, not line numbers), so an
+// UNCHANGED decl keeps its hash even after inserts/deletes shift its lines — the
+// agent's cached `expect=` hashes for untouched decls stay valid. The full
+// index (`Graph_emit_decls_json`) is opt-in via --with-index for the rare case
+// an agent wants the whole fresh map. Avoids the O(file size) fresh-dump tax on
+// every patch response (the benchmark's "naive" blowup).
+@doc(
+    purpose: "Emit only the decls whose CONTENT moved (added/changed/removed) as the patch delta."
+    why: "The default success body, and it stays cheap because the content hash is line-INDEPENDENT — an untouched decl keeps its hash even after inserts/deletes shift its line numbers, so the agent's cached expect= tokens for untouched decls stay valid and it can keep patching without a fresh full dump. Avoids the O(file size) re-dump tax on every response."
+)
+fn Graph_emit_changed_json(old_idx: *GraphIndex, new_idx: *GraphIndex)
+    print("\"changed\":[")
+    mut first: bool = true
+    // added / content-changed: walk the new index, compare against the old.
+    for i in 0 .. new_idx.decls.length
+        mut nd: GraphDecl = new_idx.decls[i]
+        mut status: string = ""
+        const oi: i64 = Graph_find_decl(old_idx, nd.id)
+        if oi < 0
+            status = "added"
+        else
+            mut od: GraphDecl = old_idx.decls[oi]
+            if od.hash.eq(nd.hash) == false
+                status = "changed"
+            end
+        end
+        if status.length > 0
+            if first == false
+                print(",")
+            end
+            print("{")
+            JSON_emitKeyStr("id", nd.id)
+            print(",")
+            JSON_emitKeyStr("status", status)
+            print(",")
+            JSON_emitKeyStr("hash", nd.hash)
+            print(",")
+            JSON_emitKeyInt("line", nd.line)
+            print(",")
+            JSON_emitKeyInt("end_line", nd.end_line)
+            print("}")
+            first = false
+        end
+    end
+    // removed: walk the old index, anything absent from the new is gone.
+    for i in 0 .. old_idx.decls.length
+        mut od: GraphDecl = old_idx.decls[i]
+        if Graph_find_decl(new_idx, od.id) < 0
+            if first == false
+                print(",")
+            end
+            print("{")
+            JSON_emitKeyStr("id", od.id)
+            print(",")
+            JSON_emitKeyStr("status", "removed")
+            print("}")
+            first = false
+        end
+    end
+    print("]")
+end
+
+fn Graph_emit_fail_open(phase: string)
+    print("{")
+    JSON_emitToolIdent()
+    JSON_emitKeyBool("success", false)
+    print(",")
+    JSON_emitKeyStr("phase", phase)
+    print(",")
+    JSON_emitKeyInt("applied", 0)
+    print(",\"errors\":[")
+end
+
+// A command line `graph dump` or `graph patch` does not apply (src/cli_flags.blz):
+// the dump/patch failure document, phase `usage`, under the message's own code.
+// The caller has asked whether the code is disabled (Cli_refuses).
+fn Graph_usage_fail(arena: *Arena, message: string)
+    Graph_emit_fail_open("usage")
+    JSON_emitError("g_", 0, Ablate_code_of(arena, message), "error", message, 0)
+    print("}")
+    println("]}")
+end
+
+// Single-error failure. For G001 the current SOURCE of the decl is included —
+// deliberately NOT its current hash: a stale agent must reconcile against
+// the shown source and re-dump for the fresh hash; blind re-CAS has no path.
+fn Graph_fail(phase: string, code: string, message: string, line: i64, current_source: string, has_src: bool)
+    // The refusal is this tool's report; a disabled code reports nothing.
+    mut scratch = Arena.new(1024)
+    defer scratch.destroy()
+    if Ablate_drops(&scratch, "Graph", code) return end
+    Graph_emit_fail_open(phase)
+    JSON_emitError("g_", 0, code, "error", message, line)
+    if has_src
+        print(",")
+        JSON_emitKeyStr("current_source", current_source)
+    end
+    print("}")
+    println("]}")
+end
+
+// ── dump ───────────────────────────────────────────────────────────────────
+
+@doc(
+    purpose: "The `graph dump` command: emit the decl index of a file as JSON on stdout."
+    why: "The read side of the protocol — an agent dumps once to learn each decl's semantic id and current hash, then patches with those tokens. Read-only: it touches no lock and never writes, so a dump is always safe to run against a live file. A parse failure is reported as structured errors, not a crash, so the caller can repair first."
+)
+@path(file_path)
+fn Graph_dump(arena: *Arena, file_path: string) -> i64
+    mut fr: Result<string> = File.read(arena, file_path)
+    if fr.ok == false
+        Graph_fail("io", "IO01", "failed to read ".concat(arena, file_path), 0, "", false)
+        return 1
+    end
+    mut idx: GraphIndex = Graph_build_index(arena, fr.value, file_path)
+    if idx.parse_ok == false and Ablate_drops(arena, "Graph", "G004") == false
+        Graph_emit_fail_open("parse")
+        if idx.errors != null
+            for i in 0 .. ErrorList_count(idx.errors)
+                if i > 0
+                    print(",")
+                end
+                JSON_emitError("g_parse_", i, Ablate_code_of(arena, idx.errors.messages[i]), "error", idx.errors.messages[i], idx.errors.lines[i])
+                print("}")
+            end
+        end
+        println("]}")
+        return 1
+    end
+    print("{")
+    JSON_emitToolIdent()
+    JSON_emitKeyBool("success", true)
+    print(",")
+    JSON_emitKeyStr("file", idx.file_path)
+    print(",")
+    JSON_emitKeyStr("file_hash", idx.file_hash)
+    print(",")
+    Graph_emit_decls_json(&idx)
+    println("}")
+    return 0
+end
+
+// ── opspec parsing ─────────────────────────────────────────────────────────
+// One opspec = space-separated tokens; single quotes group spaces into one
+// token; inside quotes \' and \\ are escapes (for ids containing quotes).
+
+fn Graph_tokenize_opspec(arena: *Arena, spec: string) -> GraphLines
+    // Every token is kept, so the op parser judges all of them: a 17th token
+    // used to be dropped here, unread and unreported.
+    mut items: Vec<string> = Vec.new(arena, 8)
+    mut sb: StringBuilder = StringBuilder.new(arena, 64)
+    mut in_quote: bool = false
+    mut has_chars: bool = false
+    const len: i64 = spec.length
+    mut i: i64 = 0
+    loop
+        if i >= len break end
+        const c: u8 = spec[i]
+        if in_quote
+            if c == 92 and i + 1 < len
+                const nx: u8 = spec[i + 1]
+                if nx == 39 or nx == 92
+                    sb.appendChar(nx)
+                    i = i + 2
+                    continue
+                end
+            end
+            if c == 39
+                in_quote = false
+                i = i + 1
+                continue
+            end
+            sb.appendChar(c)
+            has_chars = true
+            i = i + 1
+            continue
+        end
+        if c == 39
+            in_quote = true
+            has_chars = true
+            i = i + 1
+            continue
+        end
+        if c == 32 or c == 9
+            if has_chars
+                items.push(sb.build())
+                sb = StringBuilder.new(arena, 64)
+                has_chars = false
+            end
+            i = i + 1
+            continue
+        end
+        sb.appendChar(c)
+        has_chars = true
+        i = i + 1
+    end
+    if has_chars
+        items.push(sb.build())
+    end
+    return GraphLines { items: items, length: items.length }
+end
+
+fn Graph_op_default(arena: *Arena, op_index: i64) -> GraphOp
+    return GraphOp {
+        verb: "",
+        target: "",
+        after: "",
+        append: false,
+        expect: "",
+        payload_path: "",
+        payload_lines: Graph_empty_lines(arena),
+        has_payload: false,
+        op_index: op_index,
+        anchor: 0,
+        start_line: 0,
+        end_line: 0,
+        err: "",
+        rejected: false,
+        rej_phase: "",
+        rej_code: "",
+        rej_msg: "",
+        rej_line: 0,
+        cand_start: 0,
+        cand_end: -1
+    }
+end
+
+@doc(
+    purpose: "Parse one opspec string into a validated GraphOp (or one carrying an error)."
+    why: "Enforces every structural precondition BEFORE the transaction runs: replace/delete demand expect=<h16> so a blind edit can't skip CAS; insert demands exactly one of after=<id> or append; replace/insert demand a payload. A failure sets the op's err field rather than throwing, so the caller aborts the whole batch on a single malformed op — no partial application."
+)
+fn Graph_parse_op(arena: *Arena, spec: string, op_index: i64) -> GraphOp
+    mut op: GraphOp = Graph_op_default(arena, op_index)
+    const toks: GraphLines = Graph_tokenize_opspec(arena, spec)
+    if toks.length == 0
+        op.err = "empty opspec"
+        return op
+    end
+    op.verb = toks.items[0]
+    mut kv_start: i64 = 1
+    if op.verb.eq("replace") or op.verb.eq("delete")
+        if toks.length < 2
+            op.err = "missing target id after verb"
+            return op
+        end
+        op.target = toks.items[1]
+        kv_start = 2
+    elif op.verb.eq("insert")
+        kv_start = 1
+    else
+        op.err = "unknown verb: ".concat(arena, op.verb)
+        return op
+    end
+    for ti in kv_start .. toks.length
+        const t: string = toks.items[ti]
+        if t.eq("append")
+            op.append = true
+            continue
+        end
+        mut eqp: i64 = -1
+        const tl: i64 = t.length
+        for ci in 0 .. tl
+            if t[ci] == 61
+                eqp = ci
+                break
+            end
+        end
+        if eqp <= 0
+            op.err = "expected key=value, got: ".concat(arena, t)
+            return op
+        end
+        const key: string = t.slice(arena, 0, eqp)
+        const val: string = t.slice(arena, eqp + 1, tl)
+        if key.eq("expect")
+            op.expect = val
+        elif key.eq("payload")
+            op.payload_path = val
+        elif key.eq("after")
+            op.after = val
+        else
+            op.err = "unknown key: ".concat(arena, key)
+            return op
+        end
+    end
+    // structural requirements
+    if op.verb.eq("replace") or op.verb.eq("delete")
+        if op.expect.length == 0
+            op.err = "expect=<h16> is required for replace/delete"
+            return op
+        end
+    end
+    if op.verb.eq("insert")
+        if op.append == false and op.after.length == 0
+            op.err = "insert needs after=<id> or append"
+            return op
+        end
+        if op.append and op.after.length > 0
+            op.err = "insert takes after=<id> OR append, not both"
+            return op
+        end
+    end
+    if op.verb.eq("replace") or op.verb.eq("insert")
+        if op.payload_path.length == 0
+            op.err = "payload=<path> is required for replace/insert"
+            return op
+        end
+    end
+    return op
+end
+
+// ── splice ─────────────────────────────────────────────────────────────────
+
+fn Graph_payload_to_lines(arena: *Arena, content: string, is_crlf: bool) -> GraphLines
+    mut pl: GraphLines = Graph_split_lines(arena, content)
+    if pl.length > 0 and pl.items[pl.length - 1].length == 0
+        pl.length = pl.length - 1
+    end
+    mut out: Vec<string> = Vec.filled(arena, pl.length + 1, "")
+    for i in 0 .. pl.length
+        mut ln: string = Graph_strip_cr(arena, pl.items[i])
+        if is_crlf
+            ln = ln.concat(arena, String.fromChar(arena, 13))
+        end
+        out[i] = ln
+    end
+    return GraphLines { items: out, length: pl.length }
+end
+
+@doc(
+    purpose: "Replace a line range with new lines, copying every untouched line by reference."
+    why: "The heart of the text-is-truth stance: lines outside the [at, at+del) window are carried across UNCHANGED — same string objects, byte-identical output. The splicer never regenerates code from the AST, so a patch to one decl can never reformat or perturb another. Line-grained (not char-grained) so the affected region is auditable against the dump's line spans."
+)
+fn Graph_splice(arena: *Arena, items: *Vec<string>, count: i64, at: i64, del: i64, ins_items: *Vec<string>, ins_count: i64) -> GraphLines
+    const newcount: i64 = count - del + ins_count
+    mut out: Vec<string> = Vec.filled(arena, newcount + 1, "")
+    mut w: i64 = 0
+    for i in 0 .. at
+        out[w] = items[i]
+        w = w + 1
+    end
+    for i in 0 .. ins_count
+        out[w] = ins_items[i]
+        w = w + 1
+    end
+    const tail: i64 = at + del
+    for i in tail .. count
+        out[w] = items[i]
+        w = w + 1
+    end
+    return GraphLines { items: out, length: newcount }
+end
+
+// Descending (anchor, op_index) so bottom-up application keeps earlier spans
+// valid, and same-anchor inserts land in command-line order.
+@doc(
+    purpose: "Order ops descending by (anchor line, op index) for safe bottom-up splicing."
+    why: "Applying the highest-line op first means every splice mutates lines BELOW the still-pending ops, so their pre-computed spans never shift out from under them — no line-number bookkeeping between ops. The op-index tiebreak keeps two inserts at the same anchor in the order the caller wrote them."
+)
+fn Graph_sort_ops_desc(data: *GraphOp, len: i64)
+    for i in 1 .. len
+        mut j: i64 = i
+        loop
+            if j <= 0 break end
+            mut a: GraphOp = raw(data[j])
+            mut b: GraphOp = raw(data[j - 1])
+            mut swap: bool = false
+            if a.anchor > b.anchor
+                swap = true
+            elif a.anchor == b.anchor and a.op_index > b.op_index
+                swap = true
+            end
+            if swap
+                raw(data[j]) = b
+                raw(data[j - 1]) = a
+                j = j - 1
+            else
+                break
+            end
+        end
+    end
+end
+
+@doc(
+    purpose: "Splice a set of ops into the base lines and record each op's final line span in the candidate."
+    why: "Sorts and splices bottom-up exactly as the transaction always did, but ALSO writes back @field(ops)[i].cand_start/cand_end — the 1-based candidate lines each payload occupies after every later splice below it has shifted them. Those spans are what lets a gate diagnostic at candidate line L be attributed to the op that put L there. Mutates the ops array (sort order + spans), so callers pass a scratch copy."
+)
+fn Graph_apply_ops(arena: *Arena, base_items: *Vec<string>, base_count: i64, ops: *GraphOp, ops_len: i64) -> GraphLines
+    Graph_sort_ops_desc(ops, ops_len)
+    mut work: GraphLines = GraphLines { items: raw(base_items[0]), length: base_count }
+    for oi in 0 .. ops_len
+        mut op: GraphOp = raw(ops[oi])
+        mut at: i64 = 0
+        mut del: i64 = 0
+        mut ins: i64 = 0
+        if op.verb.eq("replace")
+            at = op.start_line - 1
+            del = op.end_line - op.start_line + 1
+            ins = op.payload_lines.length
+            work = Graph_splice(arena, &work.items, work.length, at, del, &op.payload_lines.items, op.payload_lines.length)
+        elif op.verb.eq("delete")
+            at = op.start_line - 1
+            del = op.end_line - op.start_line + 1
+            work = Graph_splice(arena, &work.items, work.length, at, del, null, 0)
+        else
+            at = op.anchor
+            if op.append
+                at = work.length
+                if work.length > 0 and work.items[work.length - 1].length == 0
+                    at = work.length - 1
+                end
+            end
+            ins = op.payload_lines.length
+            work = Graph_splice(arena, &work.items, work.length, at, 0, &op.payload_lines.items, op.payload_lines.length)
+        end
+        if ins > 0
+            op.cand_start = at + 1
+            op.cand_end = at + ins
+        else
+            op.cand_start = 0
+            op.cand_end = -1
+        end
+        // Every span recorded so far sits ABOVE this splice point (desc order),
+        // so it shifts by this op's line delta.
+        const delta: i64 = ins - del
+        if delta != 0
+            for pj in 0 .. oi
+                mut prev: GraphOp = raw(ops[pj])
+                if prev.cand_start > at
+                    prev.cand_start = prev.cand_start + delta
+                    prev.cand_end = prev.cand_end + delta
+                    raw(ops[pj]) = prev
+                end
+            end
+        end
+        raw(ops[oi]) = op
+    end
+    return work
+end
+
+// Which op does candidate line `line` belong to? -1 = none (global/interaction).
+fn Graph_attr_op_for_line(ops: *GraphOp, ops_len: i64, line: i64) -> i64
+    if line <= 0
+        return 0 - 1
+    end
+    for i in 0 .. ops_len
+        mut op: GraphOp = raw(ops[i])
+        if line >= op.cand_start and line <= op.cand_end
+            return op.op_index
+        end
+    end
+    return 0 - 1
+end
+
+// Best-effort decl name an op introduces/edits — for GCC-output attribution.
+// replace/delete: from the semantic id ("fn:clamp" → "clamp"). insert: sniffed
+// from the payload's first top-level decl header line.
+fn Graph_op_decl_name(arena: *Arena, op: *GraphOp) -> string
+    if op.verb.eq("replace") or op.verb.eq("delete")
+        const cp: i64 = Graph_id_kind_len(op.target)
+        if cp > 0
+            return op.target.slice(arena, cp + 1, op.target.length)
+        end
+        return op.target
+    end
+    for li in 0 .. op.payload_lines.length
+        mut pl: string = op.payload_lines.items[li]
+        if pl.startsWith("generic ")
+            pl = pl.slice(arena, 8, pl.length)
+        end
+        mut rest: string = ""
+        if pl.startsWith("fn ")
+            rest = pl.slice(arena, 3, pl.length)
+        elif pl.startsWith("struct ")
+            rest = pl.slice(arena, 7, pl.length)
+        elif pl.startsWith("machine ")
+            rest = pl.slice(arena, 8, pl.length)
+        elif pl.startsWith("union ")
+            rest = pl.slice(arena, 6, pl.length)
+        end
+        if rest.length > 0
+            mut e: i64 = 0
+            loop
+                if e >= rest.length break end
+                const c: i64 = rest[e]
+                if c == 40 or c == 60 or c == 32 or c == 9
+                    break
+                end
+                e = e + 1
+            end
+            if e > 0
+                return rest.slice(arena, 0, e)
+            end
+        end
+    end
+    return ""
+end
+
+// Attribute a GCC diagnostic blob to an op by decl name: GCC prints
+// "In function 'name'" (ASCII or Unicode quotes). Exactly one op matching → that
+// op; zero or several → -1.
+fn Graph_attr_op_for_gcc(arena: *Arena, ops: *GraphOp, ops_len: i64, gcc_out: string) -> i64
+    mut found: i64 = 0 - 1
+    mut matches: i64 = 0
+    for i in 0 .. ops_len
+        mut op: GraphOp = raw(ops[i])
+        const nm: string = Graph_op_decl_name(arena, &op)
+        if nm.length > 0
+            mut hit: bool = false
+            const q_ascii: string = String.concat(arena, "'".concat(arena, nm), "'")
+            if gcc_out.count(q_ascii) > 0
+                hit = true
+            end
+            const q_uni: string = String.concat(arena, "‘".concat(arena, nm), "’")
+            if gcc_out.count(q_uni) > 0
+                hit = true
+            end
+            if hit
+                matches = matches + 1
+                found = op.op_index
+            end
+        end
+    end
+    if matches == 1
+        return found
+    end
+    return 0 - 1
+end
+
+// ── verification gate ──────────────────────────────────────────────────────
+// Same gates as `blitz run` PLUS the codegen probe (catches codegen-phase
+// errors like f-string-without-arena). ContractVerifier messages are
+// informational notices (C001 "Proven…"), so the gate keys on cv.has_error
+// (currently never set), not error_count — a patch is never blocked by a
+// passing proof report.
+
+@doc(
+    purpose: "Verify a candidate file through the FULL pipeline; collect every diagnostic attributed to the op that caused it."
+    why: "The transactional safety gate in return-value form — a patch touches disk ONLY when this returns ok. Runs the same stages as `blitz run` (parse, typecheck, V/L/C verifiers) PLUS a codegen probe and a `gcc -fsyntax-only` backstop, so a candidate that codegen or GCC would reject can never land (GCC is blitzc's final backstop for gaps the typechecker doesn't cover — skipping it would let `graph patch` write a file `blitz run` cannot build). Diagnostics are COLLECTED, not printed: the default path emits them via Graph_gate_emit_fail, the --partial path re-verifies quietly to isolate culprits. Line-carrying errors are attributed to an op by its candidate span, GCC output by decl name. Contract notices are informational, so it keys on cv.has_error, never blocking on a passing proof. The @field(candidate) is verified entirely in memory against @field(verify_limit)."
+)
+@path(file_path)
+fn Graph_gate_check(arena: *Arena, candidate: string, file_path: string, verify_limit: i64, ops: *GraphOp, ops_len: i64) -> GateResult
+    return Graph_gate_run(arena, candidate, file_path, verify_limit, ops, ops_len, 0, 0)
+end
+
+@doc(
+    purpose: "Graph_gate_check, for a candidate that is a `rejects` unit (src/rejects.blz): @field(unit_from) .. @field(unit_to) are the lines of the block's body, the only lines of @field(file_path) whose imports may be reported unused (TypeChecker.unit_file); 0 for @field(unit_from) judges the candidate as an ordinary file."
+    why: "The one pipeline, with one parameter more: a unit is judged by the same stages `blz run` runs, and the second entry exists so the other callers of the gate keep their signature."
+)
+@path(file_path)
+fn Graph_gate_run(arena: *Arena, candidate: string, file_path: string, verify_limit: i64, ops: *GraphOp, ops_len: i64, unit_from: i64, unit_to: i64) -> GateResult
+    mut errs: Vec<GateError> = Vec.new(arena, 8)
+    // EVIDENCE(src-tools): graph patch parses with the compiler's parser
+    mut p: Parser = Parser_new_program(arena, candidate, true, file_path)
+    mut ast: *ASTNode = Parser_parseProgram(&p)
+    if p.has_error
+        for i in 0 .. ErrorList_count(p.errors)
+            errs.push(GateError { prefix: "g_parse_", code: Ablate_code_of(arena, p.errors.messages[i]), message: p.errors.messages[i], line: p.errors.lines[i], file: p.errors.files[i], tail: p.errors.tails[i], op: Graph_attr_op_for_line(ops, ops_len, p.errors.lines[i]) })
+        end
+        return GateResult { ok: false, phase: "parse", errors: errs }
+    end
+
+    // EVIDENCE(src-std-kept): graph's TypeChecker is made with naming off
+    mut tc: TypeChecker = TypeChecker.new(arena, true)
+    if unit_from > 0
+        tc.unit_file = file_path
+        tc.unit_from = unit_from
+        tc.unit_to = unit_to
+    end
+    TypeChecker_check(&tc, ast)
+    if tc.has_error
+        for i in 0 .. ErrorList_count(tc.errors)
+            mut e: GateError = GateError { prefix: "g_sem_", code: Ablate_code_of(arena, tc.errors.messages[i]), message: tc.errors.messages[i], line: tc.errors.lines[i], file: tc.errors.files[i], hint: tc.errors.fix_expls[i], op: Graph_attr_op_for_line(ops, ops_len, tc.errors.lines[i]) }
+            if tc.errors.fix_actions[i].length > 0
+                e.has_fix = true
+                e.fix_action = tc.errors.fix_actions[i]
+                e.fix_line = tc.errors.fix_lines[i]
+                e.fix_old = tc.errors.fix_olds[i]
+                e.fix_new = tc.errors.fix_news[i]
+                e.fix_expl = tc.errors.fix_expls[i]
+            end
+            errs.push(e)
+        end
+        return GateResult { ok: false, phase: "typecheck", errors: errs }
+    end
+
+    // The gate builds the candidate as `blz run` would: a partial exploration
+    // is a warning to it, except under BLITZ_VERIFY_STRICT=1.
+    mut verifier: Verifier = Verifier.new(arena, Verifier_partial_fails(arena, false))
+    Verifier_check(&verifier, ast, verify_limit)
+    mut lc: LifetimeChecker = LifetimeChecker.new(arena)
+    lc.is_json_mode = true
+    LifetimeChecker_check(&lc, ast, TC_arena_args(&tc))
+    LcTold_judge(arena, &tc, ast, &lc)
+    mut cv: ContractVerifier = ContractVerifier.new(arena, Verifier_partial_fails(arena, false))
+    ContractVerifier_check(&cv, ast, tc.instances, tc.effects_reg)
+
+    if verifier.has_error or lc.has_error or cv.has_error
+        for i in 0 .. verifier.error_messages.length
+            errs.push(GateError { prefix: "g_v_", code: verifier.error_codes[i], message: verifier.error_messages[i], line: verifier.error_lines[i], op: Graph_attr_op_for_line(ops, ops_len, verifier.error_lines[i]) })
+        end
+        for i in 0 .. lc.error_messages.length
+            mut le: GateError = GateError { prefix: "g_l_", code: lc.error_codes[i], message: lc.error_messages[i], line: lc.error_lines[i], hint: lc.fix_expls[i], op: Graph_attr_op_for_line(ops, ops_len, lc.error_lines[i]) }
+            if lc.fix_actions[i].length > 0
+                le.has_fix = true
+                le.fix_action = lc.fix_actions[i]
+                le.fix_line = lc.fix_lines[i]
+                le.fix_old = lc.fix_olds[i]
+                le.fix_new = lc.fix_news[i]
+                le.fix_expl = lc.fix_expls[i]
+            end
+            errs.push(le)
+        end
+        if cv.has_error
+            for i in 0 .. cv.error_messages.length
+                errs.push(GateError { prefix: "g_c_", code: cv.error_codes[i], message: cv.error_messages[i], line: cv.error_lines[i], op: Graph_attr_op_for_line(ops, ops_len, cv.error_lines[i]) })
+            end
+        end
+        return GateResult { ok: false, phase: "verify", errors: errs }
+    end
+
+    // Codegen probe — emitted C goes to a throwaway file in a directory made
+    // for this one check, removed either way.
+    const gate_c: string = CgProbe_file_open(arena)
+    if gate_c.length == 0
+        errs.push(GateError { prefix: "g_sh_", code: "G011", message: "no scratch file could be created under $TMPDIR for the codegen probe's C", line: 0, op: -1 })
+        return GateResult { ok: false, phase: "gate", errors: errs }
+    end
+    mut cg: CodeGen = CodeGen.new(arena, &tc, gate_c, 0, 5000, 256, Parser_source_bytes(&p))
+    CodeGen_generate(&cg, ast)
+    const closed: Result<void> = CodeGen_close(&cg)
+    if closed.ok == false
+        // The probe's C never reached the disk whole: an environmental
+        // failure, reported as the gcc gate reports one it cannot run.
+        CgProbe_file_close(gate_c)
+        errs.push(GateError { prefix: "g_sh_", code: "G011", message: f"the codegen probe's C could not be written: {closed.error}", line: 0, op: -1 })
+        return GateResult { ok: false, phase: "gate", errors: errs }
+    end
+    if cg.has_error
+        CgProbe_file_close(gate_c)
+        // Codegen records into the typechecker's ErrorList (it has no list of
+        // its own), and that list is empty here — typecheck already passed —
+        // so every entry belongs to this probe, line and all.
+        for i in 0 .. ErrorList_count(tc.errors)
+            errs.push(GateError { prefix: "g_cg_", code: Ablate_code_of(arena, tc.errors.messages[i]), message: tc.errors.messages[i], line: tc.errors.lines[i], file: tc.errors.files[i], hint: tc.errors.fix_expls[i], op: Graph_attr_op_for_line(ops, ops_len, tc.errors.lines[i]) })
+        end
+        if ErrorList_count(tc.errors) == 0
+            errs.push(GateError { prefix: "g_cg_", code: "CG01", message: "CG01: codegen rejected the candidate (e.g. f-string with no ambient Arena in scope)", line: 0, op: -1 })
+        end
+        return GateResult { ok: false, phase: "codegen", errors: errs }
+    end
+
+    // GCC backstop probe. blitzc deliberately leans on GCC as the final
+    // backstop for gaps the typechecker doesn't yet cover (unknown function
+    // calls, C-keyword identifiers); `./blitz.sh run` includes the GCC stage,
+    // so the gate does too — otherwise a patch could land a file that
+    // `blitz run` cannot build. `gcc -fsyntax-only -w` prints NOTHING on
+    // success, so any output is a rejection; a gcc that is not there rejects too.
+    mut libdir: string = "lib"
+    const bh: string = OS.getenv(arena, "BLITZ_HOME")
+    if bh.length > 0
+        libdir = bh.concat(arena, "/lib")
+    end
+    // By the path the file's grant names (exec("/usr/bin/gcc")): a bare `gcc`
+    // is whichever file the run's PATH finds first, which every grant refuses.
+    mut gcc: Command = Command.new(arena, "/usr/bin/gcc")
+    const flags: Vec<string> = BLZ_CSEM.split(arena, " ")
+    for i in 0 .. flags.length
+        gcc.arg(flags[i])
+    end
+    gcc.arg("-fsyntax-only")
+    gcc.arg("-w")
+    gcc.arg("-I")
+    gcc.arg(libdir)
+    gcc.arg(gate_c)
+    const ran: Result<ProcessOutput> = gcc.run(arena)
+    mut gcc_out: string = ""
+    if ran.ok == false
+        // gcc's verdict is unknown: certifying on "no output" would be the
+        // silent success the check of how it ended exists to remove.
+        gcc_out = ran.error
+    else
+        gcc_out = ran.value.stderr
+        // How gcc ENDED is the authoritative verdict; the text check below only
+        // sees what it PRINTED. Those agree for every ordinary rejection,
+        // because gcc explains what it refuses — but a compiler killed by a
+        // signal (OOM is the realistic one) prints nothing, and the gate would
+        // then certify C that never compiled.
+        if gcc_out.trim(arena).length == 0
+            match ran.value.exit
+                case ProcessExit.Exited(status) =>
+                    if status != 0 gcc_out = f"gcc exited {status} without printing a diagnostic" end
+                case ProcessExit.Signalled(signal) => gcc_out = f"gcc was ended by signal {signal}"
+                case ProcessExit.TimedOut => gcc_out = "gcc did not end in time"
+            end
+        end
+    end
+    CgProbe_file_close(gate_c)
+    if gcc_out.trim(arena).length > 0
+        mut gmsg: string = gcc_out
+        // The message is cut for the JSON report, and says so: a silent cut
+        // looked like GCC's whole answer.
+        if gmsg.length > 2000
+            const more: i64 = gmsg.length - 2000
+            gmsg = gmsg.slice(arena, 0, 2000).concat(arena, f" … [{more} more bytes of GCC output]")
+        end
+        errs.push(GateError { prefix: "g_gcc_", code: "CG02", message: "GCC rejected the emitted C: ".concat(arena, gmsg), line: 0, op: Graph_attr_op_for_gcc(arena, ops, ops_len, gcc_out) })
+        return GateResult { ok: false, phase: "codegen", errors: errs }
+    end
+    return GateResult { ok: true, phase: "", errors: errs }
+end
+
+@doc(
+    purpose: "Print a failed GateResult as the transaction-failure JSON, one error object per diagnostic."
+    why: "Emission is split from collection so the --partial path can gate quietly. The shape is byte-compatible with the pre-split gate output, plus each error now carries an 'op' key — the op_index the diagnostic is attributed to, or -1 when no single op explains it (interaction failures, whole-candidate problems)."
+)
+fn Graph_gate_emit_fail(gr: *GateResult)
+    mut scratch = Arena.new(1024)
+    defer scratch.destroy()
+    Graph_emit_fail_open(gr.phase)
+    mut emitted: i64 = 0
+    for i in 0 .. gr.errors.length
+        mut e: GateError = gr.errors[i]
+        if Ablate_drops(&scratch, "Graph", e.code) continue end
+        if emitted > 0
+            print(",")
+        end
+        emitted = emitted + 1
+        JSON_emitError(e.prefix, i, e.code, "error", e.message, e.line)
+        if e.has_fix
+            JSON_emitFix(e.fix_action, e.fix_line, e.fix_old, e.fix_new, e.fix_expl)
+        end
+        print(",")
+        JSON_emitKeyInt("op", e.op)
+        print("}")
+    end
+    println("]}")
+end
+
+// ── patch ──────────────────────────────────────────────────────────────────
+
+// Reject one op (--partial keeps the transaction alive) or fail the whole
+// transaction (default). Returns true when the caller must abort the run.
+fn Graph_op_precheck_fail(op: *GraphOp, partial: bool, code: string, msg: string, line: i64, src: string, has_src: bool) -> bool
+    if partial
+        // --partial records the refusal on the op instead of reporting it, so
+        // the ablation question is asked here: a disabled code rejects nothing.
+        mut scratch = Arena.new(1024)
+        defer scratch.destroy()
+        if Ablate_drops(&scratch, "Graph", code) return false end
+        op.rejected = true
+        op.rej_phase = "precondition"
+        op.rej_code = code
+        op.rej_msg = msg
+        op.rej_line = line
+        return false
+    end
+    Graph_fail("precondition", code, msg, line, src, has_src)
+    return true
+end
+
+// Does a replace/insert payload carry a documentable decl without @doc?
+// Textual scan — decl payloads start at column 0, so the sniff is line-anchored.
+fn Graph_op_doc_missing(op: *GraphOp) -> bool
+    if op.has_payload == false
+        return false
+    end
+    mut is_docable: bool = false
+    mut has_doc: bool = false
+    for li in 0 .. op.payload_lines.length
+        const pl: string = op.payload_lines.items[li]
+        if pl.startsWith("fn ") or pl.startsWith("struct ") or pl.startsWith("machine ") or pl.startsWith("generic ")
+            is_docable = true
+        end
+        if pl.count("@doc(") > 0
+            has_doc = true
+        end
+    end
+    return is_docable and has_doc == false
+end
+
+fn Graph_op_in_set(data: *GraphOp, len: i64, op_index: i64) -> bool
+    for i in 0 .. len
+        mut o: GraphOp = raw(data[i])
+        if o.op_index == op_index
+            return true
+        end
+    end
+    return false
+end
+
+@doc(
+    purpose: "How long the lock file at @field(tmp_path) has been held, in seconds — or longer than any lock may be held, when it cannot be examined."
+    why: "A lock that cannot be stat'ed (gone between the refused create and now, or unreadable) is held by nobody the breaker could wait for: the stale rule applies to it as it does to a lock older than its limit. One stat, read as a Result, so the two sites that break a lock agree on this."
+)
+@path(tmp_path)
+fn Graph_lock_age(arena: *Arena, tmp_path: string) -> i64 performs time, fs
+    const st: Result<FileStat> = File.stat(arena, tmp_path)
+    if st.ok == false return 301 end
+    return Time.epochSeconds() - st.value.mtimeNs / 1000000000
+end
+
+@doc(
+    purpose: "Run a batch of patch ops as one transaction: all-or-nothing by default, maximal-green-subset under --partial."
+    why: "The whole protocol in one function. Acquires the lock (a <file>.tmp~ created with exclusive-create IS the lock; stale after 300 s), checks every CAS precondition (each op's per-decl expect= hash plus the optional whole-file @field(expect_file_hash)), splices bottom-up in memory, runs the full-pipeline gate, and commits by renaming the tmp over the target — so a concurrent reader sees either the old file or the new, never a half-written one. Default: nothing lands unless the FULL batch verifies; a single failure aborts (every gate error now attributed to an op). @field(partial) is fleet mode: a failing op is isolated (verified alone, then greedily against the accepted set) and only the maximal green subset commits — one agent's broken payload no longer blocks the rest; each op gets a per-op verdict in the response. @field(strict_docs) turns the advisory doc-presence check into a hard failure (default: pre-write; partial: per-op rejection); @field(dry_run) verifies and reports without committing."
+)
+@path(file_path)
+fn Graph_patch_run(arena: *Arena, file_path: string, op_specs: *Vec<string>, op_spec_count: i64, expect_file_hash: string, dry_run: bool, with_index: bool, verify_limit: i64, strict_docs: bool, partial: bool) -> i64
+    // This run may hold the on-disk lock while emitting JSON to an agent-
+    // controlled pipe. If the consumer stops reading, writes must fail with
+    // EPIPE rather than SIGPIPE-kill the process mid-emission — the deferred
+    // lock cleanup has to run at every exit.
+    const sigpipe: Result<void> = OS.ignoreSigpipe()
+    if sigpipe.ok == false
+        Graph_fail("precondition", "G011", f"refusing to patch: {sigpipe.error}, so a consumer that stops reading would end the process mid-emission", 0, "", false)
+        return 1
+    end
+    if op_spec_count == 0
+        Graph_fail("precondition", "G009", "no ops given — pass at least one --op", 0, "", false)
+        return 1
+    end
+
+    // Lock: the tmp file is the lock (exclusive create). Stale after 300 s.
+    const tmp_path: string = file_path.concat(arena, ".tmp~")
+    mut lock: Result<void> = File.createExclusive(tmp_path)
+    if lock.ok == false
+        const lock_age: i64 = Graph_lock_age(arena, tmp_path)
+        if lock_age > 300
+            Graph_rm_quiet(tmp_path)
+            lock = File.createExclusive(tmp_path)
+        end
+    end
+    if lock.ok == false
+        const age: i64 = Graph_lock_age(arena, tmp_path)
+        mut lmsg: string = "another patch holds the lock ".concat(arena, tmp_path)
+        lmsg = lmsg.concat(arena, " (age ")
+        lmsg = lmsg.concat(arena, String.fromInt(arena, age))
+        lmsg = lmsg.concat(arena, "s; stale locks break after 300s)")
+        Graph_fail("lock", "G008", lmsg, 0, "", false)
+        return 1
+    end
+    mut lock_released: bool = false
+    defer Graph_rm_unless(tmp_path, &lock_released)
+
+    mut fr: Result<string> = File.read(arena, file_path)
+    if fr.ok == false
+        Graph_fail("io", "IO01", "failed to read ".concat(arena, file_path), 0, "", false)
+        return 1
+    end
+    const source: string = fr.value
+
+    mut idx: GraphIndex = Graph_build_index(arena, source, file_path)
+    if idx.parse_ok == false
+        mut pmsg: string = "target file does not parse — repair via api mode first"
+        if idx.errors != null and ErrorList_count(idx.errors) > 0
+            pmsg = pmsg.concat(arena, ": ")
+            pmsg = pmsg.concat(arena, idx.errors.messages[0])
+        end
+        Graph_fail("precondition", "G004", pmsg, 0, "", false)
+        return 1
+    end
+
+    if expect_file_hash.length > 0 and expect_file_hash.eq(idx.file_hash) == false
+        Graph_fail("precondition", "G001", "stale file hash — the file changed since your read; re-dump and reconcile", 0, "", false)
+        return 1
+    end
+
+    mut is_crlf: bool = false
+    for i in 0 .. source.length
+        if source[i] == 13
+            is_crlf = true
+            break
+        end
+    end
+
+    // Parse opspecs
+    mut ops: Vec<GraphOp> = Vec.new(arena, op_spec_count + 1)
+    for oi in 0 .. op_spec_count
+        mut op: GraphOp = Graph_parse_op(arena, op_specs[oi], oi)
+        if op.err.length > 0
+            if Graph_op_precheck_fail(&op, partial, "G009", "malformed opspec: ".concat(arena, op.err), 0, "", false)
+                return 1
+            end
+        end
+        ops.push(op)
+    end
+
+    // Resolve targets + preconditions (G001/G002/G003/G006/G007). Default:
+    // first failure aborts the transaction. --partial: the failing op is
+    // rejected and the transaction continues with the rest.
+    for oi in 0 .. ops.length
+        mut op: GraphOp = ops[oi]
+        if op.rejected
+            continue
+        end
+        if op.verb.eq("replace") or op.verb.eq("delete")
+            const di: i64 = Graph_find_decl(&idx, op.target)
+            if di < 0
+                mut kind: string = op.target
+                const cp: i64 = Graph_id_kind_len(op.target)
+                if cp > 0
+                    kind = op.target.slice(arena, 0, cp)
+                end
+                mut m2: string = "no such id: ".concat(arena, op.target)
+                const hints: string = Graph_hint_ids(arena, &idx, kind)
+                if hints.length > 0
+                    m2 = m2.concat(arena, " — same-kind ids: ")
+                    m2 = m2.concat(arena, hints)
+                end
+                if Graph_op_precheck_fail(&op, partial, "G002", m2, 0, "", false)
+                    return 1
+                end
+                ops[oi] = op
+                continue
+            end
+            mut d: GraphDecl = idx.decls[di]
+            if d.dup
+                if Graph_op_precheck_fail(&op, partial, "G003", "duplicate id in file, refusing: ".concat(arena, op.target), d.line, "", false)
+                    return 1
+                end
+                ops[oi] = op
+                continue
+            end
+            const canon: string = Graph_span_canonical(arena, &idx.lines.items, idx.lines.length, d.line, d.end_line)
+            const cur_hash: string = Graph_hash16(arena, canon)
+            if cur_hash.eq(op.expect) == false
+                mut m3: string = "stale hash for ".concat(arena, op.target)
+                m3 = m3.concat(arena, " — the decl changed since your read; reconcile with current_source, then re-dump for the fresh hash")
+                if Graph_op_precheck_fail(&op, partial, "G001", m3, d.line, canon, true)
+                    return 1
+                end
+                ops[oi] = op
+                continue
+            end
+            // G007 — line-grain splice must not destroy a same-line neighbor
+            mut same_line: bool = false
+            for dj in 0 .. idx.decls.length
+                if dj != di and same_line == false
+                    mut o: GraphDecl = idx.decls[dj]
+                    if d.line <= o.end_line and o.line <= d.end_line
+                        mut m4: string = op.target.concat(arena, " shares a line with ")
+                        m4 = m4.concat(arena, o.id)
+                        m4 = m4.concat(arena, " — put each decl on its own lines first")
+                        if Graph_op_precheck_fail(&op, partial, "G007", m4, d.line, "", false)
+                            return 1
+                        end
+                        same_line = true
+                    end
+                end
+            end
+            if same_line
+                ops[oi] = op
+                continue
+            end
+            op.start_line = d.line
+            op.end_line = d.end_line
+            op.anchor = d.line
+        else
+            if op.append
+                op.anchor = 1000000000
+            else
+                const ai: i64 = Graph_find_decl(&idx, op.after)
+                if ai < 0
+                    if Graph_op_precheck_fail(&op, partial, "G002", "no such anchor id: ".concat(arena, op.after), 0, "", false)
+                        return 1
+                    end
+                    ops[oi] = op
+                    continue
+                end
+                mut ad: GraphDecl = idx.decls[ai]
+                if ad.dup
+                    if Graph_op_precheck_fail(&op, partial, "G003", "duplicate anchor id, refusing: ".concat(arena, op.after), ad.line, "", false)
+                        return 1
+                    end
+                    ops[oi] = op
+                    continue
+                end
+                op.anchor = ad.end_line
+            end
+        end
+        // Payload load (G006)
+        if op.verb.eq("replace") or op.verb.eq("insert")
+            mut pr: Result<string> = File.read(arena, op.payload_path)
+            if pr.ok == false
+                if Graph_op_precheck_fail(&op, partial, "G006", "payload file unreadable: ".concat(arena, op.payload_path), 0, "", false)
+                    return 1
+                end
+                ops[oi] = op
+                continue
+            end
+            if String.trim(arena, pr.value).length == 0
+                if Graph_op_precheck_fail(&op, partial, "G006", "payload file is empty: ".concat(arena, op.payload_path), 0, "", false)
+                    return 1
+                end
+                ops[oi] = op
+                continue
+            end
+            op.payload_lines = Graph_payload_to_lines(arena, pr.value, is_crlf)
+            op.has_payload = true
+        end
+        ops[oi] = op
+    end
+
+    // G005 — at most one destructive op per target. --partial rejects the
+    // LATER op (command-line order = fleet priority) and keeps the first.
+    for a in 0 .. ops.length
+        for b in 0 .. ops.length
+            if a < b
+                mut oa: GraphOp = ops[a]
+                mut ob: GraphOp = ops[b]
+                const ad: bool = oa.verb.eq("replace") or oa.verb.eq("delete")
+                const bd: bool = ob.verb.eq("replace") or ob.verb.eq("delete")
+                if ad and bd and oa.target.eq(ob.target) and oa.rejected == false and ob.rejected == false
+                    if Graph_op_precheck_fail(&ob, partial, "G005", "two ops target the same decl: ".concat(arena, oa.target), 0, "", false)
+                        return 1
+                    end
+                    ops[b] = ob
+                end
+            end
+        end
+    end
+
+    // --strict-docs under --partial: an undocumented decl payload is rejected
+    // per-op BEFORE any gate runs (default mode keeps the historical post-gate
+    // hard failure below).
+    if partial and strict_docs
+        for oi in 0 .. ops.length
+            mut op: GraphOp = ops[oi]
+            if op.rejected == false and Graph_op_doc_missing(&op) and Ablate_drops(arena, "Graph", "G010") == false
+                op.rejected = true
+                op.rej_phase = "docs"
+                op.rej_code = "G010"
+                op.rej_msg = "op payload carries a fn/struct/machine decl without an @doc annotation (--strict-docs)"
+                op.rej_line = 0
+                ops[oi] = op
+            end
+        end
+    end
+
+    // Live set: ops surviving preconditions (default mode: all of them).
+    mut live: Vec<GraphOp> = Vec.new(arena, ops.length + 1)
+    for oi in 0 .. ops.length
+        mut cop: GraphOp = ops[oi]
+        if cop.rejected == false
+            live.push(cop)
+        end
+    end
+
+    // Splice a scratch copy (Graph_apply_ops sorts it and records each op's
+    // candidate span for attribution), then run the transactional gate —
+    // nothing touches disk unless the pipeline passes.
+    mut scratch: Vec<GraphOp> = live.slice(arena, 0, live.length)
+    mut cand_lines: GraphLines = Graph_apply_ops(arena, &idx.lines.items, idx.lines.length, scratch.data, scratch.length)
+    mut candidate: string = Graph_join_lines(arena, &cand_lines.items, cand_lines.length)
+
+    mut applied_ops: Vec<GraphOp> = live
+    mut outcomes: Vec<OpOutcome> = Vec.new(arena, ops.length + 1)
+    if live.length > 0
+        // BASELINE FIRST — but only to EXPLAIN a failure, never to refuse outright.
+        // A file that is simply BROKEN is still patchable — the patch may be the
+        // fix — so the candidate is judged on its own result first; the baseline
+        // only decides how a FAILURE is reported.
+        //
+        // The target is verified STANDALONE, and that is complete: a file sees the
+        // prelude and its own imports, nothing its importer imports, so it means
+        // the same thing whichever program it is compiled in. A src/ fragment
+        // imports its host like any other file it names.
+        const base_text: string = Graph_join_lines(arena, &idx.lines.items, idx.lines.length)
+        mut base_gr: GateResult = Graph_gate_check(arena, base_text, file_path, verify_limit, null, 0)
+        // An ENVIRONMENTAL failure is not the file's: G011's missing scratch
+        // folder hits the candidate identically and says more. Caught by the G011
+        // case in api_test_graph_preconditions.sh.
+        if base_gr.ok == false and base_gr.phase.eq("gate")
+            base_gr.ok = true
+        end
+        const base_failed: bool = base_gr.ok == false
+
+        mut gr: GateResult = Graph_gate_check(arena, candidate, file_path, verify_limit, scratch.data, scratch.length)
+        // The candidate failed AND the file was already failing. Reporting the
+        // candidate's errors here would blame the edit for what it inherited, so
+        // G012 says which it is. When the baseline was CLEAN the errors are the
+        // patch's and fall through to the normal path below.
+        if gr.ok == false and base_failed
+            mut berrs: Vec<GateError> = Vec.new(arena, 2)
+            mut bmsg: string = "G012: this file does not pass the gate BEFORE any edit, and the patch does not fix it — the failure below may be pre-existing rather than yours. "
+            bmsg = bmsg.concat(arena, "First failure at the ")
+            bmsg = bmsg.concat(arena, gr.phase)
+            bmsg = bmsg.concat(arena, " phase: ")
+            if gr.errors.length > 0
+                bmsg = bmsg.concat(arena, gr.errors[0].message)
+            end
+            berrs.push(GateError { prefix: "g_base_", code: "G012", message: bmsg, line: 0, op: -1 })
+            mut bgr: GateResult = GateResult { ok: false, phase: "baseline", errors: berrs }
+            Graph_gate_emit_fail(&bgr)
+            return 1
+        end
+        if gr.ok == false
+            if partial == false
+                Graph_gate_emit_fail(&gr)
+                return 1
+            end
+            // Fleet mode. Isolate: verify each op ALONE against the base —
+            // a solo failure is that op's own defect and it is rejected with
+            // its proof. Ops that verify alone then accumulate greedily in
+            // op order; one that breaks the accepted set only in combination
+            // (two agents adding the same helper) is skipped as a conflict.
+            mut passing: Vec<GraphOp> = Vec.new(arena, live.length + 1)
+            mut passing_lines: Vec<GraphLines> = Vec.new(arena, live.length + 1)
+            if live.length == 1
+                mut only: GraphOp = live[0]
+                for ei in 0 .. gr.errors.length
+                    mut e1: GateError = gr.errors[ei]
+                    e1.op = only.op_index
+                    gr.errors[ei] = e1
+                end
+                outcomes.push(OpOutcome { op_index: only.op_index, status: "rejected", phase: gr.phase, errors: gr.errors })
+            else
+                for i in 0 .. live.length
+                    mut solo: Vec<GraphOp> = Vec.new(arena, 2)
+                    solo.push(live[i])
+                    mut sl: GraphLines = Graph_apply_ops(arena, &idx.lines.items, idx.lines.length, solo.data, solo.length)
+                    const scand: string = Graph_join_lines(arena, &sl.items, sl.length)
+                    mut sgr: GateResult = Graph_gate_check(arena, scand, file_path, verify_limit, solo.data, solo.length)
+                    if sgr.ok
+                        passing.push(live[i])
+                        passing_lines.push(sl)
+                    else
+                        mut rop: GraphOp = live[i]
+                        for ei in 0 .. sgr.errors.length
+                            mut e2: GateError = sgr.errors[ei]
+                            e2.op = rop.op_index
+                            sgr.errors[ei] = e2
+                        end
+                        outcomes.push(OpOutcome { op_index: rop.op_index, status: "rejected", phase: sgr.phase, errors: sgr.errors })
+                    end
+                end
+            end
+            mut subset: Vec<GraphOp> = Vec.new(arena, passing.length + 1)
+            mut green_lines: GraphLines = GraphLines { items: idx.lines.items, length: idx.lines.length }
+            mut have_green: bool = false
+            for i in 0 .. passing.length
+                if subset.length == 0
+                    // First accepted op: its solo candidate was already verified.
+                    subset.push(passing[i])
+                    green_lines = passing_lines[i]
+                    have_green = true
+                    continue
+                end
+                mut trial: Vec<GraphOp> = Vec.new(arena, subset.length + 2)
+                for k in 0 .. subset.length
+                    trial.push(subset[k])
+                end
+                trial.push(passing[i])
+                mut tl: GraphLines = Graph_apply_ops(arena, &idx.lines.items, idx.lines.length, trial.data, trial.length)
+                const tcand: string = Graph_join_lines(arena, &tl.items, tl.length)
+                mut tgr: GateResult = Graph_gate_check(arena, tcand, file_path, verify_limit, trial.data, trial.length)
+                if tgr.ok
+                    subset = trial
+                    green_lines = tl
+                    have_green = true
+                else
+                    mut sop: GraphOp = passing[i]
+                    outcomes.push(OpOutcome { op_index: sop.op_index, status: "skipped_conflict", phase: tgr.phase, errors: tgr.errors })
+                end
+            end
+            applied_ops = subset
+            if have_green and subset.length > 0
+                cand_lines = green_lines
+                candidate = Graph_join_lines(arena, &green_lines.items, green_lines.length)
+            else
+                cand_lines = GraphLines { items: idx.lines.items, length: idx.lines.length }
+                candidate = source
+            end
+        end
+    end
+    const applied_count: i64 = applied_ops.length
+
+    // Documentation-presence check (the Semantic Documentation Gate): a
+    // replace/insert payload carrying a fn/struct/machine decl without an
+    // @doc annotation is reported per-op in the success JSON, and is a hard
+    // pre-write failure under --strict-docs (default mode; --partial already
+    // rejected undocumented ops per-op before the gate).
+    mut doc_warn_ops: Vec<i64> = Vec.filled(arena, ops.length, 0)
+    mut doc_warn_count: i64 = 0
+    for wi in 0 .. applied_ops.length
+        mut wop: GraphOp = applied_ops[wi]
+        if Graph_op_doc_missing(&wop)
+            doc_warn_ops[doc_warn_count] = wop.op_index
+            doc_warn_count = doc_warn_count + 1
+        end
+    end
+    if strict_docs and partial == false and doc_warn_count > 0
+        Graph_fail("docs", "G010", "op payload carries a fn/struct/machine decl without an @doc annotation (--strict-docs)", 0, "", false)
+        return 1
+    end
+
+    if dry_run == false and applied_count > 0
+        mut wr: Result<void> = File.write(tmp_path, candidate)
+        if wr.ok == false
+            Graph_fail("io", "IO01", "failed to write tmp file", 0, "", false)
+            return 1
+        end
+        mut rn: Result<void> = File.rename(tmp_path, file_path)
+        if rn.ok == false
+            Graph_fail("io", "IO01", "atomic rename failed", 0, "", false)
+            return 1
+        end
+        lock_released = true
+    else
+        // Dry-run (or nothing to commit): release the lock before emitting the
+        // result JSON — symmetric with the commit arm (whose rename already
+        // consumed the tmp) and immune even to a hard kill during emission.
+        // SIGPIPE is ignored for this run, so the defer covers failure paths.
+        Graph_rm_quiet(tmp_path)
+        lock_released = true
+    end
+
+    // Success body: by DEFAULT a compact `changed` delta (only the decls whose
+    // content moved — the agent gets each touched decl's NEW hash so it can keep
+    // patching without a re-dump). `--with-index` opts into the full fresh
+    // `decls` map. Default avoids the O(file size) fresh-dump tax on every patch.
+    // --partial adds a per-op verdict array: applied | rejected | skipped_conflict.
+    mut nidx: GraphIndex = Graph_build_index(arena, candidate, file_path)
+    print("{")
+    JSON_emitToolIdent()
+    JSON_emitKeyBool("success", applied_count > 0)
+    print(",")
+    JSON_emitKeyInt("applied", applied_count)
+    print(",\"doc_warnings\":[")
+    for dwi in 0 .. doc_warn_count
+        if dwi > 0 print(",") end
+        print(doc_warn_ops[dwi])
+    end
+    print("]")
+    print(",")
+    JSON_emitKeyBool("dry_run", dry_run)
+    print(",")
+    if partial
+        JSON_emitKeyBool("partial", true)
+        print(",")
+        Graph_emit_partial_ops(ops.data, ops.length, applied_ops.data, applied_ops.length, outcomes.data, outcomes.length)
+        print(",")
+    end
+    JSON_emitKeyStr("file", file_path)
+    print(",")
+    JSON_emitKeyStr("file_hash", nidx.file_hash)
+    print(",")
+    if with_index
+        Graph_emit_decls_json(&nidx)
+    else
+        Graph_emit_changed_json(&idx, &nidx)
+    end
+    println("}")
+    if applied_count > 0
+        return 0
+    end
+    return 1
+end
+
+@doc(
+    purpose: "Emit the --partial per-op verdict array: one entry per submitted op with status and proof."
+    why: "The fleet-facing half of the protocol: each agent finds ITS op by index and reads a definitive verdict — 'applied', 'rejected' (with the gate/precondition errors that prove the defect), or 'skipped_conflict' (verifies alone; collides with an earlier-accepted op — the errors show the collision, e.g. E_DUP_FN). Statuses are per-op so a fleet orchestrator routes each failure back to exactly one worker for refinement."
+)
+fn Graph_emit_partial_ops(ops: *GraphOp, ops_len: i64, applied: *GraphOp, applied_len: i64, outcomes: *OpOutcome, outcomes_len: i64)
+    print("\"ops\":[")
+    for oi in 0 .. ops_len
+        if oi > 0
+            print(",")
+        end
+        mut cop: GraphOp = raw(ops[oi])
+        print("{")
+        JSON_emitKeyInt("op", cop.op_index)
+        print(",")
+        if cop.rejected
+            JSON_emitKeyStr("status", "rejected")
+            print(",")
+            JSON_emitKeyStr("phase", cop.rej_phase)
+            print(",\"errors\":[")
+            JSON_emitError("g_pre_", 0, cop.rej_code, "error", cop.rej_msg, cop.rej_line)
+            print(",")
+            JSON_emitKeyInt("op", cop.op_index)
+            print("}]")
+        elif Graph_op_in_set(applied, applied_len, cop.op_index)
+            JSON_emitKeyStr("status", "applied")
+        else
+            mut found: bool = false
+            for k in 0 .. outcomes_len
+                mut oc: OpOutcome = raw(outcomes[k])
+                if oc.op_index == cop.op_index and found == false
+                    found = true
+                    JSON_emitKeyStr("status", oc.status)
+                    print(",")
+                    JSON_emitKeyStr("phase", oc.phase)
+                    print(",\"errors\":[")
+                    for ei in 0 .. oc.errors.length
+                        if ei > 0
+                            print(",")
+                        end
+                        mut e: GateError = oc.errors[ei]
+                        JSON_emitError(e.prefix, ei, e.code, "error", e.message, e.line)
+                        if e.has_fix
+                            JSON_emitFix(e.fix_action, e.fix_line, e.fix_old, e.fix_new, e.fix_expl)
+                        end
+                        print(",")
+                        JSON_emitKeyInt("op", e.op)
+                        print("}")
+                    end
+                    print("]")
+                end
+            end
+            if found == false
+                JSON_emitKeyStr("status", "applied")
+            end
+        end
+        print("}")
+    end
+    print("]")
+end
+
+@doc(
+    purpose: "Length of the kind prefix of @field(id) (\"fn:factorial\" → 2), or -1 when @field(id) does not begin with an id kind and a colon."
+    why: "A kind is read only off the start, and only when it is a row of the id-kind table (Graph_id_kind_at): a name is free text — a `test` block's name often holds a colon, a `trace` id holds two — so the colon alone says nothing about whether a prefix is there."
+)
+fn Graph_id_kind_len(id: string) -> i64
+    mut i: i64 = 0
+    loop
+        const row: GraphIdKind = Graph_id_kind_at(i)
+        if row.kind.length == 0 return -1 end
+        const n: i64 = row.kind.length
+        if id.length > n and id[n] == 58 and id.startsWith(row.kind) return n end
+        i = i + 1
+    end
+end
+
+// ── plan-file front-end (api mode graph_patch) ─────────────────────────────
+// Plan file: one opspec per line; `expect_file_hash <h16>` and `dry_run`
+// lines set transaction options; `#` comments and blanks are skipped.
+
+@path(plan_path, file_path)
+fn Graph_patch_from_plan(arena: *Arena, file_path: string, plan_path: string, verify_limit: i64) -> i64
+    if plan_path.length == 0
+        Graph_fail("precondition", "G009", "graph_patch needs a plan file path in the 'plan' field", 0, "", false)
+        return 1
+    end
+    mut pr: Result<string> = File.read(arena, plan_path)
+    if pr.ok == false
+        Graph_fail("io", "IO01", "failed to read plan file ".concat(arena, plan_path), 0, "", false)
+        return 1
+    end
+    mut pls: GraphLines = Graph_split_lines(arena, pr.value)
+    mut op_specs: Vec<string> = Vec.filled(arena, pls.length + 1, "")
+    mut op_count: i64 = 0
+    mut efh: string = ""
+    mut dry: bool = false
+    mut with_index: bool = false
+    mut partial: bool = false
+    for i in 0 .. pls.length
+        mut ln: string = String.trim(arena, Graph_strip_cr(arena, pls.items[i]))
+        if ln.length == 0 continue end
+        if ln.startsWith("#") continue end
+        if ln.startsWith("expect_file_hash ")
+            efh = String.trim(arena, ln.slice(arena, 17, ln.length))
+            continue
+        end
+        if ln.eq("dry_run")
+            dry = true
+            continue
+        end
+        if ln.eq("with_index")
+            with_index = true
+            continue
+        end
+        if ln.eq("partial")
+            partial = true
+            continue
+        end
+        op_specs[op_count] = ln
+        op_count = op_count + 1
+    end
+    return Graph_patch_run(arena, file_path, &op_specs, op_count, efh, dry, with_index, verify_limit, false, partial)
+end
+
+// ── CLI front-end ──────────────────────────────────────────────────────────
+// blitzc graph dump <file.blz>
+// blitzc graph patch <file.blz> --op "<opspec>" [--op ...]
+//        [--expect-file-hash H] [--dry-run] [--with-index] [--verify-limit=N]
+//        [--strict-docs] [--partial]
+// Success body defaults to a compact `changed` delta; --with-index returns the
+// full fresh `decls` map instead. --partial = fleet mode: commit the maximal
+// verifying subset with per-op verdicts instead of all-or-nothing.
+
+fn Graph_main(arena: *Arena) -> i64
+    if OS.argCount() < 4
+        Graph_fail("usage", "G009", "usage: blitzc graph dump|patch <file.blz> [--op \"<opspec>\"]... [--expect-file-hash H] [--dry-run]", 0, "", false)
+        return 1
+    end
+    const sub: string = OS.getArg(arena, 2)
+    if sub.eq("dump")
+        const dl: CliArgs = Cli_parse(arena, "graph dump", 3)
+        const dproblem: string = Cli_problem(arena, &dl, 1, "<file.blz>")
+        if Cli_refuses(arena, dproblem)
+            Graph_usage_fail(arena, dproblem)
+            return 1
+        end
+        if dl.positionals.length < 1
+            Graph_fail("usage", "G009", "usage: blitzc graph dump <file.blz>", 0, "", false)
+            return 1
+        end
+        return Graph_dump(arena, dl.positionals[0])
+    end
+    if sub.eq("patch")
+        // Every `--op` is kept: a 65th used to be dropped, and the patch applied
+        // without it — a partial transaction reported as the whole one.
+        mut op_specs: Vec<string> = Vec.new(arena, 8)
+        mut expect_file_hash: string = ""
+        mut dry_run: bool = false
+        mut with_index: bool = false
+        mut strict_docs: bool = false
+        mut partial: bool = false
+        mut verify_limit: i64 = 50000
+        const pl: CliArgs = Cli_parse(arena, "graph patch", 3)
+        mut problem: string = ""
+        for fi in 0 .. pl.flags.length
+            if problem.length > 0 break end
+            problem = pl.problems[fi]
+            if problem.length > 0 break end
+            const value: string = pl.values[fi]
+            match pl.flags[fi]
+                case "--op <opspec>"             => op_specs.push(value)
+                case "--expect-file-hash <h16>"  => expect_file_hash = value
+                case "--dry-run"                 => dry_run = true
+                case "--with-index"              => with_index = true
+                case "--strict-docs"             => strict_docs = true
+                case "--partial"                 => partial = true
+                case "--verify-limit=<n>" =>
+                    const n: Result<i64> = Cli_int_flag(arena, pl.flags[fi], value, true)
+                    match n
+                        case Ok(v)      => verify_limit = v
+                        case Error(msg) => problem = msg
+                    end
+                case _ =>
+                    problem = f"E_UNKNOWN_FLAG: internal: `graph patch` lists '{pl.flags[fi]}' but has no handler for it"
+            end
+        end
+        if problem.length == 0 problem = Cli_extra(arena, &pl, 1, "<file.blz> and its flags") end
+        if Cli_refuses(arena, problem)
+            Graph_usage_fail(arena, problem)
+            return 1
+        end
+        if pl.positionals.length < 1
+            Graph_fail("usage", "G009", "usage: blitzc graph patch <file.blz> --op \"<opspec>\"...", 0, "", false)
+            return 1
+        end
+        return Graph_patch_run(arena, pl.positionals[0], &op_specs, op_specs.length, expect_file_hash, dry_run, with_index, verify_limit, strict_docs, partial)
+    end
+    Graph_fail("usage", "G009", "unknown graph subcommand: ".concat(arena, sub), 0, "", false)
+    return 1
+end

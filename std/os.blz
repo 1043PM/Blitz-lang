@@ -1,0 +1,199 @@
+// --- Standard Library: OS Bindings ---
+// Each declares the narrowest effect it reaches: `fs` for a directory, `env`
+// for the environment block, `proc` for the signals other programs send; the
+// arguments and the build identity are the process's own memory and perform
+// nothing. Starting another program is std/process.blz.
+
+import "std/error.blz"     // StreamEnd, SystemError
+import "std/string.blz"    // Dir_open formats its Error text with an f-string
+import "std/io.blz"        // FsError, and File_openFailure: the reason, read straight after a leaf failed
+
+// Get the total number of command-line arguments
+@doc(
+    purpose: "Number of command-line arguments."
+    why: "Includes argv[0], so a loop over user arguments starts at 1."
+)
+@frees(none)
+pub fn OS_argCount() -> i64
+end
+
+// Get the N-th command line argument
+@doc(
+    purpose: "One command-line argument, copied into the arena."
+    why: "Copied, so it outlives any environment manipulation."
+)
+@keeps(none) @frees(none)
+pub fn OS_getArg(arena: *Arena, index: i64) -> string
+end
+
+// Get an environment variable (returns empty string if not set)
+@doc(
+    purpose: "An environment variable, or empty."
+    why: "Empty rather than a Result: an unset variable is the ordinary case and every caller here supplies a default (the owner's decision on #162) — and nothing can refuse the read: the environment block is memory the process started with."
+    why: "It performs `env`, not `fs`: a grant has to say whether a program reaches the environment, and a kernel boundary drawn around files says nothing about it (R73 D4)."
+)
+@keeps(none) @frees(none)
+pub fn OS_getenv(arena: *Arena, name: string) -> string performs env
+end
+
+// What this binary was built from, as its driver stated it when it was linked
+@doc(
+    purpose: "The build identity the driver linked into this binary (-DBLITZ_BUILD_ID), or empty."
+    why: "A fact of the link, never of the source: a tree cannot contain its own hash, and the C a tree emits must be the same whoever builds it. `blitz.sh rebuild` passes what tools/build_id.sh reads off git — `442.gf7d9bf48`, `.dirty` when tracked files were uncommitted — and `blz --version` prints the language line plus it. A binary nobody named (a user program, a release rebuilt from its output.c, a clean release tag) answers empty, so the line alone names it."
+)
+@frees(none)
+pub fn OS_buildId() -> string
+end
+
+// Ignore SIGPIPE for the rest of the process: writes to a closed pipe fail
+// with EPIPE instead of killing the process. Call at the start of commands
+// that must run their cleanup (defers) even if the output consumer stops
+// reading mid-emission. No-op on Windows (no SIGPIPE there).
+@doc(
+    purpose: "Ignore SIGPIPE so a closed pipe surfaces as EPIPE: Ok, or an Error when the disposition could not be set."
+    why: "Without it a write to a closed pipe KILLS the process instead of returning an error — the failure mode a server must never have."
+    why: "Result<void>: the C body always returned one, and the declaration said nothing, so a refused signal() was dropped at every call."
+    why: "Effect-free: it changes only this process's own signal disposition and touches nothing outside the process, as `print` touches nothing a result depends on (R73 §4)."
+)
+@frees(none)
+pub fn OS_ignoreSigpipe() -> Result<void, SystemError>
+end
+
+@doc(
+    purpose: "How many processors this program may run on, at least 1."
+    why: "What it may use, not what the machine has: a container or `taskset` gives fewer, and one thread or program for each of the rest only waits."
+)
+@frees(none)
+pub fn OS_cpuCount() -> i64 performs env
+end
+
+// --- An interrupt is a value ---
+@doc(
+    purpose: "From here SIGINT, SIGTERM and SIGHUP no longer end the program at once: @OS_interruptedBy says that one came."
+    why: "The program returns from where it is, so its defers clean up as at any other end. Nothing of the program runs inside a signal handler, where hardly anything may."
+    why: "One more that comes before @OS_interruptedBy has answered for the first ends the program as if none were caught, so one that never asks can still be stopped. A signal that the program was started ignoring (nohup's SIGHUP) stays ignored."
+)
+@frees(none)
+pub fn OS_catchInterrupt() -> Result<void, SystemError> performs proc
+end
+
+@doc(
+    purpose: "The signal that asked the program to end since the last time this answered, or 0."
+    why: "The number and not a yes, so a program can end with 128 + it, or pass it on."
+    why: "Each is answered for once, and the next is the first again: a program that waits for a server which handles its Ctrl-C and goes on waits through any number of them. Until it is asked, @Process_ended comes back at once."
+    why: "It performs `env`, not `proc`, and gives no Result: the handler left the number in this process's own memory, so nothing can refuse the read, and 0 is an answer. @OS_catchInterrupt is what can fail."
+)
+@frees(none)
+pub fn OS_interruptedBy() -> i64 performs env
+end
+
+@doc(
+    purpose: "The C leaf of OS_exitBySignal: end the program by @field(signal), or come back where that signal ends none."
+    why: "Private: its one caller says what the program ends with then."
+)
+@frees(none)
+fn OS_rawEndBySignal(signal: i64) performs unsafe
+end
+
+@doc(
+    purpose: "End the program as the signal @field(signal) ends one, so whoever started it sees the signal and not a status."
+    why: "A shell that runs one program after another stops at one that a Ctrl-C ended, and goes on after an `exit(130)`. So a program that caught an interrupt and cleaned up ends with `OS.exitBySignal(by)`, and one that waited for another can end as that one did (ProcessExit.Signalled)."
+    why: "An `exit(n)` in all else: it runs no defer, and what was printed is written out. A signal whose default ends no program (SIGCHLD, or SIGSTOP once the program is continued), and any on Windows, ends it with the status 128 + @field(signal), which is what a shell calls an end by a signal."
+    why: "It performs `unsafe`, as @exit does, and not `proc`: it reaches no other program, and nobody outside can refuse it."
+)
+pub fn OS_exitBySignal(signal: i64) performs unsafe
+    require signal > 0 and signal <= 64
+    OS.rawEndBySignal(signal)
+    exit(128 + signal)
+end
+
+// --- Directory creation ---
+// Create a directory, including any missing parents (`mkdir -p` semantics).
+// Already-exists is SUCCESS, so this is safe to call unconditionally rather
+// than guarded by a File_isDir check that would race anyway. Errors when the
+// path already exists as a FILE, and on permission denial — each with its own
+// message, because those are the two the caller can actually act on.
+@doc(
+    purpose: "Create a directory and any missing parents."
+    why: "Idempotent `mkdir -p` rather than a bare mkdir: the recursive already-exists-is-fine form is what a caller wants, so shipping the narrow one alongside it would be two ways to spell one operation."
+)
+@path(path) @writes(path) @keeps(none) @frees(none)
+pub fn Dir_create(path: string) -> Result<void, FsError> performs fs
+end
+
+@doc(
+    purpose: "The C leaf of Dir_createOwnerOnly: one mkdir with mode 0700; false on failure, with errno set."
+    why: "Private: its one caller names the path and the reason."
+)
+@path(path) @writes(path) @keeps(none) @frees(none)
+fn Dir_rawCreateOwnerOnly(path: string) -> bool performs fs
+end
+
+@doc(
+    purpose: "Create the directory @field(path) that only its owner may enter, or an Error when the path exists already."
+    why: "The twin of @File_createOwnerOnly: who may enter is mkdir(2)'s own argument, so there is no moment at which another user could. Exclusive, and no missing parent is made: only a directory that this call creates can be promised to its owner."
+)
+@path(path) @writes(path)
+pub fn Dir_createOwnerOnly(arena: *Arena, path: string) -> Result<void, FsError> performs fs
+    if Dir.rawCreateOwnerOnly(path) return Ok() end
+    mut kind: FsError = FsError.Other
+    const why: string = File.openFailure(&kind, true)
+    return Error(kind, f"cannot create directory '{path}': {why}")
+end
+
+// --- Directory iteration ---
+// Dir_open hands back a `Dir`, a value struct holding the DIR*, as File holds
+// a stream. Pair every open with `defer d.close()` on the next line.
+@doc(
+    purpose: "An open directory: the handle of one successful Dir_open."
+    why: "A VALUE struct holding an i64 rather than a pointer, so it is transit-safe — the shape of File."
+    why: "A type of its own rather than a bare i64, so the only way to hold one is to have consumed the Result of Dir_open: there is no 0 to forget to check, and closing one cannot be handed a failure."
+    why: "Opaque outside std/ (E_OPAQUE_FIELD), because Dir_close releases it: @field(handle) is a word that leads the runtime to the open directory, so a program neither reads it nor builds a Dir of its own."
+)
+pub struct Dir
+    handle: i64
+end
+
+@doc(
+    purpose: "The C leaf of Dir_open: opendir(3) of @field(path); 0 on failure, with errno set."
+    why: "Private: its 0 is turned into an Error by the one caller it has, before anything else can run."
+)
+@path(path) @keeps(none) @frees(none)
+fn Dir_rawOpen(path: string) -> i64 performs fs
+end
+
+@doc(
+    purpose: "Open @field(path) for iteration, or an Error saying why it could not be opened and naming the path."
+    why: "Result<Dir>, not a 0 handle: the Error carries strerror of errno, held in @field(arena); a successful open allocates nothing. Pair it with `defer d.close()` on the next line."
+)
+@path(path)
+pub fn Dir_open(arena: *Arena, path: string) -> Result<Dir, FsError> performs fs
+    const handle: i64 = Dir.rawOpen(path)
+    if handle == 0
+        mut kind: FsError = FsError.Other
+        const why: string = File.openFailure(&kind, true)
+        return Error(kind, f"cannot open directory '{path}': {why}")
+    end
+    return Ok(Dir { handle: handle })
+end
+
+// Read the next entry name into the given arena. Error(StreamEnd.Reached) when
+// the directory is exhausted, as at the end of Stdin_readLine's input.
+// Skips "." and ".." automatically. Each call may allocate into `arena`.
+@doc(
+    purpose: "The next entry name, or Error(StreamEnd.Reached) at the end."
+    why: "Error as the terminator, so the loop condition is the same `?`/`.ok` shape as every other fallible read; its kind tells the end from a read that failed."
+)
+@keeps(none) @frees(none)
+pub fn Dir_read(arena: *Arena, dir: Dir) -> Result<string, StreamEnd | FsError> performs fs
+end
+
+// Close a directory: `defer d.close()` right after the open.
+@doc(
+    purpose: "Close a directory: Ok, or an Error when the OS refused."
+    why: "Result<void>: a refused closedir reported nothing. A literal, because an FFI builtin's Error is static and a Dir carries no path."
+    why: "It releases @field(dir) (`@release`, L016): a Dir taken from Dir_open is closed here, or handed on, before the function that took it returns."
+)
+@release(dir) @frees(none)
+pub fn Dir_close(dir: Dir) -> Result<void, FsError> performs fs
+end

@@ -1,0 +1,327 @@
+// =========================================================================
+// tc_named.blz — which functions of std/ are in the program (#1833)
+// =========================================================================
+// A program brings in whole files of std/ — the prelude, and what those import —
+// and calls a few of their functions. A function of std/ is IN the program where
+// something that is in the program names it:
+//
+//   - the program's own declarations are always in, called or not, and so is
+//     every declaration of std/ that is no function with a body: a type, a
+//     constant, a binding of a C function;
+//   - a body that is walked names what each of its calls calls, as the walk
+//     records it (ASTNode_callee, and what an instance adds), and what the
+//     compiler emits there that no call spells (TC_emit_call_node);
+//   - what the compiler generates for a type (TC_generated_units) names what
+//     it calls;
+//   - a type names the cleanup that an arena runs on a tracked object of it
+//     (Destroy_own), and each function that releases a value of it (`@release`):
+//     that a value has to be released is asked of a program that calls none.
+//
+// The set is made once, here, by the walk that needs it (TC_visit_named): a
+// function of std/ is walked when it is named, and what nothing names leaves the
+// program's list of declarations before anything else reads it. So no later pass
+// asks: inference, the verifiers, the lifetime model, the range pass and codegen
+// all go over that list. `verify` of its own file is where a mistake in it is told.
+//
+// Defines: StdNamed, StdNamed_name, TC_note_waiting, TC_read_body, TC_read_named, TC_read_left, TC_visit_named
+// Inbound: typechecker.blz (the Program walk, each recorded callee), tc_emitted.blz
+
+import "src/decl_index.blz"
+import "src/destroy_parts.blz"
+import "src/diag_ablate.blz"
+import "src/parser.blz"
+import "src/parser_func.blz"
+import "src/pkg_qualify.blz"
+import "src/scope.blz"
+import "src/std_unread.blz"
+import "src/tc_cnames.blz"
+import "src/tc_emitted.blz"
+import "src/tc_imports.blz"
+import "src/tc_intconv.blz"
+import "src/tc_operators.blz"
+import "src/tc_overflow.blz"
+import "src/tc_registries.blz"
+import "src/tc_templates.blz"
+import "src/tc_typenames.blz"
+import "src/tc_typeresolve.blz"
+import "src/ty.blz"
+import "src/typechecker.blz"
+import "std/os.blz"
+
+// One function of std/ that waits: its declaration, the boundary of its file, and whether its text is one the compiler
+// was built beside (its body was left unread).
+struct StdWaiting
+    decl: *ASTNode
+    file: *ASTNode
+    named: bool
+    known: bool
+end
+
+struct StdNamed
+    // Whether this compile leaves out what nothing names: `run`, `test` and
+    // `verify` do; what describes a program (`cert`, `doc`, `graph`) keeps all.
+    on: bool
+    // What BLITZ_STD_NAMED asks for, for the test of this file (test/api_test_std_left_out.sh):
+    // `all` leaves nothing out, and `tell` prints what is left out.
+    ask: string
+    // A function never taken for named: the mistake that test plants (Switch_std_miss).
+    miss: string
+    all: Vec<StdWaiting>
+    // By the name a call resolves to, its place in @field(all).
+    at: HashMap<string, i64>
+    // Every function that something in the program names, one of C's too: codegen says to
+    // the runtime's header which of its functions are called (CodeGen_say_called).
+    called: HashMap<string, bool>
+    // The named ones in the order they were, and how many of them are walked.
+    queue: Vec<i64>
+    walked: i64
+    // The bodies the parse left for this walk to ask for (TC_read_body), or null.
+    unread: *UnreadBodies
+    // Which declarations of std/ were read, or null when all were.
+    reach: *StdReach
+end
+
+fn StdNamed_new(arena: *Arena) -> StdNamed
+    return StdNamed { on: false, ask: OS.getenv(arena, "BLITZ_STD_NAMED"), miss: Switch_std_miss(arena), all: Vec.new(arena, 8), at: HashMap.new(arena, 16), called: HashMap.new(arena, 256), queue: Vec.new(arena, 8), walked: 0, unread: null, reach: null }
+end
+
+// Something that is in the program names the function @field(name).
+fn StdNamed_name(n: *StdNamed, name: string)
+    if name.length == 0 return end
+    if n.miss.length > 0 and n.miss.eq(name) return end
+    if n.called.has(name) == false
+        n.called.insert(name, true)
+        if n.reach != null and n.at.has(name) == false StdReach_ask(n.reach, name) end
+    end
+    if n.all.length == 0 return end
+    const k: i64 = n.at.get(name) ?? -1
+    if k < 0 or n.all[k].named return end
+    mut w: StdWaiting = n.all[k]
+    w.named = true
+    n.all[k] = w
+    n.queue.push(k)
+end
+
+// Was a function of the file @field(file) left out?
+fn StdNamed_partial(n: *StdNamed, file: string) -> bool
+    for i in 0 .. n.all.length
+        if n.all[i].named == false and n.all[i].file.lexeme.eq(file) return true end
+    end
+    return false
+end
+
+// Does the top-level declaration @field(d) wait to be named: a function with a body,
+// or a template of one? Its name, or "".
+fn StdNamed_waits(d: *ASTNode) -> string
+    mut f: *ASTNode = d
+    if d.type == NodeType.GenericDef f = d.body end
+    if f == null or f.type != NodeType.FunctionDef or f.body == null or f.body.children.length == 0 return "" end
+    return f.lexeme
+end
+
+@doc(
+    purpose: "Read the body of the declaration @field(d) of the file @field(file), when the parse left it (Parser_leaveBody), and give it what the passes before this one gave every other body: a private name of its module qualified (PkgQ_qualify_program), and on each written type what it denotes (TC_denote_types)."
+    why: "The one place a body is read: where a declaration is about to be walked, or its body asked before that — whether it returns (src/tc_ends.blz), what of its arguments it returns (TC_address_unit), which fields it works on (TC_std_fn_list). A question of the typechecker about another declaration's body, asked before TC_leave_out, reads it here first (TC_read_named). What nothing asks for leaves the program unread."
+    why: "A template's type parameter that has a name of the program is renamed over every word of it, so there every body was read before (TParam_freshen_program)."
+)
+fn TC_read_body(tc: *TypeChecker, d: *ASTNode, file: string)
+    const at: i64 = AST_unread_at(d)
+    if at < 0 return end
+    mut u: UnreadBody = tc.named.unread.all[at]
+    Parser_readBody(u)
+    if u.module != null PkgQ_walk(tc.arena, u.module, u.block, null) end
+    tc.instances.written_file = file
+    TC_denote_types(tc, u.block)
+end
+
+@doc(
+    purpose: "Could a text of std/ mean something else because the program declares the name @field(name)? Asked before any declaration of the program is known to @field(tc)."
+    why: "A text of std/ compiles, so each word of it that it doesn't bind itself is a declaration of std/, which the table has (StdReach_says), or a name that the compiler provides: a scalar, a word of C, a name of the runtime's header, or what the scope holds before the program is in it. A type's name is one in `T_m` too."
+)
+fn TC_std_says(tc: *TypeChecker, reach: *StdReach, name: string) -> bool
+    if StdReach_says(reach, name) return true end
+    const at: i64 = name.indexOf("_")
+    return TC_provides(tc, name) or (at > 0 and TC_provides(tc, name.view(0, at)))
+end
+
+fn TC_provides(tc: *TypeChecker, name: string) -> bool
+    if TC_is_scalar_name(name) or TypeChecker_is_c_reserved(name) or TypeChecker_is_preamble_name(name) return true end
+    return Scope_lookup(tc.current_scope, name) != null
+end
+
+// The declarations of std/ that nothing reaches weren't read: each question about a
+// name that finds nothing is said to @field(reach).
+fn TC_reach_std(tc: *TypeChecker, reach: *StdReach)
+    for i in 0 .. reach.declares.length
+        if TC_std_says(tc, reach, reach.declares[i]) reach.renames = true end
+    end
+    tc.named.reach = reach
+    tc.current_scope.reach = reach
+    tc.fn_sigs.reach = reach
+    tc.effects_reg.reach = reach
+    tc.generics.reach = reach
+    tc.visibility.reach = reach
+end
+
+// Does this compile start over, so that no more of it is needed?
+fn TC_starts_over(tc: *TypeChecker) -> bool
+    return StdReach_gives_way(tc.named.reach, tc.has_error)
+end
+
+fn TC_visit_top(tc: *TypeChecker, d: *ASTNode)
+    TC_visit_judged(tc, d, false)
+end
+
+// TC_visit_top, of a declaration whose integer conversions are known to be good where @field(known): a text of std/ the
+// compiler was built beside, and so is every file it imports (a body waits unread only then: UnreadBodies_strange), with
+// nothing reported yet that could give one of its names another meaning. (What TC_d4_flush does is report: nothing it
+// reads is changed.)
+fn TC_visit_judged(tc: *TypeChecker, d: *ASTNode, known: bool)
+    if TC_starts_over(tc) return end
+    // Each top-level declaration numbers its own bindings from 1.
+    tc.binding_ids = 0
+    tc.reported_before = tc.reported
+    TC_read_body(tc, d, tc.current_file)
+    TypeChecker_visit(tc, d)
+    TC_ovf_flush(tc)
+    TC_untyped_flush(tc)
+    if known == false or tc.has_error TC_d4_flush(tc, d) end
+end
+
+// Do the functions of the file @field(file) wait to be named: is it one of std/, and not the program's own @field(entry)?
+fn TC_file_waits(tc: *TypeChecker, file: string, entry: string) -> bool
+    if tc.named.on == false or tc.named.ask.eq("all") or file.eq(entry) return false end
+    return TC_file_is_std(tc, file)
+end
+
+// Read the body of the function of std/ named @field(name), when it waits unread.
+fn TC_read_named(tc: *TypeChecker, name: string)
+    const k: i64 = tc.named.at.get(name) ?? -1
+    if k >= 0 TC_read_body(tc, tc.named.all[k].decl, tc.named.all[k].file.lexeme) end
+end
+
+// Read every body of @field(tree) the parse left: for a question about all of std/, and for the passes after a walk
+// that didn't run.
+fn TC_read_left(tc: *TypeChecker, tree: *ASTNode)
+    for i in 0 .. tree.children.length
+        TC_read_body(tc, tree.children[i], tc.current_file)
+    end
+end
+
+// Find the functions of @field(tree) that wait to be named, before anything asks what one of them does.
+fn TC_note_waiting(tc: *TypeChecker, tree: *ASTNode)
+    mut boundary: *ASTNode = null
+    mut entry: string = ""
+    if tree.children.length > 0 entry = tree.children[0].lexeme end
+    mut waits: bool = false
+    for i in 0 .. tree.children.length
+        const d: *ASTNode = tree.children[i]
+        if d.type == NodeType.FileBoundary
+            boundary = d
+            waits = TC_file_waits(tc, d.lexeme, entry)
+        end
+        if waits
+            const name: string = StdNamed_waits(d)
+            if name.length > 0
+                tc.named.at.insert(name, tc.named.all.length)
+                tc.named.all.push(StdWaiting { decl: d, file: boundary, named: false, known: AST_unread_at(d) >= 0 })
+                continue
+            end
+        end
+    end
+end
+
+// Does the function @field(d) release a value it is handed: is a parameter of it marked `@release`?
+fn TC_releases(d: *ASTNode) -> bool
+    for i in 0 .. d.children.length
+        if d.children[i] != null and ASTNode_releases(d.children[i]) return true end
+    end
+    return false
+end
+
+@doc(
+    purpose: "Walk every declaration of the program @field(tree) that is in it, and take the functions of std/ that nothing names out of its list."
+    why: "The walk is what finds who names whom, so the set is made by it and not before it: walk the program's own declarations, then each function of std/ that a walk named, then each instance met, until none of them names another."
+    why: "Where the entry file is itself one of std/, its functions are the program's own. The other files are asked by name, as in any program."
+)
+fn TC_visit_named(tc: *TypeChecker, tree: *ASTNode)
+    if tc.named.all.length > 0
+        // What the compiler generates for the types there are.
+        const declared: HashMap<string, i64> = HashMap.new(tc.arena, 16)
+        mut names: Vec<string> = Vec.new(tc.arena, 16)
+        mut roots: Vec<*ASTNode> = Vec.new(tc.arena, 16)
+        mut edges: Vec<string> = Vec.new(tc.arena, 16)
+        TC_generated_units(tc, tree, &declared, &names, &roots, &edges)
+        for i in 0 .. edges.length
+            const calls: Vec<string> = edges[i].split(tc.arena, ",")
+            for k in 0 .. calls.length
+                StdNamed_name(&tc.named, TC_edge_name(calls[k].trim(tc.arena)))
+            end
+        end
+        // What an arena runs on a tracked object. No call of the program names it, and no generated unit: which free
+        // runs it is known once the lifetime model has read what is in the program (CleanupRun).
+        for i in 0 .. tree.children.length
+            const d: *ASTNode = tree.children[i]
+            if d.type != NodeType.StructDef and d.type != NodeType.ResourceDef continue end
+            StdNamed_name(&tc.named, Destroy_own(DeclIndex_for(tc), tc.arena, Ty_named(tc.arena, d.lexeme)))
+        end
+        // What releases a value of a type is what makes it a handle (LC_release_set), so it comes with the type. The
+        // program that forgets to release one doesn't name it.
+        for i in 0 .. tc.named.all.length
+            if TC_releases(tc.named.all[i].decl) StdNamed_name(&tc.named, StdNamed_waits(tc.named.all[i].decl)) end
+        end
+        // (What that index holds of a type was read before the walk.)
+        DeclIndex_ask_anew(tc.decls, tc.arena)
+    end
+    for i in 0 .. tree.children.length
+        const d: *ASTNode = tree.children[i]
+        const k: i64 = tc.named.at.get(StdNamed_waits(d)) ?? -1
+        if k >= 0 and tc.named.all[k].decl == d continue end
+        TC_visit_top(tc, d)
+    end
+    const file: string = tc.current_file
+    const module: string = tc.current_module
+    loop
+        TC_visit_waiting(tc)
+        TC_walk_template_instances(tc)
+        if TC_starts_over(tc) return end
+        if tc.named.walked >= tc.named.queue.length break end
+    end
+    tc.current_file = file
+    tc.current_module = module
+    TC_leave_out(tc, tree)
+end
+
+// Walk each function of std/ that is named and wasn't walked yet, and what these name. Asked
+// before each instance too (TC_walk_template_instances): an instance is read after the
+// walk of its template, which another instance may be the first to name.
+fn TC_visit_waiting(tc: *TypeChecker)
+    loop
+        if tc.named.walked >= tc.named.queue.length break end
+        mut w: StdWaiting = tc.named.all[tc.named.queue[tc.named.walked]]
+        tc.named.walked = tc.named.walked + 1
+        TypeChecker_visit(tc, w.file)
+        TC_visit_judged(tc, w.decl, w.known)
+    end
+end
+
+// Take what nothing named out of the list of @field(tree), and its signature with it. The index of declarations is
+// made anew from the list that is left (DeclIndex_of).
+fn TC_leave_out(tc: *TypeChecker, tree: *ASTNode)
+    if tc.named.queue.length == tc.named.all.length return end
+    const tell: bool = tc.named.ask.eq("tell")
+    mut kept: Vec<*ASTNode> = Vec.new(tc.arena, tree.children.length)
+    mut gone: HashMap<string, bool> = HashMap.new(tc.arena, tc.named.all.length)
+    for i in 0 .. tree.children.length
+        const d: *ASTNode = tree.children[i]
+        const k: i64 = tc.named.at.get(StdNamed_waits(d)) ?? -1
+        if k >= 0 and tc.named.all[k].decl == d and tc.named.all[k].named == false
+            if tell eprintln("STDNAMED out\t".concat(tc.arena, tc.named.all[k].file.lexeme).concat(tc.arena, "\t").concat(tc.arena, StdNamed_waits(d))) end
+            gone.insert(StdNamed_waits(d), true)
+            continue
+        end
+        kept.push(d)
+    end
+    tree.children = kept
+    FnSigRegistry_forget(tc.arena, tc.fn_sigs, &gone)
+end

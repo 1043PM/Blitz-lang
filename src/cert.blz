@@ -1,0 +1,693 @@
+// --- `blitz cert` — the certificate of a program, as one JSON document (V12 §5, #164) ---
+//
+// The certificate is the contract with its reader: what the compiler
+// established about a program, in three statuses — proven, checked, not
+// checked — and nothing it did not. `blz verify --json` and `api` print it per
+// root with the phase's envelope around it; this command prints the certificate
+// alone, for one root or several, in the shape `blz cert diff` compares and
+// `src/cert.json` is committed in (tools/src_cert.sh):
+//
+//   blitzc cert <file.blz>... [--mutation]  the certificate of the program(s);
+//                                        --mutation adds `mutation` (each
+//                                        function's score) and `adequacy`
+//                                        (src/mutate.blz)
+//   blitzc cert diff <old.json> <new.json>   only the DECREASES (src/cert_diff.blz)
+//
+// The document (compact, the tool identity first like every JSON Blitz writes):
+//
+//   roots         the files, as named
+//   guarantees    what the verifiers established for every machine and arena
+//   not_checked   what is stated and open — listed, never hidden (V12 §8)
+//   contracts     one row per require / ensure / invariant clause of the whole
+//                 program, std/ included: file, fn, clause, predicate, status
+//                 (proven | runtime | caller_enforced | vacuous), line
+//   call_sites    one row per call of a function with a `require`, per clause:
+//                 file, caller, fn, clause, predicate, call (as written),
+//                 ordinal (the call's place among the caller's calls of fn,
+//                 from 1 — with caller, fn and predicate, the row's identity),
+//                 status (proven | runtime)
+//   tests         one row per `test` block: file, name, h16 of its block (the
+//                 `graph dump` hash)
+//   effects       fn -> its inferred effect set, `a,b` sorted, or `pure`
+//   errors        fn that returns a Result -> what it fails with (ErrSets_shown)
+//   capabilities  the `allow` grants per module and their constraints, as `api`
+//                 prints them
+//   grants        the grant of each root's `main` (src/grant.blz): effects,
+//                 files, network, processes and the kernel layer, as the
+//                 kernel would draw them (R73 §3.1)
+//   spec_lock, pinned   the lock that applied and the status of each pin
+//
+// Several roots make ONE document: a row is recorded once by its identity
+// (file + fn + clause + predicate; file + caller + fn + predicate + ordinal for
+// a call site; file + test name; fn), so std/'s clauses,
+// reached from every root, appear once. A root that fails any phase prints
+// that phase's error envelope and the command exits 1: a certificate is never
+// produced for a program that does not pass, and never for one its lock refused.
+//
+// Defines: Cert, Cert_new, Cert_add_root, Cert_add_mutation, Cert_emit, Cert_main
+
+import "std/os.blz"
+import "src/cli_flags.blz"
+import "std/hashset.blz"
+import "src/parser.blz"
+import "src/tc_templates.blz"
+import "src/tc_error_sets.blz"
+import "src/typechecker.blz"
+import "src/verifier.blz"
+import "src/lifetime_checker.blz"
+import "src/lc_told.blz"
+import "src/lc_unkept.blz"
+import "src/contract_verifier.blz"
+import "src/graph.blz"
+import "src/json_emit.blz"
+import "src/api.blz"
+import "src/spec_lock.blz"
+import "src/cert_diff.blz"
+import "src/mutate.blz"
+import "src/diag_ablate.blz"
+import "src/effect_kinds.blz"
+import "src/grant.blz"
+import "src/pkg_qualify.blz"
+
+// The `--verify-limit` a certificate is explored under: the compiler's default
+// (main.blz VERIFY_LIMIT_DEFAULT, api.blz's 50000). A composition past it is
+// V004-PARTIAL, which fails here as it fails `verify`.
+const CERT_VERIFY_LIMIT: i64 = 50000
+
+@doc(
+    purpose: "The certificate under construction: the @field(roots), the contract rows (@field(c_files), @field(c_fns), @field(c_kinds), @field(c_preds), @field(c_status), @field(c_lines) — parallel columns), the call-site rows (@field(s_files), @field(s_callers), @field(s_fns), @field(s_preds), @field(s_calls), @field(s_ordinals), @field(s_status)), the test rows (@field(t_files), @field(t_names), @field(t_hashes)), the effect map (@field(e_names), @field(e_sets)), the kinds of Error by function (@field(f_names), @field(f_sets)), the grant modules (@field(g_files), @field(g_allows), @field(g_kinds), @field(g_patterns) — a constraint row per @field(g_files) entry, `\"\"` kind for a module with none), the pins (@field(p_items), @field(p_hashes), @field(p_status)) and @field(spec_lock); @field(seen) dedupes rows across roots."
+    why: "Columns, not a struct per row, because every section is emitted as a flat JSON array and read back by cert_diff.blz as one: the shape in memory is the shape on disk."
+)
+struct Cert
+    arena: *Arena
+    roots: Vec<string>
+    c_files: Vec<string>
+    c_fns: Vec<string>
+    c_kinds: Vec<string>
+    c_preds: Vec<string>
+    c_ids: Vec<string>
+    c_olds: Vec<string>
+    c_status: Vec<string>
+    c_lines: Vec<i64>
+    // The instances of a template its clause is proven in, and all of them, added
+    // over the programs; both 0 for a clause with one verdict.
+    c_in: Vec<i64>
+    c_of: Vec<i64>
+    // Those it is not proven in, as written.
+    c_not: Vec<string>
+    // The row of each clause's key (Cert_add_root).
+    c_rows: HashMap<string, i64>
+    s_rows: HashMap<string, i64>
+    s_files: Vec<string>
+    s_callers: Vec<string>
+    s_fns: Vec<string>
+    s_preds: Vec<string>
+    s_ids: Vec<string>
+    s_calls: Vec<string>
+    s_ordinals: Vec<i64>
+    s_status: Vec<string>
+    t_files: Vec<string>
+    t_names: Vec<string>
+    t_hashes: Vec<string>
+    e_names: Vec<string>
+    e_sets: Vec<string>
+    f_names: Vec<string>
+    f_sets: Vec<string>
+    g_files: Vec<string>
+    g_allows: Vec<string>
+    g_kinds: Vec<string>
+    g_patterns: Vec<string>
+    p_items: Vec<string>
+    p_hashes: Vec<string>
+    p_status: Vec<string>
+    spec_lock: string
+    seen: HashSet<string>
+    mutation: bool
+    m_names: Vec<string>
+    m_scores: Vec<i64>
+    m_counts: Vec<i64>
+    grants: Vec<Grant>
+    // The frees written `unkept(...)`, each as `unkept: <function>: <the free>`:
+    // listed under `not_checked` (Cert_add_unkept).
+    u_items: Vec<string>
+    // Was a root checked under the widened reading of `unkept(...)`
+    // (LcUnkept_reading)? Its guarantee then says so.
+    unkept_widened: bool = false
+end
+
+fn Cert_new(arena: *Arena) -> Cert
+    return Cert {
+        arena: arena,
+        roots: Vec.new(arena, 4),
+        c_files: Vec.new(arena, 64),
+        c_fns: Vec.new(arena, 64),
+        c_kinds: Vec.new(arena, 64),
+        c_preds: Vec.new(arena, 64),
+        c_ids: Vec.new(arena, 64),
+        c_olds: Vec.new(arena, 64),
+        c_status: Vec.new(arena, 64),
+        s_files: Vec.new(arena, 64),
+        s_callers: Vec.new(arena, 64),
+        s_fns: Vec.new(arena, 64),
+        s_preds: Vec.new(arena, 64),
+        s_ids: Vec.new(arena, 64),
+        s_calls: Vec.new(arena, 64),
+        s_ordinals: Vec.new(arena, 64),
+        s_status: Vec.new(arena, 64),
+        c_lines: Vec.new(arena, 64),
+        c_in: Vec.new(arena, 64),
+        c_of: Vec.new(arena, 64),
+        c_not: Vec.new(arena, 64),
+        c_rows: HashMap.new(arena, 64),
+        s_rows: HashMap.new(arena, 64),
+        t_files: Vec.new(arena, 32),
+        t_names: Vec.new(arena, 32),
+        t_hashes: Vec.new(arena, 32),
+        e_names: Vec.new(arena, 256),
+        e_sets: Vec.new(arena, 256),
+        f_names: Vec.new(arena, 64),
+        f_sets: Vec.new(arena, 64),
+        g_files: Vec.new(arena, 8),
+        g_allows: Vec.new(arena, 8),
+        g_kinds: Vec.new(arena, 8),
+        g_patterns: Vec.new(arena, 8),
+        p_items: Vec.new(arena, 8),
+        p_hashes: Vec.new(arena, 8),
+        p_status: Vec.new(arena, 8),
+        spec_lock: "",
+        seen: HashSet.new(arena, 1024),
+        mutation: false,
+        m_names: Vec.new(arena, 16),
+        m_scores: Vec.new(arena, 16),
+        m_counts: Vec.filled(arena, 5, 0),
+        grants: Vec.new(arena, 4),
+        u_items: Vec.new(arena, 4)
+    }
+end
+
+// True the first time @key is seen: the row it identifies is recorded once.
+fn Cert_first(c: *Cert, key: string) -> bool
+    if c.seen.contains(key) return false end
+    c.seen.insert(key)
+    return true
+end
+
+@doc(
+    purpose: "The clause of row @field(at) met again in another program of the certificate, as clause @field(i) of @field(cv): the row says `proven` only where every program proves it."
+    why: "A clause of std/ is one clause and its verdict is each program's: the program's instances decide it for a template (CV_judge_instances), and what the program takes the address of for any (CVTypes_take). The first program's verdict would hide the second's runtime check."
+)
+fn Cert_weaken(c: *Cert, at: i64, cv: *ContractVerifier, i: i64)
+    if at < 0 return end
+    if c.c_status[at].eq("proven") and cv.clause_status[i].eq("proven") == false c.c_status[at] = cv.clause_status[i] end
+    c.c_in[at] = c.c_in[at] + cv.clause_in[i]
+    c.c_of[at] = c.c_of[at] + cv.clause_ofs[i]
+    const rest: string = PkgQ_demangle(c.arena, cv.clause_not[i])
+    if rest.length == 0 or c.c_not[at].eq(rest) return end
+    if c.c_not[at].length > 0 c.c_not[at] = c.c_not[at].concat(c.arena, ", ") end
+    c.c_not[at] = c.c_not[at].concat(c.arena, rest)
+end
+
+@doc(
+    purpose: "The effect set @field(effects) (`net,fs`) in one order: sorted, joined with `,`; `pure` when empty."
+    why: "`performs net, fs` and `performs fs, net` are one set, and a set that reads the same is one that diffs the same."
+)
+fn Cert_effect_set(arena: *Arena, effects: string) -> string
+    const set: string = Effect_set_sorted(arena, effects)
+    if set.length == 0 return "pure" end
+    return set
+end
+
+@doc(
+    purpose: "Record every `test` block of the program @field(ast) rooted at @field(root): its file and the h16 of its block, as `graph dump` prints it."
+    why: "A test is specification, so a certificate lists it; the hash is the lock's hash for `test:<name>`, so a changed block is visible to `cert diff` whether or not it was pinned."
+)
+@path(root)
+fn Cert_add_tests(c: *Cert, ast: *ASTNode, root: string)
+    const arena: *Arena = c.arena
+    mut current_file: string = root
+    mut src_file: string = ""
+    mut lines: GraphLines = Graph_empty_lines(arena)
+    for ci in 0 .. ast.children.length
+        const n: *ASTNode = ast.children[ci]
+        if n == null continue end
+        if n.type == NodeType.FileBoundary
+            current_file = n.lexeme
+            continue
+        end
+        if n.type != NodeType.TestDef continue end
+        const name: string = TestDef_id(arena, n.lexeme)
+        const key: string = "test\t".concat(arena, current_file).concat(arena, "\t").concat(arena, name)
+        if Cert_first(c, key) == false continue end
+        if src_file.eq(current_file) == false
+            const fr: Result<string> = File.read(arena, current_file)
+            if fr.ok == false continue end
+            lines = Graph_split_lines(arena, fr.value)
+            src_file = current_file
+        end
+        const start: i64 = ASTNode_span_start(n)
+        const stop: i64 = ASTNode_end_line(n)
+        if start <= 0 or stop < start continue end
+        c.t_files.push(current_file)
+        c.t_names.push(name)
+        c.t_hashes.push(Graph_hash16(arena, Graph_span_canonical(arena, &lines.items, lines.length, start, stop)))
+    end
+end
+
+@doc(
+    purpose: "Record every free under @field(node) that its author wrote `unkept(...)` (ASTNode_unkept), as `unkept: <function>: <the free>`, once each."
+    why: "The form is an assertion the compiler takes on its author's word: that no callee kept memory of the arena which is used after the free. A certificate that lists the guarantee that no arena lifetime violation was detected, and did not list such a free beside it, would hide exactly what was not checked. No line: a line would change the committed certificate at every edit that moves code."
+)
+fn Cert_add_unkept(c: *Cert, node: *ASTNode, fn_name: string)
+    if node == null return end
+    if ASTNode_unkept(node)
+        const item: string = PkgQ_demangle(c.arena, "unkept: ".concat(c.arena, fn_name).concat(c.arena, ": ").concat(c.arena, ContractVerifier_expr_str(c.arena, node)))
+        if Cert_first(c, item) c.u_items.push(item) end
+    end
+    Cert_add_unkept(c, node.left, fn_name)
+    Cert_add_unkept(c, node.right, fn_name)
+    Cert_add_unkept(c, node.condition, fn_name)
+    Cert_add_unkept(c, node.body, fn_name)
+    Cert_add_unkept(c, node.alt_body, fn_name)
+    for i in 0 .. node.children.length
+        Cert_add_unkept(c, node.children[i], fn_name)
+    end
+end
+
+@doc(
+    purpose: "Run the whole front end on @field(root) — parse, typecheck, the machine verifier, the lifetime checker, the contract verifier, the spec lock — and fold what it established into the certificate @field(c); 1 after printing the failing phase's error envelope."
+    why: "The same phases, in the same order, as `api` mode's `verify` request (API_run), so a certificate states exactly what a verdict would: the verifier is held to the verdict's standard (a partial exploration fails), and a lock that refuses the program refuses its certificate."
+)
+@path(root)
+fn Cert_add_root(c: *Cert, root: string) -> i64
+    const arena: *Arena = c.arena
+    const fr: Result<string> = File.read(arena, root)
+    if fr.ok == false
+        print("{")
+        JSON_emitToolIdent()
+        JSON_emitKeyBool("success", false)
+        print(",\"phase\":\"io\",\"errors\":[{")
+        JSON_emitKeyStr("id", "e_io_0")
+        print(",")
+        JSON_emitKeyStr("code", "IO01")
+        print(",")
+        JSON_emitKeyStr("severity", "error")
+        print(",")
+        JSON_emitKeyStr("message", f"cannot read {root}: {fr.error}")
+        println("}]}")
+        return 1
+    end
+    mut p: Parser = Parser_new_program(arena, fr.value, true, root)
+    mut ast: *ASTNode = Parser_parseProgram(&p)
+    if p.has_error
+        API_emitErrorReport("syntax", "e_syntax_", p.errors)
+        return 1
+    end
+    // EVIDENCE(src-std-kept): cert's TypeChecker is made with naming off
+    mut tc: TypeChecker = TypeChecker.new(arena, true)
+    TypeChecker_check(&tc, ast)
+    if tc.has_error
+        API_emitErrorReport("typecheck", "e_sem_", tc.errors)
+        return 1
+    end
+    mut verifier: Verifier = Verifier.new(arena, Verifier_partial_fails(arena, true))
+    Verifier_check(&verifier, ast, CERT_VERIFY_LIMIT)
+    mut lc: LifetimeChecker = LifetimeChecker.new(arena)
+    lc.is_json_mode = true
+    lc.of_text = true
+    LifetimeChecker_check(&lc, ast, TC_arena_args(&tc))
+    LcTold_judge(arena, &tc, ast, &lc)
+    if verifier.has_error or lc.has_error
+        API_emitVerifyReport(&verifier, &lc, null)
+        return 1
+    end
+    if LifetimeChecker_unkept_widened(&lc) c.unkept_widened = true end
+    for i in 0 .. lc.notes.length
+        if Cert_first(c, "lifetime\t".concat(arena, lc.notes[i])) c.u_items.push("lifetime: ".concat(arena, lc.notes[i])) end
+    end
+    mut cv: ContractVerifier = ContractVerifier.new(arena, Verifier_partial_fails(arena, true))
+    ContractVerifier_check(&cv, ast, tc.instances, tc.effects_reg)
+    mut sl: SpecLock = SpecLock_check(arena, &cv, ast, root)
+    if sl.has_error
+        API_emitErrorReport("spec", "e_spec_", sl.errors)
+        return 1
+    end
+
+    c.roots.push(root)
+    for i in 0 .. cv.clause_fns.length
+        mut key: string = "clause\t".concat(arena, cv.clause_files[i]).concat(arena, "\t").concat(arena, cv.clause_fns[i])
+        key = key.concat(arena, "\t").concat(arena, cv.clause_kinds[i]).concat(arena, "\t").concat(arena, cv.clause_preds[i])
+        // Two clauses of one text under one name are two rows: two closures
+        // passed to one function, each with `ensure result >= 0`.
+        key = key.concat(arena, "\t").concat(arena, String.fromInt(arena, cv.clause_lines[i]))
+        if Cert_first(c, key) == false
+            Cert_weaken(c, c.c_rows.get(key) ?? -1, &cv, i)
+            continue
+        end
+        c.c_rows.insert(key, c.c_fns.length)
+        c.c_in.push(cv.clause_in[i])
+        c.c_of.push(cv.clause_ofs[i])
+        c.c_not.push(PkgQ_demangle(arena, cv.clause_not[i]))
+        c.c_files.push(cv.clause_files[i])
+        c.c_fns.push(PkgQ_demangle(arena, cv.clause_fns[i]))
+        c.c_kinds.push(cv.clause_kinds[i])
+        c.c_preds.push(PkgQ_demangle_source(arena, cv.clause_preds[i]))
+        c.c_ids.push(ContractVerifier_clause_known(&cv, i))
+        c.c_olds.push(ContractVerifier_clause_was(&cv, i))
+        c.c_status.push(cv.clause_status[i])
+        c.c_lines.push(cv.clause_lines[i])
+    end
+    for i in 0 .. cv.site_fns.length
+        // A row's identity: the caller, the callee, the clause and the call's
+        // ordinal among the caller's calls of the callee — never its line.
+        mut key: string = "site\t".concat(arena, cv.site_files[i]).concat(arena, "\t").concat(arena, cv.site_callers[i])
+        key = key.concat(arena, "\t").concat(arena, cv.site_fns[i]).concat(arena, "\t").concat(arena, cv.site_preds[i])
+        key = key.concat(arena, "\t").concat(arena, String.fromInt(arena, cv.site_ordinals[i]))
+        if Cert_first(c, key) == false
+            // (Cert_weaken's rule, for a call written in std/.)
+            const at: i64 = c.s_rows.get(key) ?? -1
+            if at >= 0 and cv.site_status[i].eq("proven") == false c.s_status[at] = cv.site_status[i] end
+            continue
+        end
+        c.s_rows.insert(key, c.s_fns.length)
+        c.s_files.push(cv.site_files[i])
+        c.s_callers.push(PkgQ_demangle(arena, cv.site_callers[i]))
+        c.s_fns.push(PkgQ_demangle(arena, cv.site_fns[i]))
+        c.s_preds.push(PkgQ_demangle_source(arena, cv.site_preds[i]))
+        c.s_ids.push(PkgQ_demangle_source(arena, cv.site_ids[i]))
+        c.s_calls.push(PkgQ_demangle_source(arena, cv.site_calls[i]))
+        c.s_ordinals.push(cv.site_ordinals[i])
+        c.s_status.push(cv.site_status[i])
+    end
+    Cert_add_tests(c, ast, root)
+    for i in 0 .. ast.children.length
+        const decl: *ASTNode = ast.children[i]
+        // Named by the declaration it is written in: a function, a test, a machine.
+        if decl != null Cert_add_unkept(c, decl, decl.lexeme) end
+    end
+    // A program compiled under the widened reading of the word says so.
+    if c.unkept_widened and Cert_first(c, "unkept-reading") c.u_items.push(LcUnkept_not_checked(true)) end
+    for i in 0 .. tc.effects_reg.names.length
+        const key: string = "fn\t".concat(arena, tc.effects_reg.names[i])
+        if Cert_first(c, key) == false continue end
+        // Keyed by the name its author wrote; a module's private keyed by
+        // `<module>/<name>`, since another module may declare one so spelled.
+        c.e_names.push(PkgQ_display_name(arena, tc.effects_reg.names[i]))
+        c.e_sets.push(Cert_effect_set(arena, tc.effects_reg.effects[i]))
+        const fails: string = ErrSets_shown(&tc, tc.effects_reg.names[i])
+        if fails.length > 0
+            c.f_names.push(PkgQ_display_name(arena, tc.effects_reg.names[i]))
+            c.f_sets.push(fails)
+        end
+    end
+    for mi in 0 .. tc.modules.files.length
+        if tc.modules.has_allow[mi] != 1 continue end
+        const mkey: string = "module\t".concat(arena, tc.modules.files[mi])
+        if Cert_first(c, mkey) == false continue end
+        mut any: bool = false
+        for ci in 0 .. tc.capabilities.files.length
+            if String.eq(tc.capabilities.files[ci], tc.modules.files[mi]) == false continue end
+            c.g_files.push(tc.modules.files[mi])
+            c.g_allows.push(Cert_effect_set(arena, tc.modules.allows[mi]))
+            c.g_kinds.push(tc.capabilities.grant_kinds[ci])
+            c.g_patterns.push(tc.capabilities.patterns[ci])
+            any = true
+        end
+        if any == false
+            c.g_files.push(tc.modules.files[mi])
+            c.g_allows.push(Cert_effect_set(arena, tc.modules.allows[mi]))
+            c.g_kinds.push("")
+            c.g_patterns.push("")
+        end
+    end
+    // The grant of the root's entry point, once per root (src/grant.blz).
+    const grant: Grant = Grant_compute(&tc, ast, root, "main")
+    if grant.found c.grants.push(grant) end
+    if sl.path.length > 0 c.spec_lock = sl.path end
+    for i in 0 .. sl.items.length
+        const pkey: string = "pin\t".concat(arena, sl.items[i])
+        if Cert_first(c, pkey) == false continue end
+        c.p_items.push(sl.items[i])
+        c.p_hashes.push(sl.hashes[i])
+        c.p_status.push(sl.status[i])
+    end
+    return 0
+end
+
+// One row per call of a function with a `require`, per clause: the caller,
+// what it calls, the clause, the call as written, the call's ordinal among the
+// caller's calls of that function (the row's identity with the caller, the
+// callee and the clause), and whether the clause is proven at that call or
+// checked when it runs. No line: the identity names the call, and a line would
+// change the committed certificate (src/cert.json) at every call of every edit
+// that moves code; `verify --json` carries it, for display.
+fn Cert_emit_sites(c: *Cert)
+    for i in 0 .. c.s_fns.length
+        if i > 0 print(",") end
+        print("{")
+        JSON_emitKeyStr("file", c.s_files[i])
+        print(",")
+        JSON_emitKeyStr("caller", c.s_callers[i])
+        print(",")
+        JSON_emitKeyStr("fn", c.s_fns[i])
+        print(",")
+        JSON_emitKeyStr("clause", "require")
+        print(",")
+        JSON_emitPredicate(c.s_preds[i], c.s_ids[i], "")
+        print(",")
+        JSON_emitKeyStr("call", c.s_calls[i])
+        print(",")
+        JSON_emitKeyInt("ordinal", c.s_ordinals[i])
+        print(",")
+        JSON_emitKeyStr("status", c.s_status[i])
+        print("}")
+    end
+end
+
+@doc(
+    purpose: "Print the certificate @field(c) as one compact JSON document, the tool identity first."
+    why: "Compact and identified like every JSON Blitz writes (tools/lint_json_ident.sh); tools/src_cert.sh pretty-prints the committed copy so a diff of it reads per line."
+)
+fn Cert_emit(c: *Cert)
+    print("{")
+    JSON_emitToolIdent()
+    print("\"schema\":1,\"roots\":[")
+    for i in 0 .. c.roots.length
+        if i > 0 print(",") end
+        print("\"")
+        JSON_printEscaped(c.roots[i])
+        print("\"")
+    end
+    print("],\"guarantees\":[")
+    print("\"All state machines are deadlock-free\"")
+    print(",\"All state machines have termination paths\"")
+    print(",\"")
+    JSON_printEscaped(LcUnkept_guarantee(c.unkept_widened))
+    print("\"")
+    print(",\"All Result types are handled\"")
+    print(",\"No unreachable states\"")
+    // What is stated and open, so the account is complete: task deadlock
+    // detection is deferred until a design shows zero false positives
+    // (R70 R10; V12 §8 "listed as not checked, never hidden").
+    // And every free its author wrote `unkept(...)`: the claim on it is theirs.
+    print("],\"not_checked\":[\"deadlock\"")
+    for i in 0 .. c.u_items.length
+        print(",\"")
+        JSON_printEscaped(c.u_items[i])
+        print("\"")
+    end
+    print("]")
+    print(",\"contracts\":[")
+    for i in 0 .. c.c_fns.length
+        if i > 0 print(",") end
+        print("{")
+        JSON_emitKeyStr("file", c.c_files[i])
+        print(",")
+        JSON_emitKeyStr("fn", c.c_fns[i])
+        print(",")
+        JSON_emitKeyStr("clause", c.c_kinds[i])
+        print(",")
+        JSON_emitPredicate(c.c_preds[i], c.c_ids[i], c.c_olds[i])
+        print(",")
+        JSON_emitKeyStr("status", c.c_status[i])
+        print(",")
+        JSON_emitKeyInt("line", c.c_lines[i])
+        JSON_emitInstances(c.c_in[i], c.c_of[i], c.c_not[i])
+        print("}")
+    end
+    print("],\"call_sites\":[")
+    Cert_emit_sites(c)
+    print("],\"tests\":[")
+    for i in 0 .. c.t_names.length
+        if i > 0 print(",") end
+        print("{")
+        JSON_emitKeyStr("file", c.t_files[i])
+        print(",")
+        JSON_emitKeyStr("name", c.t_names[i])
+        print(",")
+        JSON_emitKeyStr("hash", c.t_hashes[i])
+        print("}")
+    end
+    print("],\"effects\":{")
+    for i in 0 .. c.e_names.length
+        if i > 0 print(",") end
+        JSON_emitKeyStr(c.e_names[i], c.e_sets[i])
+    end
+    print("},\"errors\":{")
+    for i in 0 .. c.f_names.length
+        if i > 0 print(",") end
+        JSON_emitKeyStr(c.f_names[i], c.f_sets[i])
+    end
+    print("},\"capabilities\":{\"modules\":[")
+    mut mi: i64 = 0
+    mut first_mod: bool = true
+    loop
+        if mi >= c.g_files.length break end
+        const file: string = c.g_files[mi]
+        if first_mod == false print(",") end
+        first_mod = false
+        print("{")
+        JSON_emitKeyStr("file", file)
+        print(",")
+        JSON_emitKeyStr("allowed_effects", c.g_allows[mi])
+        print(",\"constraints\":[")
+        mut first_con: bool = true
+        loop
+            if mi >= c.g_files.length break end
+            if c.g_files[mi].eq(file) == false break end
+            if c.g_kinds[mi].length > 0
+                if first_con == false print(",") end
+                first_con = false
+                print("{")
+                JSON_emitKeyStr("type", c.g_kinds[mi])
+                print(",")
+                JSON_emitKeyStr("pattern", c.g_patterns[mi])
+                print("}")
+            end
+            mi = mi + 1
+        end
+        print("]}")
+    end
+    print("],")
+    JSON_emitKeyStr("enforcement_status", "verified")
+    print("},\"grants\":[")
+    for i in 0 .. c.grants.length
+        if i > 0 print(",") end
+        Grant_emit_json(c.arena, &c.grants[i])
+    end
+    print("],")
+    JSON_emitKeyStr("spec_lock", c.spec_lock)
+    print(",\"pinned\":[")
+    for i in 0 .. c.p_items.length
+        if i > 0 print(",") end
+        print("{")
+        JSON_emitKeyStr("item", c.p_items[i])
+        print(",")
+        JSON_emitKeyStr("hash", c.p_hashes[i])
+        print(",")
+        JSON_emitKeyStr("status", c.p_status[i])
+        print("}")
+    end
+    print("]")
+    if c.mutation
+        // `blz cert --mutation` (src/mutate.blz, #163): each measured
+        // function's score, and the program's — the spec-adequacy number.
+        print(",\"mutation\":{")
+        for i in 0 .. c.m_names.length
+            if i > 0 print(",") end
+            Mutate_emit_score(c.arena, c.m_names[i], c.m_scores[i])
+        end
+        print("},\"adequacy\":{")
+        JSON_emitKeyInt("mutants", c.m_counts[0])
+        print(",")
+        JSON_emitKeyInt("killed", c.m_counts[1])
+        print(",")
+        JSON_emitKeyInt("timeout", c.m_counts[2])
+        print(",")
+        JSON_emitKeyInt("survived", c.m_counts[3])
+        print(",")
+        JSON_emitKeyInt("invalid", c.m_counts[4])
+        print(",")
+        Mutate_emit_score(c.arena, "score", Mutate_score(&c.m_counts))
+        print("}")
+    end
+    println("}")
+end
+
+@doc(
+    purpose: "Measure the mutants of @field(root)'s own declarations (src/mutate.blz) and fold the scores into the certificate @field(c); 1 after printing the error envelope when the program cannot be measured."
+    why: "The surviving-mutant rate is the spec-adequacy number V12 §5 puts in the certificate, so a drop in it is a decrease `cert diff` reports. It is opt-in (`--mutation`) because it runs the program once per mutant, and every time: a certificate is what others trust, so no result of an earlier run is read (MutCtx.saves stays off)."
+)
+@path(root)
+fn Cert_add_mutation(c: *Cert, root: string) -> i64
+    const arena: *Arena = c.arena
+    mut ctx: MutCtx = Mutate_ctx(arena, root)
+    mut rep: MutReport = Mutate_run(&ctx)
+    if rep.ok == false
+        print("{")
+        JSON_emitToolIdent()
+        JSON_emitKeyBool("success", false)
+        print(",\"phase\":\"mutate\",\"errors\":[{")
+        JSON_emitKeyStr("id", "e_mutate_0")
+        print(",")
+        JSON_emitKeyStr("code", Ablate_code_of(arena, rep.err))
+        print(",")
+        JSON_emitKeyStr("severity", "error")
+        print(",")
+        JSON_emitKeyStr("message", rep.err)
+        println("}]}")
+        return 1
+    end
+    for t in 0 .. rep.targets.length
+        const counts: Vec<i64> = Mutate_counts(&rep, rep.targets[t].id)
+        const s: i64 = Mutate_score(&counts)
+        if s < 0 continue end
+        if Cert_first(c, "mutation\t".concat(arena, rep.targets[t].fname)) == false continue end
+        c.m_names.push(rep.targets[t].fname)
+        c.m_scores.push(s)
+        for k in 0 .. 5
+            c.m_counts[k] = c.m_counts[k] + counts[k]
+        end
+    end
+    return 0
+end
+
+// Entry point. argv: 0=prog 1=cert 2..=<file.blz>...  |  2=diff 3=<old.json> 4=<new.json>
+@doc(
+    purpose: "The `cert` command: `cert diff <old.json> <new.json>` hands on to CertDiff_main; anything else is a list of roots whose one certificate is printed, exit 1 when a root fails a phase."
+)
+fn Cert_main(arena: *Arena) -> i64
+    if OS.argCount() > 2 and OS.getArg(arena, 2).eq("diff")
+        return CertDiff_main(arena)
+    end
+    const cl: CliArgs = Cli_parse(arena, "cert", 2)
+    const problem: string = Cli_problem(arena, &cl, cl.positionals.length, "<file.blz>...")
+    if Cli_refuses(arena, problem)
+        return CertDiff_usage_fail(Ablate_code_of(arena, problem), problem)
+    end
+    if cl.positionals.length < 1
+        print("{")
+        JSON_emitToolIdent()
+        JSON_emitKeyBool("success", false)
+        print(",\"error\":{")
+        JSON_emitKeyStr("type", "UsageError")
+        print(",")
+        JSON_emitKeyStr("message", "usage: blitzc cert <file.blz>... [--mutation]  |  blitzc cert diff <old.json> <new.json>")
+        println("}}")
+        return 1
+    end
+    mut c: Cert = Cert_new(arena)
+    for fi in 0 .. cl.flags.length
+        if cl.flags[fi].eq("--mutation") c.mutation = true end
+    end
+    for ai in 0 .. cl.positionals.length
+        const root: string = cl.positionals[ai]
+        const rc: i64 = Cert_add_root(&c, root)
+        if rc != 0 return rc end
+        if c.mutation
+            const mrc: i64 = Cert_add_mutation(&c, root)
+            if mrc != 0 return mrc end
+        end
+    end
+    Cert_emit(&c)
+    return 0
+end

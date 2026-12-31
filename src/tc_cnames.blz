@@ -1,0 +1,458 @@
+// C identifier collision — would this Blitz name survive being emitted as C?
+//
+// One concept: a Blitz declaration name is emitted into C verbatim, so a name C
+// has already claimed produces a compile failure against generated source the
+// author never wrote. Two claimants, one rule: the C99 / gnu* reserved words
+// (T045 — `fn double(...)` emits `i64 double(i64 n)`) and the names the C
+// environment of every emitted program already defines (T046) — the runtime's
+// types, and every macro and file-scope declaration of lib/preamble*.h and the
+// libc headers it includes, derived into src/c_env.blz. Both are rejected up
+// front with a rename hint. And a type is emitted as a typedef, which shares C's one
+// ordinary namespace with every value: a type's name begins uppercase
+// (E_TYPE_NAME), and no value of the program shares one (E_TYPE_VALUE_NAME).
+//
+// Defines: TypeChecker_is_c_reserved, TypeChecker_is_preamble_name,
+//   TC_c_env_class, TypeChecker_is_file_scope_kind, TC_report_file_scope_underscore,
+//   TypeChecker_check_c_name, TC_check_param_list, TypeChecker_check_c_names_deep,
+//   TC_node_type_kind, TC_collect_type_decls, TC_check_type_decl_names (E_TYPE_NAME),
+//   TC_check_value_vs_type_name (E_TYPE_VALUE_NAME)
+//
+// Inbound: TypeChecker_check_c_names_deep from visit; TypeChecker_check_c_name
+// from the decl visitors. The deep walk recurses into itself, never into visit.
+
+import "src/tc_members.blz"
+import "src/parser.blz"
+import "src/tc_registries.blz"
+import "src/typechecker.blz"
+import "src/tc_hints.blz"
+import "src/tc_typeresolve.blz"
+import "src/tc_imports.blz"
+import "src/c_env.blz"
+import "src/pkg_qualify.blz"
+
+// T045: C reserved words used as Blitz declaration names pass the parser
+// (they are not Blitz keywords) but emit invalid C — `fn double(...)` becomes
+// `i64 double(i64 n)` and GCC fails with "two or more data types in
+// declaration specifiers". The list covers the C99 keywords plus the
+// identifiers GCC reserves in its default gnu* mode (asm, typeof) and the
+// C11/stdbool names the preamble pulls in (bool). Blitz keywords that overlap
+// (case, const, ...) never reach the typechecker as names — harmless here.
+@doc(
+    purpose: "Is `name` a C99 reserved word that would break the emitted C? (T045)"
+    why: "Blitz compiles to C99, so a Blitz decl named `int`/`for`/`struct` would emit bare into C and fail to compile with a cryptic error. Reject up front with a rename hint instead. Covers C keywords plus the C11 `_`-prefixed set."
+)
+fn TypeChecker_is_c_reserved(name: string) -> bool
+    match name
+        case "auto" | "break" | "case" | "char" | "const" | "continue"
+             | "default" | "do" | "double" | "else" | "enum" | "extern"
+             | "float" | "for" | "goto" | "if" | "inline" | "int"
+             | "long" | "register" | "restrict" | "return" | "short" | "signed"
+             | "sizeof" | "static" | "struct" | "switch" | "typedef" | "union"
+             | "unsigned" | "void" | "volatile" | "while" | "asm" | "typeof"
+             | "bool" | "_Bool" | "_Complex" | "_Imaginary" | "_Generic" | "_Static_assert"
+             | "_Noreturn" | "_Alignas" | "_Alignof" | "_Atomic" | "_Thread_local" => return true
+        case _  => return false
+    end
+end
+
+// T046: a Blitz declaration name that collides with a symbol the runtime
+// (lib/preamble.h) already exports — a primitive type alias (`i64`, `u8`,
+// `ptr`), a runtime struct typedef (`Arena`, `Result_i64`, `BlitzChannel`),
+// or a codegen-internal helper that has NO Blitz-facing decl (`String_from`,
+// `String_new`). These pass the parser (not Blitz keywords) but emit bare into
+// C, where the preamble's `typedef struct Arena Arena;` / `string String_new(...)`
+// collide → cryptic GCC "conflicting types" / "redeclared as different kind of
+// symbol" / preamble macro breakage. We reject up front with a rename hint.
+//
+// MUST NOT list `is_ffi_builtin` names (println, println, arena_alloc,
+// Arena.tryAllocBytes, Mem_rawCopy, ...): the stdlib legitimately DECLARES
+// those as empty-body FFI fns and codegen skips their bodies, so they are
+// Blitz-facing on purpose — rejecting them would break std/io.blz et al.
+//
+// The TYPE entries below mirror lib/preamble.h's typedef surface 1:1 and are
+// drift-checked by `./blitz.sh lint-preamble` (folded into `check`): every
+// non-underscore preamble typedef must appear here or in that lint's ignore
+// set. The two helper-function entries (String_from / String_new) are macros/
+// functions, not typedefs, so they are hand-maintained + locked by the
+// negative test test/test_calls_rejects.blz.
+
+@doc(
+    purpose: "Does `name` collide with a symbol lib/preamble.h already exports? (T046)"
+    why: "A Blitz decl named `Arena`/`i64`/`string`/`Result_i64`/`String_new` emits bare into C and clashes with the runtime's typedef/macro → GCC 'conflicting types'. Deliberately excludes is_ffi_builtin names (println, arena_alloc) — the stdlib legitimately declares those as empty-body FFI fns. The type entries mirror the preamble 1:1 and are drift-checked by lint-preamble."
+)
+fn TypeChecker_is_preamble_name(name: string) -> bool
+    match name
+        // Primitive type aliases (preamble.h §typedef). bool/char/void are C
+        // keywords already caught by T045, so they are NOT repeated here.
+        case "i8" | "i16" | "i32" | "i64" | "u8" | "u16"
+             | "u32" | "u64" | "f32" | "f64" | "ptr" | "blitz_socket_t" => return true
+        // Runtime struct typedefs (preamble.h `} NAME;`).
+        case "string" | "Arena" | "ArenaChunk" | "Result_i64" | "Result_bool"
+             | "Result_string" | "Result_void" | "Result_f64" | "CloneMemo" | "BlitzTask" | "BlitzChannel" => return true
+        // Codegen-internal helpers with no Blitz-facing decl (Golden Rule #5
+        // "1 place" category — they live ONLY in preamble.h, so they are NOT in
+        // is_ffi_builtin and a user fn of the same name redefines them).
+        case "String_from" | "String_new" => return true
+        // The runtime's generic families: `Result<T>` and its two constructors
+        // are preamble macros (`Result_##T`, `Ok_##T`, `Error_##T`), seeded as
+        // generics by the parser. A user `struct Result` shadowed every stdlib
+        // signature that returns one — reported as E_PRIV_LEAK at stdlib lines.
+        case "Result" | "Ok" | "Error" => return true
+        case _ => return false
+    end
+end
+
+@doc(
+    purpose: "The class src/c_env.blz gives @field(name) — C_ENV_REWRITES, C_ENV_FILE_SCOPE — or 0 when the C environment of an emitted program does not define it, or when the declaration being checked is std/'s — the runtime's own."
+    why: "The headers every emitted program includes define thousands of names, differently per platform, so they are derived from the toolchain (tools/c_env_names.sh) rather than listed here: a hand list held the fifty names somebody had met, and `const errno` and `fn strtol` reached GCC past it."
+    why: "std/ is the runtime's Blitz half, compiled into every program beside lib/preamble*.h, which prototypes its functions (`bool String_eq(string a, string b);`) — so a std/ declaration of such a name IS that declaration, and a real collision there would fail every build rather than one author's. A declaration named after an FFI builtin never reaches this check: it names the runtime's function on purpose, and TC_check_ffi_decl (tc_ffi.blz) judges it as a binding of that function instead."
+)
+fn TC_c_env_class(tc: *TypeChecker, name: string) -> i64
+    if TC_imports_cur_is_std(tc) return 0 end
+    return C_env_class(name)
+end
+
+// Is a declaration of kind @field(what) emitted at C FILE scope under its own
+// name? A function, a type, a top-level const — and a generic template, whose
+// every instantiation keeps the template's name as its prefix (`_g` → `_g_i64`).
+fn TypeChecker_is_file_scope_kind(what: string) -> bool
+    match what
+        case "function" | "struct" | "union" | "machine" | "resource" | "enum" | "const" | "generic" => return true
+        case _ => return false
+    end
+end
+
+@doc(
+    purpose: "E_RESERVED_NAME for a file-scope declaration whose name begins with `_`."
+    why: "C reserves every identifier beginning with `_` at file scope for the implementation (C11 7.1.3), and the implementation uses the space: libc declares `_exit`, the runtime `_blitz_task_trampoline` and `_ed_hexval`. A Blitz declaration is emitted at file scope under its own name, so `fn _exit(n: i64)` reached GCC as \"conflicting types for '_exit'\". Read off the reserved space rather than a list of the names in it, because the implementation adds to it freely. A local or a parameter is block scope, where C reserves only `_` + an uppercase letter (the parser's check), so `_tmp` there stays legal."
+)
+fn TC_report_file_scope_underscore(tc: *TypeChecker, name: string, what: string, line: i64)
+    mut rest: string = name
+    loop
+        if rest.length == 0 or rest[0] != 95 break end
+        rest = rest.slice(tc.arena, 1, rest.length)
+    end
+    mut m: string = "E_RESERVED_NAME: ".concat(tc.arena, what)
+    m = m.concat(tc.arena, " name '").concat(tc.arena, name)
+    m = m.concat(tc.arena, "' begins with `_`, which C reserves at file scope for the implementation (C11 7.1.3) — libc and the Blitz runtime declare names there, such as `_exit` and `_blitz_task_trampoline`, so a declaration of yours could collide with one.")
+    mut fix: string = "Rename it"
+    if rest.length > 0
+        fix = fix.concat(tc.arena, " — e.g. '").concat(tc.arena, rest).concat(tc.arena, "'")
+    end
+    fix = fix.concat(tc.arena, ". A local or a parameter may begin with `_` and a lowercase letter; a top-level declaration may not.")
+    TypeChecker_error_with_fix(tc, m, line, "", line, "", "", fix)
+end
+
+// Emit T045/T046 when a declaration name is reserved in C or collides with the
+// runtime preamble. `what` names the declaration kind ("function", "struct
+// field", ...) so the message reads naturally at every call site. Checked at
+// every site whose name reaches the emitted C unprefixed: functions, params,
+// structs/resources + their fields, enums, machines, unions + payload variants
+// (the payload union member is the bare variant name), generics, locals,
+// for-loop vars, and match bindings.
+@doc(
+    purpose: "Emit T045/T046 when a declaration name is a C keyword or a preamble symbol."
+    why: "The single guard invoked at every site whose name reaches the emitted C unprefixed — functions, params, struct/union fields, machines, generics, locals, for-loop vars, match bindings. @field(what) names the decl kind so the message reads naturally everywhere; the fix is always a rename hint."
+)
+fn TypeChecker_check_c_name(tc: *TypeChecker, written: string, what: string, line: i64)
+    // Judged on the SOURCE spelling: a module's private declaration reaches C
+    // under its module-qualified name (pkg_qualify.blz), but whether a program
+    // is accepted does not depend on which module a declaration sits in — a
+    // `fn println` is T046 in every one.
+    const name: string = PkgQ_source_name(tc.arena, written)
+    // A TYPE declaration rejected here stays the author's type at every use,
+    // and a use judged against the runtime's symbol of the same name would
+    // restate this one rejection as a stranger error (`Result { ... }` asked
+    // for `Result<_>`). Recorded so those judgements are skipped — under the
+    // name every use spells.
+    const is_type_decl: bool = what.eq("struct") or what.eq("union") or what.eq("enum") or what.eq("machine") or what.eq("resource") or what.eq("generic")
+    if is_type_decl and (TypeChecker_is_c_reserved(name) or TypeChecker_is_preamble_name(name))
+        StringSet_add(tc.arena, tc.rejected_types, written)
+    end
+    if TypeChecker_is_file_scope_kind(what) and name.length > 1 and name[0] == 95
+        TC_report_file_scope_underscore(tc, name, what, line)
+        return
+    end
+    // A top-level const is checked twice over: here, from extract_globals, with
+    // the kind "const", for what only its FILE scope makes a collision (a libc
+    // or runtime function's name, a leading `_`); and by the body pass with the
+    // kind "variable", for everything a name collides with in any scope (a C
+    // keyword, a runtime type, a type of the program). Each question is asked
+    // by one of the two, so each collision is reported once.
+    const file_scope_only: bool = what.eq("const")
+    if file_scope_only == false and TypeChecker_is_c_reserved(name)
+        mut msg: string = "T045: ".concat(tc.arena, what)
+        msg = msg.concat(tc.arena, " name '")
+        msg = msg.concat(tc.arena, name)
+        msg = msg.concat(tc.arena, "' is a reserved word in C. Blitz compiles to C99, so the emitted C would not compile.")
+        mut hint: string = "Rename it — e.g. '".concat(tc.arena, name)
+        hint = hint.concat(tc.arena, "_' or a more descriptive name. C keywords ('double', 'int', 'register', ...) cannot name Blitz declarations.")
+        TypeChecker_error_with_fix(tc, msg, line, "", line, "", "", hint)
+        return
+    end
+    if file_scope_only == false and TypeChecker_is_preamble_name(name)
+        mut msg2: string = "T046: ".concat(tc.arena, what)
+        msg2 = msg2.concat(tc.arena, " name '")
+        msg2 = msg2.concat(tc.arena, name)
+        msg2 = msg2.concat(tc.arena, "' collides with a symbol the Blitz runtime (lib/preamble.h) already defines. Blitz compiles to C99, so the emitted C would conflict with the preamble and fail to compile.")
+        mut hint2: string = "Rename it — e.g. '".concat(tc.arena, name)
+        hint2 = hint2.concat(tc.arena, "_' or a more descriptive name. Runtime names ('Arena', 'i64', 'string', 'Result_i64', 'String_new', ...) cannot name Blitz declarations.")
+        TypeChecker_error_with_fix(tc, msg2, line, "", line, "", "", hint2)
+        return
+    end
+    // The C environment's own names (src/c_env.blz). A name a macro REWRITES
+    // collides wherever it is written — the preprocessor does not know C's
+    // scopes, so `const errno: i64 = 1` is `i64 (*__errno_location ()) = 1;`
+    // inside a function body as much as outside one. Any other name the
+    // environment defines is a file-scope declaration, and collides only with
+    // one: a parameter or local named `index` merely shadows libc's `index` in
+    // one body, legal C the stdlib relies on (`Vec_at(v, index)`). A field is
+    // emitted inside its struct, and a `generic` template never reaches C bare
+    // — every instantiation mangles (`abs` -> `abs_i64`), so `generic fn
+    // abs<T>` meets neither libc's `abs` nor a macro, and std/math.blz depends
+    // on exactly that.
+    const c_env: i64 = TC_c_env_class(tc, name)
+    if c_env == C_ENV_REWRITES and file_scope_only == false and what.eq("generic") == false
+        mut msg3: string = "T046: ".concat(tc.arena, what)
+        msg3 = msg3.concat(tc.arena, " name '").concat(tc.arena, name)
+        msg3 = msg3.concat(tc.arena, "' is a macro the C headers every emitted program includes define (lib/preamble.h pulls in libc's <errno.h>, <stdio.h>, <signal.h>, ...). The preprocessor rewrites it wherever it is written, a local or a field as much as a function, so the emitted C would not compile.")
+        mut hint3: string = "Rename it — e.g. '".concat(tc.arena, name)
+        hint3 = hint3.concat(tc.arena, "_' or a more descriptive name.")
+        TypeChecker_error_with_fix(tc, msg3, line, "", line, "", "", hint3)
+        return
+    end
+    if c_env == C_ENV_FILE_SCOPE and TypeChecker_is_file_scope_kind(what) and what.eq("generic") == false
+        mut msg4: string = "T046: ".concat(tc.arena, what)
+        msg4 = msg4.concat(tc.arena, " name '").concat(tc.arena, name)
+        msg4 = msg4.concat(tc.arena, "' is already declared at file scope by the C headers every emitted program includes — libc's, or the Blitz runtime's (lib/preamble*.h). Blitz compiles to C99 and emits this declaration at file scope too, so the emitted C would conflict and fail to compile.")
+        mut hint4: string = "Rename it — e.g. '".concat(tc.arena, name)
+        hint4 = hint4.concat(tc.arena, "_' or a more descriptive name. For a network service the names libc claims first are socket / bind / listen / accept / connect / send / recv / read / write / close.")
+        TypeChecker_error_with_fix(tc, msg4, line, "", line, "", "", hint4)
+        return
+    end
+    if file_scope_only == false and TC_c_name_is_value(what)
+        TC_check_value_vs_type_name(tc, written, what, line)
+    end
+end
+
+@doc(
+    purpose: "Does a name of the declaration kind @field(what) declare a VALUE in an ordinary C scope — a parameter, a local, a loop variable, a match binding, a top-level const — rather than a type, a member, a function or a generic template?"
+    why: "Read as the complement, so a binding kind added to TypeChecker_check_c_name later is asked the value question without being listed: a type declaration is its own name (E_TYPE_NAME), a field or a payload variant lives in its struct's member namespace, a function's clash with a type is E_DUP_FN's, and a generic template's name never reaches C bare."
+)
+fn TC_c_name_is_value(what: string) -> bool
+    if what.eq("struct") or what.eq("union") or what.eq("enum") or what.eq("machine") or what.eq("resource") or what.eq("generic") return false end
+    if what.endsWith("field") or what.eq("union variant") return false end
+    if what.eq("function") return false end
+    return true
+end
+
+@doc(
+    purpose: "The kind of type @field(node) declares at top level — \"struct\", \"resource\", \"enum\", \"machine\", \"union\", \"generic struct\" — or \"\" when it declares none."
+    why: "The one list of type-declaring forms, read by the type index, the case check and TypeChecker_decl_kind alike, so none of them can disagree about what is a type."
+)
+fn TC_node_type_kind(node: *ASTNode) -> string
+    if node == null return "" end
+    if node.type == NodeType.StructDef return "struct" end
+    if node.type == NodeType.ResourceDef return "resource" end
+    if node.type == NodeType.EnumDef return "enum" end
+    if node.type == NodeType.MachineDef return "machine" end
+    if node.type == NodeType.UnionDef return "union" end
+    if node.type == NodeType.GenericDef and node.body != null and node.body.type == NodeType.StructDef return "generic struct" end
+    return ""
+end
+
+@doc(
+    purpose: "Index every type the program declares — its name, file, line and kind — before any pass checks a name."
+    why: "A value is judged against the WHOLE program's types, and some values are checked while extract_globals is still registering declarations: a generic template's and a transition's parameters, in files — std/ ones among them — that come before the file declaring the type. Indexing first makes the answer independent of declaration order. The first declaration of a name is kept; a second is E_DUP_TYPE's."
+)
+fn TC_collect_type_decls(tc: *TypeChecker, tree: *ASTNode)
+    if tree == null or tree.type != NodeType.Program return end
+    const prev_file: string = tc.current_file
+    const prev_module: string = tc.current_module
+    for i in 0 .. tree.children.length
+        mut c: *ASTNode = tree.children[i]
+        if c == null continue end
+        if TC_enter_file(tc, c) continue end
+        const kind: string = TC_node_type_kind(c)
+        if kind.length == 0 continue end
+        mut decl: *ASTNode = c
+        if c.type == NodeType.GenericDef decl = c.body end
+        if decl.lexeme.length == 0 or tc.declared_names.has(decl.lexeme) continue end
+        tc.declared_names.insert(decl.lexeme, tc.type_decl_files.length)
+        tc.type_decl_files.push(tc.current_file)
+        tc.type_decl_lines.push(decl.line)
+        tc.type_decl_kinds.push(kind)
+    end
+    tc.current_file = prev_file
+    tc.current_module = prev_module
+end
+
+@doc(
+    purpose: "@field(name) with its first letter uppercased — the rename a lowercase type name is offered; leading underscores are dropped first."
+)
+fn TC_capitalized(tc: *TypeChecker, name: string) -> string
+    mut n: string = name
+    loop
+        if n.length == 0 or n[0] != 95 break end
+        n = n.slice(tc.arena, 1, n.length)
+    end
+    if n.length == 0 return "T".concat(tc.arena, name) end
+    if n[0] < 97 or n[0] > 122 return "T".concat(tc.arena, n) end
+    return String.fromChar(tc.arena, n[0] - 32).concat(tc.arena, n.slice(tc.arena, 1, n.length))
+end
+
+@doc(
+    purpose: "E_TYPE_NAME: report @field(name), declared as a @field(what), unless it begins with an uppercase letter."
+    why: "Two facts the author cannot see make a lowercase type unusable. `Type.Member` — how a type's constructor, variants, states, members and static functions are all named — is read as a member only when `Type` is an uppercase name that no value binds, so `a.alloc(ar)` on a struct `a` resolved as a method of a VALUE `a` and failed as E_UFCS_RECV. And the emitted C gives a type's typedef and every value one namespace, where the compiler's generated helpers and the standard library name their own parameters and locals in lowercase (`src`, `self`, `v`, `arena`): a struct `src` with @derive(Clone) emitted `src src_clone(src* src, …) { src dst; …`, which GCC rejects, and an enum `v` made std/vec.blz's own `v.data` stop resolving. An uppercase initial keeps every such name out of a type's way by construction, whatever the compiler or std/ names next."
+    why: "A C keyword or a runtime/libc name is T045's or T046's, reported by the C-name check at the same declaration — one mistake, one diagnostic."
+)
+fn TC_check_type_name_case(tc: *TypeChecker, name: string, what: string, line: i64)
+    if name.length == 0 return end
+    if name[0] >= 65 and name[0] <= 90 return end
+    if TypeChecker_is_c_reserved(name) or TypeChecker_is_preamble_name(name) or TC_c_env_class(tc, name) != 0 return end
+    const fix: string = TC_capitalized(tc, name)
+    mut msg: string = "E_TYPE_NAME: ".concat(tc.arena, what)
+    msg = msg.concat(tc.arena, " name '").concat(tc.arena, name)
+    msg = msg.concat(tc.arena, "' does not begin with an uppercase letter; a type's name does. `Type.Member` — the constructor, variants, states, members and static functions of a type — reads a lowercase name as a value, and in the emitted C a type shares one namespace with every value, where the compiler's and the standard library's own names are lowercase.")
+    mut hint: string = "Rename it '".concat(tc.arena, fix)
+    hint = hint.concat(tc.arena, "' — types are UpperCamelCase (`Point`, `HttpRequest`), values lowercase.")
+    TypeChecker_error_with_fix(tc, msg, line, TCHintAction_replace(), line, name, fix, hint)
+end
+
+@doc(
+    purpose: "E_TYPE_NAME over every name the top-level declaration @field(decl) gives a type: a struct's, resource's, enum's, machine's or union's own name, a generic struct's, and each type parameter of a generic."
+    why: "A type parameter is a type name in its template's scope like any other, so it follows the same spelling rule."
+)
+fn TC_check_type_decl_names(tc: *TypeChecker, decl: *ASTNode)
+    if decl == null return end
+    const kind: string = TC_node_type_kind(decl)
+    if kind.length > 0
+        if decl.type == NodeType.GenericDef
+            TC_check_type_name_case(tc, decl.body.lexeme, kind, decl.body.line)
+        else
+            TC_check_type_name_case(tc, decl.lexeme, kind, decl.line)
+        end
+    end
+    if decl.type != NodeType.GenericDef return end
+    mut idx: i64 = 0
+    loop
+        const p: string = Parser_name_at(tc.arena, decl.lexeme, idx)
+        if p.length == 0 break end
+        TC_check_type_name_case(tc, p.trim(tc.arena), "type parameter", decl.line)
+        idx = idx + 1
+    end
+end
+
+@doc(
+    purpose: "E_TYPE_VALUE_NAME: report the value @field(given) — a @field(what) — when it is also the name of a type: one the program declares, or a type parameter of the generic template being walked."
+    why: "C has ONE namespace for a typedef and a value, and Blitz emits a type's name bare as its typedef. A parameter `Point` beside a struct `Point` emitted `Point mk(i64 Point) { return (Point){ .x = Point }; }`, which GCC rejects, and a top-level `const Foo` beside a struct `Foo` was a redeclaration; a parameter `T` of `generic fn ident<T>` was rewritten to the type argument by the substitution, leaving `return i64;`. The Blitz front end accepted all three. The rule is the namespace C gives the program: a type's name names nothing else, anywhere in it."
+    why: "Reported at the value — the name its author can change without touching every use of the type — unless the value is in std/ and the type is not: std/'s names are not the author's, so the type is reported, once, naming the value it collides with."
+)
+fn TC_check_value_vs_type_name(tc: *TypeChecker, given: string, what: string, line: i64)
+    if given.length == 0 return end
+    const name: string = AST_written_name(tc.arena, given)
+    if TC_is_type_param(tc, name)
+        mut pm: string = "E_TYPE_VALUE_NAME: ".concat(tc.arena, what)
+        pm = pm.concat(tc.arena, " '").concat(tc.arena, name)
+        pm = pm.concat(tc.arena, "' is the name of a type parameter of this generic (`<").concat(tc.arena, tc.generic_params)
+        pm = pm.concat(tc.arena, ">`). Each instantiation substitutes its type argument for that name throughout the body, so this value would be replaced by a type.")
+        TypeChecker_error_with_fix(tc, pm, line, TCHintAction_hint(), line, "", "", "Rename the value — a value's name begins lowercase, a type's uppercase.")
+        return
+    end
+    if tc.declared_names.has(name) == false return end
+    // A type whose own name breaks the spelling rule is E_TYPE_NAME's, and the
+    // rename that fixes it fixes this too: one mistake, one diagnostic.
+    if name[0] < 65 or name[0] > 90 return end
+    const idx: i64 = tc.declared_names.get(name) ?? 0 - 1
+    if idx < 0 return end
+    const tfile: string = tc.type_decl_files[idx]
+    const tline: i64 = tc.type_decl_lines[idx]
+    const tkind: string = tc.type_decl_kinds[idx]
+    mut where: string = "line ".concat(tc.arena, String.fromInt(tc.arena, tline))
+    if tfile.eq(tc.current_file) == false
+        where = TC_display_file(tc, tfile).concat(tc.arena, ":").concat(tc.arena, String.fromInt(tc.arena, tline))
+    end
+    if TC_file_is_std(tc, tc.current_file) and TC_file_is_std(tc, tfile) == false
+        if StringSet_contains(tc.type_value_reported, name) return end
+        StringSet_add(tc.arena, tc.type_value_reported, name)
+        const vwhere: string = TC_display_file(tc, tc.current_file).concat(tc.arena, ":").concat(tc.arena, String.fromInt(tc.arena, line))
+        mut tm: string = "E_TYPE_VALUE_NAME: ".concat(tc.arena, tkind)
+        tm = tm.concat(tc.arena, " '").concat(tc.arena, name)
+        tm = tm.concat(tc.arena, "' is also the name of a ").concat(tc.arena, what)
+        tm = tm.concat(tc.arena, " in the standard library (").concat(tc.arena, vwhere)
+        tm = tm.concat(tc.arena, "). In the emitted C a type's name and a value's share one namespace, so that code could no longer name this type.")
+        const prev_file: string = tc.current_file
+        tc.current_file = tfile
+        TypeChecker_error_with_fix(tc, tm, tline, TCHintAction_hint(), tline, "", "", "Rename the type.")
+        tc.current_file = prev_file
+        return
+    end
+    TC_refuse_name(tc, name)
+    mut m: string = "E_TYPE_VALUE_NAME: ".concat(tc.arena, what)
+    m = m.concat(tc.arena, " '").concat(tc.arena, name)
+    m = m.concat(tc.arena, "' is the name of the ").concat(tc.arena, tkind)
+    m = m.concat(tc.arena, " `").concat(tc.arena, name).concat(tc.arena, "` (").concat(tc.arena, where)
+    m = m.concat(tc.arena, "). In the emitted C a type's name and a value's share one namespace, so wherever this ").concat(tc.arena, what)
+    m = m.concat(tc.arena, " is in scope the type could no longer be named.")
+    TypeChecker_error_with_fix(tc, m, line, TCHintAction_hint(), line, "", "", "Rename the value — a value's name begins lowercase, a type's uppercase.")
+end
+
+@doc(
+    purpose: "Check the parameter list of @field(owner) — a fn, a generic fn's body, a closure literal or a machine transition — as the one C scope it becomes: every name is a legal C name (T045/T046), no name is declared twice, and none repeats a name the language binds there itself (@field(implicit), `self` for a transition; \"\" for none) (E_DUP_PARAM)."
+    why: "A parameter list is emitted as a C parameter list, and C admits one declaration per name in it. The locals of a body already answer this (E_DUP_VAR, off Scope_define's result), but the parameters were registered with that result ignored, so `fn f(x: i64, x: i64)` and a transition's `on go(self: i64)` — beside the `self` the transition binds to its machine — both reached GCC as `redefinition of parameter`/`conflicting types for 'self'`."
+    why: "One routine for every kind of list, so a kind added later is covered by calling it; before, transition parameters were not even asked the T045 question, and `on go(double: i64)` reached GCC as `two or more data types in declaration specifiers`."
+)
+fn TC_check_param_list(tc: *TypeChecker, owner: *ASTNode, implicit: string)
+    if owner == null return end
+    for i in 0 .. owner.children.length
+        mut p: *ASTNode = owner.children[i]
+        if p == null continue end
+        TypeChecker_check_c_name(tc, p.lexeme, "parameter", p.line)
+        if implicit.length > 0 and p.lexeme.eq(implicit)
+            mut im: string = "E_DUP_PARAM: parameter '".concat(tc.arena, p.lexeme)
+            im = im.concat(tc.arena, "' repeats a name the transition already binds: `")
+            im = im.concat(tc.arena, implicit)
+            im = im.concat(tc.arena, "` is the machine the event runs on, in scope in its `require` and `ensure` clauses. Rename the parameter.")
+            TypeChecker_error(tc, im, p.line)
+            continue
+        end
+        for j in 0 .. i
+            mut q: *ASTNode = owner.children[j]
+            if q == null continue end
+            if AST_written_name(tc.arena, q.lexeme).eq(AST_written_name(tc.arena, p.lexeme))
+                mut m: string = "E_DUP_PARAM: parameter '".concat(tc.arena, p.lexeme)
+                m = m.concat(tc.arena, "' is declared twice in one parameter list (first at line ")
+                m = m.concat(tc.arena, String.fromInt(tc.arena, q.line))
+                m = m.concat(tc.arena, "); a call could not say which argument it means. Rename one of them.")
+                TypeChecker_error(tc, m, p.line)
+                break
+            end
+        end
+    end
+end
+
+// T045 deep sweep for generic template bodies: generics skip the normal
+// visit (T is not a real type), so locals/loop vars declared inside one would
+// otherwise dodge the check and surface as a GCC error at the instantiation
+// site. Mirrors TypeChecker_visit's generic fallback recursion shape.
+@doc(
+    purpose: "T045/T046 deep sweep for locals + loop vars inside a generic template body."
+    why: "Generics skip the normal visit (T is not a real type), so a local/loop var named `int` inside one would dodge check_c_name and only surface as a GCC error at the instantiation site. This recursion mirrors the visit fallback shape to reach every VariableDecl/ForStmt."
+)
+fn TypeChecker_check_c_names_deep(tc: *TypeChecker, node: *ASTNode)
+    if node == null return end
+    if node.type == NodeType.VariableDecl
+        TypeChecker_check_c_name(tc, node.lexeme, "variable", node.line)
+    end
+    if node.type == NodeType.ForStmt
+        TypeChecker_check_c_name(tc, node.lexeme, "for-loop variable", node.line)
+    end
+    for i in 0 .. node.children.length
+        TypeChecker_check_c_names_deep(tc, node.children[i])
+    end
+    if node.left != null TypeChecker_check_c_names_deep(tc, node.left) end
+    if node.right != null TypeChecker_check_c_names_deep(tc, node.right) end
+    if node.condition != null TypeChecker_check_c_names_deep(tc, node.condition) end
+    if node.body != null TypeChecker_check_c_names_deep(tc, node.body) end
+    if node.alt_body != null TypeChecker_check_c_names_deep(tc, node.alt_body) end
+end

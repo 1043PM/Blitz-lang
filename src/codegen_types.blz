@@ -1,0 +1,1977 @@
+// Type definition emission (enum, struct, resource, union).
+//
+// Defines: CodeGen_emit_enum, CodeGen_emit_enum_to_str, CodeGen_enum_lookup,
+//          CodeGen_emit_struct, CodeGen_emit_resource, CodeGen_emit_record_decl,
+//          CodeGen_emit_union, CodeGen_rewrite_inv_fields,
+//          CodeGen_type_node_c_name, TypeOrder, TypeOrder_build,
+//          CodeGen_emit_type_bodies (every type body after what it holds by value),
+//          the @derive bodies (CodeGen_register_derives / CodeGen_emit_derives)
+//          and the transit copy a channel payload and a spawn argument share
+//          (CodeGen_dc_*, CodeGen_emit_deepclone_fns, CodeGen_ensure_deepclone)
+//
+
+import "std/iter.blz"
+import "src/arena_hint.blz"
+import "src/decl_index.blz"
+import "src/destroy_parts.blz"
+import "src/cg_registries.blz"
+import "src/codegen.blz"
+import "src/codegen_contract.blz"
+import "src/codegen_function.blz"
+import "src/codegen_generics.blz"
+import "src/codegen_invariant.blz"
+import "src/contract_verifier.blz"
+import "src/parser.blz"
+import "src/pkg_qualify.blz"
+import "src/ty.blz"
+import "src/tc_generated.blz"
+
+// --- Emit enum typedef ---
+fn CodeGen_emit_enum(cg: *CodeGen, node: *ASTNode)
+    CodeGen_emit(cg, "typedef enum { ")
+    for i in 0 .. node.children.length
+        CodeGen_emit3(cg, node.lexeme, "_", node.children[i].lexeme)
+        if i < (node.children.length - 1)
+            CodeGen_emit(cg, ", ")
+        end
+    end
+    CodeGen_emit2(cg, " } ", node.lexeme)
+    CodeGen_emit_line(cg, ";")
+    CodeGen_emit_enum_to_str(cg, node)
+    CodeGen_emit_enum_print(cg, node)
+end
+
+// Emits `__blitz_enum_str_<Enum>(<Enum> v, Arena* arena)` directly below the
+// typedef: a switch mapping each constant to its variant NAME, so @derive(Show)
+// can render `grade: High` where the plain `(i64)` cast would print `grade: 1`
+// and send the reader back to the enum declaration for a name the compiler
+// already had.
+//
+// `default` falls back to the integer, so a value cast in from outside the
+// declared range still prints something instead of reading past the table.
+//
+// Codegen-internal (the `__blitz_` prefix, per Golden Rule #5's 1-place
+// exception): no Blitz source names it, so there is no std decl and no
+// is_ffi_builtin entry — and no chance of colliding with a user-written
+// `fn <Enum>_toString`. The integer fallback uses the preamble's `static inline`
+// __blitz_fmt_int rather than std/string.blz's String_fromInt, so the helper
+// depends on nothing an enum's own file might not import (a std/ file gets no
+// prelude).
+fn CodeGen_emit_enum_to_str(cg: *CodeGen, node: *ASTNode)
+    CodeGen_emit4(cg, "static string __blitz_enum_str_", node.lexeme, "(", node.lexeme)
+    CodeGen_emit_line(cg, " v, Arena* arena) {")
+    CodeGen_emit_line(cg, "    switch (v) {")
+    for i in 0 .. node.children.length
+        CodeGen_emit4(cg, "        case ", node.lexeme, "_", node.children[i].lexeme)
+        CodeGen_emit2(cg, ": return String_from(\"", node.children[i].lexeme)
+        CodeGen_emit_line(cg, "\");")
+    end
+    CodeGen_emit_line(cg, "        default: break;")
+    CodeGen_emit_line(cg, "    }")
+    CodeGen_emit_line(cg, "    return __blitz_fmt_int(arena, (i64)v);")
+    CodeGen_emit_line(cg, "}")
+end
+
+@doc(
+    purpose: "Emits `__blitz_enum_print_<Enum>(<Enum> v)` beside `__blitz_enum_str_<Enum>` — the PRINT-ONLY renderer `println`/`print`/`eprintln`/`eprint` call, which takes no Arena at all."
+    why: "Every named case of the switch returns `String_from(\"...\")` on a string LITERAL, which wraps the pointer with no allocation (see `String_from` in lib/preamble.h) — an Arena was only ever needed for the fallback branch, reached by a value cast in from outside the enum's declared range. `println(x)` on an in-range value had nothing to allocate and was rejected anyway (E_PRINT_ENUM_ARENA), naming a C type — `Turnstile__State` — the author never wrote. The fallback here uses `__blitz_static_itoa` (a thread-local buffer, not an Arena) instead of `__blitz_fmt_int`, since the printed string is consumed immediately by the call that asked for it. `@derive(Show)` and f-strings keep the Arena-taking sibling — they build a STRING that outlives the one call, so they still need one."
+)
+fn CodeGen_emit_enum_print(cg: *CodeGen, node: *ASTNode)
+    CodeGen_emit4(cg, "static string __blitz_enum_print_", node.lexeme, "(", node.lexeme)
+    CodeGen_emit_line(cg, " v) {")
+    CodeGen_emit_line(cg, "    switch (v) {")
+    for i in 0 .. node.children.length
+        CodeGen_emit4(cg, "        case ", node.lexeme, "_", node.children[i].lexeme)
+        CodeGen_emit2(cg, ": return String_from(\"", node.children[i].lexeme)
+        CodeGen_emit_line(cg, "\");")
+    end
+    CodeGen_emit_line(cg, "        default: break;")
+    CodeGen_emit_line(cg, "    }")
+    CodeGen_emit_line(cg, "    return __blitz_static_itoa((i64)v);")
+    CodeGen_emit_line(cg, "}")
+end
+
+// The EnumDef node named `name` in this compilation unit, or null when nothing
+// by that name is an enum. Lets the Show deriver tell an enum-typed field apart
+// from the integer widths and pointers that share its `(i64)` fallback — a
+// pointer-to-enum field (`*Grade`, lexeme "Grade*") does not match, so it keeps
+// rendering as an address.
+fn CodeGen_enum_lookup(cg: *CodeGen, name: string) -> *ASTNode
+    if cg.program == null return null end
+    if name.length == 0 return null end
+    return CodeGen_decls(cg).enums.get(name) ?? null
+end
+
+// Every bare field name of the invariant predicate @field(node) (a copy,
+// CodeGen_inv_clone_expr) becomes `self-><field>`: the shared rule
+// (AST_self_fields), in the C spelling.
+fn CodeGen_rewrite_inv_fields(cg: *CodeGen, node: *ASTNode, struct_node: *ASTNode)
+    AST_self_fields(cg.arena, node, struct_node, "->")
+end
+
+@doc(
+    purpose: "The C type a struct or resource field, or a union payload, declared as @field(tn) is emitted as: mangled when it carries generic arguments (`Vec_i64`, `Inner*`), else the name resolved under the current substitution."
+    why: "One answer read by the emitters that WRITE a field and by the ordering that decides which bodies must precede it, so an ordering edge is always the exact text GCC will see."
+    why: "It is the C-type printer every signature emitter writes a parameter or a return type through (CodeGen_type_node_text), not a second copy of it: two printers of one type node are two answers that can drift apart."
+)
+fn CodeGen_type_node_c_name(cg: *CodeGen, tn: *ASTNode) -> string
+    return CodeGen_type_node_text(cg, tn)
+end
+
+// The bodies that the type phase writes, by the C name a field spells them: user
+// declarations (first occurrence — a flat AST may repeat one) with the file each
+// came from, and generic-struct and Result<T> instantiations by their mangled names.
+struct TypeOrder
+    defs: Vec<*ASTNode>
+    def_files: Vec<string>
+    def_index: HashMap<string, i64>
+    inst_index: HashMap<string, i64>
+    // Of each that was asked for, CodeGen_type_height, and how many were told theirs before it.
+    height: HashMap<string, i64>
+    met: HashMap<string, i64>
+end
+
+// Does @node declare a user type with a C body — struct, resource, union or
+// machine? Enums are not here: they are hoisted above every body.
+fn TypeOrder_is_user_def(node: *ASTNode) -> bool
+    const t: i64 = node.type
+    return t == NodeType.StructDef or t == NodeType.ResourceDef or t == NodeType.UnionDef or t == NodeType.MachineDef
+end
+
+fn TypeOrder_build(cg: *CodeGen, program: *ASTNode) -> TypeOrder
+    mut o: TypeOrder = TypeOrder { defs: Vec.new(cg.arena, 64), def_files: Vec.new(cg.arena, 64), def_index: HashMap.new(cg.arena, 128), inst_index: HashMap.new(cg.arena, 128), height: HashMap.new(cg.arena, 256), met: HashMap.new(cg.arena, 256) }
+    mut file: string = ""
+    for i in 0 .. program.children.length
+        const c: *ASTNode = program.children[i]
+        if c.type == NodeType.FileBoundary
+            file = c.lexeme
+            continue
+        end
+        if TypeOrder_is_user_def(c) == false continue end
+        if o.def_index.has(c.lexeme) continue end
+        o.def_index.insert(c.lexeme, o.defs.length)
+        o.defs.push(c)
+        o.def_files.push(file)
+    end
+    for gi in 0 .. cg.instantiations.names.length
+        mut key: string = ""
+        if cg.instantiations.names[gi].eq("Result")
+            key = CodeGen_result_inst_name(cg, gi)
+            if key.length == 0 continue end
+        elif CodeGen_find_struct_template(cg, cg.instantiations.names[gi]) != null
+            key = CodeGen_generic_struct_name(cg, gi)
+        else
+            continue
+        end
+        if o.inst_index.has(key) continue end
+        o.inst_index.insert(key, gi)
+    end
+    return o
+end
+
+// The C types user declaration @def holds BY VALUE: its fields, its payloads.
+// A machine holds only its own state enum.
+fn CodeGen_user_type_value_deps(cg: *CodeGen, def: *ASTNode) -> Vec<string>
+    mut deps: Vec<string> = Vec.new(cg.arena, 8)
+    if def.type == NodeType.MachineDef return deps end
+    for i in 0 .. def.children.length
+        const c: *ASTNode = def.children[i].condition
+        if c == null or CodeGen_node_ty(cg, c).ptrs > 0 continue end
+        deps.push(CodeGen_type_node_c_name(cg, c))
+    end
+    return deps
+end
+
+// Emit user declaration @def's body with the helpers that travel with it.
+fn CodeGen_emit_user_type_body(cg: *CodeGen, program: *ASTNode, def: *ASTNode)
+    if def.type == NodeType.StructDef
+        // Already pre-registered in the forward-decl pass; the registry answers
+        // field types for later lowering (`?.` + `??` on a string field).
+        if StructRegistry_lookup(cg.structs, def.lexeme) == null
+            StructRegistry_add(cg.arena, cg.structs, def.lexeme, def)
+        end
+        CodeGen_emit_struct(cg, def)
+        // `<Foo>_alloc(Arena*) -> *Foo`, unless the author wrote one.
+        CodeGen_emit_struct_allocator(cg, program, def)
+        // Only the NAMES here: a derived body reads other types' layouts, so
+        // it is emitted after all of them (CodeGen_emit_type_helper_bodies).
+        CodeGen_register_derives(cg, def)
+    elif def.type == NodeType.ResourceDef
+        CodeGen_emit_resource(cg, def)
+    elif def.type == NodeType.UnionDef
+        CodeGen_emit_union(cg, def)
+    elif def.type == NodeType.MachineDef
+        CodeGen_emit_machine(cg, def)
+    end
+end
+
+@doc(
+    purpose: "How many bodies stand one under the other in the type C names @field(cname), its own the last: 1 for one that holds no other BY VALUE, 0 for a name that is no body this phase writes."
+    why: "C needs a complete type for a by-value field. A pointer is no edge: the typedef forward declarations cover it. A scalar, an enum or a type of the preamble is complete before the first body. No type holds itself by value here: such a program was refused where its declarations were checked (E_VALUE_CYCLE, TC_check_value_cycles)."
+)
+fn CodeGen_type_height(cg: *CodeGen, o: *TypeOrder, cname: string) -> i64
+    if cname.length == 0 return 0 end
+    // The types that wait for the height of one that they hold, the next to go on with last: they hold others as deep
+    // as the program declares, so the way there is in the arena (#1832).
+    mut todo: Vec<TypeAbove> = Vec.new(cg.arena, 4)
+    todo.push(TypeAbove { cname: cname, deps: CodeGen_type_deps(cg, o, cname), at: 0, under: 0 })
+    mut height: i64 = o.height.get(cname) ?? -1
+    // A type on the way counts as 0 until its own height is known: only a type that holds itself by value asks it in between,
+    // and the walk ends for that one too, whoever let it through. (What isn't a body stays at 0, which is its height.)
+    if height < 0 o.height.insert(cname, 0) end
+    loop
+        if height >= 0
+            // The one on top is known: the one below it goes on.
+            todo.truncate(todo.length - 1)
+            if todo.length == 0 return height end
+            mut above: TypeAbove = todo[todo.length - 1]
+            above.at = above.at + 1
+            if height > above.under above.under = height end
+            todo[todo.length - 1] = above
+        end
+        const t: TypeAbove = todo[todo.length - 1]
+        height = -1
+        if t.at < t.deps.length
+            const next: string = t.deps[t.at]
+            height = o.height.get(next) ?? -1
+            mut deps: Vec<string> = Vec.new(cg.arena, 0)
+            if height < 0
+                deps = CodeGen_type_deps(cg, o, next)
+                o.height.insert(next, 0)
+            end
+            todo.push(TypeAbove { cname: next, deps: deps, at: 0, under: 0 })
+            continue
+        end
+        height = 0
+        if CodeGen_type_is_body(o, t.cname)
+            height = t.under + 1
+            o.height.insert(t.cname, height)
+            o.met.insert(t.cname, o.met.length)
+        end
+    end
+end
+
+// A type whose height waits for that of the next (@field(at)) of those that it holds by value.
+struct TypeAbove
+    cname: string
+    deps: Vec<string>
+    at: i64
+    under: i64
+end
+
+// Is the type C names @field(cname) one that the type phase writes a body of?
+fn CodeGen_type_is_body(o: *TypeOrder, cname: string) -> bool
+    return cname.length > 0 and (o.def_index.has(cname) or o.inst_index.has(cname))
+end
+
+// The C names of the types that the body of the type C names @field(cname) holds by value.
+fn CodeGen_type_deps(cg: *CodeGen, o: *TypeOrder, cname: string) -> Vec<string>
+    mut deps: Vec<string> = Vec.new(cg.arena, 0)
+    if CodeGen_type_is_body(o, cname) == false return deps end
+    const di: i64 = o.def_index.get(cname) ?? -1
+    const gi: i64 = o.inst_index.get(cname) ?? -1
+    if di >= 0 return CodeGen_user_type_value_deps(cg, o.defs[di]) end
+    if cg.instantiations.names[gi].eq("Result") == false return CodeGen_generic_struct_value_deps(cg, gi) end
+    // A Result holds its payload by value unless the payload is a pointer.
+    const rargs: *Vec<*Ty> = &cg.instantiations.arg_tys[gi]
+    if rargs.length > 0 and rargs[0].ptrs == 0 deps.push(Ty_tys_ident(cg.arena, rargs)) end
+    return deps
+end
+
+// One body of the type phase: the instantiation `gi`, or where that is -1 the declaration `di`. What is
+// wrong with it is told after what is wrong with those of a lower `met` (CodeGen_hold): each after what it holds.
+struct TypeBody
+    gi: i64
+    di: i64
+    height: i64
+    met: i64
+end
+
+fn CodeGen_type_body(cg: *CodeGen, o: *TypeOrder, gi: i64, di: i64, cname: string) -> TypeBody
+    const height: i64 = CodeGen_type_height(cg, o, cname)
+    return TypeBody { gi: gi, di: di, height: height, met: o.met.get(cname) ?? 0 }
+end
+
+@doc(
+    purpose: "Write every type body of the program @field(program): by height (CodeGen_type_height), and of one height the generic instantiations, then the user's declarations in source order, then the Results."
+    why: "A body's place is a matter of the body alone, never of which other types the program has: a program with one type more has its C with that type's lines more, so an edit, or a declaration of std/ that isn't read (src/std_unread.blz), moves nothing that it doesn't touch. Written where the first that needs it stands, a type moved with whoever was first. Every type a body holds BY VALUE is lower, so it is complete."
+)
+fn CodeGen_emit_type_bodies(cg: *CodeGen, program: *ASTNode)
+    mut o: TypeOrder = TypeOrder_build(cg, program)
+    mut all: Vec<TypeBody> = Vec.new(cg.arena, o.defs.length + cg.instantiations.names.length)
+    mut top: i64 = 0
+    for gi in 0 .. cg.instantiations.names.length
+        if CodeGen_find_struct_template(cg, cg.instantiations.names[gi]) == null continue end
+        all.push(CodeGen_type_body(cg, &o, gi, -1, CodeGen_generic_struct_name(cg, gi)))
+    end
+    for di in 0 .. o.defs.length
+        all.push(CodeGen_type_body(cg, &o, -1, di, o.defs[di].lexeme))
+    end
+    for gi in 0 .. cg.instantiations.names.length
+        const result: string = CodeGen_result_inst_name(cg, gi)
+        if result.length > 0 all.push(CodeGen_type_body(cg, &o, gi, -1, result)) end
+    end
+    for i in 0 .. all.length
+        if all[i].height > top top = all[i].height end
+    end
+    const here: string = cg.site.src_file
+    CodeGen_hold(cg)
+    for h in 1 .. top + 1
+        for i in 0 .. all.length
+            const b: TypeBody = all[i]
+            if b.height != h continue end
+            cg.held.met = b.met
+            if b.gi < 0
+                // A machine's transition bodies are code: the source map follows
+                // the file here exactly as it does for function bodies.
+                CodeGen_set_src_file(cg, o.def_files[b.di])
+                CodeGen_emit_user_type_body(cg, program, o.defs[b.di])
+                CodeGen_set_src_file(cg, here)
+            elif cg.instantiations.names[b.gi].eq("Result")
+                CodeGen_emit_result_type(cg, b.gi)
+            else
+                CodeGen_emit_generic_struct_inst(cg, b.gi)
+            end
+        end
+    end
+    CodeGen_tell_held(cg)
+end
+
+// --- Emit struct typedef ---
+@doc(
+    purpose: "Emit the C declaration of the record @field(node) — a struct's or a resource's `typedef` and `struct <Name> { <type> <field>; ... };` — each field's type written through CodeGen_type_node_c_name."
+    why: "A struct and a resource declare their fields with one grammar (Parser_parseFields), so one function emits both. The resource emitter wrote each field's raw lexeme instead, which drops the type arguments that hang off the type node's `left`: `items: Vec<i64>` became `Vec items;`, a type GCC does not know, where the same field of a struct is `Vec_i64 items;`."
+)
+fn CodeGen_emit_record_decl(cg: *CodeGen, node: *ASTNode)
+    CodeGen_emit4(cg, "typedef struct ", node.lexeme, " ", node.lexeme)
+    CodeGen_emit_line(cg, ";")
+    CodeGen_emit2(cg, "struct ", node.lexeme)
+    CodeGen_emit_line(cg, " {")
+    for i in 0 .. node.children.length
+        CodeGen_emit(cg, "    ")
+        if node.children[i].condition != null
+            CodeGen_emit(cg, CodeGen_type_node_c_name(cg, node.children[i].condition))
+        else
+            CodeGen_emit(cg, "i64")
+        end
+        CodeGen_emit2(cg, " ", node.children[i].lexeme)
+        CodeGen_emit_line(cg, ";")
+    end
+    CodeGen_emit_line(cg, "};")
+end
+
+fn CodeGen_emit_struct(cg: *CodeGen, node: *ASTNode)
+    CodeGen_emit_record_decl(cg, node)
+
+    // Register struct if it has invariants (alt_body chain). Only the
+    // checker's PROTOTYPE is emitted here, beside the typedef: its BODY is an
+    // expression over the struct's fields that may call any function in the
+    // program, and at this point no function has been declared yet — an
+    // invariant calling a user function reached GCC as an implicit declaration.
+    // The body is emitted with the other function bodies, after every
+    // prototype (CodeGen_emit_invariant_checkers).
+    CodeGen_register_invariants(cg, node, node.lexeme, "", "")
+    CodeGen_register_zero_checks(cg, node, node.lexeme)
+end
+
+// Register the struct @field(node), emitted under the C name @field(c_name),
+// as invariant-bearing when it declares an invariant, and emit its checker's
+// prototype beside the typedef. A generic struct registers once per
+// instantiation, with the substitution (@field(params) → @field(args)) its
+// checker body is emitted under.
+fn CodeGen_register_invariants(cg: *CodeGen, node: *ASTNode, c_name: string, params: string, args: string)
+    if node.alt_body == null return end
+    InvariantRegistry_add(cg.arena, cg.invariants, c_name, node, params, args)
+    CodeGen_emit4(cg, "void ", c_name, "__check_invariants(", c_name)
+    CodeGen_emit_line(cg, "* self, const char* __blitz_site);")
+end
+
+// The bodies of every `<Struct>__check_invariants`, emitted after all function
+// prototypes so an invariant may call any function the program declares.
+fn CodeGen_emit_invariant_checkers(cg: *CodeGen)
+    for k in 0 .. cg.invariants.struct_nodes.length
+        const params: string = cg.invariants.params[k]
+        if params.length > 0
+            CodeGen_set_substitution(cg, params, cg.invariants.targs_c[k])
+        end
+        // The checker is the struct's `invariant` clauses, named as the struct
+        // is written — a generic one with this instance's arguments.
+        mut owner: string = cg.invariants.struct_nodes[k].lexeme
+        if params.length > 0
+            const inst: string = CodeGen_instance_spelling(cg, owner, CodeGen_key_tys(cg, cg.invariants.targs_c[k]), true)
+            if inst.length > 0 owner = inst end
+        end
+        if cg.invariants.struct_nodes[k].alt_body != null
+            CodeGen_name_frame(cg, cg.invariants.struct_names[k].concat(cg.arena, "__check_invariants"), "the invariant of ".concat(cg.arena, owner))
+        end
+        CodeGen_emit_invariant_checker(cg, cg.invariants.struct_nodes[k], cg.invariants.struct_names[k])
+        if params.length > 0
+            SubstitutionContext_clear(cg.substitution)
+        end
+    end
+end
+
+// A copy of the expression tree @field(n) — every node reachable through
+// `left`, `right`, `condition` and `children`, and each node's records — so a
+// rewrite of the copy leaves the declaration's own predicate as the author
+// wrote it.
+fn CodeGen_inv_clone_expr(cg: *CodeGen, n: *ASTNode) -> *ASTNode
+    return AST_clone_expr(cg.arena, n)
+end
+
+fn CodeGen_emit_invariant_checker(cg: *CodeGen, node: *ASTNode, c_name: string)
+    if node.alt_body != null
+        // A struct invariant is a contract like a `require` or an `ensure`: a
+        // write that breaks it is a defect of the program, so it stops at the
+        // write that broke it (R69). It used to `return Error_void` out
+        // of the function that made the write — which does not compile in a
+        // function returning anything but a Result, and in a bare call to one
+        // that does was an Error nothing had to read.
+        CodeGen_emit4(cg, "void ", c_name, "__check_invariants(", c_name)
+        CodeGen_emit_line(cg, "* self, const char* __blitz_site) {")
+        if CodeGen_tags(cg) CodeGen_emit_line(cg, "    self = __BLZ_PD(self);") end
+        cg.indent_level = cg.indent_level + 1
+        // The struct is the declaration that carries the clause: what its
+        // `--trace=contracts` event names, as a function's name does for its own.
+        const saved_fn: string = cg.site.contract_fn
+        const saved_decl: string = cg.site.contract_decl
+        cg.site.contract_fn = node.lexeme
+        cg.site.contract_decl = node.lexeme
+        const names_saved: CgNames = CodeGen_names_open(cg)
+        // The checkers are emitted in a pass of their own, after every file's
+        // declarations, so emission stands in no file. Each clause was written
+        // in its struct's file, and a site the checker names — the trace
+        // event's `at`, a stop inside the predicate — is in that file.
+        const saved_file: string = cg.site.src_file
+        const own_file: string = CodeGen_file_of_decl(cg, node)
+        if own_file.length > 0 CodeGen_set_src_file(cg, own_file) end
+        mut inv: *ASTNode = node.alt_body
+        loop
+            if inv == null break end
+            if inv.type == NodeType.InvariantDecl and inv.condition != null
+                // The predicate as written, before its fields become `self->…`.
+                // The predicate is rewritten on a COPY: a generic struct's
+                // checker is emitted once per instantiation from one predicate,
+                // and every later reader of the declaration sees it as written.
+                const text: string = ContractVerifier_expr_str(cg.arena, inv.condition)
+                const cond: *ASTNode = CodeGen_inv_clone_expr(cg, inv.condition)
+                CodeGen_rewrite_inv_fields(cg, cond, node)
+                CodeGen_emit_contract_check(cg, cond, "invariant", text, "__blitz_site")
+            end
+            inv = inv.right
+        end
+        cg.site.contract_fn = saved_fn
+        cg.site.contract_decl = saved_decl
+        CodeGen_set_src_file(cg, saved_file)
+        cg.indent_level = cg.indent_level - 1
+        CodeGen_emit_line(cg, "}")
+        CodeGen_names_close(cg, names_saved)
+    end
+end
+
+// --- @derive support: the functions a struct's `@derive(...)` list names ----
+// `scope` is the comma-separated deriver list Parser_parseDeriveAttr recorded.
+// Membership is read through Derive_scope_has, the same reader every
+// other question about a deriver goes through.
+
+@doc(
+    purpose: "Declare, under the names they are emitted as, the functions @field(node)'s `@derive(...)` list makes — without emitting any of them."
+    why: "Called in the type phase, beside the struct's layout, because the symbol-existence check (CodeGen_ufcs_symbol_known) must know every function codegen writes itself before the first body that may call one. The BODIES come later (CodeGen_emit_derives), after every type layout: a derived body reads other types' layouts (`sizeof(Node1)` in a clone of a `*Node1` field, `Vec_E`'s `.length` in a Show), and in the type phase a later type's layout does not exist yet."
+)
+fn CodeGen_register_derives(cg: *CodeGen, node: *ASTNode)
+    const s: string = node.scope
+    if Derive_scope_has(cg.arena, s, "Equal") CodeGen_register_derived_fn(cg, node.lexeme, "_equal") end
+    if Derive_scope_has(cg.arena, s, "Hash") CodeGen_register_derived_fn(cg, node.lexeme, "_hash") end
+    if Derive_scope_has(cg.arena, s, "Show") CodeGen_register_derived_fn(cg, node.lexeme, "_toString") end
+    if Derive_scope_has(cg.arena, s, "Clone") CodeGen_register_derived_fn(cg, node.lexeme, "_clone") end
+    if Derive_scope_has(cg.arena, s, "Destroy")
+        CodeGen_register_derived_fn(cg, node.lexeme, "_destroy")
+        CodeGen_register_derived_fn(cg, node.lexeme, "__destroy_deep")
+        CodeGen_register_derived_fn(cg, node.lexeme, "_allocTracked")
+    end
+end
+
+@doc(
+    purpose: "Emit the BODIES of the functions @field(node)'s `@derive(...)` list makes."
+    why: "Called once per struct from the derived-bodies phase (CodeGen_emit_type_helper_bodies), which runs after every type layout and every function prototype, so a body may name any type's layout and any function, whatever order the program declares them in. Their prototypes were emitted beside the enums and their names registered in the type phase (CodeGen_register_derives)."
+)
+fn CodeGen_emit_derives(cg: *CodeGen, node: *ASTNode)
+    const s: string = node.scope
+    if Derive_scope_has(cg.arena, s, "Equal") CodeGen_emit_derive_equal(cg, node) end
+    if Derive_scope_has(cg.arena, s, "Hash") CodeGen_emit_derive_hash(cg, node) end
+    if Derive_scope_has(cg.arena, s, "Show") CodeGen_emit_derive_show(cg, node) end
+    if Derive_scope_has(cg.arena, s, "Clone") CodeGen_emit_derive_clone(cg, node) end
+    if Derive_scope_has(cg.arena, s, "Destroy") CodeGen_emit_derive_destroy(cg, node) end
+end
+
+// Record a synthesized function under the name it is emitted as: a function
+// codegen writes itself is as callable as one the author wrote.
+fn CodeGen_register_derived_fn(cg: *CodeGen, sname: string, suffix: string)
+    NameSet_add(&cg.declared_fns, sname.concat(cg.arena, suffix))
+end
+
+// Emits `bool <Foo>_equal(<Foo>* a, <Foo>* b)` that compares every field
+// with the appropriate equality test:
+//   - string field → String_eq(a->f, b->f)
+//   - a struct-value field deriving Equal → its own _equal
+//   - everything else → a->f == b->f (primitives, pointers, enums; any other
+//     field type is rejected at typecheck)
+fn CodeGen_emit_derive_equal(cg: *CodeGen, node: *ASTNode)
+    const sname: string = node.lexeme
+    const site_saved: bool = CodeGen_open_gen(cg, "bool", sname.concat(cg.arena, "_equal"), sname.concat(cg.arena, "* a, ").concat(cg.arena, sname).concat(cg.arena, "* b"))
+    if CodeGen_tags(cg) CodeGen_emit_line(cg, "    a = __BLZ_PD(a); b = __BLZ_PD(b);") end
+    if node.children.length == 0
+        CodeGen_emit_line(cg, "    return true;")
+    else
+        CodeGen_emit(cg, "    return ")
+        for i in 0 .. node.children.length
+            if i > 0 CodeGen_emit(cg, " && ") end
+            mut field: *ASTNode = node.children[i]
+            const field_type: string = Ty_plain_name(Ty_of_written(cg.arena, field.condition))
+            if field_type.eq("string")
+                CodeGen_emit3(cg, "String_eq(a->", field.lexeme, ", b->")
+                CodeGen_emit2(cg, field.lexeme, ")")
+            elif CodeGen_struct_derives_trait(cg, field_type, "Equal")
+                // Nested struct-value field → recurse into its own _equal.
+                CodeGen_emit4(cg, field_type, "_equal(&a->", field.lexeme, ", &b->")
+                CodeGen_emit2(cg, field.lexeme, ")")
+            elif CodeGen_tags(cg) and Ty_is_pointer(Ty_of_written(cg.arena, field.condition))
+                // Two pointer fields are equal when they hold the same address.
+                CodeGen_emit4(cg, "__BLZ_PA(a->", field.lexeme, ") == __BLZ_PA(b->", field.lexeme)
+                CodeGen_emit(cg, ")")
+            else
+                CodeGen_emit4(cg, "a->", field.lexeme, " == b->", field.lexeme)
+            end
+        end
+        CodeGen_emit_line(cg, ";")
+    end
+    CodeGen_close_gen(cg, site_saved)
+end
+
+// Emits `u64 <Foo>_hash(<Foo>* self)` via FNV-1a, combining one hash step
+// per field. Per-field treatment:
+//   - string field → mix in (u64) String_keyHash(self->f) — the table hash
+//     from std/string.blz returns i64, cast to u64.
+//   - f64/f32 field → mix in the IEEE-754 BIT PATTERN via the preamble
+//     helpers __blitz_hash_bits_f64/_f32 (lib/preamble.h), never a value
+//     cast: `(u64)self->f` is a float-to-integer conversion, which is C
+//     undefined behaviour for an out-of-range value and — in range — collapses
+//     distinct values to the same integer (0.5 and 0.25 both truncate to 0),
+//     so it was never actually hashing the field. The helpers normalize -0.0
+//     to +0.0 first, which the derived Equal's `a->f == b->f` requires (IEEE
+//     equates them; their bit patterns differ), so `a == b => hash(a) ==
+//     hash(b)` holds for floats exactly as it already does for every other
+//     field kind. NaN is unconstrained on both sides alike (`NaN == NaN` is
+//     false, so two NaN structs are already unequal under Equal).
+//   - a pointer field → mix in whether it is null. Never its address: the
+//     hash is a value the program can print, and a program never observes an
+//     address. Two pointers Equal calls equal (the same address) have the
+//     same nullness, so the map invariant holds; the cost is that keys which
+//     differ only in which non-null pointer they hold share a bucket.
+//   - everything else → mix in (u64) self->f (the integer kinds; the
+//     typechecker's allow-list keeps every other kind out).
+//
+// FNV-1a constants (64-bit): offset basis 14695981039346656037, prime
+// 1099511628211.
+fn CodeGen_emit_derive_hash(cg: *CodeGen, node: *ASTNode)
+    const sname: string = node.lexeme
+    const site_saved: bool = CodeGen_open_gen(cg, "u64", sname.concat(cg.arena, "_hash"), sname.concat(cg.arena, "* self"))
+    if CodeGen_tags(cg) CodeGen_emit_line(cg, "    self = __BLZ_PD(self);") end
+    CodeGen_emit_line(cg, "    u64 _h = 14695981039346656037ULL;")
+    for i in 0 .. node.children.length
+        mut field: *ASTNode = node.children[i]
+        const field_type: string = Ty_plain_name(Ty_of_written(cg.arena, field.condition))
+        CodeGen_emit(cg, "    _h = (_h ^ (u64)")
+        if field_type.eq("string")
+            CodeGen_emit3(cg, "String_keyHash(self->", field.lexeme, ")")
+        elif field_type.eq("f64")
+            CodeGen_emit3(cg, "__blitz_hash_bits_f64(self->", field.lexeme, ")")
+        elif field_type.eq("f32")
+            CodeGen_emit3(cg, "__blitz_hash_bits_f32(self->", field.lexeme, ")")
+        elif CodeGen_struct_derives_trait(cg, field_type, "Hash")
+            // Nested struct-value field → mix in its own _hash (returns u64).
+            CodeGen_emit4(cg, field_type, "_hash(&self->", field.lexeme, ")")
+        elif Ty_is_pointer(Ty_of_written(cg.arena, field.condition))
+            // A pointer field mixes in whether it is null, never its address:
+            // a hash is a number the program can read, and an address must
+            // not reach one. Equal pointers have equal nullness, so `a == b
+            // => hash(a) == hash(b)` still holds under Equal's identity.
+            CodeGen_emit3(cg, "(", CodeGen_ptr_addr_text(cg, "self->".concat(cg.arena, field.lexeme)), " != NULL)")
+        else
+            CodeGen_emit2(cg, "self->", field.lexeme)
+        end
+        CodeGen_emit_line(cg, ") * 1099511628211ULL;")
+    end
+    CodeGen_emit_line(cg, "    return _h;")
+    CodeGen_close_gen(cg, site_saved)
+end
+
+// Appends the rendering of the C expression `expr` — whose Blitz type is
+// `t` — to the `__sb` StringBuilder in scope. Shared by the @derive(Show)
+// field loop and its Vec-element loop, so a field and an element of the same
+// type always render identically.
+//
+//   - string  → the value, quoted (the caller already produces a `string`, so
+//     the literal `"` characters come from String_from).
+//   - bool    → ternary to "true"/"false".
+//   - f64/f32 → __blitz_fmt_float ("%g"), the f-string formatter.
+//   - a struct deriving Show → its own _toString.
+//   - an enum → its variant NAME, via the __blitz_enum_str_<Enum> switch
+//     emitted next to the typedef (out-of-range values fall back to the
+//     integer).
+//   - a pointer → `null`, or a marker naming its type (`<*Node>`), never its
+//     address: a program never observes an address (CodeGen_ptr_marker).
+//   - a `char` or an integer → the f-string's own formatter, by its C type, so
+//     one value has one text: a `char` its byte, whichever it is, and a u64
+//     past i64's greatest its digits. Nothing else reaches this branch:
+//     TypeChecker_check_struct_value_trait admits only the types listed here,
+//     so an aggregate (a union, machine or resource value) is a typecheck
+//     error long before codegen.
+fn CodeGen_emit_show_value(cg: *CodeGen, indent: string, expr: string, t: *Ty)
+    const type_name: string = Ty_plain_name(t)
+    CodeGen_emit(cg, indent)
+    if Ty_is_pointer(t)
+        CodeGen_emit3(cg, "StringBuilder_append(&__sb, (", CodeGen_ptr_addr_text(cg, expr), ") == NULL ? String_from(\"null\") : String_from(\"")
+        CodeGen_emit(cg, CodeGen_ptr_marker(cg, t))
+        CodeGen_emit_line(cg, "\"));")
+    elif type_name.eq("string")
+        CodeGen_emit_line(cg, "StringBuilder_append(&__sb, String_from(\"\\\"\"));")
+        CodeGen_emit3(cg, indent, "StringBuilder_append(&__sb, ", expr)
+        CodeGen_emit_line(cg, ");")
+        CodeGen_emit(cg, indent)
+        CodeGen_emit_line(cg, "StringBuilder_append(&__sb, String_from(\"\\\"\"));")
+    elif type_name.eq("bool")
+        CodeGen_emit2(cg, "StringBuilder_append(&__sb, (", expr)
+        CodeGen_emit_line(cg, ") ? String_from(\"true\") : String_from(\"false\"));")
+    elif type_name.eq("f64") or type_name.eq("f32")
+        // Same "%g" formatter an f-string interpolation uses, so `{s.ratio}`
+        // and `{s}` agree. Without it the (i64) fallback truncates 2.5 to 2.
+        CodeGen_emit2(cg, "StringBuilder_append(&__sb, __blitz_fmt_float(arena, ", expr)
+        CodeGen_emit_line(cg, "));")
+    elif CodeGen_struct_derives_trait(cg, type_name, "Show")
+        // Struct-value field/element → render via its own _toString.
+        CodeGen_emit4(cg, "StringBuilder_append(&__sb, ", type_name, "_toString(&(", expr)
+        CodeGen_emit_line(cg, "), arena));")
+    elif CodeGen_enum_lookup(cg, type_name) != null
+        // Enum field/element → the variant name, not the constant's integer.
+        CodeGen_emit4(cg, "StringBuilder_append(&__sb, __blitz_enum_str_", type_name, "(", expr)
+        CodeGen_emit_line(cg, ", arena));")
+    else
+        CodeGen_emit2(cg, "StringBuilder_append(&__sb, __blitz_fmt_auto(arena, ", expr)
+        CodeGen_emit_line(cg, "));")
+    end
+end
+
+// Emits `string <Foo>_toString(<Foo>* self, Arena* arena)` that returns a
+// human-readable rendering of the struct in the canonical form
+//   "Foo { field1: value1, field2: \"value2\" }"
+//
+// Composes with f-strings: if an Identifier in `f"..{p}.."` resolves to a
+// struct registered in StructRegistry, CodeGen_emit_fstring_child_as_string
+// dispatches to `<Type>_toString(&p, arena)`.
+//
+// Per-field rendering is CodeGen_emit_show_value's table, plus one container:
+// a `Vec<E>` field renders `[e1, e2, e3]`, each element by that same table.
+// Every OTHER container field — and a `Vec<E>` whose element type does not
+// render — is rejected by TypeChecker_check_container_field_trait, so an
+// aggregate never reaches the (i64) cast.
+//
+// The Result_void returned by StringBuilder_append is discarded (GCC accepts
+// unused return values without -Wunused-result; the existing f-string codegen
+// uses the same pattern at the call site).
+fn CodeGen_emit_derive_show(cg: *CodeGen, node: *ASTNode)
+    const sname: string = node.lexeme
+    const site_saved: bool = CodeGen_open_gen(cg, "string", sname.concat(cg.arena, "_toString"), sname.concat(cg.arena, "* self, Arena* arena"))
+    CodeGen_emit_line(cg, "    StringBuilder __sb = StringBuilder_new(arena, 64);")
+    if CodeGen_tags(cg) CodeGen_emit_line(cg, "    self = __BLZ_PD(self);") end
+    // The rendering names the struct as its author wrote it — a package's
+    // private type is emitted under a qualified C name (pkg_qualify.blz).
+    CodeGen_emit2(cg, "    StringBuilder_append(&__sb, String_from(\"", PkgQ_source_name(cg.arena, sname))
+    CodeGen_emit_line(cg, " { \"));")
+    for i in 0 .. node.children.length
+        mut field: *ASTNode = node.children[i]
+        const field_ty: *Ty = Ty_of_written(cg.arena, field.condition)
+        if i > 0
+            CodeGen_emit_line(cg, "    StringBuilder_append(&__sb, String_from(\", \"));")
+        end
+        CodeGen_emit2(cg, "    StringBuilder_append(&__sb, String_from(\"", field.lexeme)
+        CodeGen_emit_line(cg, ": \"));")
+        const fexpr: string = "self->".concat(cg.arena, field.lexeme)
+        if field_ty != null and Ty_is_pointer(field_ty) == false and field_ty.args.length > 0
+            // `Vec<E>` → `[e1, e2]`. Every other container was rejected at
+            // typecheck, so this branch only ever sees a renderable Vec. A
+            // pointer to one (`*Vec<i64>`) is a pointer, rendered as one.
+            CodeGen_emit_line(cg, "    StringBuilder_append(&__sb, String_from(\"[\"));")
+            CodeGen_emit2(cg, "    for (i64 __i = 0; __i < ", fexpr)
+            CodeGen_emit_line(cg, ".length; __i++) {")
+            CodeGen_emit_line(cg, "        if (__i > 0) { StringBuilder_append(&__sb, String_from(\", \")); }")
+            const eexpr: string = CodeGen_pd_text(cg, fexpr.concat(cg.arena, ".data")).concat(cg.arena, "[__i]")
+            CodeGen_emit_show_value(cg, "        ", eexpr, field_ty.args[0])
+            CodeGen_emit_line(cg, "    }")
+            CodeGen_emit_line(cg, "    StringBuilder_append(&__sb, String_from(\"]\"));")
+        else
+            CodeGen_emit_show_value(cg, "    ", fexpr, field_ty)
+        end
+    end
+    CodeGen_emit_line(cg, "    StringBuilder_append(&__sb, String_from(\" }\"));")
+    CodeGen_emit_line(cg, "    return StringBuilder_build(&__sb);")
+    CodeGen_close_gen(cg, site_saved)
+end
+
+// True iff `type_name` names a registered struct that `@derive(Clone)`s. Used by
+// the deep-clone deriver to decide whether a struct-valued / pointer-to-struct
+// field should recurse into `<T>_clone` (deep) or fall back to a shallow copy.
+fn CodeGen_struct_derives_clone(cg: *CodeGen, type_name: string) -> bool
+    return CodeGen_struct_derives_trait(cg, type_name, "Clone")
+end
+
+// True iff `type_name` names a registered struct that HAS the helper `trait`'s
+// deriver would give it: its `@derive` list names `trait`, or — for Equal, Hash
+// and Show — the author wrote that helper by hand, which the typechecker holds
+// to the derived signature (TC_struct_has_helper, the one answer every consumer
+// reads). Equal/Hash/Show recurse into a struct-VALUE field and a HashMap key by
+// calling the type's own `_equal`/`_hash`/`_toString`, which a stand-in answers
+// exactly like the derived function. Clone and Destroy stay deriver-only.
+fn CodeGen_struct_derives_trait(cg: *CodeGen, type_name: string, trait: string) -> bool
+    mut sdef: *ASTNode = StructRegistry_lookup(cg.structs, type_name)
+    if sdef == null return false end
+    if Derive_scope_has(cg.arena, sdef.scope, trait) return true end
+    if cg.tc == null return false end
+    return TC_struct_has_helper(cg.tc, type_name, trait)
+end
+
+// ============================================================================
+// One copy discipline — `@derive(Clone)` and the `Channel<T>` transit copy.
+//
+// Both make a value fully independent of the arena it came from, and they
+// copy through the SAME per-member rule (CodeGen_dc_copy_expr), so a type is
+// copied one way wherever it occurs — a Clone field, a container element, a
+// union payload, a channel payload:
+//
+//   - a string                       → its bytes (String_new)
+//   - a pointer to a Clone struct    → a fresh node holding its clone (NULL
+//                                      stays NULL; through the memo when the
+//                                      pointee can cycle)
+//   - any other pointer              → the pointer (an alias)
+//   - a struct deriving Clone        → its `_clone` (`__clone_m` with a memo)
+//   - an `@owner` struct (a StringBuilder) → the `_clone` it declares
+//   - a union, a container, a Result, a generic-struct instance, or a struct
+//     that does not derive Clone     → its `<T>__deep_clone`
+//   - anything whose copy allocates nothing — a scalar, an enum, a struct or
+//     union of scalars              → its bit copy
+//
+// `<T>__deep_clone(T src, Arena* arena, CloneMemo* memo)` is one function per C
+// type: it starts from the bit copy and replaces each member whose copy
+// allocates — a struct field by field, a union the payload of the variant its
+// tag names, a container each element. `memo` is the Clone memo when the copy
+// runs inside a cyclic struct's `__clone_m` (so a pointer cycle through a
+// container or a union closes in the copy), and NULL otherwise; a channel
+// payload and a spawn argument pass NULL (a pointer to a Clone struct inside
+// one goes through that struct's public `_clone`, which makes its own memo).
+//
+// A PART THE DATA SAYS IS DEAD IS ZERO IN THE COPY: the value of a `Result` that
+// is not ok, a free slot of a `Pool`, an empty or removed slot of a `HashMap`,
+// the payload bytes of a union outside its tag's variant (a `Vec`'s and a
+// `Deque`'s slots past the live run are not written: the copy's buffer is a
+// fresh allocation). A copy therefore holds no byte of its source that it did
+// not copy by the rules above, whatever the data — so what a copy shares with
+// its source is a fact of its TYPE, which is how the lifetime rules read it.
+//
+// Every type is read off its C name, the spelling a field, a payload and an
+// instantiation's argument list all give it: a user declaration by name, a
+// generic instance through the instantiation list (where its arguments keep
+// their structure, which the mangled name has lost).
+// ============================================================================
+
+// How a type's copy is made, read off its C type name.
+enum DcKind
+    Plain           // a bit copy: a scalar, an enum, a pointer, a machine
+    Str             // String_new
+    Fields          // a struct or a generic-struct instance: field by field
+    Variants        // a union: the payload of the variant its tag names
+    VecElems        // Vec<E>
+    DequeElems      // Deque<E>: the live slots of a ring
+    PoolElems       // Pool<E>
+    MapElems        // HashMap<K, V>
+    ResultValue     // Result<E>: its error string, and its value when ok
+    Owner           // an `@owner` struct of std/'s: the `_clone` it declares
+end
+
+// What a copy expression may assume about the Clone memo in scope.
+enum DcMemo
+    None            // no `memo` in scope (an acyclic `_clone`, a channel payload)
+    Known           // `memo` is in scope and not NULL (a `__clone_m` body)
+    Maybe           // `memo` is in scope and may be NULL (a `__deep_clone` body)
+end
+
+struct DcShape
+    kind: DcKind
+    // Fields / Variants: the declaration whose members are walked (a generic
+    // instance's template body).
+    def: *ASTNode
+    // A generic instance's template parameter list ("T" / "K,V") and its
+    // argument list in C type text ("string,Vec_i64"); "" for a plain user type.
+    params: string
+    targs_c: string
+    // The same arguments, as types.
+    tys: Vec<*Ty>
+end
+
+fn DcShape_plain(arena: *Arena) -> DcShape
+    return DcShape { kind: DcKind.Plain, def: null, params: "", targs_c: "", tys: Vec_new<*Ty>(arena, 1) }
+end
+
+@doc(
+    purpose: "The shape of @field(t)'s copy: which members it walks, and how."
+    why: "Every question about a copy — does it allocate, which `__deep_clone` functions exist, what a body does, whether a Clone struct can cycle — starts here, so they cannot disagree about what a type is. A user struct and union are found by name; a generic instance (a stdlib container, a `Result`, a user generic struct) by its base and its arguments, which the type holds as a list — its C name `Vec_string` alone cannot say where the base ends."
+    why: "A name that is none of these — a scalar, an enum, a pointer, a machine — is Plain."
+    why: "A resource held by value is read as a struct is: its text and containers are copied deep, which is what the lifetime rules take of it (DeclIndex_aggregate), and a scalar in it — a descriptor, a handle — is copied as the scalar it is. L007 rejects one as a channel payload."
+)
+fn CodeGen_dc_shape(cg: *CodeGen, t: *Ty) -> DcShape
+    const none: Vec<*Ty> = Vec_new<*Ty>(cg.arena, 1)
+    if t == null or t.ptrs > 0 return DcShape_plain(cg.arena) end
+    if Ty_is_named(t, "string") return DcShape { kind: DcKind.Str, def: null, params: "", targs_c: "", tys: none } end
+    if Ty_names_result_void(t)
+        mut vl: Vec<*Ty> = Vec_new<*Ty>(cg.arena, 1)
+        vl.push(Ty_named(cg.arena, "void"))
+        return DcShape { kind: DcKind.ResultValue, def: null, params: "", targs_c: "void", tys: vl }
+    end
+    if t.args.length == 0
+        const sd: *ASTNode = CodeGen_find_structdef(cg, t.base)
+        if DeclIndex_clones_itself(CodeGen_decls(cg), cg.arena, t)
+            return DcShape { kind: DcKind.Owner, def: null, params: "", targs_c: "", tys: none }
+        end
+        if sd != null and (sd.type == NodeType.StructDef or sd.type == NodeType.ResourceDef)
+            return DcShape { kind: DcKind.Fields, def: sd, params: "", targs_c: "", tys: none }
+        end
+        const ud: *ASTNode = CodeGen_find_uniondef(cg, t.base)
+        if ud != null return DcShape { kind: DcKind.Variants, def: ud, params: "", targs_c: "", tys: none } end
+        return DcShape_plain(cg.arena)
+    end
+    const tys: Vec<*Ty> = Ty_args_list(cg.arena, t)
+    const args: string = Ty_list_c(cg.ty_print, cg.arena, &tys)
+    if Ty_is_result(t) return DcShape { kind: DcKind.ResultValue, def: null, params: "", targs_c: args, tys: tys } end
+    const tmpl: *ASTNode = CodeGen_find_struct_template(cg, t.base)
+    if tmpl == null return DcShape_plain(cg.arena) end
+    if Ty_copies_elements(t)
+        if t.base.eq("Pool") return DcShape { kind: DcKind.PoolElems, def: null, params: "", targs_c: args, tys: tys } end
+        if t.base.eq("HashMap") return DcShape { kind: DcKind.MapElems, def: null, params: "", targs_c: args, tys: tys } end
+        if t.base.eq("Deque") return DcShape { kind: DcKind.DequeElems, def: null, params: "", targs_c: args, tys: tys } end
+        return DcShape { kind: DcKind.VecElems, def: null, params: "", targs_c: args, tys: tys }
+    end
+    return DcShape { kind: DcKind.Fields, def: tmpl.body, params: tmpl.lexeme, targs_c: args, tys: tys }
+end
+
+// One member of a shape: its C name and its type. A union variant without a
+// payload is not one.
+struct DcMember
+    name: string
+    ty: *Ty
+end
+
+@doc(
+    purpose: "The members @field(s)'s copy walks, each with the type it is declared as — a generic instance's under its own arguments."
+    why: "A generic instance's fields are written in its template's parameters, so they are resolved under that instance's binding, in a substitution of their own: the caller may be in the middle of emitting a generic function body (the `__deep_clone_into` intrinsic is) and its binding is restored untouched."
+)
+fn CodeGen_dc_members(cg: *CodeGen, s: DcShape) -> Vec<DcMember>
+    mut out: Vec<DcMember> = Vec.new(cg.arena, 8)
+    if s.kind == DcKind.VecElems or s.kind == DcKind.DequeElems or s.kind == DcKind.PoolElems or s.kind == DcKind.ResultValue
+        out.push(DcMember { name: "", ty: CodeGen_dc_arg(&s.tys, 0) })
+        return out
+    end
+    if s.kind == DcKind.MapElems
+        out.push(DcMember { name: "keys", ty: CodeGen_dc_arg(&s.tys, 0) })
+        out.push(DcMember { name: "values", ty: CodeGen_dc_arg(&s.tys, 1) })
+        return out
+    end
+    if s.def == null return out end
+    const saved: *SubstitutionContext = cg.substitution
+    cg.substitution = SubstitutionContext.new(cg.arena, 4)
+    if s.params.length > 0
+        CodeGen_set_substitution(cg, s.params, s.targs_c)
+    end
+    for i in 0 .. s.def.children.length
+        const m: *ASTNode = s.def.children[i]
+        if m.condition == null continue end
+        out.push(DcMember { name: m.lexeme, ty: CodeGen_node_ty(cg, m.condition) })
+    end
+    cg.substitution = saved
+    return out
+end
+
+// Argument @field(k) of an instantiation's argument types; null past the list.
+fn CodeGen_dc_arg(args: *Vec<*Ty>, k: i64) -> *Ty
+    if k >= args.length return null end
+    return args[k]
+end
+
+// The struct @field(t) points at when it is a pointer to a struct that derives
+// Clone — the one pointer a copy follows — or "".
+fn CodeGen_dc_clone_pointee(cg: *CodeGen, t: *Ty) -> string
+    if t == null or t.ptrs != 1 return "" end
+    const base: string = Ty_c(cg.ty_print, cg.arena, Ty_pointee(cg.arena, t))
+    if CodeGen_struct_derives_clone(cg, base) return base end
+    return ""
+end
+
+@doc(
+    purpose: "Does copying a value of type @field(t) into another arena allocate — and so need more than its bit copy, and (for a channel) a slab?"
+    why: "A string, a container and a Result always do, and so does a pointer to a Clone struct (its pointee is cloned); a struct or union does when any member does; anything else is a bit copy. Read once per type and kept in @field(cg.dc_allocates)."
+    why: "A by-value cycle (an infinitely sized type, E_VALUE_CYCLE) is entered as `false` before its members are read, so the walk terminates on it too; a cycle through a pointer or a container never recurses, because both answer before their pointee or elements are asked."
+)
+fn CodeGen_dc_allocates(cg: *CodeGen, t: *Ty) -> bool
+    // Kept by the C name: the one name each type's copy is emitted under.
+    const key: string = Ty_c(cg.ty_print, cg.arena, t)
+    const known: Result<bool> = cg.dc_allocates.get(key)
+    if known.ok return known.value end
+    mut r: bool = false
+    if t != null and t.ptrs > 0
+        r = CodeGen_dc_clone_pointee(cg, t).length > 0
+    else
+        const s: DcShape = CodeGen_dc_shape(cg, t)
+        if s.kind == DcKind.Plain
+            r = false
+        elif s.kind == DcKind.Fields or s.kind == DcKind.Variants
+            cg.dc_allocates.insert(key, false)
+            const ms: Vec<DcMember> = CodeGen_dc_members(cg, s)
+            for i in 0 .. ms.length
+                if CodeGen_dc_allocates(cg, ms[i].ty)
+                    r = true
+                    break
+                end
+            end
+        else
+            r = true
+        end
+    end
+    cg.dc_allocates.insert(key, r)
+    return r
+end
+
+// Is @field(t)'s copy its own `<T>__deep_clone` function — a copy that
+// allocates and is not a string, a pointer, or a Clone struct's `_clone`?
+fn CodeGen_dc_needs_fn(cg: *CodeGen, t: *Ty) -> bool
+    if CodeGen_dc_allocates(cg, t) == false return false end
+    if Ty_is_named(t, "string") or t.ptrs > 0 return false end
+    if CodeGen_dc_shape(cg, t).kind == DcKind.Owner return false end
+    return CodeGen_struct_derives_clone(cg, Ty_c(cg.ty_print, cg.arena, t)) == false
+end
+
+// The memo argument a copy hands on, as C text.
+fn CodeGen_dc_memo_arg(memo: DcMemo) -> string
+    if memo == DcMemo.None return "NULL" end
+    return "memo"
+end
+
+@doc(
+    purpose: "The C expression copying @field(src) — a value of type @field(t) — into the arena @field(arena_e), under the memo rule @field(memo)."
+    why: "The one per-member rule both `@derive(Clone)` and the channel copy read (the table at the head of this section), so a union field, a container element and a channel payload of one type are copied the same way and cannot drift apart again."
+    why: "A pointer to a Clone struct whose pointee can cycle goes through the memo when one is in scope: looked up first, registered before its fields are copied, so a cycle through a container or a union closes in the copy instead of recursing without end. Without a memo it goes through the pointee's public `_clone`, which makes its own."
+)
+fn CodeGen_dc_copy_expr(cg: *CodeGen, t: *Ty, src: string, arena_e: string, memo: DcMemo) -> string
+    if CodeGen_dc_allocates(cg, t) == false return src end
+    if Ty_is_named(t, "string") return "String_new(".concat(cg.arena, arena_e).concat(cg.arena, ", ").concat(cg.arena, src).concat(cg.arena, ")") end
+    const ctype: string = Ty_c(cg.ty_print, cg.arena, t)
+    const pointee: string = CodeGen_dc_clone_pointee(cg, t)
+    if pointee.length > 0
+        return CodeGen_dc_pointer_copy(cg, pointee, src, arena_e, memo)
+    end
+    if CodeGen_dc_shape(cg, t).kind == DcKind.Owner
+        // A std/ function's site is its call macro's to supply.
+        return ctype.concat(cg.arena, "_clone(&(").concat(cg.arena, src).concat(cg.arena, "), ").concat(cg.arena, arena_e).concat(cg.arena, ")")
+    end
+    if CodeGen_struct_derives_clone(cg, ctype)
+        const plain: string = ctype.concat(cg.arena, "_clone(&(").concat(cg.arena, src).concat(cg.arena, "), ").concat(cg.arena, arena_e).concat(cg.arena, ")")
+        if memo == DcMemo.None or CodeGen_struct_clone_is_cyclic(cg, ctype) == false return plain end
+        const threaded: string = ctype.concat(cg.arena, "__clone_m(&(").concat(cg.arena, src).concat(cg.arena, "), ").concat(cg.arena, arena_e).concat(cg.arena, ", memo)")
+        if memo == DcMemo.Known return threaded end
+        return "((memo) != NULL ? ".concat(cg.arena, threaded).concat(cg.arena, " : ").concat(cg.arena, plain).concat(cg.arena, ")")
+    end
+    return ctype.concat(cg.arena, "__deep_clone(").concat(cg.arena, src).concat(cg.arena, ", ").concat(cg.arena, arena_e).concat(cg.arena, ", ").concat(cg.arena, CodeGen_dc_memo_arg(memo)).concat(cg.arena, ")")
+end
+
+// The form that makes a buffer a container's copy just allocated a checked
+// pointer in the copy's header: `__BLZ_RETAG(`, or — in a unit foreign C
+// reaches into, where the header may be one it reads — `__BLZ_RESLOT(`, the
+// address with its page published.
+fn CodeGen_retag_open(cg: *CodeGen) -> string
+    if CodeGen_extern_reach(cg) return "        __BLZ_RESLOT(" end
+    return "        __BLZ_RETAG("
+end
+
+// A pointer to Clone struct @field(s): NULL stays NULL; otherwise a fresh node
+// in the destination arena holding the pointee's clone — the existing one when
+// the memo has already cloned it.
+fn CodeGen_dc_pointer_copy(cg: *CodeGen, s: string, src: string, arena_e: string, memo: DcMemo) -> string
+    const alloc_e: string = "(".concat(cg.arena, s).concat(cg.arena, "*)arena_alloc_aligned(").concat(cg.arena, arena_e).concat(cg.arena, ", sizeof(").concat(cg.arena, s).concat(cg.arena, "), _Alignof(").concat(cg.arena, s).concat(cg.arena, "))")
+    const plain: string = "__cp_d = ".concat(cg.arena, alloc_e).concat(cg.arena, "; *__cp_d = ").concat(cg.arena, s).concat(cg.arena, "_clone(__cp_s, ").concat(cg.arena, arena_e).concat(cg.arena, ");")
+    mut body: string = plain
+    if memo != DcMemo.None and CodeGen_struct_clone_is_cyclic(cg, s)
+        mut threaded: string = "__cp_d = (".concat(cg.arena, s).concat(cg.arena, "*)clone_memo_get(memo, (void*)__cp_s); if (__cp_d == NULL) { __cp_d = ").concat(cg.arena, alloc_e)
+        threaded = threaded.concat(cg.arena, "; clone_memo_put(memo, (void*)__cp_s, (void*)__cp_d); *__cp_d = ").concat(cg.arena, s).concat(cg.arena, "__clone_m(__cp_s, ").concat(cg.arena, arena_e).concat(cg.arena, ", memo); }")
+        if memo == DcMemo.Known
+            body = threaded
+        else
+            body = "if (memo != NULL) { ".concat(cg.arena, threaded).concat(cg.arena, " } else { ").concat(cg.arena, plain).concat(cg.arena, " }")
+        end
+    end
+    mut e: string = "({ ".concat(cg.arena, s).concat(cg.arena, "* __cp_s = (").concat(cg.arena, src).concat(cg.arena, "); ").concat(cg.arena, s).concat(cg.arena, "* __cp_d = NULL; if (__cp_s != NULL) { ")
+    // In a unit foreign C reaches into, the copy's node is stored as its
+    // address wherever the copy puts it: the place is not asked, so this errs
+    // toward the address (CodeGen_emit_stored says what an address costs).
+    if CodeGen_extern_reach(cg) return e.concat(cg.arena, body).concat(cg.arena, " } __BLZ_SLOT(__BLZ_PTAG(__cp_d)); })") end
+    if CodeGen_tags(cg) return e.concat(cg.arena, body).concat(cg.arena, " } __BLZ_PTAG(__cp_d); })") end
+    return e.concat(cg.arena, body).concat(cg.arena, " } __cp_d; })")
+end
+
+// --- Clone cycle detection ------------------------------------------------
+// The Clone structs a value of type @field(t) points at, anywhere in its
+// by-value closure — a field, a value-struct's field, a union payload, a
+// container element, a generic instance's field. Those pointers are the only
+// edges a copy follows that can form a RUNTIME cycle.
+fn CodeGen_clone_ptr_targets(cg: *CodeGen, t: *Ty, out: *Vec<string>, seen: *Vec<string>)
+    const pointee: string = CodeGen_dc_clone_pointee(cg, t)
+    if pointee.length > 0
+        for i in 0 .. out.length
+            if String.eq(out[i], pointee) return end
+        end
+        out.push(pointee)
+        return
+    end
+    if t == null or t.ptrs > 0 return end
+    const ctype: string = Ty_c(cg.ty_print, cg.arena, t)
+    for i in 0 .. seen.length
+        if String.eq(seen[i], ctype) return end
+    end
+    seen.push(ctype)
+    const ms: Vec<DcMember> = CodeGen_dc_members(cg, CodeGen_dc_shape(cg, t))
+    for i in 0 .. ms.length
+        CodeGen_clone_ptr_targets(cg, ms[i].ty, out, seen)
+    end
+end
+
+// Does Clone struct `current` reach `target` through those pointer edges?
+// `visited` dedupes the DFS frontier so the detector itself terminates.
+fn CodeGen_clone_ptr_reaches(cg: *CodeGen, current: string, target: string, visited: *Vec<string>) -> bool
+    mut targets: Vec<string> = Vec.new(cg.arena, 8)
+    mut seen: Vec<string> = Vec.new(cg.arena, 8)
+    CodeGen_clone_ptr_targets(cg, Ty_named(cg.arena, current), &targets, &seen)
+    for i in 0 .. targets.length
+        const base: string = targets[i]
+        if base.eq(target) return true end
+        mut was: bool = false
+        for v in 0 .. visited.length
+            if String.eq(visited[v], base)
+                was = true
+                break
+            end
+        end
+        if was continue end
+        visited.push(base)
+        if CodeGen_clone_ptr_reaches(cg, base, target, visited) return true end
+    end
+    return false
+end
+
+// A Clone struct is potentially-cyclic (and needs the memo-threaded `__clone_m`
+// variant) iff it can reach itself through those pointer edges.
+fn CodeGen_struct_clone_is_cyclic(cg: *CodeGen, name: string) -> bool
+    mut visited: Vec<string> = Vec.new(cg.arena, 16)
+    return CodeGen_clone_ptr_reaches(cg, name, name, &visited)
+end
+
+// --- `<T>__deep_clone` bodies ------------------------------------------------
+
+// Copy ONE element of a container inside a `__deep_clone` body.
+fn CodeGen_emit_elem_clone(cg: *CodeGen, dst_expr: string, src_expr: string, et: *Ty)
+    CodeGen_emit_copy_line(cg, "    ", dst_expr, CodeGen_dc_copy_expr(cg, et, src_expr, "arena", DcMemo.Maybe))
+end
+
+// Deep-clone a `Vec<E>` (C type `vtype`): re-allocate the data array in the
+// DESTINATION arena (the source array lives in the source arena and would
+// dangle on reset), copy len/cap, point arena at the destination, then copy
+// each element by its type.
+fn CodeGen_emit_clonelike_vec(cg: *CodeGen, dst_expr: string, src_expr: string, vtype: string, et: *Ty)
+    const ectype: string = Ty_c(cg.ty_print, cg.arena, et)
+    const sp: string = "__dc_s0"
+    const dp: string = "__dc_d0"
+    const iv: string = "__dc_i0"
+    CodeGen_emit_line(cg, "    {")
+    CodeGen_emit4(cg, "        ", vtype, "* ", sp)
+    CodeGen_emit2(cg, " = &(", src_expr)
+    CodeGen_emit_line(cg, ");")
+    CodeGen_emit4(cg, "        ", vtype, "* ", dp)
+    CodeGen_emit2(cg, " = &(", dst_expr)
+    CodeGen_emit_line(cg, ");")
+    CodeGen_emit4(cg, "        ", dp, "->length = ", sp)
+    CodeGen_emit_line(cg, "->length;")
+    CodeGen_emit4(cg, "        ", dp, "->capacity = ", sp)
+    CodeGen_emit_line(cg, "->capacity;")
+    CodeGen_emit2(cg, "        ", dp)
+    CodeGen_emit_line(cg, "->arena = arena;")
+    CodeGen_emit4(cg, "        ", dp, "->data = __arena_alloc_uncleared(arena, ", sp)
+    CodeGen_emit2(cg, "->capacity, ", ectype)
+    CodeGen_emit_line(cg, ");")
+    // The buffer's pointer carries its page's tag, as an allocation Blitz code makes does.
+    if CodeGen_tags(cg)
+        CodeGen_emit4(cg, CodeGen_retag_open(cg), dp, "->data", ");")
+        CodeGen_emit_line(cg, "")
+    end
+    CodeGen_emit4(cg, "        for (int64_t ", iv, " = 0; ", iv)
+    CodeGen_emit4(cg, " < ", sp, "->length; ", iv)
+    CodeGen_emit_line(cg, "++) {")
+    CodeGen_emit_elem_clone(cg, CodeGen_arr_idx(cg, dp, "data", iv), CodeGen_arr_idx(cg, sp, "data", iv), et)
+    CodeGen_emit_line(cg, "        }")
+    CodeGen_emit_line(cg, "    }")
+end
+
+// Deep-clone a `Deque<E>` (C type `dtype`): the same ring — capacity, head and
+// length copied — with each LIVE slot's element cloned by its type at its own
+// ring index, `(head + i) % capacity`, so the clone reads exactly as the source.
+// The slots outside the live run are not copied: they are left as the
+// allocation hands them.
+fn CodeGen_emit_clone_deque(cg: *CodeGen, dst_expr: string, src_expr: string, dtype: string, et: *Ty)
+    const ectype: string = Ty_c(cg.ty_print, cg.arena, et)
+    const sp: string = "__dc_s0"
+    const dp: string = "__dc_d0"
+    const iv: string = "__dc_i0"
+    const ix: string = "__dc_x0"
+    CodeGen_emit_line(cg, "    {")
+    CodeGen_emit4(cg, "        ", dtype, "* ", sp)
+    CodeGen_emit2(cg, " = &(", src_expr)
+    CodeGen_emit_line(cg, ");")
+    CodeGen_emit4(cg, "        ", dtype, "* ", dp)
+    CodeGen_emit2(cg, " = &(", dst_expr)
+    CodeGen_emit_line(cg, ");")
+    CodeGen_emit4(cg, "        ", dp, "->head = ", sp)
+    CodeGen_emit_line(cg, "->head;")
+    CodeGen_emit4(cg, "        ", dp, "->length = ", sp)
+    CodeGen_emit_line(cg, "->length;")
+    CodeGen_emit4(cg, "        ", dp, "->capacity = ", sp)
+    CodeGen_emit_line(cg, "->capacity;")
+    CodeGen_emit2(cg, "        ", dp)
+    CodeGen_emit_line(cg, "->arena = arena;")
+    CodeGen_emit4(cg, "        ", dp, "->data = __arena_alloc_uncleared(arena, ", sp)
+    CodeGen_emit2(cg, "->capacity, ", ectype)
+    CodeGen_emit_line(cg, ");")
+    // The buffer's pointer carries its page's tag, as an allocation Blitz code makes does.
+    if CodeGen_tags(cg)
+        CodeGen_emit4(cg, CodeGen_retag_open(cg), dp, "->data", ");")
+        CodeGen_emit_line(cg, "")
+    end
+    CodeGen_emit4(cg, "        for (int64_t ", iv, " = 0; ", iv)
+    CodeGen_emit4(cg, " < ", sp, "->length; ", iv)
+    CodeGen_emit_line(cg, "++) {")
+    CodeGen_emit4(cg, "        int64_t ", ix, " = (", sp)
+    CodeGen_emit4(cg, "->head + ", iv, ") % ", sp)
+    CodeGen_emit_line(cg, "->capacity;")
+    CodeGen_emit_elem_clone(cg, CodeGen_arr_idx(cg, dp, "data", ix), CodeGen_arr_idx(cg, sp, "data", ix), et)
+    CodeGen_emit_line(cg, "        }")
+    CodeGen_emit_line(cg, "    }")
+end
+
+// Deep-clone a `Result<E>` (C type `rtype`): copy `ok`, deep-copy the `error`
+// string, and copy `value` when `ok`; otherwise the value is dead, and zero.
+// `Result<void>` has a dummy bool `value`, so it is always shallow.
+fn CodeGen_emit_clone_result(cg: *CodeGen, dst_expr: string, src_expr: string, rtype: string, et: *Ty)
+    const sp: string = "__dc_s0"
+    CodeGen_emit_line(cg, "    {")
+    CodeGen_emit4(cg, "        ", rtype, "* ", sp)
+    CodeGen_emit2(cg, " = &(", src_expr)
+    CodeGen_emit_line(cg, ");")
+    CodeGen_emit4(cg, "        ", dst_expr, ".ok = ", sp)
+    CodeGen_emit_line(cg, "->ok;")
+    CodeGen_emit4(cg, "        ", dst_expr, ".kind = ", sp)
+    CodeGen_emit_line(cg, "->kind;")
+    CodeGen_emit4(cg, "        ", dst_expr, ".error = String_new(arena, ", sp)
+    CodeGen_emit_line(cg, "->error);")
+    if Ty_is_named(et, "void")
+        CodeGen_emit4(cg, "        ", dst_expr, ".value = ", sp)
+        CodeGen_emit_line(cg, "->value;")
+    else
+        CodeGen_emit2(cg, "        if (", sp)
+        CodeGen_emit_line(cg, "->ok) {")
+        CodeGen_emit_elem_clone(cg, dst_expr.concat(cg.arena, ".value"), sp.concat(cg.arena, "->value"), et)
+        CodeGen_emit_line(cg, "        } else {")
+        CodeGen_emit_zero_line(cg, dst_expr.concat(cg.arena, ".value"))
+        CodeGen_emit_line(cg, "        }")
+    end
+    CodeGen_emit_line(cg, "    }")
+end
+
+// Emit `<indent><dst> = <src>;` — the single line every copy ends in.
+fn CodeGen_emit_copy_line(cg: *CodeGen, indent: string, dst_expr: string, src_expr: string)
+    CodeGen_emit4(cg, indent, dst_expr, " = ", src_expr)
+    CodeGen_emit_line(cg, ";")
+end
+
+// Emit the line that makes the C place @field(place) zero: a dead part of a copy.
+fn CodeGen_emit_zero_line(cg: *CodeGen, place: string)
+    CodeGen_emit4(cg, "        memset(&(", place, "), 0, sizeof(", place)
+    CodeGen_emit_line(cg, "));")
+end
+
+// Build `<pre><mid><post>`.
+fn CodeGen_wrap3(cg: *CodeGen, pre: string, mid: string, post: string) -> string
+    return String.concat(cg.arena, pre.concat(cg.arena, mid), post)
+end
+
+// Build the C lvalue `<ptr>-><field>[<iv>]` for an indexed array access.
+fn CodeGen_arr_idx(cg: *CodeGen, base: string, field: string, iv: string) -> string
+    // The buffer is arena memory its pointer is tagged for: checked, in a
+    // checked compile.
+    mut r: string = CodeGen_pd_text(cg, base.concat(cg.arena, "->").concat(cg.arena, field))
+    r = r.concat(cg.arena, "[")
+    r = r.concat(cg.arena, iv)
+    return r.concat(cg.arena, "]")
+end
+
+// Deep-clone a `Pool<T>`: re-allocate all four parallel backing arrays (slots /
+// generations / occupied / freeList, each `cap` long) into the DESTINATION
+// arena, copy the bookkeeping arrays verbatim, and copy the VALUE of every
+// occupied slot by its element type; a free slot is zero. Generations/occupancy/free-list are
+// preserved exactly, so existing PoolKey<T> handles still resolve in the copy.
+fn CodeGen_emit_clone_pool(cg: *CodeGen, dst_expr: string, src_expr: string, ptype: string, et: *Ty)
+    const ectype: string = Ty_c(cg.ty_print, cg.arena, et)
+    const sp: string = "__dc_s0"
+    const dp: string = "__dc_d0"
+    const iv: string = "__dc_i0"
+    CodeGen_emit_line(cg, "    {")
+    CodeGen_emit4(cg, "        ", ptype, "* ", sp)
+    CodeGen_emit2(cg, " = &(", src_expr)
+    CodeGen_emit_line(cg, ");")
+    CodeGen_emit4(cg, "        ", ptype, "* ", dp)
+    CodeGen_emit2(cg, " = &(", dst_expr)
+    CodeGen_emit_line(cg, ");")
+    CodeGen_emit4(cg, "        ", dp, "->capacity = ", sp)
+    CodeGen_emit_line(cg, "->capacity;")
+    CodeGen_emit4(cg, "        ", dp, "->freeTop = ", sp)
+    CodeGen_emit_line(cg, "->freeTop;")
+    // Preserve the source pool's instance id so PoolKey<T> handles issued by
+    // the source still resolve against the copy.
+    CodeGen_emit4(cg, "        ", dp, "->poolId = ", sp)
+    CodeGen_emit_line(cg, "->poolId;")
+    CodeGen_emit4(cg, "        ", dp, "->slots = __arena_alloc_uncleared(arena, ", sp)
+    CodeGen_emit2(cg, "->capacity, ", ectype)
+    CodeGen_emit_line(cg, ");")
+    // The buffer's pointer carries its page's tag, as an allocation Blitz code makes does.
+    if CodeGen_tags(cg)
+        CodeGen_emit4(cg, CodeGen_retag_open(cg), dp, "->slots", ");")
+        CodeGen_emit_line(cg, "")
+    end
+    CodeGen_emit4(cg, "        ", dp, "->generations = __arena_alloc_uncleared(arena, ", sp)
+    CodeGen_emit_line(cg, "->capacity, u64);")
+    // The buffer's pointer carries its page's tag, as an allocation Blitz code makes does.
+    if CodeGen_tags(cg)
+        CodeGen_emit4(cg, CodeGen_retag_open(cg), dp, "->generations", ");")
+        CodeGen_emit_line(cg, "")
+    end
+    CodeGen_emit4(cg, "        ", dp, "->occupied = __arena_alloc_uncleared(arena, ", sp)
+    CodeGen_emit_line(cg, "->capacity, bool);")
+    // The buffer's pointer carries its page's tag, as an allocation Blitz code makes does.
+    if CodeGen_tags(cg)
+        CodeGen_emit4(cg, CodeGen_retag_open(cg), dp, "->occupied", ");")
+        CodeGen_emit_line(cg, "")
+    end
+    CodeGen_emit4(cg, "        ", dp, "->freeList = __arena_alloc_uncleared(arena, ", sp)
+    CodeGen_emit_line(cg, "->capacity, i64);")
+    // The buffer's pointer carries its page's tag, as an allocation Blitz code makes does.
+    if CodeGen_tags(cg)
+        CodeGen_emit4(cg, CodeGen_retag_open(cg), dp, "->freeList", ");")
+        CodeGen_emit_line(cg, "")
+    end
+    CodeGen_emit4(cg, "        for (int64_t ", iv, " = 0; ", iv)
+    CodeGen_emit4(cg, " < ", sp, "->capacity; ", iv)
+    CodeGen_emit_line(cg, "++) {")
+    CodeGen_emit_copy_line(cg, "        ", CodeGen_arr_idx(cg, dp, "generations", iv), CodeGen_arr_idx(cg, sp, "generations", iv))
+    CodeGen_emit_copy_line(cg, "        ", CodeGen_arr_idx(cg, dp, "occupied", iv), CodeGen_arr_idx(cg, sp, "occupied", iv))
+    CodeGen_emit_copy_line(cg, "        ", CodeGen_arr_idx(cg, dp, "freeList", iv), CodeGen_arr_idx(cg, sp, "freeList", iv))
+    CodeGen_emit2(cg, "        if (", CodeGen_arr_idx(cg, sp, "occupied", iv))
+    CodeGen_emit_line(cg, ") {")
+    CodeGen_emit_elem_clone(cg, CodeGen_arr_idx(cg, dp, "slots", iv), CodeGen_arr_idx(cg, sp, "slots", iv), et)
+    CodeGen_emit_line(cg, "        } else {")
+    CodeGen_emit_zero_line(cg, CodeGen_arr_idx(cg, dp, "slots", iv))
+    CodeGen_emit_line(cg, "        }")
+    CodeGen_emit_line(cg, "        }")
+    CodeGen_emit_line(cg, "    }")
+end
+
+// Deep-clone a generic `HashMap<K, V>`: re-allocate the three parallel arrays
+// (keys / values / state, each `capacity` long) into the DESTINATION arena,
+// copy each slot's state, and copy each OCCUPIED slot's key and value by their
+// element types; any other slot's are zero. Bucket positions are preserved (same keys hash to the same
+// slots), so no rehash; tombstones survive. The state array is allocated at
+// the width of the field as std declares it, so std may change that width
+// without this emitter knowing.
+fn CodeGen_emit_clone_hashmap_generic(cg: *CodeGen, dst_expr: string, src_expr: string, mtype: string, kt: *Ty, vt: *Ty)
+    const ktype: string = Ty_c(cg.ty_print, cg.arena, kt)
+    const vtype: string = Ty_c(cg.ty_print, cg.arena, vt)
+    const sp: string = "__dc_s0"
+    const dp: string = "__dc_d0"
+    const iv: string = "__dc_i0"
+    CodeGen_emit_line(cg, "    {")
+    CodeGen_emit4(cg, "        ", mtype, "* ", sp)
+    CodeGen_emit2(cg, " = &(", src_expr)
+    CodeGen_emit_line(cg, ");")
+    CodeGen_emit4(cg, "        ", mtype, "* ", dp)
+    CodeGen_emit2(cg, " = &(", dst_expr)
+    CodeGen_emit_line(cg, ");")
+    CodeGen_emit4(cg, "        ", dp, "->capacity = ", sp)
+    CodeGen_emit_line(cg, "->capacity;")
+    CodeGen_emit4(cg, "        ", dp, "->length = ", sp)
+    CodeGen_emit_line(cg, "->length;")
+    CodeGen_emit4(cg, "        ", dp, "->tombstones = ", sp)
+    CodeGen_emit_line(cg, "->tombstones;")
+    CodeGen_emit2(cg, "        ", dp)
+    CodeGen_emit_line(cg, "->arena = arena;")
+    CodeGen_emit4(cg, "        ", dp, "->keys = __arena_alloc_uncleared(arena, ", sp)
+    CodeGen_emit2(cg, "->capacity, ", ktype)
+    CodeGen_emit_line(cg, ");")
+    // The buffer's pointer carries its page's tag, as an allocation Blitz code makes does.
+    if CodeGen_tags(cg)
+        CodeGen_emit4(cg, CodeGen_retag_open(cg), dp, "->keys", ");")
+        CodeGen_emit_line(cg, "")
+    end
+    CodeGen_emit4(cg, "        ", dp, "->values = __arena_alloc_uncleared(arena, ", sp)
+    CodeGen_emit2(cg, "->capacity, ", vtype)
+    CodeGen_emit_line(cg, ");")
+    // The buffer's pointer carries its page's tag, as an allocation Blitz code makes does.
+    if CodeGen_tags(cg)
+        CodeGen_emit4(cg, CodeGen_retag_open(cg), dp, "->values", ");")
+        CodeGen_emit_line(cg, "")
+    end
+    // The state array's element type is std/hashmap.blz's to choose, so it is
+    // read off the field itself (`__typeof__`), never spelled here: a width the
+    // std changes must not leave this emitter allocating the old one.
+    CodeGen_emit4(cg, "        ", dp, "->state = (__typeof__(", sp)
+    CodeGen_emit4(cg, "->state))arena_alloc_aligned(arena, _blitz_checked_bytes(", sp, "->capacity, sizeof(*", sp)
+    CodeGen_emit4(cg, "->state)), (int64_t)_Alignof(__typeof__(*", sp, "->state)));", "")
+    CodeGen_emit_line(cg, "")
+    // The buffer's pointer carries its page's tag, as an allocation Blitz code makes does.
+    if CodeGen_tags(cg)
+        CodeGen_emit4(cg, CodeGen_retag_open(cg), dp, "->state", ");")
+        CodeGen_emit_line(cg, "")
+    end
+    CodeGen_emit4(cg, "        for (int64_t ", iv, " = 0; ", iv)
+    CodeGen_emit4(cg, " < ", sp, "->capacity; ", iv)
+    CodeGen_emit_line(cg, "++) {")
+    CodeGen_emit_copy_line(cg, "        ", CodeGen_arr_idx(cg, dp, "state", iv), CodeGen_arr_idx(cg, sp, "state", iv))
+    CodeGen_emit2(cg, "        if (", CodeGen_arr_idx(cg, sp, "state", iv))
+    CodeGen_emit_line(cg, " == 1) {")
+    CodeGen_emit_elem_clone(cg, CodeGen_arr_idx(cg, dp, "keys", iv), CodeGen_arr_idx(cg, sp, "keys", iv), kt)
+    CodeGen_emit_elem_clone(cg, CodeGen_arr_idx(cg, dp, "values", iv), CodeGen_arr_idx(cg, sp, "values", iv), vt)
+    CodeGen_emit_line(cg, "        } else {")
+    CodeGen_emit_zero_line(cg, CodeGen_arr_idx(cg, dp, "keys", iv))
+    CodeGen_emit_zero_line(cg, CodeGen_arr_idx(cg, dp, "values", iv))
+    CodeGen_emit_line(cg, "        }")
+    CodeGen_emit_line(cg, "        }")
+    CodeGen_emit_line(cg, "    }")
+end
+
+// Collect @field(t) when its copy is its own function, and every type that
+// function's body calls one for. `out` grows with the input; its dedup also
+// ends the walk at a type already collected.
+fn CodeGen_dc_collect(cg: *CodeGen, t: *Ty, out: *Vec<*Ty>)
+    if CodeGen_dc_needs_fn(cg, t) == false return end
+    for i in 0 .. out.length
+        if Ty_eq(out[i], t) return end
+    end
+    out.push(t)
+    const ms: Vec<DcMember> = CodeGen_dc_members(cg, CodeGen_dc_shape(cg, t))
+    for i in 0 .. ms.length
+        CodeGen_dc_collect(cg, ms[i].ty, out)
+    end
+end
+
+// The operand types of every `__deep_clone_into(...)` under @field(node), in the
+// substitution in force.
+fn CodeGen_dc_collect_calls(cg: *CodeGen, node: *ASTNode, out: *Vec<*Ty>)
+    if node == null return end
+    if node.type == NodeType.FunctionCall and node.lexeme.eq("__deep_clone_into") CodeGen_dc_collect(cg, CodeGen_deep_cloned_ty(cg, node), out) end
+    CodeGen_dc_collect_calls(cg, node.left, out)
+    CodeGen_dc_collect_calls(cg, node.right, out)
+    CodeGen_dc_collect_calls(cg, node.condition, out)
+    CodeGen_dc_collect_calls(cg, node.body, out)
+    CodeGen_dc_collect_calls(cg, node.alt_body, out)
+    for i in 0 .. node.children.length
+        CodeGen_dc_collect_calls(cg, node.children[i], out)
+    end
+end
+
+// Every type needing a `__deep_clone` function: what each instance of a function
+// calling `__deep_clone_into` hands it (a `Channel<T>`'s T among them), every
+// field of a struct deriving Clone, and what their copies reach. A Clone
+// struct reached as a member copies through its own `_clone`, whose fields are
+// roots here in turn.
+fn CodeGen_deepclone_collect_all(cg: *CodeGen) -> Vec<*Ty>
+    mut out: Vec<*Ty> = Vec_new<*Ty>(cg.arena, 16)
+    for gi in 0 .. cg.instantiations.names.length
+        if String.eq(cg.instantiations.names[gi], "Channel")
+            CodeGen_dc_collect(cg, CodeGen_dc_arg(&cg.instantiations.arg_tys[gi], 0), &out)
+            continue
+        end
+        const ti: i64 = CodeGen_template_index_by_name(cg, cg.instantiations.names[gi])
+        if ti < 0 continue end
+        const tmpl: *ASTNode = cg.generic_store.templates[ti]
+        if tmpl == null or tmpl.body == null or tmpl.body.type != NodeType.FunctionDef continue end
+        const saved: *SubstitutionContext = cg.substitution
+        cg.substitution = SubstitutionContext.new(cg.arena, 4)
+        CodeGen_set_substitution(cg, tmpl.lexeme, cg.instantiations.targs_c[gi])
+        CodeGen_dc_collect_calls(cg, tmpl.body.body, &out)
+        cg.substitution = saved
+    end
+    if cg.program == null return out end
+    for i in 0 .. cg.program.children.length
+        const c: *ASTNode = cg.program.children[i]
+        if c.type != NodeType.StructDef continue end
+        if Derive_scope_has(cg.arena, c.scope, "Clone") == false continue end
+        for f in 0 .. c.children.length
+            if c.children[f].condition == null continue end
+            CodeGen_dc_collect(cg, CodeGen_node_ty(cg, c.children[f].condition), &out)
+        end
+    end
+    return out
+end
+
+// The head of the body of `<T> <T>__deep_clone(<T> src, Arena* arena,
+// CloneMemo* memo)`, returning the state its end restores (CodeGen_open_gen);
+// its prototype is CodeGen_emit_gen_proto's.
+fn CodeGen_emit_deepclone_head(cg: *CodeGen, ctype: string) -> bool
+    return CodeGen_open_gen(cg, ctype, ctype.concat(cg.arena, "__deep_clone"), ctype.concat(cg.arena, " src, Arena* arena, CloneMemo* memo"))
+end
+
+@doc(
+    purpose: "Emit the body of `<T>__deep_clone` for type @field(t)."
+    why: "The body starts from the bit copy — a scalar member and a container's bookkeeping are already right — and replaces each member whose copy allocates, through CodeGen_dc_copy_expr, the one rule every member and element goes through. A union takes its tag and that variant's payload, and what lies past the payload is zero: a bit copy of it would bring the bytes a longer variant left there. A union no variant of which allocates never comes here; it is copied as its bits, which no pattern reads as another variant's. `memo` is handed on as it came, so a pointer cycle through this value closes in the copy of the Clone struct that started it."
+)
+fn CodeGen_emit_deepclone_body(cg: *CodeGen, t: *Ty)
+    const ctype: string = Ty_c(cg.ty_print, cg.arena, t)
+    const s: DcShape = CodeGen_dc_shape(cg, t)
+    const ms: Vec<DcMember> = CodeGen_dc_members(cg, s)
+    const site_saved: bool = CodeGen_emit_deepclone_head(cg, ctype)
+    CodeGen_emit2(cg, "    ", ctype)
+    if s.kind == DcKind.Variants
+        CodeGen_emit_line(cg, " dst;")
+        CodeGen_emit_line(cg, "    dst.tag = src.tag;")
+    else
+        CodeGen_emit_line(cg, " dst = src;")
+    end
+    if s.kind == DcKind.Fields
+        for i in 0 .. ms.length
+            if CodeGen_dc_allocates(cg, ms[i].ty) == false continue end
+            const f: string = ".".concat(cg.arena, ms[i].name)
+            CodeGen_emit_copy_line(cg, "    ", "dst".concat(cg.arena, f), CodeGen_dc_copy_expr(cg, ms[i].ty, "src".concat(cg.arena, f), "arena", DcMemo.Maybe))
+        end
+    elif s.kind == DcKind.Variants
+        CodeGen_emit_line(cg, "    switch (src.tag) {")
+        for i in 0 .. ms.length
+            const p: string = ".payload.".concat(cg.arena, ms[i].name)
+            CodeGen_emit4(cg, "    case ", ctype, "_", ms[i].name)
+            CodeGen_emit_line(cg, ":")
+            CodeGen_emit_copy_line(cg, "    ", "dst".concat(cg.arena, p), CodeGen_dc_copy_expr(cg, ms[i].ty, "src".concat(cg.arena, p), "arena", DcMemo.Maybe))
+            CodeGen_emit4(cg, "        memset((char*)&dst.payload + sizeof(dst", p, "), 0, sizeof(dst.payload) - sizeof(dst", p)
+            CodeGen_emit_line(cg, "));")
+            CodeGen_emit_line(cg, "        break;")
+        end
+        CodeGen_emit_line(cg, "    default: memset(&dst.payload, 0, sizeof(dst.payload)); break;")
+        CodeGen_emit_line(cg, "    }")
+    elif s.kind == DcKind.VecElems
+        CodeGen_emit_clonelike_vec(cg, "dst", "src", ctype, ms[0].ty)
+    elif s.kind == DcKind.DequeElems
+        CodeGen_emit_clone_deque(cg, "dst", "src", ctype, ms[0].ty)
+    elif s.kind == DcKind.PoolElems
+        CodeGen_emit_clone_pool(cg, "dst", "src", ctype, ms[0].ty)
+    elif s.kind == DcKind.MapElems
+        CodeGen_emit_clone_hashmap_generic(cg, "dst", "src", ctype, ms[0].ty, ms[1].ty)
+    elif s.kind == DcKind.ResultValue
+        CodeGen_emit_clone_result(cg, "dst", "src", ctype, ms[0].ty)
+    end
+    CodeGen_emit_line(cg, "    return dst;")
+    CodeGen_close_gen(cg, site_saved)
+end
+
+// Every `__deep_clone` prototype, then every body — so bodies that call one
+// another (a struct and the Vec of it it holds) resolve in any order.
+fn CodeGen_emit_deepclone_fns(cg: *CodeGen)
+    CodeGen_emit_deepclone_set(cg, CodeGen_deepclone_collect_all(cg))
+end
+
+@doc(
+    purpose: "Make sure the `__deep_clone` function copying type @field(t) — and every one its body calls — is declared and defined, emitting at file scope the ones no earlier emission wrote."
+    why: "The type phase emits the functions its roots reach (each `Channel<T>`'s T, each Clone struct's fields); a copy asked for later — the argument of a `spawn`, whose slot types are read while its trampoline is made, per instance of a generic body — asks here. The set of written ones is cg.emitted, the one set of C bodies written, so a type is defined once whichever asked first."
+)
+fn CodeGen_ensure_deepclone(cg: *CodeGen, t: *Ty)
+    mut tys: Vec<*Ty> = Vec_new<*Ty>(cg.arena, 4)
+    CodeGen_dc_collect(cg, t, &tys)
+    CodeGen_emit_deepclone_set(cg, tys)
+end
+
+// Every prototype of @field(tys) not yet written, then every body, by their names in C.
+fn CodeGen_emit_deepclone_set(cg: *CodeGen, tys: Vec<*Ty>)
+    mut fresh: Vec<*Ty> = Vec_new<*Ty>(cg.arena, tys.length + 1)
+    for i in 0 .. tys.length
+        const key: string = Ty_c(cg.ty_print, cg.arena, tys[i]).concat(cg.arena, "__deep_clone")
+        if NameSet_has(&cg.emitted, key) continue end
+        NameSet_add(&cg.emitted, key)
+        fresh.push(tys[i])
+    end
+    fresh.sort(fn(a: *Ty, b: *Ty) -> i64 return Ty_c(cg.ty_print, cg.arena, a).cmp(Ty_c(cg.ty_print, cg.arena, b)) end)
+    for i in 0 .. fresh.length
+        const dc: string = Ty_c(cg.ty_print, cg.arena, fresh[i])
+        CodeGen_emit_gen_proto(cg, dc, dc.concat(cg.arena, "__deep_clone"), dc.concat(cg.arena, " src, Arena* arena, CloneMemo* memo"))
+    end
+    for i in 0 .. fresh.length
+        CodeGen_emit_deepclone_body(cg, fresh[i])
+    end
+end
+
+// --- @derive(Clone) ---------------------------------------------------------
+
+// Emit the clone of ONE field: `dst.f = <its copy>`, by the shared rule. `in_memo`
+// is true inside a `__clone_m` body, where a non-NULL `CloneMemo* memo` is in
+// scope; false inside a plain acyclic `_clone`, which has none.
+fn CodeGen_emit_clone_field(cg: *CodeGen, field: *ASTNode, in_memo: bool)
+    mut ft: *Ty = Ty_named(cg.arena, "i64")
+    if field.condition != null
+        ft = CodeGen_node_ty(cg, field.condition)
+    end
+    mut memo: DcMemo = DcMemo.None
+    if in_memo memo = DcMemo.Known end
+    const fname: string = field.lexeme
+    CodeGen_emit_copy_line(cg, "    ", "dst.".concat(cg.arena, fname), CodeGen_dc_copy_expr(cg, ft, "src->".concat(cg.arena, fname), "arena", memo))
+end
+
+// Emits `<Foo> <Foo>_clone(<Foo>* src, Arena* arena)` returning a deep copy of
+// `src` into the supplied arena, each field by the shared rule (the table at
+// the head of this section).
+//
+// Cycle handling: if the struct is potentially-cyclic — it can reach itself
+// through a pointer to a Clone struct anywhere in its by-value closure, e.g.
+// `Node { next: *Node }` or `Node { kids: Vec<*Node> }` — a naive recursive
+// clone would loop forever on a runtime cycle. For those structs we emit TWO
+// functions:
+//   - an internal `<Foo>__clone_m(<Foo>* src, Arena* arena, CloneMemo* memo)`
+//     that threads a src→dst memo — through every container and union copy
+//     too; before cloning each pointee it checks the memo (registered BEFORE
+//     descent) and reuses the existing clone on a hit, closing the cycle.
+//   - the public `<Foo>_clone` wrapper, which seeds a fresh memo, heap-allocs
+//     the top node (so a back-edge to the root resolves to a stable address),
+//     records src→top, clones into *top via `__clone_m`, and returns *top.
+// Acyclic structs keep the single zero-overhead `_clone` (no memo, by-value
+// top). Forward references resolve because all `_clone`/`__clone_m` protos are
+// forward-declared and all structs are pre-registered before any body emits.
+fn CodeGen_emit_derive_clone(cg: *CodeGen, node: *ASTNode)
+    const sname: string = node.lexeme
+    const cyclic: bool = CodeGen_struct_clone_is_cyclic(cg, sname)
+
+    if cyclic == false
+        // --- Acyclic: a single by-value clone, no memo. ---
+        const s1: bool = CodeGen_open_gen(cg, sname, sname.concat(cg.arena, "_clone"), sname.concat(cg.arena, "* src, Arena* arena"))
+        if CodeGen_tags(cg) CodeGen_emit_line(cg, "    src = __BLZ_PD(src);") end
+        CodeGen_emit2(cg, "    ", sname)
+        CodeGen_emit_line(cg, " dst;")
+        for i in 0 .. node.children.length
+            CodeGen_emit_clone_field(cg, node.children[i], false)
+        end
+        CodeGen_emit_line(cg, "    return dst;")
+        CodeGen_close_gen(cg, s1)
+        return
+    end
+
+    // --- Cyclic: public wrapper (seeds memo + heap top) + memo-threaded body. ---
+    // Wrapper.
+    const s2: bool = CodeGen_open_gen(cg, sname, sname.concat(cg.arena, "_clone"), sname.concat(cg.arena, "* src, Arena* arena"))
+    CodeGen_emit_line(cg, "    CloneMemo __m = clone_memo_new(arena);")
+    CodeGen_emit4(cg, "    ", sname, "* __top = (", sname)
+    CodeGen_emit2(cg, "*)arena_alloc_aligned(arena, sizeof(", sname)
+    CodeGen_emit3(cg, "), _Alignof(", sname, "));")
+    CodeGen_emit_line(cg, "    clone_memo_put(&__m, (void*)src, (void*)__top);")
+    CodeGen_emit2(cg, "    *__top = ", sname)
+    CodeGen_emit_line(cg, "__clone_m(src, arena, &__m);")
+    CodeGen_emit_line(cg, "    return *__top;")
+    CodeGen_close_gen(cg, s2)
+
+    // Memo-threaded body.
+    const s3: bool = CodeGen_open_gen(cg, sname, sname.concat(cg.arena, "__clone_m"), sname.concat(cg.arena, "* src, Arena* arena, CloneMemo* memo"))
+    if CodeGen_tags(cg) CodeGen_emit_line(cg, "    src = __BLZ_PD(src);") end
+    CodeGen_emit2(cg, "    ", sname)
+    CodeGen_emit_line(cg, " dst;")
+    for i in 0 .. node.children.length
+        CodeGen_emit_clone_field(cg, node.children[i], true)
+    end
+    CodeGen_emit_line(cg, "    return dst;")
+    CodeGen_close_gen(cg, s3)
+end
+
+// `{ … }`: run the cleanup function of the type @field(t) on the address @field(at); the first error of a cleanup wins,
+// and every one runs.
+fn CodeGen_emit_destroy_step(cg: *CodeGen, indent: string, t: *Ty, at: string)
+    CodeGen_emit4(cg, indent, "{ Result_void __r2 = ", Destroy_fn(cg.arena, t), "(")
+    CodeGen_emit2(cg, at, "); if (__r.ok && !__r2.ok) __r = __r2; }")
+    CodeGen_emit_line(cg, "")
+end
+
+@doc(
+    purpose: "Emit the cleanup function of the type @field(t), and first of all that of each type its parts are of, each once in the program (cg.emitted): the prototypes, then the bodies."
+    why: "A type can hold itself behind a container (`struct P  kids: Vec<P>  c: Conn`), so a body may call one that is not written yet."
+)
+fn CodeGen_emit_destroy_fns(cg: *CodeGen, t: *Ty)
+    mut fresh: Vec<*Ty> = Vec.new(cg.arena, 4)
+    CodeGen_destroy_collect(cg, t, &fresh)
+    for i in 0 .. fresh.length
+        // (That of a struct that derives is with the prototypes of its other helpers, a resource's with its allocator.)
+        if Destroy_own(CodeGen_decls(cg), cg.arena, fresh[i]).length > 0 continue end
+        CodeGen_emit4(cg, "Result_void ", Destroy_fn(cg.arena, fresh[i]), "(", Ty_c(cg.ty_print, cg.arena, fresh[i]))
+        CodeGen_emit_line(cg, "* self);")
+    end
+    for i in 0 .. fresh.length
+        CodeGen_emit_destroy_fn(cg, fresh[i])
+    end
+end
+
+// The types no emission wrote yet, from @field(t) on: itself, and what its parts are of. (A struct that derives and is a
+// part of another has its own turn, at its own derive.)
+fn CodeGen_destroy_collect(cg: *CodeGen, t: *Ty, out: *Vec<*Ty>)
+    const name: string = Destroy_fn(cg.arena, t)
+    if NameSet_has(&cg.emitted, name) return end
+    NameSet_add(&cg.emitted, name)
+    out.push(t)
+    const decls: *DeclIndex = CodeGen_decls(cg)
+    const ps: Vec<DestroyPart> = Destroy_parts(decls, cg.arena, t)
+    for i in 0 .. ps.length
+        if Destroy_derives(decls, cg.arena, ps[i].ty) == false CodeGen_destroy_collect(cg, ps[i].ty, out) end
+    end
+end
+
+@doc(
+    purpose: "Emit the body of `<T>__destroy_deep(T* self)`: the author's own (Destroy_own), then the cleanup function of each part (Destroy_parts), where the value has it: a Result's value when it is ok, the payload of the variant a union's tag says, the elements a container holds."
+)
+fn CodeGen_emit_destroy_fn(cg: *CodeGen, t: *Ty)
+    const a: *Arena = cg.arena
+    const decls: *DeclIndex = CodeGen_decls(cg)
+    const ctype: string = Ty_c(cg.ty_print, a, t)
+    const ps: Vec<DestroyPart> = Destroy_parts(decls, a, t)
+    CodeGen_emit4(cg, "Result_void ", Destroy_fn(a, t), "(", ctype)
+    CodeGen_emit_line(cg, "* self) {")
+    if CodeGen_tags(cg) CodeGen_emit_line(cg, "    self = __BLZ_PD(self);") end
+    const own: string = Destroy_own(decls, a, t)
+    if own.length > 0
+        mut by: string = "the `@derive(Destroy)` cleanup of "
+        if Destroy_derives(decls, a, t) == false by = "the tracked cleanup of resource " end
+        CodeGen_emit3(cg, "    Result_void __r = ", CodeGen_hook_call(cg, own, "self", by.concat(a, t.base), ArenaHint_value_decl(decls, t).line), ";")
+        CodeGen_emit_line(cg, "")
+    else
+        CodeGen_emit_line(cg, "    Result_void __r = Ok_void();")
+    end
+    for i in 0 .. ps.length
+        const p: DestroyPart = ps[i]
+        match p.kind
+            case DestroyPartKind.Field => CodeGen_emit_destroy_step(cg, "    ", p.ty, "&self->".concat(a, p.name))
+            case DestroyPartKind.Ok =>
+                CodeGen_emit_line(cg, "    if (self->ok)")
+                CodeGen_emit_destroy_step(cg, "        ", p.ty, "&self->value")
+            case DestroyPartKind.Variant =>
+                CodeGen_emit4(cg, "    if (self->tag == ", ctype, "_", p.name)
+                CodeGen_emit_line(cg, ")")
+                CodeGen_emit_destroy_step(cg, "        ", p.ty, "&self->payload.".concat(a, p.name))
+            case DestroyPartKind.VecElem =>
+                CodeGen_emit_line(cg, "    for (int64_t __i = 0; __i < self->length; __i++)")
+                CodeGen_emit_destroy_step(cg, "        ", p.ty, "&".concat(a, CodeGen_arr_idx(cg, "self", "data", "__i")))
+            case DestroyPartKind.DequeElem =>
+                // The live run is `length` slots from `head`, wrapping at
+                // `capacity`; the others hold no element.
+                CodeGen_emit_line(cg, "    for (int64_t __i = 0; __i < self->length; __i++)")
+                CodeGen_emit_destroy_step(cg, "        ", p.ty, "&".concat(a, CodeGen_arr_idx(cg, "self", "data", "(self->head + __i) % self->capacity")))
+            case DestroyPartKind.PoolElem =>
+                CodeGen_emit3(cg, "    for (int64_t __i = 0; __i < self->capacity; __i++) if (", CodeGen_arr_idx(cg, "self", "occupied", "__i"), ")")
+                CodeGen_emit_line(cg, "")
+                CodeGen_emit_destroy_step(cg, "        ", p.ty, "&".concat(a, CodeGen_arr_idx(cg, "self", "slots", "__i")))
+            case DestroyPartKind.MapKey => CodeGen_emit_destroy_slots(cg, p.ty, "keys")
+            case DestroyPartKind.MapValue => CodeGen_emit_destroy_slots(cg, p.ty, "values")
+        end
+    end
+    CodeGen_emit_line(cg, "    return __r;")
+    CodeGen_emit_line(cg, "}")
+end
+
+// The occupied slots of a HashMap's array @field(arr) (state 1; an empty slot
+// or a tombstone holds no live element).
+fn CodeGen_emit_destroy_slots(cg: *CodeGen, t: *Ty, arr: string)
+    CodeGen_emit3(cg, "    for (int64_t __i = 0; __i < self->capacity; __i++) if (", CodeGen_arr_idx(cg, "self", "state", "__i"), " == 1)")
+    CodeGen_emit_line(cg, "")
+    CodeGen_emit_destroy_step(cg, "        ", t, "&".concat(cg.arena, CodeGen_arr_idx(cg, "self", arr, "__i")))
+end
+
+// `@derive(Destroy)` — emits three helpers and reuses the existing
+// `Arena_track_resource` infrastructure (introduced for the `resource` keyword)
+// so cleanup walks reverse-insertion-order on both `arena.destroy()` and
+// `arena.reset()`:
+//
+// 1. Forward-declare `<Foo>_destroy(*Foo) -> Result_void` — the USER provides
+//    the body as a free function elsewhere. If they forget, GCC link fails with
+//    `undefined reference to Foo_destroy`, which is the canonical signal.
+// 2. Emit `<Foo>__destroy_deep(*Foo) -> Result_void` — the recursive cleanup
+//    chain (CodeGen_emit_destroy_fns). Order: the USER destructor runs FIRST
+//    (Rust Drop order — the outer cleanup may still need its fields alive),
+//    THEN each part of the value that has something to clean up, in the order
+//    they are declared (destroy_parts.blz says which). First error wins; every
+//    cleanup still runs. POINTER fields are NOT recursed — a raw pointer is an
+//    alias (matching Equal/Clone's pointer-shallow semantics), and its pointee
+//    is either tracked itself (double-destroy hazard) or destroyed by its owner.
+// 3. Emit a thin allocator `<Foo>_allocTracked(Arena*) -> *Foo` that
+//    bump-allocates a Foo AND registers `__destroy_deep` against the arena.
+//    No breaking change for flat structs: the wrapper degenerates to a
+//    single user-destructor call.
+//
+// Still deferred (evidence-gated): `@derive(Destroy, depends_on=...)`
+// topological cleanup ordering — cleanup stays reverse-insertion-order until
+// a real service shows a need.
+fn CodeGen_emit_derive_destroy(cg: *CodeGen, node: *ASTNode)
+    const sname: string = node.lexeme
+    // Forward-decl the user-provided destructor so the deep wrapper below can
+    // reference it without depending on declaration order. Its signature is
+    // the author's: the caller's site it may take is one the wrapper — the one
+    // caller — names as the derive that runs it.
+    const user_destroy: string = sname.concat(cg.arena, "_destroy")
+    CodeGen_emit_hook_proto(cg, user_destroy, sname)
+
+    // Its cleanup function, and that of each type its parts are of.
+    CodeGen_emit_destroy_fns(cg, Ty_named(cg.arena, sname))
+
+    // Thin tracked allocator. Same shape as the resource _newTracked helper;
+    // Registers the DEEP wrapper so nested cleanup fires automatically.
+    // Zeroed like `<Foo>_alloc`: arena memory is dirty, and the value handed
+    // out is the one a deep type's invariants are checked against.
+    const tracked_name: string = sname.concat(cg.arena, "_allocTracked")
+    CodeGen_emit4(cg, sname, "* ", tracked_name, CodeGen_zero_alloc_params(cg, sname, tracked_name))
+    CodeGen_emit_line(cg, " {")
+    CodeGen_emit4(cg, "    ", sname, "* ptr = (", sname)
+    CodeGen_emit2(cg, "*)arena_alloc_aligned(a, sizeof(", sname)
+    CodeGen_emit3(cg, "), _Alignof(", sname, "));")
+    CodeGen_emit2(cg, "    *ptr = (", sname)
+    CodeGen_emit_line(cg, "){0};")
+    CodeGen_emit_zero_alloc_check(cg, sname)
+    CodeGen_emit2(cg, "    Arena_track_resource(a, ptr, ", sname)
+    CodeGen_emit_line(cg, "__destroy_deep);")
+    CodeGen_emit_allocator_end(cg, sname, tracked_name)
+end
+
+// End the generated allocator @field(fname) of @field(sname): what it returns, and where its arena is checked. In a build with pointer
+// tags the handle may lie in arena memory (`Foo.alloc(&d.mem)`), and it is checked at the call: the C's line there is the author's, and
+// inside the function it is no line of theirs. (A macro of the function's own name is not expanded inside itself.)
+fn CodeGen_emit_allocator_end(cg: *CodeGen, sname: string, fname: string)
+    if CodeGen_tags(cg) == false
+        CodeGen_emit_line(cg, "    return ptr;")
+        CodeGen_emit_line(cg, "}")
+        return
+    end
+    CodeGen_emit_line(cg, "    return __BLZ_PTAG_NEW(ptr);")
+    CodeGen_emit_line(cg, "}")
+    if CodeGen_is_deep(cg, sname)
+        CodeGen_emit4(cg, "#define ", fname, "(a, ...) ", fname)
+        CodeGen_emit_line(cg, "(__BLZ_ARENA_AT(a), __VA_ARGS__)")
+    else
+        CodeGen_emit4(cg, "#define ", fname, "(...) ", fname)
+        CodeGen_emit_line(cg, "(__BLZ_ARENA_AT(__VA_ARGS__))")
+    end
+end
+
+// Auto-emit `<Foo>* <Foo>_alloc(Arena*)` for EVERY user struct: bump-allocate a
+// zero-initialized Foo. The compiler knows `sizeof(Foo)`; user code can't (Blitz
+// has no `sizeof`), so hand-rolling an allocator meant hardcoding a byte size
+// (`a.allocBytes(40)`). This is the explicit-arena primitive that the
+// `alloc Foo {...}` heap literal lowers onto.
+//
+// Zero-init (`*ptr = (Foo){0}`) because arena_alloc returns dirty memory and
+// L006 definite-assignment does not track heap struct fields — matches the
+// `mut x: T = {0}` zeroing the language already does for locals.
+//
+// Collision guard: if the user defined their own `fn <Foo>_alloc(...)`, skip
+// auto-generation so their definition wins (no C link redefinition).
+fn CodeGen_emit_struct_allocator(cg: *CodeGen, program: *ASTNode, node: *ASTNode)
+    const sname: string = node.lexeme
+    const alloc_name: string = sname.concat(cg.arena, "_alloc")
+    cg.decls = DeclIndex_of(cg.arena, cg.decls, program)
+    if cg.decls.fns.has(alloc_name) return end
+    CodeGen_emit_named_allocator(cg, sname)
+end
+
+// Emit `<sname>* <sname>_alloc(Arena*)` for a fully-resolved type name. Shared by
+// the concrete-struct path (above) and the generic-instantiation path in
+// codegen.blz, so generic instantiations (`Vec_i64`) get the same zero-init bump
+// allocator as concrete structs — no second-class generics. The caller owns any
+// collision guard (the generic path needs none: a user generic `Pair_alloc<T>`
+// mangles to `Pair_alloc_i64`, never `Pair_i64_alloc`, and hand-writing a
+// monomorphized name is already against CLAUDE.md, so `<Mangled>_alloc` is reserved).
+fn CodeGen_emit_named_allocator(cg: *CodeGen, sname: string)
+    const alloc_name: string = sname.concat(cg.arena, "_alloc")
+    // A generated function declares a return type like any other, so it records
+    // one like any other. Without this a `const p = Foo_alloc(a)` binding was
+    // untyped and every field read through it resolved to nothing — the callee
+    // being compiler-emitted rather than author-written changes nothing about
+    // what the binding's type is.
+    NameSet_add(&cg.declared_fns, alloc_name)
+    CodeGen_emit4(cg, sname, "* ", alloc_name, CodeGen_zero_alloc_params(cg, sname, alloc_name))
+    CodeGen_emit_line(cg, " {")
+    CodeGen_emit4(cg, "    ", sname, "* ptr = (", sname)
+    CodeGen_emit2(cg, "*)arena_alloc_aligned(a, sizeof(", sname)
+    CodeGen_emit3(cg, "), _Alignof(", sname, "));")
+    CodeGen_emit2(cg, "    *ptr = (", sname)
+    CodeGen_emit_line(cg, "){0};")
+    CodeGen_emit_zero_alloc_check(cg, sname)
+    CodeGen_emit_allocator_end(cg, sname, alloc_name)
+end
+
+// --- Emit resource typedef and allocator ---
+fn CodeGen_emit_resource(cg: *CodeGen, node: *ASTNode)
+    const name: string = node.lexeme
+    CodeGen_emit_record_decl(cg, node)
+
+    // The author's `_close`, called by the arena through a function pointer
+    // that passes the object alone. One that takes the caller's site adds it,
+    // so the arena is handed a wrapper that supplies one: the resource's
+    // tracked cleanup is the construct that runs it.
+    const close_fn: string = name.concat(cg.arena, "_close")
+    CodeGen_emit_hook_proto(cg, close_fn, name)
+    mut tracked_close: string = Destroy_registered(CodeGen_decls(cg), cg.arena, node)
+    if tracked_close.eq(close_fn) == false
+        // It holds something to clean up, so its cleanup function runs the close and then that
+        // (its body is with the derived ones, after every type's layout).
+        CodeGen_emit4(cg, "Result_void ", tracked_close, "(", name)
+        CodeGen_emit_line(cg, "* self);")
+    elif CodeGen_callee_takes_site(cg, close_fn)
+        tracked_close = close_fn.concat(cg.arena, "__tracked")
+        CodeGen_emit4(cg, "static Result_void ", tracked_close, "(", name)
+        CodeGen_emit3(cg, "* self) { return ", CodeGen_hook_call(cg, close_fn, "self", "the tracked cleanup of resource ".concat(cg.arena, name), node.line), "; }")
+        CodeGen_emit_line(cg, "")
+    end
+
+    // A resource's fields lay out like a struct's, so its zero value is
+    // registered and checked by the same path: the value handed out is zeroed
+    // (arena memory is dirty) and checked against every invariant it holds.
+    CodeGen_register_zero_checks(cg, node, name)
+    const new_name: string = name.concat(cg.arena, "_newTracked")
+    // A function codegen writes itself is as callable as one the author wrote,
+    // so it is registered with the rest (CodeGen_ufcs_symbol_known).
+    NameSet_add(&cg.declared_fns, new_name)
+    CodeGen_emit4(cg, name, "* ", new_name, CodeGen_zero_alloc_params(cg, name, new_name))
+    CodeGen_emit_line(cg, " {")
+
+    CodeGen_emit4(cg, "    ", name, "* ptr = (", name)
+    CodeGen_emit2(cg, "*)arena_alloc_aligned(a, sizeof(", name)
+    CodeGen_emit3(cg, "), _Alignof(", name, "));")
+    CodeGen_emit2(cg, "    *ptr = (", name)
+    CodeGen_emit_line(cg, "){0};")
+    CodeGen_emit_zero_alloc_check(cg, name)
+
+    CodeGen_emit3(cg, "    Arena_track_resource(a, ptr, ", tracked_close, ");")
+    CodeGen_emit_line(cg, "")
+    CodeGen_emit_allocator_end(cg, name, new_name)
+end
+
+// --- Emit union typedef ---
+fn CodeGen_emit_union(cg: *CodeGen, node: *ASTNode)
+    const name: string = node.lexeme
+    const enum_name: string = name.concat(cg.arena, "__Tag")
+
+    // Emit Enum
+    CodeGen_emit(cg, "typedef enum { ")
+    for i in 0 .. node.children.length
+        const v_name: string = node.children[i].lexeme
+        CodeGen_emit3(cg, name, "_", v_name)
+        if i < (node.children.length - 1)
+            CodeGen_emit(cg, ", ")
+        end
+    end
+    CodeGen_emit2(cg, " } ", enum_name)
+    CodeGen_emit_line(cg, ";")
+
+    // Emit Struct
+    CodeGen_emit4(cg, "typedef struct ", name, " ", name)
+    CodeGen_emit_line(cg, ";")
+
+    CodeGen_emit2(cg, "struct ", name)
+    CodeGen_emit_line(cg, " {")
+
+    CodeGen_emit2(cg, "    ", enum_name)
+    CodeGen_emit_line(cg, " tag;")
+
+    mut has_payloads: bool = false
+    for i in 0 .. node.children.length
+        if node.children[i].condition != null
+            has_payloads = true
+            break
+        end
+    end
+
+    if has_payloads
+        CodeGen_emit_line(cg, "    union {")
+        for i in 0 .. node.children.length
+            if node.children[i].condition != null
+                // A payload is a type node, so it is spelled exactly as a
+                // STRUCT FIELD is (CodeGen_type_node_c_name). Reading the raw
+                // lexeme instead is what emitted `* Ref;` for `Ref(*Node)` —
+                // the type node's own text, which for a pointer is only the star.
+                CodeGen_emit(cg, "        ")
+                CodeGen_emit(cg, CodeGen_type_node_c_name(cg, node.children[i].condition))
+                CodeGen_emit2(cg, " ", node.children[i].lexeme)
+                CodeGen_emit_line(cg, ";")
+            end
+        end
+        CodeGen_emit_line(cg, "    } payload;")
+    end
+
+    CodeGen_emit_line(cg, "};")
+    // A variant payload holding a struct with an invariant makes the union's
+    // zero value one to check (codegen_invariant.blz).
+    CodeGen_register_zero_checks(cg, node, name)
+
+    // Variant constructor MACROS. Per-variant emit:
+    //   #define <Union>_<Variant>(v) ((<Union>){ .tag = <Union>_<Variant>, .payload.<Variant> = (v) })
+    // The macro requires parens — so `case <Union>_<Variant>(v) =>` (parser
+    // strips the parens before codegen sees it) and `tag == <Union>_<Variant>`
+    // (no parens) leave the enum constant intact. With parens at the call
+    // site (`<Union>_<Variant>(5)`), the preprocessor expands to a compound
+    // literal. Recursive expansion is blocked by the C preprocessor (the
+    // `<Union>_<Variant>` inside the macro body has no parens AND would be
+    // blocked from re-expansion anyway), so the enum constant survives.
+    //
+    // For no-payload variants, emit `#define <Union>_<Variant>_() ...` with
+    // a trailing underscore — bare `Verdict_Pass` continues to work as the
+    // enum constant, while `Verdict_Pass_()` constructs the value.
+    for i in 0 .. node.children.length
+        mut variant: *ASTNode = node.children[i]
+        const v_name: string = variant.lexeme
+        const qualified: string = String.concat(cg.arena, name.concat(cg.arena, "_"), v_name)
+        if variant.condition != null
+            // Payload variant: `#define Shape_Circle(...) ((Shape){ ... })`.
+            //
+            // VARIADIC, not `(v)`. The payload is one Blitz expression but the
+            // preprocessor splits on commas it cannot see inside, so a struct
+            // literal — `Record_Metric(Sample { name: k, value: n })` — arrived
+            // as TWO macro arguments and GCC reported "macro passed 2 arguments,
+            // but takes just 1" against a macro the author never wrote. Every
+            // payload in the suite was a single scalar, so the whole class was
+            // invisible. `__VA_ARGS__` reassembles the pieces, and it covers the
+            // next comma-bearing payload too (a generic instantiation like
+            // `Pair<i64, i64>`), which a fixed second parameter would not.
+            CodeGen_emit4(cg, "#define ", qualified, "(...) ((", name)
+            CodeGen_emit4(cg, "){ .tag = ", qualified, ", .payload.", v_name)
+            // A union foreign C reads, or a pointer payload it reads through
+            // an address: the payload is stored as its address
+            // (CodeGen_emit_stored).
+            mut payload_ty: *Ty = Ty_of_written(cg.arena, variant.condition)
+            if cg.substitution.bound.names.length > 0 payload_ty = Ty_subst(cg.arena, payload_ty, &cg.substitution.bound) end
+            if CodeGen_store_crosses(cg, name, payload_ty)
+                CodeGen_emit_line(cg, " = __BLZ_SLOT(__VA_ARGS__) })")
+            else
+                CodeGen_emit_line(cg, " = (__VA_ARGS__) })")
+            end
+        else
+            // No-payload variant: `#define Verdict_Pass_() ((Verdict){ .tag = Verdict_Pass })`
+            CodeGen_emit4(cg, "#define ", qualified, "_() ((", name)
+            CodeGen_emit2(cg, "){ .tag = ", qualified)
+            CodeGen_emit_line(cg, " })")
+        end
+    end
+end

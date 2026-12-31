@@ -1,0 +1,282 @@
+import "std/hashset.blz"
+import "std/os.blz"
+import "std/path.blz"
+import "std/process.blz"
+
+// What the cache knows of files: which file a path names now, which files a compile read, and the folders
+// where it looked for them.
+
+allow env, proc, fs, time, unsafe
+
+// Which files a compile read, or the folders where it looked for them, can't be told.
+pub enum HeadersError
+    Unknown
+end
+
+@extern(header: "files.h") @writes(to) @keeps(none)
+fn run_boot(to: *u8) -> i64 performs unsafe
+end
+
+const TAB: u8 = 9
+const NEWLINE: u8 = 10
+const SPACE: u8 = 32
+const QUOTE: u8 = 34
+const BACKSLASH: u8 = 92
+
+@doc(
+    purpose: "A list of paths and what each one named when it was looked at."
+    why: "@field(text) has the list, then a line for each of its paths in turn: the file's number, its size and both its times, or `-` when it is not there. A program can set back when a file was written, and not when it was changed."
+)
+pub struct Seen
+    text: string
+    newest: i64     // when the last of them was changed, or 0 when none is there
+    sure: bool      // whether the system answered for each one
+end
+
+@doc(
+    purpose: "Look at each path of @field(list), one to a line."
+    why: "'Not there' is an answer only when the system said so. Any other failure leaves `sure` false, and nothing is kept by it."
+)
+@path(list)
+pub fn Files_look(list: string) -> Seen performs fs allocs
+    const paths: Vec<string> = list.split(ambient, "\n")
+    mut sb: StringBuilder = StringBuilder.new(ambient, list.length + 64 * paths.length + 4096)
+    sb.append(list)
+    sb.append("\n")
+    mut newest: i64 = 0
+    mut sure: bool = true
+    for i in 0 .. paths.length
+        if paths[i].length == 0 continue end
+        const st: Result<FileStat> = File.stat(ambient, paths[i])
+        if st.ok
+            sb.append(f"{st.value.dev} {st.value.ino} {st.value.size} {st.value.mtimeNs} {st.value.ctimeNs}\n")
+            if st.value.ctimeNs > newest newest = st.value.ctimeNs end
+        elif File.exists(ambient, paths[i]) ?? true
+            sure = false
+        else
+            sb.append("-\n")
+        end
+    end
+    return Seen { text: sb.build(), newest: newest, sure: sure }
+end
+
+@doc(
+    purpose: "Give @field(path) the text @field(text), whole or not at all."
+    why: "Written beside the name, @field(tag) in it, then renamed: a build that reads it meanwhile has the one text or the other."
+)
+@path(path) @writes(path)
+pub fn Files_put(path: string, text: string, tag: string) -> Result<void, FsError> performs fs allocs
+    const beside: string = f"{path}.{tag}.new"
+    const written: Result<void> = File.write(beside, text)
+    if written.ok
+        const named: Result<void> = File.rename(beside, path)
+        if named.ok return Ok() end
+        _ = File.remove(beside)
+        return named
+    end
+    _ = File.remove(beside)
+    return written
+end
+
+@doc(
+    purpose: "Give the file at @field(from) the name @field(to) too, in place of what stands there."
+    why: "A second name where the file system gives one, and else a copy: it is one file to whoever reads it."
+)
+@path(from, to) @writes(from, to)
+pub fn Files_also(from: string, to: string, tag: string) -> Result<void, FsError> performs fs allocs
+    const beside: string = f"{to}.{tag}.new"
+    if File.link(from, beside).ok
+        const named: Result<void> = File.rename(beside, to)
+        // (A rename onto another name of the same file does nothing, and leaves both.)
+        _ = File.remove(beside)
+        return named
+    end
+    return Files.put(to, File.read(ambient, from)?, tag)
+end
+
+@doc(
+    purpose: "The names in the folder @field(path); none when it cannot be read."
+)
+@path(path)
+pub fn Files_names(path: string) -> Vec<string> performs fs allocs
+    mut names: Vec<string> = Vec.new(ambient, 16)
+    const opened: Result<Dir> = Dir.open(ambient, path)
+    if not opened.ok return names end
+    const d: Dir = opened.value
+    defer _ = d.close()
+    loop
+        const name: Result<string> = d.read(ambient)
+        if not name.ok break end
+        names.push(name.value)
+    end
+    return names
+end
+
+@doc(
+    purpose: "Remove @field(path), and all it holds when it is a folder."
+    why: "A link is removed and never followed: what cannot be removed as one name is the only thing looked into."
+)
+@path(path) @writes(path)
+pub fn Files_removeAll(path: string) performs fs allocs
+    if File.remove(path).ok return end
+    const names: Vec<string> = Files.names(path)
+    for i in 0 .. names.length
+        Files_removeAll(Path.join(ambient, path, names[i]))
+    end
+    _ = File.remove(path)
+end
+
+@doc(
+    purpose: "The words of a line of make or of clang's `-###`, as each quotes them."
+    why: "clang puts every word in double quotes and a backslash before what would end one; make's file has a backslash before a space, and before the end of a line that goes on."
+)
+pub fn Files_words(line: string) -> Vec<string> allocs
+    mut words: Vec<string> = Vec.new(ambient, 64)
+    mut sb: StringBuilder = StringBuilder.new(ambient, 256)
+    mut inside: bool = false
+    mut some: bool = false
+    mut i: i64 = 0
+    loop
+        if i >= line.length break end
+        const c: u8 = line[i]
+        i = i + 1
+        if c == BACKSLASH and i < line.length
+            if line[i] != NEWLINE
+                sb.appendChar(line[i])
+                some = true
+            end
+            i = i + 1
+        elif c == QUOTE
+            inside = not inside
+            some = true
+        elif not inside and (c == SPACE or c == TAB or c == NEWLINE)
+            if some words.push(String.clone(ambient, sb.build())) end
+            sb.clear()
+            some = false
+            if c == NEWLINE return words end
+        else
+            sb.appendChar(c)
+            some = true
+        end
+    end
+    if some words.push(String.clone(ambient, sb.build())) end
+    return words
+end
+
+@doc(
+    purpose: "The folders @field(folders) where the C compiler looks for a header, there or not, and in them every folder and every link, one path to a line. An Error when that cannot be said."
+    why: "A file that is not there would be read instead of one that was, or answer a `__has_include`. It cannot appear without a change to the folder that gets it, so the folders answer for all of them and no name is asked for. Links are followed: what appears where one leads changes that folder and not the link, and what a link names may go or come with no change to the folder that has the link. `find` looks into no folder again that it is in, so links that lead back end."
+)
+pub fn Files_folders(folders: Vec<string>) -> Result<string, FsError | HeadersError.Unknown | ProcessError> performs proc, env, fs allocs
+    mut c: Command = Command.new(ambient, Command.find(ambient, "find")?)
+    c.arg("-L")
+    mut sb: StringBuilder = StringBuilder.new(ambient, 32768)
+    for d in 0 .. folders.length
+        if not Path.isAbs(folders[d]) or folders[d].contains("\n") return Error(HeadersError.Unknown, f"a folder of headers has no plain path: {folders[d]}") end
+        // One that can be looked in and not listed says nothing of what is in it.
+        if not Dir.open(ambient, folders[d]).ok and (File.isDir(ambient, folders[d]) ?? true) return Error(HeadersError.Unknown, f"{folders[d]} cannot be listed") end
+        c.arg(folders[d])
+        sb.append(f"{folders[d]}\n")
+    end
+    if folders.length == 0 return Error(HeadersError.Unknown, "the C compiler names no folder of headers") end
+    // (A path with the end of a line in it, and a folder that cannot be read, is said as `//`, which is none.)
+    const asks: Vec<string> = "-mindepth|1|(|-path|*\n*|-printf|//\\n|)|-o|(|-type|d|(|!|-readable|-o|!|-executable|)|-printf|//\\n|)|-o|(|-type|d|-o|-xtype|l|)|-print".split(ambient, "|")
+    for i in 0 .. asks.length
+        c.arg(asks[i])
+    end
+    c.stderrNull()
+    const said: ProcessOutput = c.run(ambient)?
+    // 1 is what it ends with where a folder is not there or a link leads back: both are answers.
+    mut whole: bool = false
+    match said.exit
+        case ProcessExit.Exited(status) => whole = status == 0 or status == 1
+        case _ => whole = false
+    end
+    if not whole or f"\n{said.stdout}".contains("\n//\n") return Error(HeadersError.Unknown, "the folders of headers cannot be listed") end
+    sb.append(said.stdout)
+    return Ok(sb.build())
+end
+
+@doc(
+    purpose: "The files that the C compiler read by its own account, the texts @field(made) of `-MD`, one to a line. An Error when that cannot be said, or one of them is gone."
+)
+pub fn Files_list(made: Vec<string>, own: string) -> Result<string, HeadersError.Unknown> performs fs allocs
+    mut seen: HashSet<string> = HashSet.new(ambient, 256)
+    mut sb: StringBuilder = StringBuilder.new(ambient, 32768)
+    for i in 0 .. made.length
+        if not made[i].endsWith("\n") return Error(HeadersError.Unknown, "a list of headers is cut") end
+        const words: Vec<string> = Files.words(made[i])
+        for w in 1 .. words.length
+            const name: string = words[w].replace(ambient, "$$", "$")
+            // Its text is in the key, and its times are the cache's own.
+            if name.eq(own) or seen.contains(name) continue end
+            if name.contains("\n") return Error(HeadersError.Unknown, "a header's path holds the end of a line") end
+            if not Path.isAbs(name) return Error(HeadersError.Unknown, f"a header has no absolute path: {name}") end
+            if not (File.exists(ambient, name) ?? false) return Error(HeadersError.Unknown, f"a header is gone: {name}") end
+            seen.insert(name)
+            sb.append(f"{name}\n")
+        end
+    end
+    if seen.length == 0 return Error(HeadersError.Unknown, "the C compiler names no header") end
+    return Ok(sb.build())
+end
+
+// This start of this machine: no other machine has its number, nor this one after it begins again.
+fn boot() -> Result<string> performs unsafe allocs
+    mut digits: Vec<u8> = Vec.new(ambient, 32)
+    for i in 0 .. 32
+        digits.push(0)
+    end
+    if run_boot(digits.data) != 0 return Error(SystemError.Refused, "the system does not say which start of the machine this is") end
+    return Ok(String.placed(digits.data, digits.length).clone(ambient))
+end
+
+@doc(
+    purpose: "This process at this moment, as the name of a folder of its own: `<boot>-<pid namespace>-<pid>-<time>`."
+    why: "A pid says nothing on another machine or in another container that has the same folder, and the first pid namespace has one number on every machine."
+)
+pub fn Files_tag() -> Result<string, FsError | SystemError.Refused> performs fs, time, unsafe allocs
+    const space: FileStat = File.stat(ambient, "/proc/self/ns/pid")?
+    return Ok(f"{boot()?}-{space.ino}-{Path.basename(ambient, Path.canonical(ambient, "/proc/self")?)}-{Time.monotonicMillis()}")
+end
+
+const A_DAY: i64 = 86400000000000
+
+@doc(
+    purpose: "Remove from @field(folder) each folder called @field(front) and a @Files_tag whose process is over: it was killed and could not do it."
+    why: "Of a process of another machine, another container or an earlier start nobody here knows, so a day without a change says it."
+)
+@path(folder)
+pub fn Files_sweep(folder: string, front: string) performs fs, time, unsafe allocs
+    const started: Result<string> = boot()
+    const space: Result<FileStat> = File.stat(ambient, "/proc/self/ns/pid")
+    if not started.ok or not space.ok return end
+    const names: Vec<string> = Files_names(folder)
+    for i in 0 .. names.length
+        const words: Vec<string> = names[i].split(ambient, "-")
+        if words.length != 4 or not words[0].startsWith(front) or words[0].length != front.length + started.value.length continue end
+        mut over: bool = false
+        if words[0].endsWith(started.value) and words[1].eq(f"{space.value.ino}")
+            over = not (File.exists(ambient, f"/proc/{words[2]}") ?? true)
+        else
+            const st: Result<FileStat> = File.stat(ambient, f"{folder}/{names[i]}")
+            over = st.ok and st.value.isDir and Time.epochMillis() * 1000000 - st.value.mtimeNs > A_DAY
+        end
+        if over Files_removeAll(f"{folder}/{names[i]}") end
+    end
+end
+
+@doc(
+    purpose: "Give the file @field(from) the second name @field(to), or copy it where the file system has no second names."
+)
+@path(from) @path(to) @writes(to)
+pub fn Files_give(from: string, to: string) -> Result<void, FsError | ProcessError> performs proc, env, fs allocs
+    if File.link(from, to).ok return Ok() end
+    mut cp: Command = Command.new(ambient, Command.find(ambient, "cp")?)
+    cp.arg("-f")
+    cp.arg(from)
+    cp.arg(to)
+    const copied: ProcessOutput = cp.run(ambient)?
+    if not copied.exit.succeeded() return Error(FsError.Other, copied.stderr.trimView()) end
+    return Ok()
+end

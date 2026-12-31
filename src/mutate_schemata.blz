@@ -1,0 +1,328 @@
+// --- `blitz mutate` by schemata: one build carries every mutant (#163) ---
+//
+// A mutant built on its own costs a front end, a C compile and a run. A
+// SCHEMATA build (codegen_schemata.blz) carries every mutant of the scope
+// behind a run-time switch, so the C compile is paid once and a mutant costs a
+// run. This file is the engine around that build:
+//
+//   1. VALID   every mutant still goes through the front end on its own
+//              (`blitzc mutant … <out>` with nothing linked): a mutant this
+//              compiler would refuse is INVALID by the stage that refused it,
+//              exactly as when it is built alone. Only the valid ones enter.
+//   2. BUILD   the plan of the valid mutants (Mutate_plan_text) is built once
+//              (`blitzc mutant <root> schemata <plan> …`, then gcc). A mutant
+//              no switch was emitted for, or on a source line gcc refuses in
+//              the schemata, leaves it and is judged on its own build — never
+//              dropped, never guessed.
+//   3. REACH   the schemata binary runs the evidence once with
+//              BLITZ_MUTANT_COVER: which switches each run reaches. The run
+//              must be the baseline's (E_MUTATE_SCHEMATA otherwise — the
+//              schemata would not be the program). A mutant whose switch no
+//              run reaches changes nothing any run does: SURVIVED, reason
+//              `unreached`, without a run.
+//   4. RUN     every reached mutant: the binary with BLITZ_MUTANT=<schema>:<id>,
+//              judged as its own build would be (Mutate_judge).
+//
+// `--suite` (mutate_suite.blz) puts the compiler's own test suite where step 4
+// runs the program's evidence.
+//
+// Defines: MutSchemaBin, Mutate_valid_cmd, Mutate_plan_text, Mutate_schemata_cmd,
+//          Mutate_schemata_build, Mutate_refused_lines, Mutate_ls,
+//          Mutate_cover_union, Mutate_same_as_base, Mutate_validate,
+//          Mutate_schemata
+
+import "src/graph.blz"
+import "src/mutate.blz"
+import "src/diag_ablate.blz"
+import "std/os.blz"
+
+@doc(
+    purpose: "A schemata build: @field(ok), the binary @field(bin), the schema's id @field(schema), and for each mutant id the index of the mutant it carries (@field(ids); -1 for one that left the build), with @field(note) saying why a build could not be made."
+)
+struct MutSchemaBin
+    ok: bool
+    bin: string
+    schema: string
+    ids: Vec<i64>
+    note: string
+end
+
+@doc(
+    purpose: "The shell command that runs mutant @field(ordinal) of the function at @field(index) / @field(member) through this compiler's front end and code generator only, printing `ok`, or `front` with the refusal in `<b>.front`."
+    why: "A mutant is invalid when this compiler would not build it, and that is decided by its own build, never by the schemata's: one front end per mutant is the price of `invalid` meaning what it says."
+)
+fn Mutate_valid_cmd(arena: *Arena, ctx: *MutCtx, index: i64, member: i64, ordinal: i64, b: string) -> string
+    return f"\"{ctx.self}\" mutant \"{ctx.root}\" {index} {member} {ordinal} {ctx.mode} /dev/null > \"{b}.front\" 2>&1 && echo ok || echo front"
+end
+
+@doc(
+    purpose: "The schemata plan of the mutants @field(members) (indices into @field(mutants)): `schema\\t<id>`, `count\\t<n>`, then one `<id>\\t<file>\\t<line>\\t<fn>\\t<ordinal>` line per mutant, its id its position in @field(members). The schema's id is the hash of those lines."
+    why: "The function is named by its file, first line and name, which every program containing it agrees on, so one plan builds the same switches into the compiler and into a test file that imports the module. The id names the plan, so a switch value meant for another build is never read as this one's."
+)
+fn Mutate_plan_text(arena: *Arena, targets: *Vec<MutTarget>, target_of: *HashMap<string, i64>, mutants: *Vec<Mutant>, members: *Vec<i64>) -> string
+    mut body = StringBuilder.new(arena, 64 * members.length + 64)
+    for k in 0 .. members.length
+        const m: Mutant = mutants[members[k]]
+        const ti: i64 = target_of.get(m.decl) ?? -1
+        mut line: i64 = 0
+        if ti >= 0 line = targets[ti].line end
+        body.append(f"{k}\t{m.file}\t{line}\t{m.fname}\t{m.ordinal}\n")
+    end
+    const lines: string = body.build()
+    return f"schema\t{Graph_hash16(arena, lines)}\ncount\t{members.length}\n{lines}"
+end
+
+@doc(
+    purpose: "The shell command that builds the schemata of plan @field(plan) to the binary @field(bin) at gcc level @field(opt), printing `front` (the compiler refused; `<bin>.front`), `gcc` (gcc refused; `<bin>.gcc`) or `ok`. `<bin>.front` keeps the compiler's `unemitted` lines."
+)
+fn Mutate_schemata_cmd(arena: *Arena, ctx: *MutCtx, root: string, mode: string, plan: string, bin: string, opt: string) -> string
+    return f"\"{ctx.self}\" mutant \"{root}\" schemata \"{plan}\" {mode} \"{bin}.c\" > \"{bin}.front\" 2>&1 || exec echo front; gcc {BLZ_CSEM} -I \"{ctx.lib}\" \"{bin}.c\" -o \"{bin}\" {opt} -lm -w > \"{bin}.gcc\" 2>&1 || exec echo gcc; echo ok"
+end
+
+@doc(
+    purpose: "Build the schemata of the program @field(root) (mode @field(mode): `run` or `test`) carrying the mutants @field(members) as `<work>/<tag>`, at gcc level @field(opt). A mutant the build cannot carry is appended to @field(rest) and its id left out (-1): one no switch was emitted for, or one on a source line gcc refuses — then the build is made again without it."
+    why: "gcc reads the program through its `#line` directives, so a refusal names the Blitz line it is on; the mutants of that line leave the schemata and are judged on their own builds, where gcc refusing one is `invalid`, as it always was. A refusal that names no line of a mutant cannot be pinned on one, so the build is given up rather than guessed at — every mutant is then judged on its own."
+)
+fn Mutate_schemata_build(ctx: *MutCtx, root: string, mode: string, targets: *Vec<MutTarget>, target_of: *HashMap<string, i64>, mutants: *Vec<Mutant>, members: *Vec<i64>, rest: *Vec<i64>, opt: string, tag: string) -> MutSchemaBin
+    const arena: *Arena = ctx.arena
+    const bin: string = f"{ctx.work}/{tag}"
+    const plan_path: string = f"{bin}.plan"
+    mut out = MutSchemaBin { ok: false, bin: bin, schema: "", ids: Vec.new(arena, 1), note: "" }
+    mut round: i64 = 0
+    loop
+        round = round + 1
+        if members.length == 0
+            out.note = "no mutant is left to build"
+            return out
+        end
+        const plan: string = Mutate_plan_text(arena, targets, target_of, mutants, members)
+        const w: Result<void> = File.write(plan_path, plan)
+        if w.ok == false
+            out.note = f"cannot write {plan_path}: {w.error}"
+            return out
+        end
+        out.schema = plan.slice(arena, 7, plan.indexOf("\n"))
+        mut one: Vec<string> = Vec.new(arena, 1)
+        one.push(Mutate_job(arena, Mutate_schemata_cmd(arena, ctx, root, mode, plan_path, bin, opt), bin))
+        Mutate_batch(arena, ctx, tag, &one)
+        const st: Result<string> = File.read(arena, f"{bin}.status")
+        mut status: string = "none"
+        if st.ok status = st.value.trim(arena) end
+        const front: string = File.read(arena, f"{bin}.front") ?? ""
+        if status.eq("front") or status.eq("none")
+            out.note = f"the schemata build was refused ({status}): {Mutate_line1(arena, front)}"
+            return out
+        end
+        if status.eq("gcc")
+            const gcc_text: string = File.read(arena, f"{bin}.gcc") ?? ""
+            const before: i64 = members.length
+            Mutate_refused_lines(arena, gcc_text, mutants, members, rest)
+            if members.length == before or round >= 32
+                out.note = f"gcc refused the schemata on a line no mutant is on: {Mutate_line1(arena, gcc_text)}"
+                return out
+            end
+            continue
+        end
+        // Built: every listed mutant whose switch was not emitted leaves it.
+        out.ids = Vec.new(arena, members.length)
+        for k in 0 .. members.length
+            out.ids.push(members[k])
+        end
+        const lines: Vec<string> = front.split(arena, "\n")
+        for i in 0 .. lines.length
+            if lines[i].startsWith("unemitted\t") == false continue end
+            const id: i64 = lines[i].slice(arena, 10, lines[i].length).toInt() ?? -1
+            if id < 0 or id >= out.ids.length continue end
+            if out.ids[id] >= 0 rest.push(out.ids[id]) end
+            out.ids[id] = -1
+        end
+        out.ok = true
+        return out
+    end
+end
+
+@doc(
+    purpose: "Move out of @field(members) into @field(rest) every mutant on a source line gcc's report @field(text) names (`<file>.blz:<line>:`)."
+)
+fn Mutate_refused_lines(arena: *Arena, text: string, mutants: *Vec<Mutant>, members: *Vec<i64>, rest: *Vec<i64>)
+    mut files: Vec<string> = Vec.new(arena, 4)
+    mut nums: Vec<i64> = Vec.new(arena, 4)
+    const lines: Vec<string> = text.split(arena, "\n")
+    for i in 0 .. lines.length
+        const l: string = lines[i]
+        const at: i64 = l.indexOf(".blz:")
+        if at < 0 continue end
+        mut k: i64 = at + 5
+        mut n: i64 = 0
+        mut digits: i64 = 0
+        loop
+            if k >= l.length break end
+            const c: i64 = l[k]
+            if c < 48 or c > 57 break end
+            n = n * 10 + (c - 48)
+            digits = digits + 1
+            k = k + 1
+        end
+        if digits == 0 continue end
+        files.push(l.slice(arena, 0, at + 4))
+        nums.push(n)
+    end
+    mut keep: Vec<i64> = Vec.new(arena, members.length)
+    for k in 0 .. members.length
+        const m: Mutant = mutants[members[k]]
+        mut refused: bool = false
+        for j in 0 .. files.length
+            if nums[j] == m.line and Mutate_same_file(arena, m.file, files[j]) refused = true end
+        end
+        if refused rest.push(members[k]) else keep.push(members[k]) end
+    end
+    members.truncate(0)
+    for k in 0 .. keep.length
+        members.push(keep[k])
+    end
+end
+
+// The names in directory @dir, all of them or an Error.
+@path(dir)
+fn Mutate_ls(arena: *Arena, dir: string) -> Result<Vec<string>>
+    mut out: Vec<string> = Vec.new(arena, 16)
+    const d: Dir = Dir.open(arena, dir)?
+    defer _ = d.close()
+    loop
+        const entry = d.read(arena)
+        if const Error(StreamEnd.Reached) = entry return Ok(out) end
+        out.push(entry?)
+    end
+end
+
+@doc(
+    purpose: "The switches any coverage file in @field(dir) marks reached (`1`), over ids 0 .. @field(n)."
+    why: "Each process of a run writes a file of its own (codegen_schemata.blz), so the run reached what any of them reached."
+    why: "What cannot be read may have reached any switch, so it counts as having reached all: a mutant then runs and is judged, where `unreached` would say of it what nobody knows."
+)
+@path(dir)
+fn Mutate_cover_union(arena: *Arena, dir: string, n: i64) -> Vec<bool>
+    mut hits: Vec<bool> = Vec.filled(arena, n, false)
+    const listed: Result<Vec<string>> = Mutate_ls(arena, dir)
+    if listed.ok == false return Vec.filled(arena, n, true) end
+    const names: Vec<string> = listed.value
+    mut scratch = Arena.new(1024 * 1024)
+    defer scratch.destroy()
+    for i in 0 .. names.length
+        const r: Result<string> = File.read(&scratch, f"{dir}/{names[i]}")
+        if r.ok == false return Vec.filled(arena, n, true) end
+        mut top: i64 = r.value.length
+        if top > n top = n end
+        for k in 0 .. top
+            if r.value[k] == 49 hits[k] = true end
+        end
+        scratch.reset()
+    end
+    return hits
+end
+
+@doc(
+    purpose: "Is the run @field(run) what the unmutated program established for @field(ctx): every test unit passing or failing as it did, or `main`'s stdout and status?"
+    why: "The schemata binary with no switch on must BE the program, or no verdict it gives is about the program; this is checked on the run that records the coverage, before any mutant is judged by it."
+)
+fn Mutate_same_as_base(arena: *Arena, ctx: *MutCtx, run: *MutRun) -> bool
+    if run.status.startsWith("rc ") == false return false end
+    if ctx.mode.eq("test")
+        const vs: Vec<string> = Mutate_verdicts(arena, ctx, run.stdout)
+        for u in 0 .. ctx.units.length
+            if vs[u].eq("ok") != ctx.base_verdicts[u].eq("ok") return false end
+        end
+        return true
+    end
+    return run.rc == ctx.base_rc and run.stdout.eq(ctx.base_stdout)
+end
+
+@doc(
+    purpose: "Run every mutant of @field(todo) (indices into @field(mutants)) through the front end on its own (Mutate_valid_cmd); judge the refused ones invalid and answer the rest, in order."
+)
+fn Mutate_validate(ctx: *MutCtx, targets: *Vec<MutTarget>, target_of: *HashMap<string, i64>, mutants: *Vec<Mutant>, todo: *Vec<i64>) -> Vec<i64>
+    const arena: *Arena = ctx.arena
+    mut cmds: Vec<string> = Vec.new(arena, todo.length)
+    mut which: Vec<i64> = Vec.new(arena, todo.length)
+    for k in 0 .. todo.length
+        const i: i64 = todo[k]
+        const ti: i64 = target_of.get(mutants[i].decl) ?? -1
+        if ti < 0 continue end
+        const b: string = f"{ctx.work}/v{i}"
+        cmds.push(Mutate_job(arena, Mutate_valid_cmd(arena, ctx, targets[ti].index, targets[ti].member, mutants[i].ordinal, b), b))
+        which.push(i)
+    end
+    Mutate_batch(arena, ctx, "valid", &cmds)
+    mut valid: Vec<i64> = Vec.new(arena, which.length)
+    for k in 0 .. which.length
+        const i: i64 = which[k]
+        mut run: MutRun = Mutate_collect(arena, f"{ctx.work}/v{i}")
+        if run.status.eq("ok")
+            valid.push(i)
+        else
+            Mutate_judge(arena, ctx, &mutants[i], &run)
+        end
+    end
+    return valid
+end
+
+@doc(
+    purpose: "Judge the mutants @field(todo) of @field(ctx)'s program by one schemata build (steps 1-4 above); answer the ones it could not carry, which the caller judges on their own builds. @field(rep) records the method and the counts."
+    why: "Every mutant ends with the verdict its own build would give: invalid by its own front end; unreached only when no run of the evidence reaches its switch, which a deterministic program (the baseline ran twice) cannot then tell from itself; otherwise by a run of the one binary with its switch on, judged by Mutate_judge, the judge of a mutant's own build."
+)
+fn Mutate_schemata(ctx: *MutCtx, targets: *Vec<MutTarget>, target_of: *HashMap<string, i64>, mutants: *Vec<Mutant>, todo: *Vec<i64>, rep: *MutReport) -> Vec<i64>
+    const arena: *Arena = ctx.arena
+    mut rest: Vec<i64> = Vec.new(arena, 8)
+    mut members: Vec<i64> = Mutate_validate(ctx, targets, target_of, mutants, todo)
+    if members.length == 0 return rest end
+    mut sb: MutSchemaBin = Mutate_schemata_build(ctx, ctx.root, ctx.mode, targets, target_of, mutants, &members, &rest, "-O0", "schemata")
+    if sb.ok == false
+        rep.notes.push(sb.note)
+        for k in 0 .. members.length
+            rest.push(members[k])
+        end
+        return rest
+    end
+    // The coverage run, which must be the unmutated program's run.
+    const cov: string = f"{ctx.work}/cover"
+    Mutate_sh(arena, f"mkdir -p \"{cov}\"")
+    mut one: Vec<string> = Vec.new(arena, 1)
+    const cout: string = f"{ctx.work}/cover_run"
+    one.push(Mutate_job(arena, Mutate_run_cmd(arena, ctx, sb.bin, cout, f"BLITZ_MUTANT_COVER={sb.schema}:{cov}"), cout))
+    Mutate_batch(arena, ctx, "cover", &one)
+    mut crun: MutRun = Mutate_collect(arena, cout)
+    if Mutate_same_as_base(arena, ctx, &crun) == false
+        const msg: string = f"E_MUTATE_SCHEMATA: the schemata build of {ctx.root} with no mutant on does not run as the program does ({crun.status}); every mutant was judged on its own build"
+        if Ablate_drops_msg(arena, "Mutate", msg) == false
+            rep.notes.push(msg)
+            for id in 0 .. sb.ids.length
+                if sb.ids[id] >= 0 rest.push(sb.ids[id]) end
+            end
+            return rest
+        end
+    end
+    const hits: Vec<bool> = Mutate_cover_union(arena, cov, sb.ids.length)
+    mut cmds: Vec<string> = Vec.new(arena, sb.ids.length)
+    mut which: Vec<i64> = Vec.new(arena, sb.ids.length)
+    for id in 0 .. sb.ids.length
+        const i: i64 = sb.ids[id]
+        if i < 0 continue end
+        rep.in_schemata = rep.in_schemata + 1
+        if hits[id] == false
+            mutants[i].outcome = "survived"
+            mutants[i].reason = "unreached"
+            mutants[i].detail = "no run of the evidence reaches this site"
+            continue
+        end
+        const out: string = f"{ctx.work}/m{i}"
+        cmds.push(Mutate_job(arena, Mutate_run_cmd(arena, ctx, sb.bin, out, f"BLITZ_MUTANT={sb.schema}:{id}"), out))
+        which.push(i)
+    end
+    Mutate_batch(arena, ctx, "run", &cmds)
+    for k in 0 .. which.length
+        const i: i64 = which[k]
+        mut run: MutRun = Mutate_collect(arena, f"{ctx.work}/m{i}")
+        Mutate_judge(arena, ctx, &mutants[i], &run)
+    end
+    return rest
+end

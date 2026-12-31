@@ -1,0 +1,712 @@
+// =========================================================================
+// lcm_values.blz — the lifetime model's copy of a body, its blocks split by
+// which arena each of its `*Arena` locals points to
+// =========================================================================
+// `if flip … cur = &b … else … cur = &a … end` in a loop leaves the model, at the
+// loop's head, with a `cur` that is either arena and objects that may be in either:
+// `cur.reset()` then frees what the other arena holds. Here each block is copied once
+// per arrangement a run can enter it with, so in each copy a pointer is one arena,
+// and what a statement makes under one arrangement is a site of its own, apart from
+// what it makes under another (VirBody.s_orig).
+//
+// What is followed, in a body that stores a `*Arena` local twice or more:
+// - each such local, and each `*Arena` local one of its stores copies: the arena
+//   local whose address it holds;
+// - each scalar that tells the arrangements apart, a flag: one a switch tests, or one
+//   such a scalar is computed from, a `bool` or an integer every store of which is
+//   computed here as the program computes it (LcmVals_computed): the constant it holds,
+//   `true`, `false` or a number from 0 to 127.
+// A store of anything else, a call's result among them, leaves the value unknown.
+//
+// A body that swaps no arena may still have a finding that a flag answers: `if open … a.reset()
+// open = false … end`, and later `if open` before the read (#1596). There the flags are followed
+// alone, those that a store beside a free, or what is computed from one, makes tell whether it
+// ran. Following every flag would copy blocks for each `bool` that has nothing to do with a free,
+// and pass the bound on ordinary programs. And one that counts, `n = n + 1`, is followed as zero
+// or as some positive number, which is what `n > 0` asks: its numbers have no end, and a copy
+// for each would pass the bound too. So a sum is computed only where the program's own is exact (LcmVals_exact), of two
+// numbers known not to be negative; a difference, a negative number, a wrap and a sum of two
+// locals are unknown, and unknown takes both sides of every switch.
+//
+// Which flags are followed is a choice of cost, and never one of what is excused: with any set
+// of them, each copy of a block is entered by the runs that have those values there, and no other
+// way is taken away. So the choice may be made by where a free is written, by what the summary of
+// a callee says that it frees, or by whether a larger choice passed the bound (Lcm_by_arenas).
+//
+// Why it takes no run away. The copy of a block is chosen by the path that enters it,
+// and holds the same statements, so every path is still there. What a pointer is
+// followed to decides which copy, and nothing else: no switch is resolved by it, and what
+// the pointer points to is the walk's to find, so a callee or a closure that changes it by
+// its address makes a copy less exact and never wrong. A flag's value does resolve a
+// switch, to the side every run that enters the copy takes. So a flag is followed only
+// where nothing but a store of this body can change it (LcmSplit_unstable: its address
+// taken, captured by a closure, handed to a task), and a value unknown on one path in
+// enters a copy of its own, never joined with a known one.
+//
+// Why a site may be named by the arrangement. A site stands for the objects its
+// statement makes, the newest apart from the older. Naming it by the arrangement as well
+// divides those objects by the run that made each, so no object is in two sites. When an
+// arrangement comes back, in a later round, its site makes a new newest and the one before
+// is an older one of the same site, as where no name was added.
+//
+// The three splits, in the order they run: LcmSplit_left and LcmSplit_paths make the
+// body the model takes as lowered, before any walk; after a walk that found a stale
+// read, LcmSplit_body splits it by conditions; after one of that body that still finds
+// one, LcmSplit_values splits it once more, and that walk stands only where it reports
+// nothing (Lcm_by_arenas). Where the last walk of a body has a finding still, the two are made once more, by all the
+// numbers they may go by (Lcm_againSplit).
+// So a block here may be a copy of a copy: b_orig goes through both to the body before
+// LcmSplit_body, which is the order Lcm_looped reads loops in.
+//
+// Defines: LcmVals, LcmSplit_values
+// =========================================================================
+import "src/error_kinds.blz"
+import "src/vir.blz"
+import "src/ty.blz"
+import "src/lcm_split.blz"
+
+// How the locals to follow are chosen (LcmSplit_values): the pointers that swap arenas, with the
+// flags they are told by; or, where none does, the flags alone that a free is beside: on every run
+// (LcmVals_tellers), or in one block.
+const LCM_BY_ARENAS: i64 = 0
+const LCM_BY_RUN: i64 = 1
+const LCM_BY_BLOCK: i64 = 2
+
+// The values followed in one body. `texts` is what each number stands for: `true`,
+// `false`, an integer, `+` for some positive one, or `&` and an arena local's number; 0 is unknown. `ix` is, per
+// local, its place among the followed ones, `loc`, or -1.
+struct LcmVals
+    texts: Vec<string>
+    ids: HashMap<string, i64>
+    ix: Vec<i64>
+    loc: Vec<i64>
+    is_ptr: Vec<bool>
+    // How the flags are chosen (LCM_BY_ARENAS, _BY_RUN or _BY_BLOCK), and per statement, may it free an arena?
+    how: i64
+    ends: Vec<bool>
+    // May they be any number that nothing else changes (LcmSplit_unstable)?
+    all: bool
+    // Per local: is it followed as zero or positive alone?
+    count: Vec<bool>
+end
+
+// Is the sum statement @field(s) makes exact: checked where it is made, or proven in its range?
+fn LcmVals_exact(b: *VirBody, s: i64) -> bool
+    if (b.s_flags[s] & VIR_F_PROVEN) != 0 return true end
+    if s + 1 >= b.s_kind.length or b.s_kind[s + 1] != VIR_S_ASSERT or b.s_sub[s + 1] != VIR_A_OVF or b.s_n[s + 1] != 1 return false end
+    const o: i64 = b.pool[b.s_a0[s + 1]]
+    return o >= 0 and b.o_kind[o] == VIR_O_COPY and LcmSplit_root(b, b.o_a[o]) == LcmSplit_root(b, b.s_dst[s])
+end
+
+fn LcmVals_is_order(op: string) -> bool
+    return op.eq("<") or op.eq(">") or op.eq("<=") or op.eq(">=")
+end
+
+// What a counting body computes besides: a sum of a local and a small constant, and an order of the two.
+fn LcmVals_counts(b: *VirBody, s: i64, t: *Ty) -> bool
+    const x: i64 = b.pool[b.s_a0[s]]
+    const y: i64 = b.pool[b.s_a0[s] + 1]
+    if x < 0 or y < 0 or (b.o_kind[x] != VIR_O_CONST and b.o_kind[y] != VIR_O_CONST) return false end
+    if b.s_text[s].eq("+") return Ty_int_bits(t) > 0 and LcmVals_of(b, x, t) and LcmVals_of(b, y, t) and LcmVals_exact(b, s) end
+    return Ty_is_named(t, "bool") and LcmVals_is_order(b.s_text[s])
+end
+
+// @field(m) against @field(n), numbers or -1 for some positive one: 1 it holds, 0 it doesn't, -1 not known.
+fn LcmVals_cmp(op: string, m: i64, n: i64) -> i64
+    if m >= 0 and n >= 0
+        mut r: bool = m == n
+        if op.eq("!=") r = m != n end
+        if op.eq("<") r = m < n end
+        if op.eq(">") r = m > n end
+        if op.eq("<=") r = m <= n end
+        if op.eq(">=") r = m >= n end
+        if r return 1 end
+        return 0
+    end
+    if m < 0 and n < 0 return 0 - 1 end
+    if m >= 0
+        if op.eq("<") return LcmVals_cmp(">", n, m) end
+        if op.eq(">") return LcmVals_cmp("<", n, m) end
+        if op.eq("<=") return LcmVals_cmp(">=", n, m) end
+        if op.eq(">=") return LcmVals_cmp("<=", n, m) end
+        return LcmVals_cmp(op, n, m)
+    end
+    // Some positive number against n.
+    if n == 0
+        if op.eq("==") or op.eq("<") or op.eq("<=") return 0 end
+        return 1
+    end
+    if n == 1
+        if op.eq(">=") return 1 end
+        if op.eq("<") return 0 end
+    end
+    return 0 - 1
+end
+
+// The successor of block @field(u) on side @field(e), or -1.
+fn LcmVals_next(b: *VirBody, u: i64, e: i64) -> i64
+    mut w: i64 = 0 - 1
+    if e == 0 and (b.b_term[u] == VIR_T_GOTO or b.b_term[u] == VIR_T_SWITCH) w = b.b_t0[u] end
+    if e == 1 and b.b_term[u] == VIR_T_SWITCH w = b.b_t1[u] end
+    if w >= b.b_first.length return 0 - 1 end
+    return w
+end
+
+// The blocks a run can enter with no block @field(x) before.
+fn LcmVals_without(a: *Arena, b: *VirBody, x: i64) -> Vec<bool>
+    mut seen: Vec<bool> = Vec.filled(a, b.b_first.length, false)
+    if x == 0 return seen end
+    mut todo: Vec<i64> = Vec.new(a, 8)
+    seen[0] = true
+    todo.push(0)
+    mut at: i64 = 0
+    loop
+        if at >= todo.length return seen end
+        for e in 0 .. 2
+            const w: i64 = LcmVals_next(b, todo[at], e)
+            if w < 0 or w == x or seen[w] continue end
+            seen[w] = true
+            todo.push(w)
+        end
+        at = at + 1
+    end
+end
+
+// The blocks that every run passes once it leaves block @field(x), before it returns or enters @field(x) again; none
+// where no run does either. (Of one way from there to such an end, those that no other way goes round: from each block
+// of it in turn, how far along it can a run come by blocks that are not on it.)
+fn LcmVals_always(a: *Arena, b: *VirBody, x: i64) -> Vec<bool>
+    const nb: i64 = b.b_first.length
+    mut out: Vec<bool> = Vec.filled(a, nb, false)
+    if b.b_term[x] == VIR_T_RETURN return out end
+    mut from: Vec<i64> = Vec.filled(a, nb, 0 - 2)
+    mut todo: Vec<i64> = Vec.new(a, 8)
+    todo.push(x)
+    mut last: i64 = 0 - 1
+    mut at: i64 = 0
+    loop
+        if at >= todo.length or last >= 0 break end
+        const u: i64 = todo[at]
+        at = at + 1
+        if u != x and b.b_term[u] == VIR_T_RETURN
+            last = u
+            break
+        end
+        for e in 0 .. 2
+            const w: i64 = LcmVals_next(b, u, e)
+            if w == x and last < 0 last = u end
+            if w < 0 or w == x or from[w] != 0 - 2 continue end
+            from[w] = u
+            todo.push(w)
+        end
+    end
+    if last < 0 return out end
+    // The way, and each block's place on it: 0 is @field(x), and its end is past the last.
+    mut way: Vec<i64> = Vec.new(a, 8)
+    mut c: i64 = last
+    loop
+        if c == x break end
+        way.push(c)
+        c = from[c]
+    end
+    way.push(x)
+    way.reverse()
+    mut place: Vec<i64> = Vec.filled(a, nb, 0 - 1)
+    for i in 0 .. way.length
+        place[way[i]] = i
+    end
+    mut seen: Vec<bool> = Vec.filled(a, nb, false)
+    mut far: i64 = 0
+    for i in 0 .. way.length
+        if far == i and i > 0 out[way[i]] = true end
+        todo.truncate(0)
+        todo.push(way[i])
+        at = 0
+        loop
+            if at >= todo.length break end
+            const u: i64 = todo[at]
+            at = at + 1
+            if b.b_term[u] == VIR_T_RETURN far = way.length end
+            for e in 0 .. 2
+                const w: i64 = LcmVals_next(b, u, e)
+                if w < 0 continue end
+                if w == x
+                    far = way.length
+                elif place[w] >= 0
+                    if place[w] > far far = place[w] end
+                elif seen[w] == false
+                    seen[w] = true
+                    todo.push(w)
+                end
+            end
+        end
+    end
+    return out
+end
+
+// Per local: is a store of it beside a free? In one block with it (LCM_BY_BLOCK); or in one that every run through
+// the free's passes too, and no run without it, in either order (LCM_BY_RUN): there the flag has the stored value
+// just where the free ran, whatever is written between the two.
+fn LcmVals_tellers(a: *Arena, b: *VirBody, v: *LcmVals, flag: *Vec<bool>) -> Vec<bool>
+    const nb: i64 = b.b_first.length
+    mut tells: Vec<bool> = Vec.filled(a, b.l_kind.length, false)
+    mut frees: Vec<bool> = Vec.filled(a, nb, false)
+    // (A block and a flag it stores.)
+    mut in_b: Vec<i64> = Vec.new(a, 8)
+    mut of_l: Vec<i64> = Vec.new(a, 8)
+    mut stores: Vec<bool> = Vec.filled(a, nb, false)
+    for u in 0 .. nb
+        for j in 0 .. b.b_n[u]
+            const s: i64 = b.b_first[u] + j
+            if v.ends[s] frees[u] = true end
+            const l: i64 = LcmSplit_root(b, b.s_dst[s])
+            if l < 0 or flag[l] == false or b.s_kind[s] != VIR_S_ASSIGN continue end
+            in_b.push(u)
+            of_l.push(l)
+            stores[u] = true
+        end
+    end
+    for i in 0 .. in_b.length
+        if frees[in_b[i]] tells[of_l[i]] = true end
+    end
+    if v.how == LCM_BY_BLOCK return tells end
+    mut w = Arena.new(4096)
+    defer w.destroy()
+    for x in 0 .. nb
+        if frees[x] == false and stores[x] == false continue end
+        w.reset()
+        const after: Vec<bool> = LcmVals_always(&w, b, x)
+        const without: Vec<bool> = LcmVals_without(&w, b, x)
+        for i in 0 .. in_b.length
+            const y: i64 = in_b[i]
+            if frees[x] and after[y] and without[y] == false tells[of_l[i]] = true end
+            if y != x continue end
+            for z in 0 .. nb
+                if frees[z] and after[z] and without[z] == false tells[of_l[i]] = true end
+            end
+        end
+    end
+    return tells
+end
+
+// The flags followed where no arena is swapped: those that say, by a store beside a free or by what is computed from
+// one, whether it ran, and that a switch reads.
+fn LcmVals_choose_flags(a: *Arena, b: *VirBody, v: *LcmVals, flag: *Vec<bool>)
+    const nl: i64 = b.l_kind.length
+    mut on: Vec<bool> = LcmVals_tellers(a, b, v, flag)
+    loop
+        mut more: bool = false
+        for s in 0 .. b.s_kind.length
+            const d: i64 = LcmSplit_root(b, b.s_dst[s])
+            if d < 0 or flag[d] == false or b.s_kind[s] != VIR_S_ASSIGN continue end
+            for i in 0 .. b.s_n[s]
+                const o: i64 = b.pool[b.s_a0[s] + i]
+                if o < 0 or b.o_kind[o] != VIR_O_COPY continue end
+                const l: i64 = LcmSplit_root(b, b.o_a[o])
+                if l < 0 or flag[l] == false continue end
+                if on[l] and on[d] == false
+                    on[d] = true
+                    more = true
+                end
+                // (One sum in the chain, and every number of it is followed as zero or positive.)
+                if Ty_int_bits(b.l_ty[d]) > 0 and Ty_int_bits(b.l_ty[l]) > 0 and (b.s_text[s].eq("+") or v.count[d] or v.count[l]) and (v.count[d] == false or v.count[l] == false)
+                    v.count[d] = true
+                    v.count[l] = true
+                    more = true
+                end
+            end
+        end
+        if more == false break end
+    end
+    mut want: Vec<bool> = Vec.filled(a, nl, false)
+    for u in 0 .. b.b_first.length
+        const l: i64 = LcmVals_tested(b, u)
+        if l >= 0 and on[l] and flag[l] want[l] = true end
+    end
+    loop
+        mut more: bool = false
+        for s in 0 .. b.s_kind.length
+            const d: i64 = LcmSplit_root(b, b.s_dst[s])
+            if d < 0 or want[d] == false or b.s_kind[s] != VIR_S_ASSIGN continue end
+            for i in 0 .. b.s_n[s]
+                const o: i64 = b.pool[b.s_a0[s] + i]
+                if o < 0 or b.o_kind[o] != VIR_O_COPY continue end
+                const l: i64 = LcmSplit_root(b, b.o_a[o])
+                if l < 0 or want[l] or flag[l] == false or on[l] == false continue end
+                want[l] = true
+                more = true
+            end
+        end
+        if more == false break end
+    end
+    for l in 0 .. nl
+        if want[l] == false continue end
+        v.ix[l] = v.loc.length
+        v.loc.push(l)
+    end
+end
+
+fn LcmVals_id(a: *Arena, v: *LcmVals, s: string) -> i64
+    const h: i64 = v.ids.get(s) ?? 0
+    if h > 0 return h end
+    v.texts.push(s)
+    v.ids.insert(s, v.texts.length - 1)
+    return v.texts.length - 1
+end
+
+fn LcmVals_bool(a: *Arena, v: *LcmVals, x: bool) -> i64
+    if x return LcmVals_id(a, v, "true") end
+    return LcmVals_id(a, v, "false")
+end
+
+// The integer @field(t) writes, for one from 0 to 127: a turn's. Every integer type holds
+// these as they are, so what is computed here with one is what the program computes.
+fn LcmVals_int(t: string) -> Result<i64>
+    if t.length == 0 or t.length > 3 return Error(ConstError.NotKnown, "no small integer") end
+    const n: i64 = t.toInt()?
+    if n < 0 or n > 127 return Error(ConstError.NotKnown, "no small integer") end
+    return Ok(n)
+end
+
+// The value operand @field(o) has where the followed locals have @field(now); 0 unknown.
+fn LcmVals_op(a: *Arena, b: *VirBody, v: *LcmVals, now: *Vec<i64>, o: i64) -> i64
+    if o < 0 return 0 end
+    if b.o_kind[o] == VIR_O_CONST
+        const t: string = b.o_text[o]
+        if t.eq("true") or t.eq("false") return LcmVals_id(a, v, t) end
+        const n: Result<i64> = LcmVals_int(t)
+        if n.ok return LcmVals_id(a, v, String.fromInt(a, n.value)) end
+        return 0
+    end
+    const l: i64 = LcmSplit_root(b, b.o_a[o])
+    if l < 0 return 0 end
+    if b.o_kind[o] == VIR_O_ADDR and Ty_is_named(b.l_ty[l], "Arena") return LcmVals_id(a, v, "&".concat(a, String.fromInt(a, l))) end
+    if b.o_kind[o] == VIR_O_COPY and v.ix[l] >= 0 return now[v.ix[l]] end
+    return 0
+end
+
+// Is operand @field(o) a constant, or a whole local of type @field(t) itself?
+fn LcmVals_of(b: *VirBody, o: i64, t: *Ty) -> bool
+    if o < 0 return false end
+    if b.o_kind[o] == VIR_O_CONST return true end
+    if b.o_kind[o] != VIR_O_COPY return false end
+    const l: i64 = LcmSplit_root(b, b.o_a[o])
+    return l >= 0 and b.l_ty[l] != null and Ty_eq(b.l_ty[l], t)
+end
+
+@doc(
+    purpose: "Is the value statement @field(s) stores in a local one LcmVals_rhs computes as the program does? These are all: a constant, or a local of the destination's own type, copied; a `not` of a `bool`; `==` and `!=` of a local and a constant, into a `bool`; a constant less a local of the destination's type, as the turn `1 - x`. And an arena's address, or another `*Arena`, copied to a `*Arena`."
+    why: "The lowered form states a conversion nowhere: `wrapping(e)` is its operand (Vir_ovf_form), so a copy from `i64` to `u8` looks like any other, and 256 followed through it took away the run in which the program has 0. So the types are asked, and a form that is not in the list is not computed, whatever the lowering comes to drop. A scalar that counts is followed only where the flags are followed alone, as zero or positive (LcmVals_counts): following its numbers would copy a block for each it can hold."
+)
+fn LcmVals_computed(b: *VirBody, v: *LcmVals, s: i64) -> bool
+    const d: i64 = LcmSplit_root(b, b.s_dst[s])
+    if b.s_kind[s] != VIR_S_ASSIGN or d < 0 or b.l_ty[d] == null return false end
+    const t: *Ty = b.l_ty[d]
+    const x: i64 = b.s_a0[s]
+    if b.s_sub[s] == VIR_R_USE and b.s_n[s] == 1 return LcmVals_of(b, b.pool[x], t) or (Ty_is_arena_ptr(t) and b.pool[x] >= 0 and b.o_kind[b.pool[x]] == VIR_O_ADDR) end
+    if b.s_sub[s] == VIR_R_UNARY and b.s_n[s] == 1 return b.s_text[s].eq("not") and Ty_is_named(t, "bool") and LcmVals_of(b, b.pool[x], t) end
+    if b.s_sub[s] != VIR_R_BINARY or b.s_n[s] != 2 return false end
+    if v.how != LCM_BY_ARENAS and (b.s_text[s].eq("+") or LcmVals_is_order(b.s_text[s])) return LcmVals_counts(b, s, t) end
+    if b.s_text[s].eq("-") return b.o_kind[b.pool[x]] == VIR_O_CONST and LcmVals_of(b, b.pool[x + 1], t) end
+    if b.s_text[s].eq("==") == false and b.s_text[s].eq("!=") == false return false end
+    return Ty_is_named(t, "bool") and (b.o_kind[b.pool[x]] == VIR_O_CONST or b.o_kind[b.pool[x + 1]] == VIR_O_CONST)
+end
+
+// The value statement @field(s) stores where the followed locals have @field(now); 0 unknown.
+fn LcmVals_rhs(a: *Arena, b: *VirBody, v: *LcmVals, now: *Vec<i64>, s: i64) -> i64
+    const got: i64 = LcmVals_rhs0(a, b, v, now, s)
+    if got == 0 return 0 end
+    const d: i64 = LcmSplit_root(b, b.s_dst[s])
+    if d < 0 or v.count[d] == false or v.texts[got].eq("0") return got end
+    return LcmVals_id(a, v, "+")
+end
+
+// A number a followed value is: itself, or -1 for a positive one; Error where it is no number.
+fn LcmVals_num(t: string) -> Result<i64>
+    if t.eq("+") return Ok(0 - 1) end
+    return LcmVals_int(t)
+end
+
+fn LcmVals_rhs0(a: *Arena, b: *VirBody, v: *LcmVals, now: *Vec<i64>, s: i64) -> i64
+    if LcmVals_computed(b, v, s) == false return 0 end
+    const x: i64 = LcmVals_op(a, b, v, now, b.pool[b.s_a0[s]])
+    if b.s_sub[s] == VIR_R_USE or x == 0 return x end
+    if b.s_sub[s] == VIR_R_UNARY
+        if v.texts[x].eq("true") return LcmVals_bool(a, v, false) end
+        if v.texts[x].eq("false") return LcmVals_bool(a, v, true) end
+        return 0
+    end
+    const y: i64 = LcmVals_op(a, b, v, now, b.pool[b.s_a0[s] + 1])
+    if y == 0 return 0 end
+    const op: string = b.s_text[s]
+    if v.texts[x].eq("true") or v.texts[x].eq("false")
+        if op.eq("==") return LcmVals_bool(a, v, x == y) end
+        if op.eq("!=") return LcmVals_bool(a, v, x != y) end
+        return 0
+    end
+    // (An arena's address is no integer: a comparison of two resolves nothing.)
+    const m: Result<i64> = LcmVals_num(v.texts[x])
+    const n: Result<i64> = LcmVals_num(v.texts[y])
+    if m.ok == false or n.ok == false return 0 end
+    if v.how != LCM_BY_ARENAS
+        if op.eq("+")
+            if m.value == 0 return y end
+            if n.value == 0 return x end
+            return LcmVals_id(a, v, "+")
+        end
+        if op.eq("-") and (m.value < 0 or n.value < 0) return 0 end
+        if op.eq("-") == false
+            const r: i64 = LcmVals_cmp(op, m.value, n.value)
+            if r < 0 return 0 end
+            return LcmVals_bool(a, v, r == 1)
+        end
+    end
+    match op
+        case "==" => return LcmVals_bool(a, v, m.value == n.value)
+        case "!=" => return LcmVals_bool(a, v, m.value != n.value)
+        case "-" =>
+            if n.value > m.value return 0 end
+            return LcmVals_id(a, v, String.fromInt(a, m.value - n.value))
+        case _ => return 0
+    end
+end
+
+// The local the switch that ends block @field(u) reads, or -1.
+fn LcmVals_tested(b: *VirBody, u: i64) -> i64
+    if b.b_term[u] != VIR_T_SWITCH or b.b_op[u] < 0 or b.o_kind[b.b_op[u]] != VIR_O_COPY return 0 - 1 end
+    return LcmSplit_root(b, b.o_a[b.b_op[u]])
+end
+
+// The locals followed in @field(b), in @field(v).ix and @field(v).loc; by LCM_BY_ARENAS, none where no
+// `*Arena` local is stored twice.
+fn LcmVals_choose(a: *Arena, b: *VirBody, v: *LcmVals)
+    const nl: i64 = b.l_kind.length
+    mut stores: Vec<i64> = Vec.filled(a, nl, 0)
+    mut flag: Vec<bool> = LcmSplit_unstable(a, b, v.all)
+    for l in 0 .. nl
+        flag[l] = flag[l] == false and (Ty_is_named(b.l_ty[l], "bool") or Ty_int_bits(b.l_ty[l]) > 0)
+    end
+    for s in 0 .. b.s_kind.length
+        const l: i64 = LcmSplit_root(b, b.s_dst[s])
+        if l < 0 continue end
+        stores[l] = stores[l] + 1
+        if LcmVals_computed(b, v, s) == false flag[l] = false end
+    end
+    if v.how != LCM_BY_ARENAS
+        LcmVals_choose_flags(a, b, v, &flag)
+        return
+    end
+    mut want: Vec<bool> = Vec.filled(a, nl, false)
+    mut moves: bool = false
+    for l in 0 .. nl
+        want[l] = v.is_ptr[l] and stores[l] >= 2
+        moves = moves or want[l]
+    end
+    if moves == false return end
+    for u in 0 .. b.b_first.length
+        const l: i64 = LcmVals_tested(b, u)
+        if l >= 0 and flag[l] want[l] = true end
+    end
+    loop
+        mut more: bool = false
+        for s in 0 .. b.s_kind.length
+            const d: i64 = LcmSplit_root(b, b.s_dst[s])
+            if d < 0 or want[d] == false or LcmVals_computed(b, v, s) == false continue end
+            for i in 0 .. b.s_n[s]
+                const o: i64 = b.pool[b.s_a0[s] + i]
+                if o < 0 or b.o_kind[o] != VIR_O_COPY continue end
+                const l: i64 = LcmSplit_root(b, b.o_a[o])
+                if l < 0 or want[l] or (v.is_ptr[l] == false and flag[l] == false) continue end
+                want[l] = true
+                more = true
+            end
+        end
+        if more == false break end
+    end
+    for l in 0 .. nl
+        if want[l] == false continue end
+        v.ix[l] = v.loc.length
+        v.loc.push(l)
+    end
+end
+
+// Per block and followed local: may a run entering the block read the local before it is stored?
+fn LcmVals_live(a: *Arena, b: *VirBody, v: *LcmVals) -> Vec<bool>
+    const nb: i64 = b.b_first.length
+    const na: i64 = v.loc.length
+    mut live: Vec<bool> = Vec.filled(a, nb * na, false)
+    mut kill: Vec<bool> = Vec.filled(a, nb * na, false)
+    for u in 0 .. nb
+        for j in 0 .. b.b_n[u]
+            const s: i64 = b.b_first[u] + j
+            for i in 0 .. b.s_n[s]
+                const o: i64 = b.pool[b.s_a0[s] + i]
+                if o < 0 or (b.o_kind[o] != VIR_O_COPY and b.o_kind[o] != VIR_O_ADDR) continue end
+                const l: i64 = LcmSplit_base(b, b.o_a[o])
+                if l >= 0 and v.ix[l] >= 0 and kill[u * na + v.ix[l]] == false live[u * na + v.ix[l]] = true end
+            end
+            // (A store through a followed pointer reads it.)
+            const p: i64 = LcmSplit_base(b, b.s_dst[s])
+            if p < 0 or v.ix[p] < 0 continue end
+            if LcmSplit_root(b, b.s_dst[s]) == p
+                kill[u * na + v.ix[p]] = true
+            elif kill[u * na + v.ix[p]] == false
+                live[u * na + v.ix[p]] = true
+            end
+        end
+        const l: i64 = LcmVals_tested(b, u)
+        if l >= 0 and v.ix[l] >= 0 and kill[u * na + v.ix[l]] == false live[u * na + v.ix[l]] = true end
+    end
+    loop
+        mut more: bool = false
+        for q in 0 .. nb
+            const u: i64 = nb - 1 - q
+            if b.b_term[u] != VIR_T_GOTO and b.b_term[u] != VIR_T_SWITCH continue end
+            for k in 0 .. na
+                if live[u * na + k] or kill[u * na + k] continue end
+                if live[b.b_t0[u] * na + k] or (b.b_term[u] == VIR_T_SWITCH and live[b.b_t1[u] * na + k])
+                    live[u * na + k] = true
+                    more = true
+                end
+            end
+        end
+        if more == false return live end
+    end
+end
+
+// EVIDENCE(src-lcm-split): blocks split by which arena each local points to
+@doc(
+    purpose: "The body the lifetime model walks for @field(b), a lowered body or one LcmSplit_body made: a copy of each block per value the followed locals are known to have where it is entered, a switch on a known flag turned into a jump, and in s_orig one number for the copies of a statement entered with the same arenas in its pointers; @field(b) itself where there is nothing to follow by the choice @field(how), or the split would pass its bound. @field(ends) says of each statement whether it may free an arena; no other choice than LCM_BY_ARENAS lacks it. @field(all) is LcmSplit_body's. @field(stats) counts both."
+    why: "A body that swaps two arenas by their pointers is walked as if each pointer were both, so the free of one is a free of the other (#1595). Kept apart, each round frees the arena its own pointer names. Why it is sound is at the head of this file."
+)
+fn LcmSplit_values(a: *Arena, b: *VirBody, stats: *LcmSplitStats, how: i64, ends: Vec<bool>, all: bool) -> *VirBody
+    const nb: i64 = b.b_first.length
+    mut v: *LcmVals = LcmVals.alloc(a)
+    v.texts = Vec.new(a, 16)
+    v.texts.push("?")
+    v.ids = HashMap.new(a, 16)
+    v.ix = Vec.filled(a, b.l_kind.length, 0 - 1)
+    v.loc = Vec.new(a, 8)
+    v.is_ptr = Vec.filled(a, b.l_kind.length, false)
+    v.how = how
+    v.ends = ends
+    v.all = all
+    v.count = Vec.filled(a, b.l_kind.length, false)
+    for l in 0 .. b.l_kind.length
+        v.is_ptr[l] = Ty_is_arena_ptr(b.l_ty[l])
+    end
+    LcmVals_choose(a, b, v)
+    const na: i64 = v.loc.length
+    if na == 0 return b end
+    const live: Vec<bool> = LcmVals_live(a, b, v)
+    // DEBT(lc-model-bounds): twice the blocks plus 64, as in LcmSplit_body.
+    const limit: i64 = nb * 2 + 64
+    mut ids: HashMap<string, i64> = HashMap.new(a, nb * 2)
+    mut orig: Vec<i64> = Vec.new(a, nb * 2)
+    mut flat: Vec<i64> = Vec.new(a, nb * 2 * na)
+    mut term: Vec<i64> = Vec.new(a, nb * 2)
+    mut t0: Vec<i64> = Vec.new(a, nb * 2)
+    mut t1: Vec<i64> = Vec.new(a, nb * 2)
+    mut now: Vec<i64> = Vec.filled(a, na, 0)
+    LcmSplit_at(a, 0, &now, &ids, &orig, &flat)
+    // Is some block entered in two ways, or some switch a jump? The body itself will do otherwise.
+    mut seen: Vec<bool> = Vec.filled(a, nb, false)
+    mut gain: bool = false
+    mut n: i64 = 0
+    loop
+        if n >= orig.length break end
+        const u: i64 = orig[n]
+        gain = gain or seen[u]
+        seen[u] = true
+        for k in 0 .. na
+            now[k] = flat[n * na + k]
+        end
+        for j in 0 .. b.b_n[u]
+            const s: i64 = b.b_first[u] + j
+            if b.s_kind[s] == VIR_S_DEAD
+                if v.ix[b.s_aux[s]] >= 0 now[v.ix[b.s_aux[s]]] = 0 end
+                continue
+            end
+            const d: i64 = LcmSplit_root(b, b.s_dst[s])
+            if d >= 0 and v.ix[d] >= 0 now[v.ix[d]] = LcmVals_rhs(a, b, v, &now, s) end
+        end
+        // Which sides are taken: both of a switch, or the one its flag's value takes. A
+        // side taken tells what the local tested was.
+        mut kind: i64 = b.b_term[u]
+        mut first: i64 = b.b_t0[u]
+        mut other: i64 = 0 - 1
+        mut told: i64 = 0 - 1
+        if kind == VIR_T_SWITCH
+            const x: i64 = LcmVals_op(a, b, v, &now, b.b_op[u])
+            other = b.b_t1[u]
+            if x > 0 and (v.texts[x].eq("true") or v.texts[x].eq("false"))
+                kind = VIR_T_GOTO
+                gain = true
+                if v.texts[x].eq("false") first = other end
+                other = 0 - 1
+            else
+                const l: i64 = LcmVals_tested(b, u)
+                if l >= 0 told = v.ix[l] end
+            end
+        end
+        term.push(kind)
+        t0.push(0 - 1)
+        t1.push(0 - 1)
+        for side in 0 .. 2
+            mut w: i64 = first
+            if side == 1 w = other end
+            if w < 0 or (kind != VIR_T_GOTO and kind != VIR_T_SWITCH) continue end
+            mut next: Vec<i64> = Vec.filled(a, na, 0)
+            for k in 0 .. na
+                if live[w * na + k] next[k] = now[k] end
+            end
+            if told >= 0 and live[w * na + told] next[told] = LcmVals_bool(a, v, side == 0) end
+            const id: i64 = LcmSplit_at(a, w, &next, &ids, &orig, &flat)
+            if orig.length > limit
+                stats.capped = stats.capped + 1
+                return b
+            end
+            if side == 0 t0[n] = id else t1[n] = id end
+        end
+        n = n + 1
+    end
+    if gain == false return b end
+    mut k: *VirBody = LcmSplit_build(a, b, &orig, &term, &t0, &t1, 0 - 1)
+    stats.split = stats.split + 1
+    LcmVals_sites(a, b, v, k, &orig, &flat)
+    return k
+end
+
+// The numbers of the split body @field(k) of @field(b), itself split or not: b_orig is the
+// block of the body as lowered, and s_orig, which names a statement's sites, is one number for
+// the copies of a lowered statement whose blocks are entered (@field(orig), @field(flat)) with
+// the same value in each followed pointer: the first of them in @field(k). Two copies that
+// differ in a flag alone make their objects at one site, as those LcmSplit_body makes do.
+fn LcmVals_sites(a: *Arena, b: *VirBody, v: *LcmVals, k: *VirBody, orig: *Vec<i64>, flat: *Vec<i64>)
+    const na: i64 = v.loc.length
+    const twice: bool = b.b_orig.length > 0
+    // (LcmSplit_build lays the copies of a block out in the order they were made.)
+    mut made: Vec<i64> = Vec.new(a, orig.length)
+    for u in 0 .. b.b_first.length
+        for i in 0 .. orig.length
+            if orig[i] == u made.push(i) end
+        end
+    end
+    mut sites: HashMap<string, i64> = HashMap.new(a, k.s_kind.length)
+    for w in 0 .. k.b_first.length
+        mut under: string = ""
+        for q in 0 .. na
+            if v.is_ptr[v.loc[q]] under = under.concat(a, ",").concat(a, String.fromInt(a, flat[made[w] * na + q])) end
+        end
+        for j in 0 .. k.b_n[w]
+            const s: i64 = k.b_first[w] + j
+            mut from: i64 = k.s_orig[s]
+            if twice from = b.s_orig[from] end
+            const key: string = String.fromInt(a, from).concat(a, under)
+            const at: i64 = sites.get(key) ?? s
+            sites.insert(key, at)
+            k.s_orig[s] = at
+        end
+        if twice k.b_orig[w] = b.b_orig[k.b_orig[w]] end
+    end
+end

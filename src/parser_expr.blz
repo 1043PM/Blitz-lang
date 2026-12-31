@@ -1,0 +1,1594 @@
+// Expression parsing functions.
+
+import "src/construct.blz"
+import "src/error_collector.blz"
+import "src/foreign_prior.blz"
+import "src/lexer.blz"
+import "src/parser.blz"
+import "src/parser_depth.blz"
+import "src/parser_func.blz"
+import "std/hashset.blz"
+import "src/ty.blz"
+
+// --- F-string parsing -------------------------------------------------------
+// Splits an f-string lexeme into an InterpolatedString tree whose children
+// alternate between StringLiteral (the literal slices) and either:
+//   - a bare expression node (when there's no format spec), or
+//   - a FormatSpec node wrapping the expression (when there's `:>N` / `:<N`).
+//
+// The FormatSpec node uses ONLY its documented fields:
+//   - lexeme = the spec body ("">8", "<10", etc.)
+//   - left   = the inner expression
+// No abuse of `line` or `is_store` — those keep their documented meaning.
+@doc(
+    purpose: "Shift every node of a sub-parsed fragment from fragment lines (1..@field(nlines)) to file lines, by @field(base)."
+    why: "An f-string interpolation is parsed by a sub-parser over the brace text alone, so its nodes carried line 1 — a line of no file. Every consumer that reads a node's line then reported the wrong place: a typecheck diagnostic inside an interpolation, a `#line` directive, an overflow message naming its site. Rebasing once where the fragment is parsed fixes all of them rather than each consumer substituting the f-string's own line. A node already rebased lies outside 1..nlines, so a node reachable twice is shifted once."
+)
+fn Parser_rebase_lines(n: *ASTNode, base: i64, nlines: i64)
+    if n == null or base <= 0 return end
+    if n.line >= 1 and n.line <= nlines n.line = n.line + base end
+    Parser_rebase_lines(n.left, base, nlines)
+    Parser_rebase_lines(n.right, base, nlines)
+    Parser_rebase_lines(n.condition, base, nlines)
+    Parser_rebase_lines(n.body, base, nlines)
+    Parser_rebase_lines(n.alt_body, base, nlines)
+    for i in 0 .. n.children.length
+        Parser_rebase_lines(n.children[i], base, nlines)
+    end
+end
+
+// The index just past the string literal whose opening quote is at @field(at)
+// in @field(text), honouring `\` escapes; @field(stop) when it never closes.
+fn Parser_fstring_skip_literal(text: string, at: i64, stop: i64) -> i64
+    mut k: i64 = at + 1
+    loop
+        if k >= stop return stop end
+        const c: i64 = text[k]
+        if c == 92
+            k = k + 2
+        elif c == 34
+            return k + 1
+        else
+            k = k + 1
+        end
+    end
+end
+
+fn Parser_parseFString(p: *Parser) -> *ASTNode
+    const lexeme: string = p.current.lexeme
+    const line: i64 = p.current.line
+    Parser_advance(p)
+
+    mut interp: *ASTNode = ASTNode.new(p.arena, NodeType.InterpolatedString, "fstring", line)
+
+    // Body is between f" and " — indices 2 .. (length-1) exclusive.
+    mut lit_sb: StringBuilder = StringBuilder.new(p.arena, 64)
+    mut i: i64 = 2
+    const end_idx: i64 = lexeme.length - 1
+    mut has_lit: bool = false
+
+    loop
+        if i >= end_idx break end
+        const c: u8 = lexeme[i]
+        if c == 92 // '\' — the escape is text, copied whole: `\u{41}` opens no interpolation
+            mut n: i64 = Lexer_escapeLength(lexeme, i, end_idx)
+            if n == 0 n = 1 end  // already refused by the lexer (E_STRING_ESCAPE)
+            lit_sb.append(lexeme.slice(p.arena, i, i + n))
+            has_lit = true
+            i = i + n
+        elif c == 123 // '{'
+            // Escaped '{{' → literal '{'
+            if i + 1 < end_idx and lexeme[i + 1] == 123
+                lit_sb.appendChar(123)
+                has_lit = true
+                i = i + 2
+            else
+                // Flush accumulated literal text as a StringLiteral child.
+                if has_lit
+                    mut lit_str: string = lit_sb.build()
+                    mut quoted: string = "\"".concat(p.arena, lit_str)
+                    quoted = quoted.concat(p.arena, "\"")
+                    mut lit_node: *ASTNode = ASTNode.new(p.arena, NodeType.StringLiteral, quoted, line)
+                    ASTNode_addChild(interp, lit_node)
+                    lit_sb = StringBuilder.new(p.arena, 64)
+                    has_lit = false
+                end
+
+                // Find matching '}' (tracking nested brackets/parens so that
+                // expressions like `arr[0]` or `foo(x)` aren't truncated).
+                mut expr_start: i64 = i + 1
+                mut depth: i64 = 1
+                mut j: i64 = i + 1
+                loop
+                    if j >= end_idx
+                        Parser_error(p, "E_FSTRING_BRACE: Unterminated expression in f-string — each `{` opens an interpolation that a `}` closes; write `{{` for a literal `{`")
+                        break
+                    end
+                    const jc: i64 = lexeme[j]
+                    // A string literal of the expression is skipped whole: a
+                    // brace or colon inside it is text, not structure.
+                    if jc == 34
+                        j = Parser_fstring_skip_literal(lexeme, j, end_idx)
+                        continue
+                    end
+                    if jc == 123 depth = depth + 1 end
+                    if jc == 125
+                        depth = depth - 1
+                        if depth == 0 break end
+                    end
+                    j = j + 1
+                end
+
+                // Split `expr` from optional `:spec` part. Track paren depth
+                // so `{foo(x, y):>5}` separates correctly.
+                mut block: string = lexeme.slice(p.arena, expr_start, j)
+                mut block_len: i64 = block.length
+                mut colon_at: i64 = -1
+                mut pdepth: i64 = 0
+                mut k: i64 = 0
+                loop
+                    if k >= block_len break end
+                    const kc: i64 = block[k]
+                    if kc == 34
+                        k = Parser_fstring_skip_literal(block, k, block_len)
+                        continue
+                    end
+                    if kc == 40 or kc == 91 or kc == 123 pdepth = pdepth + 1 end
+                    if kc == 41 or kc == 93 or kc == 125 pdepth = pdepth - 1 end
+                    if kc == 58 and pdepth == 0
+                        colon_at = k
+                        break
+                    end
+                    k = k + 1
+                end
+
+                mut expr_text: string = block
+                mut spec_text: string = ""
+                if colon_at != -1
+                    expr_text = block.slice(p.arena, 0, colon_at)
+                    spec_text = block.slice(p.arena, colon_at + 1, block_len)
+                end
+
+                // Spin a sub-parser to recursively parse the expression text.
+                // It is a piece of THIS file, so it reads `<` by this file's
+                // generics — not a scope of its own.
+                // …and inside the construct the f-string sits in. The fragment's
+                // own lines start at 1, so it reports against the f-string's.
+                mut sub: Parser = Parser_fragment(p, expr_text, line - 1)
+                mut expr_node: *ASTNode = Parser_parseExpression(&sub)
+                // …and so are its NODES: every one was minted at a fragment line
+                // (1 for a one-line interpolation), which is a line of no file.
+                if Parser_check_depth(p, expr_node) == false return null end
+                Parser_rebase_lines(expr_node, line - 1, expr_text.count("\n") + 1)
+                // An interpolation is source, and an error in it is an error in
+                // the program. The sub-parser's failure was never read, so any
+                // diagnostic that RECOVERS (reports, then keeps parsing) printed
+                // and the build still succeeded — `f"{m->name}"` in the compiler's
+                // own `src/pkg_cli.blz` reported E_ARROW three times and
+                // `blz check` stayed green. Only an error that also left the
+                // sub-parser wedged happened to fail, which is not a rule.
+                if sub.has_error
+                    p.has_error = true
+                end
+
+                if spec_text.length > 0
+                    // Wrap in a FormatSpec node — lexeme = the spec body, left = expr.
+                    mut spec_node: *ASTNode = ASTNode.new(p.arena, NodeType.FormatSpec, spec_text, line)
+                    spec_node.left = expr_node
+                    ASTNode_addChild(interp, spec_node)
+                else
+                    ASTNode_addChild(interp, expr_node)
+                end
+
+                i = j + 1
+            end
+        else
+            if c == 125 // '}'
+                if i + 1 < end_idx and lexeme[i + 1] == 125
+                    lit_sb.appendChar(125)
+                    has_lit = true
+                    i = i + 2
+                else
+                    Parser_error(p, "E_FSTRING_BRACE: Unmatched '}' in f-string (use '}}' to emit a literal '}')")
+                    i = i + 1
+                end
+            else
+                lit_sb.appendChar(c)
+                has_lit = true
+                i = i + 1
+            end
+        end
+    end
+
+    if has_lit
+        mut lit_str: string = lit_sb.build()
+        mut quoted: string = "\"".concat(p.arena, lit_str)
+        quoted = quoted.concat(p.arena, "\"")
+        mut lit_node: *ASTNode = ASTNode.new(p.arena, NodeType.StringLiteral, quoted, line)
+        ASTNode_addChild(interp, lit_node)
+    end
+
+    return interp
+end
+
+// The type-argument mangling the call-name pre-mangling at parsePrimary uses:
+// the identifier the written type node denotes (Ty_ident) — `Point*` is
+// `ptr_Point`, `Vec<i64>` is `Vec_i64` — so Vec_new<Vec<i64>> pre-mangles to
+// Vec_new_Vec_i64 → Vec_Vec_i64_new (after the method-style suffix reorder),
+// the name codegen emits the instance under, by the same printer.
+fn Mangle_targ_node(arena: *Arena, n: *ASTNode) -> string
+    return Ty_ident(arena, Ty_of_written(arena, n))
+end
+
+// The block a name's type arguments add to it — `_` before each argument's
+// mangled spelling (Mangle_targ_node), the chain linked by `right`: `_i64_string`
+// for `<i64, string>`. What the parser splices into a name at its `targ_at`.
+fn Mangle_targ_block(arena: *Arena, first: *ASTNode) -> string
+    mut sb: StringBuilder = StringBuilder.new(arena, 32)
+    mut a: *ASTNode = first
+    loop
+        if a == null break end
+        Ty_write_joint(&sb)
+        sb.append(Mangle_targ_node(arena, a))
+        a = a.right
+    end
+    return sb.build()
+end
+
+// The parser's spelling of the same mangling; the package-qualification pass
+// re-mangles a call after renaming its type arguments with Mangle_targ_node, so
+// the two can never disagree.
+fn Parser_mangle_targ_node(p: *Parser, n: *ASTNode) -> string
+    return Mangle_targ_node(p.arena, n)
+end
+
+@doc(
+    purpose: "Parse a `[ a, b, … ]` list into the carrier node a test's `cases` table reads."
+    why: "The table-driven test is the one place the grammar has a bracketed list, so Parser_parseTest calls this directly; an expression that opens with `[` is the foreign array literal and is reported before it gets here."
+)
+fn Parser_parseArrayLiteral(p: *Parser) -> *ASTNode
+    const line = p.current.line
+    Parser_advance(p) // consume '['
+    mut array_node: *ASTNode = ASTNode.new(p.arena, NodeType.Identifier, "array_lit", line)
+    loop
+        if Parser_check(p, TokenType.EOF) or (Parser_check(p, TokenType.Operator) and p.current.lexeme.eq("]"))
+            break
+        end
+        mut elem: *ASTNode = Parser_parseExpression(p)
+        if elem != null ASTNode_addChild(array_node, elem) end
+        if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq(",")
+            Parser_advance(p)
+        else
+            break
+        end
+    end
+    Parser_expect(p, "]")
+    return array_node
+end
+
+@doc(
+    purpose: "Report an arrow closure `(x) => body`, then parse its body so the rest of the call is read normally."
+    why: "Called with the parser on the `=>`. The body is parsed and returned in the closure's place, so `apply(5, (n) => n * 2)` yields ONE diagnostic, not a second one about the `)` of the call."
+)
+fn Parser_foreignClosure(p: *Parser) -> *ASTNode
+    Parser_expected(p, PriorSite.Argument, "an expression")
+    Parser_advance(p) // consume '=>'
+    return Parser_parseExpression(p)
+end
+
+@doc(
+    purpose: "Whether the `<` after @field(name) (it is p.current) opens a type-argument list: the name is a generic and what follows is shaped like its arguments."
+    why: "The NAME is asked of THIS file's GenericScope, never the program's, and by whole name: a generic the file can see (`max<i64>`, `Vec_new<i64>`), or `S_member` where the whole segment `S` is a generic STRUCT it can see (`Box_alloc<i64>` — `S_member` is S's own namespace, where every function on it mangles its instance, synthesized or declared). A generic FUNCTION never lends its name as a prefix, and a file's parse never depends on a declaration it cannot name: a user's `generic fn first<T>` turned `first_tomb < 0` in std/hashmap.blz into a type-argument list, and `generic fn n<T>` did the same to `n < 0` in std/string.blz, both because one set of names served every file of the program by prefix."
+    why: "The TOKENS must then read as an argument list — `<` types `>` followed by `(` or `{` (Parser_targs_ahead) — because a generic's name is also a legal name for a local, and `idx < 0` compares whatever `idx` is declared as elsewhere. No comparison has that shape and type-checks: `(a < b) > (c)` compares a bool, which no Blitz operator accepts."
+    why: "A generic declared in a file this one does NOT import is read as a call too, when the list has exactly its parameter count (Parser_unseen_arity): that use is an error, and it has to be parsed as written for the error to be E_NOT_IMPORTED naming it rather than T044 about a comparison nobody wrote."
+    why: "So is a name NO file of the program declares, when no comparison reads the same tokens (Parser_targs_not_comparisons): `abs<i64>(3)` in a file that never imported std/math.blz is a call of a generic the program never loaded, and only parsed as one does it reach the import check (E_NOT_IMPORTED) instead of T044 on `(abs < i64) > (3)`."
+)
+fn Parser_generic_callee(p: *Parser, name: string) -> bool
+    if p.generics == null return false end
+    const n: i64 = Parser_targs_ahead(p)
+    if n <= 0 return false end
+    if p.generics.names.contains(name) return true end
+    if Parser_struct_prefix_in(p, &p.generics.structs, name) > 0 return true end
+    const unseen: i64 = Parser_unseen_arity(p, name)
+    if unseen > 0 return unseen == n end
+    mut lx: Lexer = p.lexer
+    Parser_targs_list(&lx, null)
+    const after: Token = Lexer_nextToken(&lx)
+    if after.lexeme.eq("(") == false return true end
+    return Parser_targs_not_comparisons(&lx, n, p.construct)
+end
+
+@doc(
+    purpose: "Whether a type-argument list of @field(n) entries followed by the `(` just taken from @field(lx) cannot be read as comparisons inside the construct @field(outer)."
+    why: "With one entry, `(x < T) > (e)` compares a bool, which no Blitz operator accepts. With several, the commas separate the entries unless the parser is reading a call's arguments, where `f(p.x < LO, HI > (n))` is two comparisons — and even there not when the `(` holds an argument list, which a grouping cannot (Parser_parens_list). The one rule for both places a `<` after a name is decided by its tokens: a dot form given type arguments (Parser_dotTargs) and a generic no file declares (Parser_generic_callee)."
+)
+fn Parser_targs_not_comparisons(lx: *Lexer, n: i64, outer: Construct) -> bool
+    if n > 1 and (outer == Construct.Call or outer == Construct.MethodCall) and Parser_parens_list(lx) == false return false end
+    return true
+end
+
+@doc(
+    purpose: "The length of the LONGEST proper underscore-delimited prefix of @field(name) that is in @field(structs), or 0 — and 0 when @field(name) is itself in @field(structs)."
+    why: "`S_member` is S's own namespace, so the struct a function name belongs to is the one that names the most of it: with structs `Vec` and `Vec_box`, `Vec_box_alloc` is `Vec_box`'s function, not `Vec`'s. A name that IS a generic struct is a type, never a member of a shorter one — `Vec_box<i64>` spliced as `Vec` + `box` named `Vec_i64_box`, an instance nothing emits (T051). CodeGen_mangled_instance_name reads the same rule."
+)
+fn Parser_struct_prefix_in(p: *Parser, structs: *HashSet<string>, name: string) -> i64
+    if structs.contains(name) return 0 end
+    mut best: i64 = 0
+    for i in 1 .. name.length - 1
+        if name[i] == 95 and structs.contains(name.slice(p.arena, 0, i))
+            best = i
+        end
+    end
+    return best
+end
+
+@doc(
+    purpose: "Where `S_member<T>` splices its type arguments: the first underscore-delimited prefix of @field(name) that is a generic STRUCT anywhere in the program, or 0."
+    why: "Asked of the PROGRAM's structs, not the file's, because it is not a question about what the file may name — it is the mangled C symbol, and CodeGen_mangled_instance_name splits the template's name against every generic struct the program declares. The two must agree or the call names an instance nothing emits."
+)
+fn Parser_generic_struct_prefix(p: *Parser, name: string) -> i64
+    if p.generic_registry != null return Parser_struct_prefix_in(p, &p.generic_registry.structs, name) end
+    if p.generics == null return 0 end
+    return Parser_struct_prefix_in(p, &p.generics.structs, name)
+end
+
+@doc(
+    purpose: "The type-parameter count of @field(name) as a generic declared anywhere in the program — the generic itself, or the struct `S` of an `S_member` — or 0 when it is neither."
+)
+fn Parser_unseen_arity(p: *Parser, name: string) -> i64
+    if p.generic_registry == null return 0 end
+    const own: Result<i64> = p.generic_registry.arity.get(name)
+    if own.ok return own.value end
+    const cut: i64 = Parser_generic_struct_prefix(p, name)
+    if cut == 0 return 0 end
+    const of_struct: Result<i64> = p.generic_registry.arity.get(name.slice(p.arena, 0, cut))
+    if of_struct.ok return of_struct.value end
+    return 0
+end
+
+@doc(
+    purpose: "Does the token the parser stands at begin a struct literal's field — `...base`, or a name followed by `:`, `,` or `}` (the field forms), or by `=` (the field's foreign spelling, which the field's own check reports)?"
+    why: "A literal's fields take optional commas and may span lines, so a line inside it is either a field or the proof that the literal ended without its `}`. Reading the name's NEXT token on a copy of the cursor is what tells the two apart: `y: 2` continues the literal, `println(p.x)` does not. Before, the next line's first word was read as a field name and its `(` reported as a missing `:`, naming neither the `}` nor where it was due."
+)
+fn Parser_begins_field(p: *Parser) -> bool
+    if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq("...") return true end
+    if Parser_check(p, TokenType.Identifier) == false return false end
+    mut lx: Lexer = p.lexer
+    const t: Token = Lexer_nextToken(&lx)
+    if t.type != TokenType.Operator return false end
+    return t.lexeme.eq(":") or t.lexeme.eq(",") or t.lexeme.eq("}") or t.lexeme.eq("=")
+end
+
+@doc(
+    purpose: "The number of top-level entries in the type-argument list the parser stands at (p.current is its `<`), or 0 when the tokens ahead are not one."
+    why: "A type-argument list here is names, `*`, `,` and nested `<...>`, closed by `>` and followed by `(` (a call) or `{` (a literal). Read on a COPY of the cursor, so nothing is consumed."
+)
+fn Parser_targs_ahead(p: *Parser) -> i64
+    mut lx: Lexer = p.lexer
+    const n: i64 = Parser_targs_list(&lx, null)
+    if n == 0 return 0 end
+    const after: Token = Lexer_nextToken(&lx)
+    if after.type != TokenType.Operator return 0 end
+    if after.lexeme.eq("(") or after.lexeme.eq("{") return n end
+    return 0
+end
+
+@doc(
+    purpose: "Read the type-argument list whose `<` was the last token taken from @field(lx), up to and including its closing `>`, and return its number of top-level entries — 0 when the tokens are not one. The list as written goes to @field(text) when it is not null."
+    why: "A type is written with names, `*`, `,`, nested `<...>` and one keyword: `fn`, which opens a function type `fn(T, U) -> R`. Any other keyword means the tokens are an expression — `a.n < lo and hi > (m)` compares. A function type is read here like any type, so a call that writes one as a type argument (`gt<fn(i64) -> i64>(…)`) is parsed as the call it is, and the typechecker reports the type's position (E_FN_TYPE_POS) — it was parsed as a comparison, and reported as E_SYNTAX with a cascade (#988). A closure LITERAL is not a type: its parameters are named (`fn(n: i64)`), and a `:` is no token of a type."
+)
+fn Parser_targs_list(lx: *Lexer, text: *StringBuilder) -> i64
+    mut depth: i64 = 1
+    mut n: i64 = 1
+    // Parentheses open inside function types, and whether the last token
+    // closed one — the one place a `->` (its return) may follow.
+    mut parens: i64 = 0
+    mut closed_fn: bool = false
+    loop
+        const t: Token = Lexer_nextToken(lx)
+        const after_fn: bool = closed_fn
+        closed_fn = false
+        if t.type == TokenType.Identifier
+            if text != null text.append(t.lexeme) end
+            continue
+        end
+        if t.type == TokenType.Keyword and t.lexeme.eq("fn")
+            const open: Token = Lexer_nextToken(lx)
+            if open.type != TokenType.Operator or open.lexeme.eq("(") == false return 0 end
+            parens = parens + 1
+            if text != null text.append("fn(") end
+            continue
+        end
+        if t.type != TokenType.Operator return 0 end
+        if t.lexeme.eq("*")
+            if text != null text.append("*") end
+            continue
+        end
+        if t.lexeme.eq(")")
+            if parens == 0 return 0 end
+            parens = parens - 1
+            closed_fn = true
+            if text != null text.append(")") end
+            continue
+        end
+        if t.lexeme.eq("->")
+            if after_fn == false return 0 end
+            if text != null text.append(" -> ") end
+            continue
+        end
+        if t.lexeme.eq(",")
+            if depth == 1 and parens == 0 n = n + 1 end
+            if text != null text.append(", ") end
+            continue
+        end
+        if t.lexeme.eq("<")
+            depth = depth + 1
+        elif t.lexeme.eq(">")
+            depth = depth - 1
+        elif t.lexeme.eq(">>")
+            depth = depth - 2
+        else
+            return 0
+        end
+        if depth < 0 return 0 end
+        if depth == 0
+            // A list closes outside every function type's parentheses.
+            if parens > 0 return 0 end
+            // `>>` closed a nested list as well as this one.
+            if text != null and t.lexeme.eq(">>") text.append(">") end
+            break
+        end
+        if text != null text.append(t.lexeme) end
+    end
+    return n
+end
+
+@doc(
+    purpose: "Whether the `(` just taken from @field(lx) opens an argument list that cannot be one parenthesized expression — it closes at once, or holds a `,` outside any nested bracket."
+    why: "A grouping holds exactly one expression, so `(a, 8)` and `()` are argument lists whatever precedes them. Brackets nest in every expression the grammar has — a closure's parameters, a struct literal, an index — so counting `(`/`[`/`{` against their closers finds the comma that belongs to this `(`. The end of the file answers no."
+)
+fn Parser_parens_list(lx: *Lexer) -> bool
+    mut depth: i64 = 1
+    mut first: bool = true
+    loop
+        const t: Token = Lexer_nextToken(lx)
+        if t.type == TokenType.EOF return false end
+        if t.type == TokenType.Operator
+            if t.lexeme.eq("(") or t.lexeme.eq("[") or t.lexeme.eq("{")
+                depth = depth + 1
+            elif t.lexeme.eq(")") or t.lexeme.eq("]") or t.lexeme.eq("}")
+                depth = depth - 1
+                if depth == 0 return first end
+            elif t.lexeme.eq(",") and depth == 1
+                return true
+            end
+        end
+        first = false
+    end
+end
+
+@doc(
+    purpose: "The receiver @field(recv) as written when it is a name or a chain of field reads (`v`, `r.headers`), else \"\"."
+)
+fn Parser_receiver_text(p: *Parser, recv: *ASTNode) -> string
+    if Parser_deeper(p) return "" end
+    defer Parser_up(p)
+    if recv == null return "" end
+    if recv.type == NodeType.Identifier return recv.lexeme end
+    if recv.type == NodeType.BinaryOp and recv.lexeme.eq(".") and recv.right != null and recv.right.type == NodeType.Identifier
+        const owner: string = Parser_receiver_text(p, recv.left)
+        if owner.length == 0 return "" end
+        return owner.concat(p.arena, ".").concat(p.arena, recv.right.lexeme)
+    end
+    return ""
+end
+
+@doc(
+    purpose: "Report member @field(member) of receiver @field(recv), on @field(line), when the tokens ahead (p.current is a `<`) are type arguments and a call — `HashSet.new<string>(&arena, 16)`, `v.push<i64>(3)` — as the dot form given type arguments, naming the two forms that carry them (E_DOT_TARGS); answer whether it did."
+    why: "The dot form carries no type arguments: it reads them from the slot its value goes into, or from its receiver. Written anyway, the tokens are read as the comparisons `HashSet.new < string > (&arena, 16)` and the report named a parenthesized expression the author never wrote."
+    why: "Reported exactly where no comparison reads the same tokens. With one entry, `(x.m < T) > (e)` compares a bool, which no Blitz operator accepts. With several, the commas separate the entries unless the parser is reading a call's arguments (@field(outer) is a call), where `f(p.x < LO, HI > (n))` is two comparisons — and even there not when the `(` holds an argument list, which a grouping cannot. A keyword among the entries is an expression, never a type (Parser_targs_list)."
+    why: "The prefix form is spelled from the receiver when it is a type's name — a name beginning with an uppercase letter, as every type's does (E_TYPE_NAME) — and the annotation names the generic struct's own instance when the receiver is one with that many parameters. For a value the parser cannot know the type, so the prefix form names its shape: the receiver's type, then the member, with the receiver as the first argument."
+)
+fn Parser_dotTargs(p: *Parser, recv: *ASTNode, member: string, outer: Construct, line: i64) -> bool
+    const arena: *Arena = p.arena
+    mut lx: Lexer = p.lexer
+    mut sb: StringBuilder = StringBuilder.new(arena, 32)
+    const n: i64 = Parser_targs_list(&lx, &sb)
+    if n == 0 return false end
+    const after: Token = Lexer_nextToken(&lx)
+    if after.type != TokenType.Operator or after.lexeme.eq("(") == false return false end
+    if Parser_targs_not_comparisons(&lx, n, outer) == false return false end
+    const targs: string = sb.build()
+    const who: string = Parser_receiver_text(p, recv)
+    mut recv_shown: string = who
+    if who.length == 0 recv_shown = "…" end
+    const shown: string = f"{recv_shown}.{member}<{targs}>(…)"
+    mut msg: string = f"E_DOT_TARGS: `{shown}` — the dot form carries no type arguments; "
+    if recv != null and recv.type == NodeType.Identifier and who.length > 0 and who[0] >= 65 and who[0] <= 90
+        mut held: string = "<its type>"
+        if Parser_unseen_arity(p, who) == n held = f"{who}<{targs}>" end
+        msg = msg.concat(p.arena, f"it reads them from the slot its value goes into. Annotate the binding and drop them — `mut x: {held} = {who}.{member}(…)` — or call the prefix form, which carries them: `{who}_{member}<{targs}>(…)`")
+    else
+        mut named: string = "the receiver"
+        if who.length > 0 named = f"`{who}`" end
+        msg = msg.concat(p.arena, f"on a value it reads them from the receiver's type, so drop them — `{recv_shown}.{member}(…)` — or, where they must be written, call the prefix form, which carries them: `<Type>_{member}<{targs}>(…)`, `<Type>` being the type of {named}, which goes first among the arguments")
+    end
+    Parser_errorLine(p, msg, line)
+    return true
+end
+
+fn Parser_parsePrimary(p: *Parser) -> *ASTNode
+    mut expr: *ASTNode = null
+    // The first primary of a pipeline's right-hand side begins its call; no
+    // primary parsed inside it does.
+    mut piped: bool = p.pipe_rhs
+    p.pipe_rhs = false
+    // An expression is read INSIDE whatever construct asked for it, so a
+    // missing operand names that construct. The postfix forms below (a call's
+    // arguments, a struct literal, an index …) are constructs of their own:
+    // each sets p.construct while it reads, and puts the outer one back after.
+    const outer_construct: Construct = p.construct
+    defer Parser_leave(p, outer_construct)
+
+    // `alloc Foo {...}` heap literal: bump-allocate an initialized struct into
+    // the ambient arena, yielding `*Foo`. The inner `Foo {...}` is parsed by the
+    // recursive call below (a struct-init FunctionCall node); codegen wraps it in
+    // a statement-expression that allocates then assigns. Requires an ambient
+    // arena (an `allocs` function or a `with arena` block) — enforced in the
+    // typechecker (L013).
+    //
+    // The operand is a struct literal and nothing else. One written right
+    // after a `(` that holds none — `alloc(Node)` — is the keyword written as
+    // a call (E_KEYWORD_CALL); any other operand is the literal missing.
+    if Parser_check(p, TokenType.Keyword) and p.current.lexeme.eq("alloc")
+        const alloc_line: i64 = p.current.line
+        Parser_advance(p) // consume 'alloc'
+        const call_shape: bool = Parser_check(p, TokenType.Operator) and p.current.lexeme.eq("(") and p.current.line == alloc_line
+        p.construct = Construct.Alloc
+        if Parser_deeper(p) return null end
+        mut inner: *ASTNode = Parser_parsePrimary(p)
+        Parser_up(p)
+        if inner == null return null end
+        if inner.type != NodeType.FunctionCall or inner.condition == null
+            if call_shape
+                // `alloc(a) Node { … }`: what the parentheses hold is the arena
+                // when a type name follows them on the line.
+                mut into: string = ""
+                mut tname: string = ""
+                if Parser_check(p, TokenType.Identifier) and p.current.line == alloc_line
+                    into = Parser_receiver_text(p, inner)
+                    tname = p.current.lexeme
+                end
+                Parser_allocCall(p, "alloc(…)", into, tname, alloc_line)
+            else
+                Parser_errorLine(p, Parser_expectedMsg(p, "E_SYNTAX", "a struct literal after `alloc`", "`".concat(p.arena, inner.lexeme).concat(p.arena, "`")), alloc_line)
+            end
+            return null
+        end
+        p.construct = outer_construct
+        mut alloc_node: *ASTNode = ASTNode.new(p.arena, NodeType.AllocExpr, inner.lexeme, alloc_line)
+        alloc_node.left = inner
+        return alloc_node
+    end
+
+    if Parser_check(p, TokenType.Number)
+        expr = ASTNode.new(p.arena, NodeType.NumberLiteral, p.current.lexeme, p.current.line)
+        Parser_advance(p)
+    else
+        if Parser_check(p, TokenType.FString)
+            expr = Parser_parseFString(p)
+        else
+        if Parser_check(p, TokenType.String)
+            expr = ASTNode.new(p.arena, NodeType.StringLiteral, p.current.lexeme, p.current.line)
+            Parser_advance(p)
+        else
+            if Parser_check(p, TokenType.Keyword)
+                const lexeme: string = p.current.lexeme
+                if lexeme.eq("true") or lexeme.eq("false") or lexeme.eq("null")
+                    expr = ASTNode.new(p.arena, NodeType.Identifier, lexeme, p.current.line)
+                    Parser_advance(p)
+                end
+                // Soft keyword: `machine` is only meaningful at top level. In
+                // expression position it is just an identifier (variable name).
+                if lexeme.eq("machine")
+                    expr = ASTNode.new(p.arena, NodeType.Identifier, lexeme, p.current.line)
+                    Parser_advance(p)
+                end
+                if lexeme.eq("old")
+                    const old_line: i64 = p.current.line
+                    Parser_advance(p)
+                    p.construct = Construct.Old
+                    Parser_expect(p, "(")
+                    mut inner: *ASTNode = Parser_parseExpression(p)
+                    Parser_expect(p, ")")
+                    p.construct = outer_construct
+                    expr = ASTNode.new(p.arena, NodeType.OldExpr, "old", old_line)
+                    expr.condition = inner
+                end
+                // `checked(e)` / `wrapping(e)`: the two integer-overflow forms.
+                // The arguments are collected as written, however many there are,
+                // so a miscounted form reaches the typechecker as a node it can
+                // name (E_OVF_ARITY) instead of a parse error about a `,`.
+                if lexeme.eq("checked") or lexeme.eq("wrapping")
+                    expr = ASTNode.new(p.arena, NodeType.OverflowForm, lexeme, p.current.line)
+                    Parser_advance(p)
+                    p.construct = Construct.OverflowForm
+                    if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq("(")
+                        Parser_advance(p)
+                    else
+                        Parser_expected(p, PriorSite.Anywhere, "`(`")
+                    end
+                    loop
+                        if Parser_check(p, TokenType.EOF) break end
+                        if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq(")") break end
+                        mut arg: *ASTNode = Parser_parseExpression(p)
+                        if arg == null break end
+                        ASTNode_addChild(expr, arg)
+                        if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq(",")
+                            Parser_advance(p)
+                        else
+                            break
+                        end
+                    end
+                    if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq(")")
+                        Parser_advance(p)
+                    else
+                        Parser_expected(p, PriorSite.Anywhere, "`)`")
+                    end
+                    p.construct = outer_construct
+                end
+                if lexeme.eq("spawn")
+                    expr = Parser_parseSpawn(p)
+                end
+                // Closure expression: `fn(...) [-> T] ... end` as a value. Reuses
+                // the spawn inline-literal machinery — same FunctionLiteral node
+                // shape (params in children, return type in condition, body in
+                // body). The typechecker rejects storing it in a variable
+                // (E_CLOSURE_STORE); only a direct call-argument position is valid.
+                if lexeme.eq("fn")
+                    const clo_line: i64 = p.current.line
+                    mut clo_from: Lexer = p.lexer
+                    Parser_advance(p) // consume 'fn'
+                    p.construct = Construct.Closure
+                    mut clo: *ASTNode = Parser_parseFunctionBody(p, "__closure__", clo_line)
+                    p.construct = outer_construct
+                    if clo != null
+                        clo.type = NodeType.FunctionLiteral
+                        if p.in_clause ASTNode_annex(p.arena, clo).written = Parser_written(p, clo_from) end
+                    end
+                    expr = clo
+                end
+            end
+        end
+    end
+
+    // Blitz has no array literal: the one `[ … ]` list in the grammar is a
+    // test's `cases [ … ]` table, which Parser_parseTest reads itself. Here it
+    // is the foreign prior, reported — and still parsed, so the elements do
+    // not cascade into errors of their own.
+    if expr == null and Parser_check(p, TokenType.Operator) and p.current.lexeme.eq("[")
+        Parser_expected(p, PriorSite.Expression, "an expression")
+        expr = Parser_parseArrayLiteral(p)
+    end
+
+    // `case` is the implicit per-row binding inside a table-driven
+    // `test ... cases [...]` body. It is a keyword (match arms), but in primary
+    // expression position it can only mean that binding — accept it as an
+    // identifier here. Match's `case` is consumed by the match parser before
+    // reaching primary-expression parsing, so this is unambiguous.
+    if expr == null and Parser_check(p, TokenType.Keyword) and p.current.lexeme.eq("case")
+        // Lower to a C-safe name (`case` is reserved in C too).
+        expr = ASTNode.new(p.arena, NodeType.Identifier, CASE_BINDING, p.current.line)
+        Parser_advance(p)
+    end
+
+    if expr == null and Parser_check(p, TokenType.Identifier)
+        expr = ASTNode.new(p.arena, NodeType.Identifier, p.current.lexeme, p.current.line)
+        Parser_advance(p)
+
+        // `name!(…)` is a Rust macro. A `!` can only PREFIX an operand, so one
+        // directly after a name on its line cannot be Blitz. Reported, then the
+        // `!` is dropped and the call parses as the call it resembles.
+        if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq("!") and p.current.line == expr.line
+            if Parser_errorPrior(p, PriorSite.Expression, expr.lexeme.concat(p.arena, "!")) == false
+                Parser_errorPrior(p, PriorSite.Expression, "!")
+            end
+            Parser_advance(p)
+        end
+
+        // A `<` after a name opens a type-argument list only by
+        // Parser_generic_callee: the whole name is a generic (never a
+        // generic FUNCTION's name as a prefix — `first_tomb < 0` compares),
+        // and the tokens ahead read as its arguments.
+        //
+        // Method-style first: `Vec_new<i64>` splices its type arguments after
+        // `S` (→ `Vec_i64_new`) — the split CodeGen_mangled_instance_name
+        // makes when it emits the instance. Must come before the standalone
+        // check so Pair_sum<i64> doesn't match as standalone.
+        if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq("<") and Parser_generic_callee(p, expr.lexeme)
+            const cut: i64 = Parser_generic_struct_prefix(p, expr.lexeme)
+            if cut > 0
+                const prefix: string = expr.lexeme.slice(p.arena, 0, cut)
+                const suffix: string = expr.lexeme.slice(p.arena, cut + 1, expr.lexeme.length)
+                Parser_advance(p) // consume '<'
+                p.construct = Construct.TypeArgs
+                mut first_targ: *ASTNode = Parser_parseTypeExpr(p)
+                // Multiple type args
+                mut last_targ: *ASTNode = first_targ
+                loop
+                    if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq(",")
+                        Parser_advance(p)
+                        mut next_targ: *ASTNode = Parser_parseTypeExpr(p)
+                        if last_targ != null
+                            last_targ.right = next_targ
+                        end
+                        last_targ = next_targ
+                    else
+                        break
+                    end
+                end
+                // Close >
+                if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq(">")
+                    Parser_advance(p)
+                elif Parser_check(p, TokenType.Operator) and p.current.lexeme.eq(">>")
+                    p.current.lexeme = ">"
+                else
+                    Parser_expected(p, PriorSite.Anywhere, "`>`")
+                end
+                p.construct = outer_construct
+                // The lexeme is the instance's C name (Ty_instance_name):
+                // `Vec_push<i64>` is `Vec_i64_push`, so it names one instance.
+                expr.lexeme = Ty_instance_name(p.arena, prefix, Mangle_targ_block(p.arena, first_targ), suffix)
+                expr.left = first_targ
+                if first_targ != null
+                    mut ann: *ASTAnnex = ASTNode_annex(p.arena, expr)
+                    ann.targ_at = Ty_segment_length(prefix, 0, prefix.length)
+                end
+            end
+        end
+
+        // Standalone generic: Ok<i64>(...), Vec<string>{...}, max<i64>(...)
+        // The name as written, before the type arguments are mangled into it:
+        // a struct literal's type node keeps it (below).
+        mut written_base: string = ""
+        if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq("<")
+            if Parser_generic_callee(p, expr.lexeme)
+                written_base = expr.lexeme
+                Parser_advance(p) // consume '<'
+                p.construct = Construct.TypeArgs
+                mut first_targ: *ASTNode = Parser_parseTypeExpr(p)
+                mut last_targ: *ASTNode = first_targ
+                loop
+                    if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq(",")
+                        Parser_advance(p)
+                        mut next_targ: *ASTNode = Parser_parseTypeExpr(p)
+                        if last_targ != null
+                            last_targ.right = next_targ
+                        end
+                        last_targ = next_targ
+                    else
+                        break
+                    end
+                end
+                if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq(">")
+                    Parser_advance(p)
+                elif Parser_check(p, TokenType.Operator) and p.current.lexeme.eq(">>")
+                    p.current.lexeme = ">"
+                else
+                    Parser_expected(p, PriorSite.Anywhere, "`>`")
+                end
+                p.construct = outer_construct
+                if written_base.eq("displace")
+                    Parser_errorLine(p, "E_DISPLACE_FORM: `displace` takes no type argument — it stores a value of the place's own type: `displace(place, v)`.", expr.line)
+                end
+                expr.lexeme = Ty_instance_name(p.arena, written_base, Mangle_targ_block(p.arena, first_targ), "")
+                expr.left = first_targ
+                if first_targ != null
+                    mut ann: *ASTAnnex = ASTNode_annex(p.arena, expr)
+                    ann.targ_at = Ty_segment_length(written_base, 0, written_base.length)
+                end
+            end
+        end
+
+        if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq("{")
+            const brace_line: i64 = p.current.line
+            Parser_advance(p)
+            // `if ready {` + a body on the next line reads as a struct literal
+            // `ready { … }` until its first "field" turns out not to be one.
+            // When the `{` ended its line, that failure is the brace-block
+            // prior, and it is reported as one.
+            const brace_ends_line: bool = p.current.line > brace_line
+            mut first_field: bool = true
+            mut init_node: *ASTNode = ASTNode.new(p.arena, NodeType.FunctionCall, expr.lexeme, expr.line)
+            init_node.left = expr
+            // condition = the type expr marks "this FunctionCall is a braces
+            // struct-literal" unambiguously. Needed because an EMPTY literal
+            // `Config {}` has no FieldInit children, so the codegen's child-
+            // based struct-init detection can't otherwise distinguish it from a
+            // zero-arg call `Config()`.
+            //
+            // It is the literal's type AS WRITTEN — `Box` with its arguments,
+            // the way an annotation's type node is — so every text that names
+            // the literal (a contract stop, `blz doc`) reads `Box<i64>`, never
+            // the mangled `Box_i64` the call node still carries for its readers.
+            init_node.condition = expr
+            if written_base.length > 0 and expr.left != null
+                mut written: *ASTNode = ASTNode.new(p.arena, NodeType.Identifier, written_base, expr.line)
+                written.left = expr.left
+                init_node.condition = written
+            end
+            p.construct = Construct.StructLiteral
+            loop
+                if Parser_check(p, TokenType.EOF) or (Parser_check(p, TokenType.Operator) and p.current.lexeme.eq("}"))
+                    break
+                end
+                // Struct spread `...base`: parses the source expression and
+                // stores it as a SpreadField child of the initializer. Codegen
+                // detects SpreadField children and switches to a statement-
+                // expression lowering that copies the base struct then applies
+                // the explicit overrides.
+                if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq("...")
+                    const spread_line: i64 = p.current.line
+                    Parser_advance(p) // consume '...'
+                    mut spread_src: *ASTNode = Parser_parseExpression(p)
+                    mut spread_node: *ASTNode = ASTNode.new(p.arena, NodeType.SpreadField, "...", spread_line)
+                    spread_node.left = spread_src
+                    ASTNode_addChild(init_node, spread_node)
+                    first_field = false
+                    if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq(",")
+                        Parser_advance(p)
+                    end
+                else
+                // Fields take optional commas and a literal may span lines, so
+                // after a field the only thing that says the literal ended is a
+                // line that does not begin a field: its `}` is missing, and the
+                // expectation below reports it on the last field's line.
+                if first_field == false and p.current.line > p.previous.line and Parser_begins_field(p) == false
+                    break
+                end
+                // A field line is a member of the literal, so it is where
+                // reports resume after a mistake on an earlier field's line.
+                if p.current.line > p.previous.line and Parser_begins_field(p) Parser_resync(p) end
+                if Parser_check(p, TokenType.Identifier) == false
+                    if brace_ends_line and first_field
+                        Parser_expected(p, PriorSite.StructInit, "a field name")
+                    else
+                        Parser_expected(p, PriorSite.Anywhere, "a field name")
+                    end
+                    break
+                end
+                const field_name: string = p.current.lexeme
+                const field_line: i64 = p.current.line
+                Parser_advance(p)
+                mut value: *ASTNode = null
+                // Field shorthand: if a struct-literal field name is followed by
+                // `,` or `}` (not `:`), desugar `{ x }` to `{ x: x }`. The value
+                // becomes an Identifier referencing a same-named local.
+                if Parser_check(p, TokenType.Operator) and (p.current.lexeme.eq(",") or p.current.lexeme.eq("}"))
+                    value = ASTNode.new(p.arena, NodeType.Identifier, field_name, field_line)
+                elif brace_ends_line and first_field and (Parser_check(p, TokenType.Operator) and p.current.lexeme.eq(":")) == false
+                    Parser_expected(p, PriorSite.StructInit, "`:` after the field's name")
+                    break
+                else
+                    if Parser_expect(p, ":") == false
+                        // The field's line is abandoned whole; what follows is
+                        // the next field's line, or the literal's `}`.
+                        Parser_syncPastErrorLine(p)
+                        first_field = false
+                        continue
+                    end
+                    value = Parser_parseExpression(p)
+                end
+                first_field = false
+                mut field_node: *ASTNode = ASTNode.new(p.arena, NodeType.FieldInit, field_name, field_line)
+                field_node.left = value
+                ASTNode_addChild(init_node, field_node)
+
+                if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq(",")
+                    Parser_advance(p)
+                end
+                end
+            end
+            Parser_expect(p, "}")
+            p.construct = outer_construct
+            return init_node // Struct Init doesn't take postfix operators like [ or (
+        end
+    end
+    end
+
+    // ── Everything below is FUNCTION level, for every primary shape ──────
+    // It used to sit inside the `else` above, i.e. inside "the token was not a
+    // NUMBER". So a numeric literal could take no postfix operator at all —
+    // not `.`, not `[`, not `(` — and `19.toInt()` / `(0-5).abs()` reported
+    // "Expected expression [token: .]" while the same call on a BINDING of the
+    // same value worked. The indentation already claimed this level; only the
+    // `end` disagreed, which is why it read as correct for so long.
+
+    if expr == null and Parser_check(p, TokenType.Operator) and p.current.lexeme.eq("(")
+        // A `(` right after a keyword on its line, holding an argument list —
+        // nothing, or a `,` where the grouping's `)` was due — is that
+        // keyword's construct written as a call: `alloc(&arena, Node { … })`,
+        // `require(n > 0, "msg")`. It is reported as that construct
+        // (Parser_keywordCall), never as the parenthesized expression it
+        // cannot be.
+        mut head: string = ""
+        if p.previous.type == TokenType.Keyword and p.previous.line == p.current.line
+            head = p.previous.lexeme
+        end
+        const lparen_line: i64 = p.current.line
+        Parser_advance(p)
+        p.construct = Construct.Grouping
+        // `() => …` has nothing to group, so it fails right here: a `)` where
+        // the grouped expression should begin.
+        if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq(")")
+            const rparen_line: i64 = p.current.line
+            Parser_advance(p)
+            if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq("=>")
+                return Parser_foreignClosure(p)
+            end
+            if Parser_keywordCall(p, head, head.concat(p.arena, "()"), lparen_line) return null end
+            Parser_errorLine(p, Parser_expectedMsg(p, "E_SYNTAX", "an expression between `(` and `)`", "`)`"), rparen_line)
+            return null
+        end
+        expr = Parser_parseExpression(p)
+        if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq(",")
+            // `alloc(a, Node)`: the allocator-call prior — its first argument
+            // is the arena the author holds.
+            const hc: Result<Construct> = Construct_headed_by(head)
+            if hc.ok and hc.value == Construct.Alloc
+                // The type is the name after the comma, when one is.
+                mut clx: Lexer = p.lexer
+                const after_comma: Token = Lexer_nextToken(&clx)
+                mut ctype: string = ""
+                if after_comma.type == TokenType.Identifier ctype = after_comma.lexeme end
+                Parser_allocCall(p, head.concat(p.arena, "(…, …)"), Parser_receiver_text(p, expr), ctype, lparen_line)
+                p.construct = outer_construct
+                return expr
+            end
+            if Parser_keywordCall(p, head, head.concat(p.arena, "(…, …)"), lparen_line)
+                p.construct = outer_construct
+                return expr
+            end
+        end
+        Parser_expect(p, ")")
+        p.construct = outer_construct
+    end
+
+    // `|x| x * 2` — the Rust closure. `|` cannot begin an expression.
+    if expr == null and Parser_check(p, TokenType.Operator) and p.current.lexeme.eq("|")
+        Parser_expected(p, PriorSite.Expression, "an expression")
+        Parser_advance(p)
+        loop
+            if Parser_check(p, TokenType.EOF) break end
+            if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq("|") break end
+            Parser_advance(p)
+        end
+        Parser_advance(p)
+        return Parser_parseExpression(p)
+    end
+
+    if expr == null
+        // A foreign spelling (`:=`, `&&`, `||`, `{`, `;`, `++`, `+=` …) is
+        // answered from the foreign-prior table by Parser_errorAt below; the
+        // lexer keeps each of those whole so it arrives here as ONE token.
+        //
+        // A keyword still here CANNOT begin an expression: every one that can
+        // (`true` `false` `null` `machine` `old` `spawn` `fn` `alloc` `case`,
+        // and the prefix `not`) was consumed above. So "reserved, cannot appear
+        // as a value" is true BY CONSTRUCTION, read off the parser's own
+        // structure rather than a list of words that would need maintaining.
+        // Without this, using a reserved word as a variable produced a cascade
+        // that never once said the word was reserved.
+        if Parser_check(p, TokenType.Keyword)
+            Parser_error(p, Parser_reservedWordMsg(p, "an expression"))
+            // NO line-sync here, deliberately. In expression position the rest
+            // of the line is not dead: `println(when)` still needs its `)`, and
+            // discarding it left the CALL unterminated — measured, that turned
+            // one diagnostic into two. Recovery belongs where the remainder is
+            // genuinely unparseable, which is the declaration, not here.
+            Parser_advance(p)
+            return null
+        end
+        Parser_expected(p, PriorSite.Expression, "an expression")
+        Parser_advance(p)
+        return null
+    end
+
+    // NATIVE UFCS / POSTFIX PARSING ENGINE
+    loop
+        // A bracket postfix — a call's `(`, an index's `[` — continues the
+        // expression only on the line the expression ends on: a statement ends
+        // at its line break, and a line that begins with `(` or `[` is a
+        // statement of its own. Read as a postfix, `(n)` on the line after
+        // `const n: i64 = g() + 2` made the initializer `g() + 2(n)` (#982).
+        const same_line: bool = p.current.line == p.previous.line
+        if same_line and Parser_check(p, TokenType.Operator) and p.current.lexeme.eq("(")
+            Parser_advance(p)
+            mut call_node: *ASTNode = ASTNode.new(p.arena, NodeType.FunctionCall, expr.lexeme, expr.line)
+            call_node.left = expr // Base callee
+            p.construct = Construct.Call
+            // A runtime macro's TYPE argument (`sizeof(*Node)`,
+            // `arenaAllocTyped(a, n, HashMap<string, i64>)`) is parsed as the
+            // type a declaration writes, at the position its declaration gives
+            // it among the written arguments (Ty_type_arg_written) — as an
+            // expression, a type's `*` is a dereference and its `,` ends the
+            // argument. Which argument that is is recorded on the call, so no
+            // later stage works it out again.
+            mut type_slot: i64 = -1
+            if expr.type == NodeType.Identifier
+                type_slot = Ty_type_arg_written(p.arena, expr.lexeme, piped)
+                if type_slot == TY_TYPE_ARG_UNDECIDED
+                    Parser_error(p, "E_PIPE_TYPE_SLOT: in a pipeline into `".concat(p.arena, expr.lexeme).concat(p.arena, "`, which written argument is its TYPE depends on which of its value parameters the piped value fills, and that is decided by the value's type, not by the parse. Write the call in the prefix form, with every argument in its own place."))
+                end
+                if type_slot >= 0 ASTNode_annex(p.arena, call_node).type_arg = type_slot + 1 end
+            end
+            piped = false
+            mut arg_at: i64 = 0
+            loop
+                if Parser_check(p, TokenType.EOF) or (Parser_check(p, TokenType.Operator) and p.current.lexeme.eq(")"))
+                    break
+                end
+                mut arg: *ASTNode = null
+                if arg_at == type_slot
+                    arg = Parser_parseTypeExpr(p)
+                else
+                    arg = Parser_parseExpression(p)
+                end
+                arg_at = arg_at + 1
+                // `x => x * 2` / `(x) => x * 2`: an argument followed by the arrow is
+                // the JS/C# closure; its body stands in for it so the call still closes.
+                if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq("=>")
+                    arg = Parser_foreignClosure(p)
+                end
+                if arg != null ASTNode_addChild(call_node, arg) end
+
+                if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq(",")
+                    Parser_advance(p)
+                else
+                    break
+                end
+            end
+            Parser_expect(p, ")")
+            p.construct = outer_construct
+            // `raw(p[i])`: the unchecked-subscript form. `raw` is a word only in
+            // this shape — a bare name followed by `(` — so a binding or a field
+            // named `raw` stays an ordinary name.
+            if expr.type == NodeType.Identifier and expr.lexeme.eq("raw")
+                call_node = Parser_rawForm(p, call_node)
+            end
+            // `unkept(x.reset())`: the compiler's own source may write it, a program may not (E_UNKEPT).
+            if expr.type == NodeType.Identifier and expr.lexeme.eq("unkept")
+                call_node = Parser_unkeptForm(p, call_node)
+            end
+            // `displace(place, v)` and std/'s `__move_out(place)`, likewise.
+            if expr.type == NodeType.Identifier and expr.lexeme.eq("displace")
+                call_node = Parser_displaceForm(p, call_node)
+            end
+            if expr.type == NodeType.Identifier and expr.lexeme.eq("__move_out")
+                call_node = Parser_moveOutForm(p, call_node)
+            end
+            expr = call_node
+
+        else
+            // In a match arm's pattern, `->` is not a field arrow but a
+            // misspelled arm arrow (`case 1 -> …`): the pattern ends there, and
+            // the arm reports the `=>` it expected (E_ARM_ARROW).
+            const arm_arrow: bool = outer_construct == Construct.MatchArm and p.current.lexeme.eq("->")
+            if Parser_check(p, TokenType.Operator) and arm_arrow == false and (p.current.lexeme.eq(".") or p.current.lexeme.eq("->") or p.current.lexeme.eq("?."))
+                mut op: string = p.current.lexeme
+                // `->` is not a FIELD-ACCESS operator (E_ARROW). The dot reads
+                // a field through a pointer and a value alike, as it calls a
+                // method, so a second spelling that discriminates would be one
+                // concept with two forms — the seam Golden Rule #6 exists to close. Reported, then
+                // parsed AS a dot, so a file with many arrows yields one
+                // diagnostic per site instead of a cascade of shape errors.
+                // The token itself is untouched elsewhere: `fn f() -> T` and
+                // `on e: A -> B` are different grammar positions.
+                if op.eq("->")
+                    Parser_errorPrior(p, PriorSite.Member, "->")
+                    op = "."
+                end
+                Parser_advance(p)
+                p.construct = Construct.Member
+                // A KEYWORD is a keyword where a keyword can begin something.
+                // After a member-access operator the grammar is expecting a
+                // member NAME and nothing else can appear, so an
+                // identifier-shaped token here IS that name — the lexer's
+                // classification answers a question this position never asks.
+                //
+                // Rejecting it made the language's own naming conventions
+                // collide: `Recv.method` lowers to `Recv_method` for every
+                // uppercase receiver, yet `Foo.alloc(arena)` — the allocator the
+                // compiler generates for every struct — was a parse error
+                // because `alloc` opens a heap literal in PREFIX position, and
+                // `router.match(...)` because `match` opens a match block. The
+                // author was made to know the lexer's keyword table to know how
+                // to spell a call, which is the seam Golden Rule #6 closes.
+                // Handling `alloc` alone would have been the hardcoded-list
+                // shape #8 bans; the position is the property.
+                if Parser_check(p, TokenType.Identifier) == false and Parser_check(p, TokenType.Keyword) == false
+                    Parser_expectedName(p, PriorSite.Anywhere, "a member name after `.`")
+                    return expr
+                end
+                const field_name: string = p.current.lexeme
+                const field_is_keyword: bool = Parser_check(p, TokenType.Keyword)
+                mut field_node: *ASTNode = ASTNode.new(p.arena, NodeType.Identifier, field_name, p.current.line)
+                Parser_advance(p)
+
+                // `arena.alloc<Node>()`: a keyword member taking type arguments
+                // is the allocator-method (or generic-method) prior for the
+                // construct the keyword begins, which is not a method.
+                if field_is_keyword and Parser_check(p, TokenType.Operator) and p.current.lexeme.eq("<") and Parser_targs_ahead(p) > 0
+                    // `a.alloc<Node>()`: the receiver is the arena the author
+                    // holds, and the type argument the type it wanted.
+                    const kc: Result<Construct> = Construct_headed_by(field_name)
+                    if kc.ok and kc.value == Construct.Alloc
+                        mut tlx: Lexer = p.lexer
+                        mut tsb: StringBuilder = StringBuilder.new(p.arena, 16)
+                        mut tname: string = ""
+                        if Parser_targs_list(&tlx, &tsb) == 1 tname = tsb.build() end
+                        Parser_allocCall(p, ".".concat(p.arena, field_name).concat(p.arena, "<…>()"), Parser_receiver_text(p, expr), tname, field_node.line)
+                        return expr
+                    end
+                    if Parser_keywordCall(p, field_name, ".".concat(p.arena, field_name).concat(p.arena, "<…>()"), field_node.line)
+                        return expr
+                    end
+                end
+
+                const op_follows: bool = Parser_check(p, TokenType.Operator)
+                // A method call's `(` is on the line its name ends on, as a
+                // call's is (the bracket-postfix rule above): on the next line,
+                // `x.f` is a field read and `(…)` a statement of its own.
+                if op_follows and p.current.lexeme.eq("(") and p.current.line == p.previous.line
+                    Parser_advance(p)
+                    mut method_call_node: *ASTNode = ASTNode.new(p.arena, NodeType.MethodCall, field_name, expr.line)
+                    method_call_node.left = expr
+                    // `?.` calls no method (E_OPTIONAL_CALL); what to write
+                    // instead depends on the receiver's TYPE, so the call is
+                    // parsed whole and the typechecker reports it.
+                    if op.eq("?.") ASTNode_annex(p.arena, method_call_node).optional_call = true end
+                    p.construct = Construct.MethodCall
+
+                    if Parser_check(p, TokenType.Operator) == false or p.current.lexeme.eq(")") == false
+                        loop
+                            if Parser_check(p, TokenType.EOF) or (Parser_check(p, TokenType.Operator) and p.current.lexeme.eq(")"))
+                                break
+                            end
+                            mut arg: *ASTNode = Parser_parseExpression(p)
+                            // `x => x * 2` / `(x) => x * 2`: an argument followed by the arrow is
+                            // the JS/C# closure; its body stands in for it so the call still closes.
+                            if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq("=>")
+                                arg = Parser_foreignClosure(p)
+                            end
+                            if arg != null ASTNode_addChild(method_call_node, arg) end
+
+                            if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq(",")
+                                Parser_advance(p)
+                            else
+                                break
+                            end
+                        end
+                    end
+                    Parser_expect(p, ")")
+                    expr = method_call_node
+                    p.construct = outer_construct
+                else
+                    // `HashSet.new<string>(…)`: any other member given type
+                    // arguments and called is the dot form written with the
+                    // prefix form's type arguments. Asked here, past the
+                    // method call, so a call pays nothing for it.
+                    if op_follows and p.current.lexeme.eq("<")
+                        if Parser_dotTargs(p, expr, field_name, outer_construct, field_node.line)
+                            return expr
+                        end
+                    end
+                    mut access_node: *ASTNode = ASTNode.new(p.arena, NodeType.BinaryOp, op, expr.line)
+                    access_node.left = expr
+                    access_node.right = field_node
+                    expr = access_node
+                    p.construct = outer_construct
+                end
+
+            else
+                if same_line and Parser_check(p, TokenType.Operator) and p.current.lexeme.eq("[")
+                    Parser_advance(p)
+                    p.construct = Construct.Index
+                    mut index_expr: *ASTNode = Parser_parseExpression(p)
+                    Parser_expect(p, "]")
+                    p.construct = outer_construct
+                    mut array_acc: *ASTNode = ASTNode.new(p.arena, NodeType.BinaryOp, "[]", expr.line)
+                    array_acc.left = expr
+                    array_acc.right = index_expr
+                    expr = array_acc
+
+                else
+                    if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq("?")
+                        Parser_advance(p)
+                        mut unwrap_node: *ASTNode = ASTNode.new(p.arena, NodeType.UnaryOp, "?", expr.line)
+                        unwrap_node.right = expr
+                        expr = unwrap_node
+                        // `?` unwraps a Result; it does not chain. `f()? .field`
+                        // parsed only because a space separates it from `?.`,
+                        // which means something else entirely — so a single space
+                        // decided between two behaviours. It also emitted C that
+                        // merely happened to work for a scalar leaf: a `string`
+                        // leaf reached GCC as "conversion to non-scalar type
+                        // requested". One spelling, one meaning — bind first.
+                        // Reported without consuming anything, so the chain still
+                        // parses and no cascade follows.
+                        if Parser_check(p, TokenType.Operator) and (p.current.lexeme.eq(".") or p.current.lexeme.eq("->") or p.current.lexeme.eq("?.") or p.current.lexeme.eq("["))
+                            Parser_error(p, "E_TRY_CHAIN: `?` unwraps a Result and cannot be chained onto. Bind the value first: `const u = <call>?` on its own line, then `u.<field>`.")
+                        end
+
+                    else
+                        break
+                    end
+                end
+            end
+        end
+    end
+
+    return expr
+end
+
+fn Parser_parseAwait(p: *Parser) -> *ASTNode
+    if Parser_check(p, TokenType.Keyword) and p.current.lexeme.eq("await")
+        const line = p.current.line
+        Parser_advance(p)
+        mut right: *ASTNode = Parser_parseOperand(p)
+        mut new_node: *ASTNode = ASTNode.new(p.arena, NodeType.UnaryOp, "await", line)
+        new_node.right = right
+        return new_node
+    end
+    return Parser_parsePrimary(p)
+end
+
+// The operand of a prefix operator, a level inside it.
+fn Parser_parseOperand(p: *Parser) -> *ASTNode
+    if Parser_deeper(p) return null end
+    const e: *ASTNode = Parser_parseUnary(p)
+    Parser_up(p)
+    return e
+end
+
+fn Parser_parseUnary(p: *Parser) -> *ASTNode
+    if Parser_check(p, TokenType.Operator) and (p.current.lexeme.eq("-") or p.current.lexeme.eq("!") or p.current.lexeme.eq("&") or p.current.lexeme.eq("*"))
+        const line = p.current.line
+        const op: string = p.current.lexeme
+        // `!x` is the foreign (C/Rust/JS/Go) spelling of boolean negation —
+        // Blitz has one obvious way to say it (Golden Rule #6): `not x`. This
+        // token still parses as the unary operator it resembles (recovery, so
+        // the rest of the file is checked too, same as every other row in the
+        // foreign-prior table), which is why the diagnostic is reported here
+        // rather than by rejecting the token outright.
+        if op.eq("!")
+            Parser_errorPrior(p, PriorSite.Unary, "!")
+        end
+        Parser_advance(p)
+        mut right: *ASTNode = Parser_parseOperand(p)
+        mut new_node: *ASTNode = ASTNode.new(p.arena, NodeType.UnaryOp, op, line)
+        new_node.right = right
+        return new_node
+    end
+    if Parser_check(p, TokenType.Keyword) and p.current.lexeme.eq("not")
+        const line = p.current.line
+        const op: string = p.current.lexeme
+        Parser_advance(p)
+        mut right: *ASTNode = Parser_parseOperand(p)
+        mut new_node: *ASTNode = ASTNode.new(p.arena, NodeType.UnaryOp, op, line)
+        new_node.right = right
+        return new_node
+    end
+    return Parser_parseAwait(p)
+end
+
+// How tightly the binary operator spelled @field(op) binds: 8 for a product
+// down to 1 for `==` and `!=`, and 0 for a spelling that is none of them
+// (`and`, `or`, `??` and `|>` bind looser still, and are read by the functions
+// below).
+fn Parser_binary_level(op: string) -> i64
+    if op.length == 1
+        match op[0]
+            case 42 => return 8 // *
+            case 47 => return 8 // /
+            case 37 => return 8 // %
+            case 43 => return 7 // +
+            case 45 => return 7 // -
+            case 38 => return 5 // &
+            case 94 => return 4 // ^
+            case 124 => return 3 // |
+            case 60 => return 2 // <
+            case 62 => return 2 // >
+            case _ => return 0
+        end
+    end
+    if op.length != 2 return 0 end
+    if op.eq("<<") or op.eq(">>") return 6 end
+    if op.eq("<=") or op.eq(">=") return 2 end
+    if op.eq("==") or op.eq("!=") return 1 end
+    return 0
+end
+
+// An expression of the binary operators from `==` up to `*`, each to the left
+// of the next of its own level.
+fn Parser_parseBinary(p: *Parser) -> *ASTNode
+    mut root: *ASTNode = Parser_parseUnary(p)
+    // How many operators there are from the root down the right sides to the
+    // operand read last. Each binds tighter than the one above it, so there
+    // are never more than there are levels.
+    mut spine: i64 = 0
+    loop
+        if Parser_check(p, TokenType.Operator) == false break end
+        const level: i64 = Parser_binary_level(p.current.lexeme)
+        if level == 0 break end
+        // A line that begins with `*` continues the expression above as a
+        // product — unless it is an assignment through a pointer (one unary
+        // expression from the `*`, then `=`, Parser_line_assigns): a product
+        // is never assigned to, so `*p = y` there is the statement it reads as
+        // anywhere else.
+        if p.current.line > p.previous.line and p.current.lexeme.eq("*") and Parser_line_assigns(p)
+            break
+        end
+        const line = p.current.line
+        const op: string = p.current.lexeme
+        Parser_advance(p)
+        mut right: *ASTNode = Parser_parseUnary(p)
+        mut new_node: *ASTNode = ASTNode.new(p.arena, NodeType.BinaryOp, op, line)
+        new_node.right = right
+        // Its left side is what stands below the operators that bind looser.
+        mut above: *ASTNode = null
+        mut below: *ASTNode = root
+        mut kept: i64 = 0
+        loop
+            if kept == spine or Parser_binary_level(below.lexeme) >= level break end
+            above = below
+            below = below.right
+            kept = kept + 1
+        end
+        new_node.left = below
+        if above == null root = new_node else above.right = new_node end
+        spine = kept + 1
+    end
+    return root
+end
+
+// Is the line that begins at the cursor's `*` an assignment through a pointer?
+// It is when the parser's own grammar reads ONE unary expression from that
+// `*` — every prefix and postfix form the expression grammar has (`&`, `?`,
+// `.name`, `[…]`, `(…)`, under its own continuation rule, #982) — and `=` is
+// the next token, on the line of the token before it. Anything else after the
+// expression makes the line a product: in `* 2 == 10 x = 1 end` (a one-line
+// `if` whose condition continues here) the `=` is the body's. The expression
+// is read on a copy of the parser whose reports are kept apart, so the line
+// is then parsed for real whichever way this answers.
+fn Parser_line_assigns(p: *Parser) -> bool
+    mut q: Parser = *p
+    q.is_json_mode = true
+    q.speculative = true
+    q.errors = ErrorList.new(p.arena, 4)
+    q.panic = false
+    const before: i64 = q.error_count
+    const target: *ASTNode = Parser_parseUnary(&q)
+    if target == null or q.error_count != before return false end
+    return Parser_check(&q, TokenType.Operator) and q.current.lexeme.eq("=") and q.current.line == q.previous.line
+end
+
+fn Parser_parseLogicalAnd(p: *Parser) -> *ASTNode
+    mut node: *ASTNode = Parser_parseBinary(p)
+    loop
+        if Parser_check(p, TokenType.Keyword) and p.current.lexeme.eq("and")
+            const line = p.current.line
+            Parser_advance(p)
+            mut right: *ASTNode = Parser_parseBinary(p)
+            mut new_node: *ASTNode = ASTNode.new(p.arena, NodeType.BinaryOp, "and", line)
+            new_node.left = node
+            new_node.right = right
+            node = new_node
+        else
+            break
+        end
+    end
+    return node
+end
+
+fn Parser_parseLogicalOr(p: *Parser) -> *ASTNode
+    mut node: *ASTNode = Parser_parseLogicalAnd(p)
+    mut has_or: bool = false
+    mut has_coalesce: bool = false
+    loop
+        if Parser_check(p, TokenType.Keyword) and p.current.lexeme.eq("or")
+            has_or = true
+            if has_coalesce
+                Parser_error(p, "E_COALESCE_MIX: Cannot mix 'or' and '??' without parentheses — write `(a ?? b) or c` or `a ?? (b or c)`, whichever you mean")
+            end
+            const line = p.current.line
+            Parser_advance(p)
+            mut right: *ASTNode = Parser_parseLogicalAnd(p)
+            mut new_node: *ASTNode = ASTNode.new(p.arena, NodeType.BinaryOp, "or", line)
+            new_node.left = node
+            new_node.right = right
+            node = new_node
+        else
+            if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq("??")
+                has_coalesce = true
+                if has_or
+                    Parser_error(p, "E_COALESCE_MIX: Cannot mix 'or' and '??' without parentheses — write `(a ?? b) or c` or `a ?? (b or c)`, whichever you mean")
+                end
+                node = Parser_parseCoalesceRest(p, node)
+            else
+                break
+            end
+        end
+    end
+    return node
+end
+
+@doc(
+    purpose: "Parse `?? b ?? c …` after the left operand @field(left), with the current token on the first `??`: the chain groups to the RIGHT, `a ?? (b ?? c)`."
+    why: "A `??` default must have the type of the value it stands in for, so grouped to the left a fallback chain `a ?? b ?? c` over Results is `(a ?? b) ?? c` — a payload defaulted by a Result (E_COALESCE_TYPE) and then a value that is never missing (E_COALESCE_LHS). Grouped to the right every link but the last is a left side that can be missing and the whole tail is its default, so the chain yields the first link that is present, evaluating each one only when every link to its left was missing — the reading of Swift, C#, Kotlin and JavaScript. A left-grouped chain that typed (pointers: `p ?? q ?? r`) yields the same first present link in the same evaluation order under either grouping."
+)
+fn Parser_parseCoalesceRest(p: *Parser, left: *ASTNode) -> *ASTNode
+    if Parser_deeper(p) return left end
+    defer Parser_up(p)
+    const line = p.current.line
+    Parser_advance(p)
+    mut right: *ASTNode = Parser_parseLogicalAnd(p)
+    if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq("??")
+        right = Parser_parseCoalesceRest(p, right)
+    end
+    mut new_node: *ASTNode = ASTNode.new(p.arena, NodeType.BinaryOp, "??", line)
+    new_node.left = left
+    new_node.right = right
+    return new_node
+end
+
+fn Parser_parsePipeline(p: *Parser) -> *ASTNode
+    mut node: *ASTNode = Parser_parseLogicalOr(p)
+    loop
+        if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq("|>")
+            const line = p.current.line
+            Parser_advance(p)
+            p.pipe_rhs = true
+            mut right: *ASTNode = Parser_parseLogicalOr(p)
+            p.pipe_rhs = false
+            mut new_node: *ASTNode = ASTNode.new(p.arena, NodeType.Pipeline, "|>", line)
+            new_node.left = node
+            new_node.right = right
+            node = new_node
+        else
+            break
+        end
+    end
+    return node
+end
+
+// The expression of a contract's clause: what a closure in it is known by is its own text (ContractVerifier_expr_id).
+fn Parser_parseClause(p: *Parser) -> *ASTNode
+    const outer: bool = p.in_clause
+    p.in_clause = true
+    const e: *ASTNode = Parser_parseExpression(p)
+    p.in_clause = outer
+    return e
+end
+
+@doc(
+    purpose: "The text of the closure that was just read, whose `fn` is the token before @field(from): its tokens, one space between two and ` ; ` where a line ends."
+    why: "The tokens and not the source: a comment or a space is no change of a clause. A line's end is one, since it can end a statement."
+)
+fn Parser_written(p: *Parser, from: Lexer) -> string
+    mut lx: Lexer = from
+    mut sb: StringBuilder = StringBuilder.new(p.arena, 64)
+    sb.append("fn")
+    mut line: i64 = lx.line
+    loop
+        const t: Token = Lexer_nextToken(&lx)
+        if t.type == TokenType.EOF break end
+        if t.line > line sb.append(" ;") end
+        line = t.line
+        sb.append(" ")
+        sb.append(t.lexeme)
+        if t.line == p.previous.line and t.column == p.previous.column break end
+    end
+    return sb.build()
+end
+
+fn Parser_parseExpression(p: *Parser) -> *ASTNode
+    if Parser_deeper(p) return null end
+    const e: *ASTNode = Parser_parsePipeline(p)
+    Parser_up(p)
+    return e
+end
+
+@doc(
+    purpose: "Read the call `raw(<args>)` as the unchecked-subscript form: return its one argument, marked (ASTNode.raw_form), with every subscript written inside its parentheses marked too (ASTNode.in_raw)."
+    why: "`raw(...)` governs the subscripts WRITTEN between its parentheses and nothing else (R64 D3) — the scope `checked`/`wrapping` have for arithmetic. A closure literal's body is not governed: it runs as a callee, so the marking stops there. The form leaves no node of its own, so every analysis that walks the argument — lifetimes, const writes, mutation summaries, lvalue-ness — sees exactly the expression it would see without it."
+)
+fn Parser_rawForm(p: *Parser, call: *ASTNode) -> *ASTNode
+    if call.children.length != 1
+        mut m: string = "E_RAW_ARITY: `raw(...)` takes exactly one expression, and this one has "
+        m = m.concat(p.arena, String.fromInt(p.arena, call.children.length))
+        m = m.concat(p.arena, ". It governs the subscripts written inside its parentheses, so write it around the one expression it is meant to govern: `raw(p[i])`.")
+        Parser_errorLine(p, m, call.line)
+        return call
+    end
+    mut arg: *ASTNode = call.children[0]
+    if arg.raw_form
+        Parser_errorLine(p, "E_RAW_NOOP: `raw(raw(...))` — the inner form already governs every subscript written inside it, so the outer one governs nothing. Remove it.", call.line)
+    end
+    if Parser_check_depth(p, arg) == false return arg end
+    Parser_markRaw(arg)
+    arg.raw_form = true
+    return arg
+end
+
+@doc(
+    purpose: "Read the call `unkept(<args>)`: its one argument, a `reset` or `destroy` written with the dot and no arguments, marked (ASTAnnex.unkept, read by ASTNode_unkept), which the typechecker refuses with the rewrite (TC_check_unkept). Anything else is refused here, E_UNKEPT."
+    why: "Only the compiler's own source may write the word (LcUnkept_reading), on a free and on nothing else. In a program it is an error either way: read as a call it would be an unknown function, and say nothing of what to write."
+)
+fn Parser_unkeptForm(p: *Parser, call: *ASTNode) -> *ASTNode
+    mut arg: *ASTNode = null
+    if call.children.length == 1 arg = call.children[0] end
+    if arg == null or arg.type != NodeType.MethodCall or arg.children.length != 0 or (arg.lexeme.eq("reset") == false and arg.lexeme.eq("destroy") == false) or ASTNode_unkept(arg)
+        Parser_errorLine(p, "E_UNKEPT: `unkept(…)`: there is no word for a free that isn't checked. Write what is inside it without the word: `scratch.reset()`, `defer scratch.destroy()`, or the call that frees. If L015 then says that a callee leaves in memory the caller owns what it makes in the arena, hand that callee a holder of this function's own instead of the caller's, or take the arena as a parameter from whoever owns that memory and free nothing here.", call.line)
+        return call
+    end
+    ASTNode_annex(p.arena, arg).unkept = true
+    return arg
+end
+
+@doc(
+    purpose: "Read the call `displace(place, v)` as a call of std/'s generic `displace<T>(v: T, place: *T) -> T`: its children become `v` then `&place`, and the call is marked (ASTAnnex.displaces). Any other number of arguments is E_DISPLACE_FORM."
+    why: "The form is a store that yields what it replaced, so it is evaluated as a store is: the value, then the place. `displace(v[0], grow(&v))` finds `v[0]` after the vector has moved. The value is therefore the callee's first parameter."
+    why: "It is a call of a function with a Blitz body, so every pass that reads what a callee does — what it writes, which arena its argument ends up in — reads this one as any other, and no pass has a case for it. That the place is one an assignment takes is the typechecker's to say (TC_check_displace_place)."
+)
+fn Parser_displaceForm(p: *Parser, call: *ASTNode) -> *ASTNode
+    if call.children.length != 2
+        mut m: string = "E_DISPLACE_FORM: `displace(place, v)` takes a place and the value to store in it, and this one has "
+        m = m.concat(p.arena, String.fromInt(p.arena, call.children.length))
+        m = m.concat(p.arena, " argument(s). It stores `v` in `place` and yields the value `place` held: `const before: Vec<i64> = displace(t.rows, Vec.new(arena, 4))`.")
+        Parser_errorLine(p, m, call.line)
+        return call
+    end
+    const place: *ASTNode = call.children[0]
+    mut addr: *ASTNode = ASTNode.new(p.arena, NodeType.UnaryOp, "&", place.line)
+    addr.right = place
+    call.children[0] = call.children[1]
+    call.children[1] = addr
+    ASTNode_annex(p.arena, call).displaces = true
+    return call
+end
+
+@doc(
+    purpose: "Read the call `__move_out(place)` as the read of @field(call)'s one argument, marked (ASTAnnex.moves_out). Around anything but a binding, a field, an element or a dereference it is E_MOVE_OUT."
+    why: "std/'s containers relocate elements — a grow copies the old buffer and abandons it — and such a read leaves the place without its value, where every other read of a place leaves it whole. The word says which reads those are. It is an unchecked statement about the rest of the body, so it is std/'s alone — in any other file the name is E_MOVE_OUT too (Parser_reservedNameError); a program takes a value out of a place with `displace`."
+)
+fn Parser_moveOutForm(p: *Parser, call: *ASTNode) -> *ASTNode
+    mut arg: *ASTNode = null
+    if call.children.length == 1 arg = call.children[0] end
+    mut is_place: bool = false
+    if arg != null
+        is_place = arg.type == NodeType.Identifier or (arg.type == NodeType.BinaryOp and (arg.lexeme.eq(".") or arg.lexeme.eq("[]"))) or (arg.type == NodeType.UnaryOp and arg.lexeme.eq("*"))
+    end
+    if is_place == false
+        Parser_errorLine(p, "E_MOVE_OUT: `__move_out(...)` takes one place — a binding (`x`), a field (`x.f`), an element (`raw(p[i])`) or a dereference (`*p`) — and yields the value it holds.", call.line)
+        return call
+    end
+    ASTNode_annex(p.arena, arg).moves_out = true
+    return arg
+end
+
+// Mark every subscript under @field(n) as written inside a `raw(...)`, stopping
+// at a closure literal (its body is a callee's).
+fn Parser_markRaw(n: *ASTNode)
+    if n == null return end
+    if n.type == NodeType.FunctionLiteral return end
+    if n.type == NodeType.BinaryOp and n.lexeme.eq("[]") n.in_raw = true end
+    Parser_markRaw(n.left)
+    Parser_markRaw(n.right)
+    Parser_markRaw(n.condition)
+    Parser_markRaw(n.body)
+    Parser_markRaw(n.alt_body)
+    for i in 0 .. n.children.length
+        Parser_markRaw(n.children[i])
+    end
+end

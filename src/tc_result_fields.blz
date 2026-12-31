@@ -1,0 +1,298 @@
+// =========================================================================
+// tc_result_fields.blz — a Result's fields are read, never written
+// =========================================================================
+// A Result is `Ok(v)` or `Error(kind, text)`. `match`, `?`, `??` and the lifetime
+// model read it so: a good one's `error` is empty, and a failed one has no
+// value. `ok`, `error` and `value` are readable fields, and a program that set
+// one could make a value that is both (#1684). So a Result is made by its two
+// constructors and changed by assigning a whole one, in every file, std/
+// included.
+//
+// What reaches a field's storage and could write it:
+//   a store, by `=` or `displace`          refused
+//   a literal `Result<T> { … }`            refused
+//   the address of `ok` or `error`, written or taken by a method call
+//                                          refused, whatever the callee does
+//   the address of the payload, or of a part of it — written `&r.value`, or
+//   taken by a call for a pointer parameter (`r.value.push(x)`)
+//                                          read as a `const` binding's is: the
+//                                          argument of a function that only
+//                                          reads through that parameter
+//                                          (tc_mutparams.blz), and no other
+//
+// Defines: TC_result_field_under, TC_check_result_field, TC_check_result_address,
+//          TC_check_result_arg, TC_judge_result_arg, TC_check_result_literal
+
+import "src/contract_verifier.blz"
+import "src/parser.blz"
+import "src/scope.blz"
+import "src/tc_address.blz"
+import "src/tc_bounds.blz"
+import "src/tc_call.blz"
+import "src/tc_immutability.blz"
+import "src/tc_inferred.blz"
+import "src/tc_mutparams.blz"
+import "src/tc_typenames.blz"
+import "src/tc_typeresolve.blz"
+import "src/ty.blz"
+import "src/typechecker.blz"
+
+// Is @field(name) the name of a field a Result has?
+fn TC_result_field_name(name: string) -> bool
+    return name.eq("value") or name.eq("ok") or name.eq("error")
+end
+
+// Does the program declare a struct named `Result`? The declaration is refused
+// (T046), and what is written of a value of it is not refused again. Asked only
+// where something is about to be.
+fn TC_declares_result(tc: *TypeChecker) -> bool
+    return TC_find_struct(tc, "Result") != null
+end
+
+// Is @field(e) a field access, `e.f` or `e?.f`?
+fn TC_is_field_link(e: *ASTNode) -> bool
+    if e == null or e.type != NodeType.BinaryOp or e.right == null return false end
+    return e.lexeme.eq(".") or e.lexeme.eq("?.")
+end
+
+@doc(
+    purpose: "The access `r.ok`, `r.error` or `r.value` of a Result whose storage the place @field(e) lies in: @field(e) itself, or the access it is a value field of (`r.value.n`). Null for a place in no Result's own storage."
+    why: "A field of the payload is the payload's storage, so writing it writes the Result. The walk goes through value fields only: past a pointer, or an element of a Vec the payload holds (`r.value[0]`), the storage is another object's and the Result says what it said. The Result is seen through one pointer, as `.` and `?.` see through one."
+    why: "The names are looked for before a type is asked: most places a program writes have none of the three on their path."
+)
+fn TC_result_field_under(tc: *TypeChecker, e: *ASTNode) -> *ASTNode
+    mut named: bool = false
+    mut r: *ASTNode = e
+    loop
+        if named or TC_is_field_link(r) == false break end
+        named = TC_result_field_name(r.right.lexeme)
+        r = r.left
+    end
+    if named == false return null end
+    r = e
+    loop
+        if TC_is_field_link(r) == false return null end
+        const lt: *Ty = TC_resolve_expr_type(tc, r.left)
+        if lt == null or lt.ptrs > 1 return null end
+        if TC_result_field_name(r.right.lexeme) and TC_ty_is_result(tc, Ty_with_ptrs(tc.arena, lt, 0)) return r end
+        if lt.ptrs > 0 return null end
+        r = r.left
+    end
+end
+
+// How the store a message proposes is written, for one Result.
+//   first     what to write before it, "" for nothing
+//   target    the Result as the left side of `=`
+//   operand   the Result as the operand of `?` and of `match`
+struct ResultWay
+    first: string
+    target: string
+    operand: string
+end
+
+// The access of the outermost Result in whose own storage the access
+// @field(link) lies: @field(link) itself, unless the Result it reads is a part
+// of another's payload (`r.value.ok`). That payload is read-only too, so only
+// the outermost Result can be assigned.
+fn TC_outermost_result(tc: *TypeChecker, link: *ASTNode) -> *ASTNode
+    mut cur: *ASTNode = link
+    loop
+        const lt: *Ty = TC_resolve_expr_type(tc, cur.left)
+        if lt == null or lt.ptrs > 0 return cur end
+        const over: *ASTNode = TC_result_field_under(tc, cur.left)
+        if over == null return cur end
+        cur = over
+    end
+end
+
+// Can the value at @field(r), which is no pointer, be assigned: is it a place,
+// in storage no `const` or parameter names?
+fn TC_result_assignable(tc: *TypeChecker, r: *ASTNode) -> bool
+    mut e: *ASTNode = r
+    loop
+        const index: bool = e.type == NodeType.BinaryOp and e.lexeme.eq("[]")
+        if index == false and TC_is_field_link(e) == false break end
+        const lt: *Ty = TC_resolve_expr_type(tc, e.left)
+        if lt == null or lt.ptrs > 0 return true end
+        e = e.left
+    end
+    if e.type != NodeType.Identifier return TC_expr_is_place(tc, e) end
+    const sym: *Symbol = Scope_lookup(tc.current_scope, e.lexeme)
+    return sym == null or sym.kind != SymbolKind.Constant
+end
+
+// A name to propose for a new binding: @field(name), or the first of `name2`,
+// `name3`, … that nothing in scope has.
+fn TC_free_name(tc: *TypeChecker, name: string) -> string
+    mut out: string = name
+    mut n: i64 = 2
+    loop
+        if Scope_lookup(tc.current_scope, out) == null return out end
+        out = name.concat(tc.arena, String.fromInt(tc.arena, n))
+        n = n + 1
+    end
+end
+
+// The text of the expression @field(e) as a store would name it: `?.` yields a
+// value and is no place, `.` is the field.
+fn TC_result_text(tc: *TypeChecker, e: *ASTNode) -> string
+    return ContractVerifier_expr_str(tc.arena, e).replace(tc.arena, "?.", ".")
+end
+
+@doc(
+    purpose: "How the Result @field(r) is assigned whole, and read as an operand: by its name; through a pointer as `*p` and `(*p)`; a value that cannot be assigned — a call's result, a `const` — once bound to a `mut`."
+    why: "A message is the fix (Golden Rule 6), so what it proposes has to compile: `p?` on a pointer is E_TRY_OPERAND, and `mk(a) = Ok(v)` assigns to a temporary."
+)
+fn TC_result_way(tc: *TypeChecker, r: *ASTNode) -> ResultWay
+    const text: string = TC_result_text(tc, r)
+    const t: *Ty = TC_resolve_expr_type(tc, r)
+    if t != null and t.ptrs > 0
+        const at: string = "*".concat(tc.arena, text)
+        return ResultWay { first: "", target: at, operand: "(".concat(tc.arena, at).concat(tc.arena, ")") }
+    end
+    if TC_result_assignable(tc, r)
+        // `*p?` is `*(p?)`.
+        mut operand: string = text
+        if r.type == NodeType.UnaryOp operand = "(".concat(tc.arena, text).concat(tc.arena, ")") end
+        return ResultWay { first: "", target: text, operand: operand }
+    end
+    const c: string = TC_free_name(tc, "c")
+    const bind: string = "bind it to a `mut` first (`mut ".concat(tc.arena, c).concat(tc.arena, " = ").concat(tc.arena, text).concat(tc.arena, "`), then ")
+    return ResultWay { first: bind, target: c, operand: c }
+end
+
+// The two forms a Result of the type @field(t) takes, assigned to @field(target).
+fn TC_result_forms(tc: *TypeChecker, target: string, t: *Ty) -> string
+    mut m: string = "`".concat(tc.arena, target).concat(tc.arena, " = Error(kind, text)` or `").concat(tc.arena, target)
+    if Ty_names_result_void(t) return m.concat(tc.arena, " = Ok()`") end
+    return m.concat(tc.arena, " = Ok(x)`")
+end
+
+@doc(
+    purpose: "Why the access @field(link) of a Result is not written, and what to write instead: the sentence every refused write of one ends with."
+    why: "One rewrite per shape, each compiled by test_result_fields_ok.blz: a Result assigned whole; a payload taken out, changed and put back; and for a Result inside another's payload, the same on the outermost one."
+)
+fn TC_result_reason(tc: *TypeChecker, link: *ASTNode) -> string
+    const field: string = link.right.lexeme
+    const outer: *ASTNode = TC_outermost_result(tc, link)
+    const way: ResultWay = TC_result_way(tc, outer.left)
+    const inner_ty: *Ty = TC_resolve_expr_type(tc, link.left)
+    mut m: string = "a Result's `".concat(tc.arena, field)
+    m = m.concat(tc.arena, "` is read-only, std/ included: a Result is `Ok(v)` or `Error(kind, text)`, and `match`, `?` and `??` take a good one's `error` to be empty and a failed one to have no value. ")
+    const v: string = TC_free_name(tc, "v")
+    const x: string = TC_free_name(tc, "x")
+    const back: string = "`".concat(tc.arena, way.target).concat(tc.arena, " = Ok(").concat(tc.arena, v).concat(tc.arena, ")`")
+    mut take: string = "`mut ".concat(tc.arena, v).concat(tc.arena, " = ").concat(tc.arena, way.operand).concat(tc.arena, "?` (or `match ").concat(tc.arena, way.target)
+    take = take.concat(tc.arena, "`, and `mut ").concat(tc.arena, v).concat(tc.arena, " = ").concat(tc.arena, x).concat(tc.arena, "` under `case Ok(").concat(tc.arena, x).concat(tc.arena, ") =>`)")
+    if outer != link
+        const under: string = TC_result_text(tc, outer)
+        const part: string = v.concat(tc.arena, TC_result_text(tc, link.left).view(under.length, TC_result_text(tc, link.left).length - under.length))
+        m = m.concat(tc.arena, "This one is in the payload of another, which is read-only too, so change the outermost: ").concat(tc.arena, way.first)
+        m = m.concat(tc.arena, "take its payload out with ").concat(tc.arena, take).concat(tc.arena, ", set ").concat(tc.arena, TC_result_forms(tc, part, inner_ty))
+        return m.concat(tc.arena, ", and put it back: ").concat(tc.arena, back).concat(tc.arena, ".")
+    end
+    if field.eq("value")
+        m = m.concat(tc.arena, "To change the payload, ").concat(tc.arena, way.first).concat(tc.arena, "take it out with ").concat(tc.arena, take)
+        return m.concat(tc.arena, ", change `").concat(tc.arena, v).concat(tc.arena, "`, and put it back: ").concat(tc.arena, back).concat(tc.arena, ".")
+    end
+    m = m.concat(tc.arena, "Assign a whole one: ").concat(tc.arena, way.first)
+    return m.concat(tc.arena, TC_result_forms(tc, way.target, inner_ty)).concat(tc.arena, ".")
+end
+
+// E_READONLY_FIELD's text, after its code: @field(what) of the place @field(place), which lies
+// in the Result field @field(link).
+fn TC_result_message(tc: *TypeChecker, place: *ASTNode, link: *ASTNode, what: string) -> string
+    mut m: string = what.concat(tc.arena, ", and ")
+    if place != link
+        m = m.concat(tc.arena, "`").concat(tc.arena, ContractVerifier_expr_str(tc.arena, place)).concat(tc.arena, "` is part of `").concat(tc.arena, ContractVerifier_expr_str(tc.arena, link)).concat(tc.arena, "`: ")
+    end
+    return m.concat(tc.arena, TC_result_reason(tc, link))
+end
+
+@doc(
+    purpose: "Report the store into @field(target), by `=` or `displace`, when it is a field of a Result or a part of its payload (E_READONLY_FIELD), in any file. True when it reported."
+    why: "`r.ok = true` on an Error made a value whose `ok` is true and which carries an error's text, which neither constructor makes and every reader of a Result rules out (#1684)."
+)
+fn TC_check_result_field(tc: *TypeChecker, target: *ASTNode) -> bool
+    const link: *ASTNode = TC_result_field_under(tc, target)
+    if link == null or TC_declares_result(tc) return false end
+    const src: string = ContractVerifier_expr_str(tc.arena, target)
+    TypeChecker_error(tc, "E_READONLY_FIELD: ".concat(tc.arena, TC_result_message(tc, target, link, "`".concat(tc.arena, src).concat(tc.arena, "` is written here"))), target.line)
+    return true
+end
+
+@doc(
+    purpose: "Report the address @field(node) (`&place`) when the place is a field of a Result or a part of its payload (E_READONLY_FIELD), unless it is the payload's, written as the argument of a call to a declared function. True when it reported."
+    why: "An address is a way to write. A payload's is how a function that takes `*T` reads it (`Conf_find(&r.value, k)`), and whether the function writes through that parameter is known from its body: such an argument is left to TC_check_result_arg. Bound, stored, returned, put in a literal or handed to a closure, nothing says what is done with it."
+)
+fn TC_check_result_address(tc: *TypeChecker, node: *ASTNode) -> bool
+    const link: *ASTNode = TC_result_field_under(tc, node.right)
+    if link == null or TC_declares_result(tc) return false end
+    if node == tc.arg_node and link.right.lexeme.eq("value") and TC_result_arg_judged(tc, tc.arg_call) return false end
+    const src: string = ContractVerifier_expr_str(tc.arena, node.right)
+    TypeChecker_error(tc, "E_READONLY_FIELD: ".concat(tc.arena, TC_result_message(tc, node.right, link, "`&".concat(tc.arena, src).concat(tc.arena, "` hands out a pointer a write could go through"))), node.line)
+    return true
+end
+
+// Does the call @field(call) name a declaration whose writes through a pointer
+// parameter are known — not a struct literal, `Ok(…)`, or a closure?
+fn TC_result_arg_judged(tc: *TypeChecker, call: *ASTNode) -> bool
+    if call == null or TC_call_is_struct_literal(call) or TC_call_through_binding(tc, call) return false end
+    if call.type == NodeType.FunctionCall and TC_is_bare_result_ctor(call) return false end
+    return TypeChecker_mut_callee_name(tc, call).length > 0
+end
+
+@doc(
+    purpose: "Judge the operand @field(arg) of the call @field(call), which fills slot @field(slot) of @field(callee), when it hands over the address of a Result's field or of a part of its payload: written `&r.value`, or a place the call takes the address of (`r.value.push(x)`)."
+    why: "The address of `ok` or `error` is refused however it is taken: `r.ok.idp()` on a `self: *bool` is `&r.ok`, and a callee that returns or stores the pointer lets a later write make an Error good, which no summary of its own writes shows. A method that takes the field by value reads it."
+    why: "For the payload the question is the one a `const` binding's storage is asked (TypeChecker_const_arg_at), and is answered by the same summary of what the callee's body writes. The summary exists once inference has run, so until then the check is held."
+)
+fn TC_check_result_arg(tc: *TypeChecker, call: *ASTNode, arg: *ASTNode, callee: string, slot: i64)
+    mut place: *ASTNode = arg
+    if arg.type == NodeType.UnaryOp and arg.lexeme.eq("&") place = arg.right end
+    if TC_is_field_link(place) == false return end
+    const link: *ASTNode = TC_result_field_under(tc, place)
+    if link == null return end
+    if place != arg and link.right.lexeme.eq("value") == false return end   // TC_check_result_address reported it
+    if place == arg and TC_receiver_takes_address(tc, arg, TC_callee_param_ty(tc, callee, slot)) == false return end
+    if TC_declares_result(tc) return end
+    const src: string = ContractVerifier_expr_str(tc.arena, place)
+    mut what: string = "`".concat(tc.arena, src).concat(tc.arena, "` is passed by address to `")
+    what = what.concat(tc.arena, TC_fn_shown(tc, callee))
+    if link.right.lexeme.eq("value") == false
+        what = what.concat(tc.arena, "`, a pointer a write could go through")
+        TypeChecker_error(tc, "E_READONLY_FIELD: ".concat(tc.arena, TC_result_message(tc, place, link, what)), call.line)
+        return
+    end
+    what = what.concat(tc.arena, "`, which ")
+    const rest: string = TC_result_message(tc, place, link, "")
+    const unit: string = TC_mut_unit_of_call(tc, call, callee)
+    if tc.inferred == false
+        TC_hold(tc, HeldKind.ResultArg, call, unit, what, rest, slot)
+        return
+    end
+    TC_judge_result_arg(tc, unit, what, rest, slot, call.line)
+end
+
+@doc(
+    purpose: "The report for an operand that hands slot @field(slot) of @field(unit) a payload's address (TC_check_result_arg), when the function writes through it: @field(what), what it does, and @field(rest)."
+    why: "A function that hands the address back may be called to read (`r.value.tail().v`), so what comes back is judged where it is written (TC_const_way_through). The two texts are built where the call is met, in the scope its names are in."
+)
+fn TC_judge_result_arg(tc: *TypeChecker, unit: string, what: string, rest: string, slot: i64, line: i64)
+    if MutParamRegistry_mutates(tc.mut_params, unit, slot) == false and TC_address_row(tc, unit, slot).wrote == false return end
+    TypeChecker_error(tc, "E_READONLY_FIELD: ".concat(tc.arena, what).concat(tc.arena, "writes through it").concat(tc.arena, rest), line)
+end
+
+@doc(
+    purpose: "Report the struct literal @field(node) of the type @field(lit) when it builds a Result (E_UNION_LITERAL), in any file; a spread and `alloc` are this node too. True when it reported."
+    why: "A Result has a union's two forms and is built as one: by the constructor of the form it takes. A literal writes both halves at once, with whatever the author chose. The code is the one a union's literal has, since the rule is the same."
+)
+fn TC_check_result_literal(tc: *TypeChecker, node: *ASTNode, lit: *Ty) -> bool
+    if lit == null or lit.ptrs > 0 or TC_ty_is_result(tc, lit) == false or TC_declares_result(tc) return false end
+    mut good: string = "`Ok(v)`"
+    if Ty_names_result_void(lit) good = "`Ok()`" end
+    mut m: string = "E_UNION_LITERAL: `Result<…> { … }` builds a Result by hand — a Result is built by one of its two constructors: ".concat(tc.arena, good)
+    m = m.concat(tc.arena, ", or `Error(kind, text)`. A literal could be both, with a good `ok` over an error's text, which `match`, `?` and `??` rule out. `Ok` and `Error` take the type from the slot they are written in; where there is none, write it (`Ok<i64>(7)`).")
+    TypeChecker_error(tc, m, node.line)
+    return true
+end

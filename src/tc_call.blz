@@ -1,0 +1,2436 @@
+// Call-site validation — is this call well-formed against what the callee declares?
+//
+// One concept: everything that inspects a FunctionCall / UFCS / pipeline node and
+// answers "does this call line up with its callee's signature". Argument COUNT
+// (E_ARITY), argument TYPES (E_ARG_TYPE), the must-use rule (E_UNUSED_RESULT),
+// where the piped value and the UFCS receiver land in the parameter list, and the
+// two type-argument-context checks (E_TARG_CTX / E_RESULT_CTX) that decide whether
+// a bare generic call has something to deduce from, and the slot each argument
+// flows into (TC_arg_slot), announced before the argument is walked.
+//
+// Whether the callee EXISTS at all is the neighbouring concept and lives in
+// tc_unknown_fn.blz; this file assumes a callee and checks the fit.
+//
+// Defines: TC_call_is_struct_literal, TC_namespace_call_name,
+//   TypeChecker_is_printable_type, TC_type_arg_string, TC_initializer_call_ty,
+//   TypeChecker_generic_fn_template, TypeChecker_annotation_supplies_targs,
+//   TypeChecker_annotation_supplies_bare_targ,
+//   TypeChecker_plain_callee_name, TypeChecker_callee_return_type_node,
+//   TypeChecker_can_deduce_targs, TC_deduce_slot_type,
+//   TC_slot_targs_of, TC_call_targs,
+//   TC_arg_slot, TC_named_arg_slot, TC_named_generic_binding, TC_sig_param_slot,
+//   TC_generic_param_slot_ty, TC_pipe_lhs_slot,
+//   TypeChecker_check_bare_generic_call_named,
+//   TypeChecker_check_bare_generic_call, TypeChecker_check_bare_result_ctor,
+//   TypeChecker_check_print_arg, TypeChecker_check_struct_literal_fields,
+//   TypeChecker_check_call_arity, TypeChecker_check_call_arity_as, TC_ufcs_receiver_slot,
+//   TC_ufcs_generic_index, TypeChecker_check_ufcs_generic_arg_types, TypeChecker_check_ufcs_arg_types,
+//   TypeChecker_check_ufcs_arity, TC_ufcs_call_name, TC_subst_targs,
+//   TC_receiver_targs, TC_generic_index_by_name,
+//   TC_declared_ret_of, TC_path_text, TC_report_dropped_failure,
+//   TC_check_unused_result, TC_arg_type_class,
+//   TC_pipe_params, TC_pipe_fit, TC_pipe_inject_slot, TC_pipe_param_at,
+//   TC_pipe_fallback_slot, TC_record_pipe, TypeChecker_check_pipeline_arg_types,
+//   TypeChecker_check_arg_types
+//
+
+import "src/intrinsics.blz"
+import "src/tc_held.blz"
+import "src/tc_error_judge.blz"
+import "src/tc_error_kind.blz"
+import "src/contract_verifier.blz"
+import "src/decl_index.blz"
+import "src/pkg_qualify.blz"
+import "src/parser.blz"
+import "src/tc_emitted.blz"
+import "src/scope.blz"
+import "src/tc_callform.blz"
+import "src/tc_chain_slots.blz"
+import "src/tc_closure_types.blz"
+import "src/tc_failure.blz"
+import "src/tc_inst_effects.blz"
+import "src/tc_generated.blz"
+import "src/tc_generic_call.blz"
+import "src/tc_hints.blz"
+import "src/tc_inferred.blz"
+import "src/tc_intconv.blz"
+import "src/tc_members.blz"
+import "src/tc_operators.blz"
+import "src/tc_registries.blz"
+import "src/tc_templates.blz"
+import "src/tc_typenames.blz"
+import "src/tc_typeresolve.blz"
+import "src/tc_unknown_fn.blz"
+import "src/tc_visibility.blz"
+import "src/tc_valuepos.blz"
+import "src/ty.blz"
+import "src/typechecker.blz"
+
+@doc(
+    purpose: "Reject a call whose argument count does not match the callee's declared parameter count (E_ARITY)."
+    why: "The single most common LLM authoring mistake after a hallucinated name, and until now it fell through to GCC as 'too few arguments to function' against the generated C. Only fires when the callee has a registered signature — a plain fn, or a machine event, registered from its arm: an unknown name (variant constructor, derive-generated helper, generic instantiation) is left alone, so the check cannot produce a false positive on a synthesized callee. Struct literals share the FunctionCall node shape, so they are excluded two ways — @field(node)'s A5 brace marker (`condition`) and a FieldInit/SpreadField child."
+)
+fn TC_call_is_struct_literal(node: *ASTNode) -> bool
+    // A5 struct literal with braces: `Config {}` parses as a FunctionCall whose
+    // `condition` holds the type expr. Never a call.
+    if node.condition != null return true end
+    for i in 0 .. node.children.length
+        if node.children[i].type == NodeType.FieldInit return true end
+        if node.children[i].type == NodeType.SpreadField return true end
+    end
+    return false
+end
+
+@doc(
+    purpose: "Does the struct literal @field(lit) leave the field @field(name) out: no field initializer names it, and no spread hands it a value? Such a field takes its declared default, or zero."
+    why: "One question for every stage that fills or checks what a literal does not write — the emitted C's defaults and the checks of its zero fields (codegen), and the lowered form the lifetime checker judges (vir_lower.blz). A spread supplies every field of its source, so a literal with one leaves none out. The lowered form asked only whether the field was named, and wrote the default over the source's pointer: the checker took the copied field for a constant (#1625). A null literal — `alloc Foo {}`, which writes nothing — leaves every field out."
+)
+fn TC_literal_leaves_out(lit: *ASTNode, name: string) -> bool
+    if lit == null return true end
+    for i in 0 .. lit.children.length
+        const c: *ASTNode = lit.children[i]
+        if c == null continue end
+        if c.type == NodeType.SpreadField return false end
+        if c.type == NodeType.FieldInit and c.lexeme.eq(name) return false end
+    end
+    return true
+end
+
+@doc(
+    purpose: "Lower a namespace-form MethodCall (`String.concat`) to the C symbol it becomes (`String_concat`), or \"\" when the receiver is a value rather than a namespace."
+    why: "Mirrors codegen's rule EXACTLY — an uppercase-initial Identifier receiver that names no value is a namespace, anything else is a UFCS value receiver (CodeGen_ident_is_namespace). The distinction matters for arity: a namespace call's arguments are exactly the ones written, while a value receiver becomes a hidden FIRST argument, so treating one as the other would report an off-by-one."
+    why: "Returns \"\" rather than guessing whenever the shape is not provably a namespace call, keeping every caller on the unknown-is-silent side. @field(node)"
+)
+fn TC_namespace_call_name(tc: *TypeChecker, node: *ASTNode) -> string
+    if node.left == null return "" end
+    if node.lexeme.length == 0 return "" end
+    // One predicate decides it, shared with field access and mirrored by
+    // codegen (TC_ident_is_namespace): an uppercase-initial name that names
+    // no value.
+    // A namespace must not also be a VALUE binding — `foo.bar()` where `foo` is
+    // a variable is UFCS on a value, not a namespace call.
+    //
+    // A TYPE binding does not disqualify it. Structs, enums and machines are
+    // registered in scope under their own SymbolKind, so excluding everything
+    // found there meant `Bare.make(…)` on a declared struct answered "" — and
+    // since E_ARITY, E_ARG_TYPE, E_UNKNOWN_FN and the f-string Show check all run
+    // off the synthetic node built from this name, every one of them skipped that
+    // call. `Bare.make(1, 2, 3)` reached GCC as "too many arguments" while the
+    // identical `String.concat(a)` was diagnosed, the only difference being that
+    // `String` is not a declared type. Codegen never made this distinction: it
+    // lowers any uppercase-initial receiver to `Recv_method`.
+    if TC_ident_is_namespace(tc, node.left) == false return "" end
+    if TC_is_type_param(tc, node.left.lexeme) return TC_param_namespace_call_name(tc, node) end
+    return TC_module_member(tc, String.concat(tc.arena, node.left.lexeme.concat(tc.arena, "_"), node.lexeme))
+end
+
+@doc(
+    purpose: "The C symbol a static call on a type parameter (`T.alloc(a)` in `mk<T>`) names in the instance being walked — the bound type's member (`Hold_alloc`, `Box_i64_alloc`, `String_fromInt` for a `string`) — or \"\" in the template walk, where it names none."
+    why: "A static call on a type parameter is dependent, exactly as a call on a value typed by one (TC_receiver_is_param): each instantiation calls a different declaration, and the template names no declaration at all. Flattening the parameter's spelling gave `T_alloc`, a symbol nothing declares, reported as E_UNKNOWN_FN on correct code. The instance walk binds the parameter, so it resolves the call to the bound type's member and every check keyed on the callee runs there, against the declaration that instance calls. @field(node)"
+)
+fn TC_param_namespace_call_name(tc: *TypeChecker, node: *ASTNode) -> string
+    const bound: *Ty = TC_param_namespace_bound(tc, node)
+    if bound == null return "" end
+    const gi: i64 = TC_param_static_template(tc, bound, node.lexeme)
+    if gi >= 0 return tc.generics.names[gi] end
+    return TC_module_member(tc, String.concat(tc.arena, TC_namespace_of_ty(tc.arena, bound).concat(tc.arena, "_"), node.lexeme))
+end
+
+// The type the instance being walked binds the type parameter a static call
+// @field(node) is made on (`T` of `T.alloc(a)`), or null: in the template walk,
+// and for any call that is not one.
+fn TC_param_namespace_bound(tc: *TypeChecker, node: *ASTNode) -> *Ty
+    if tc.inst == null or TC_call_on_param_namespace(tc, node) == false return null end
+    return TC_inst_ty(tc, TC_ty(tc, node.left.lexeme))
+end
+
+@doc(
+    purpose: "The generic method template a static call on a type parameter names when the parameter is bound to the generic instance @field(bound) — `Vec_new` for `T.new(a, 4)` with `T = Vec<f64>` — or -1: a template `<Base>_<method>` of the instance's base whose parameters are the struct's, as many as @field(bound) has arguments."
+    why: "A generic struct's method template is instantiated over the struct's own parameters, and its instance is named `<Base>_<args>_<method>` (`Vec_f64_new`), the bound type's identity followed by the method: so the call on the bound type IS that template at the bound type's arguments, the binding a call on a value of the type reads off its receiver (TC_receiver_targs). Named by its identity alone, the call reached GCC as a symbol no instance was made for. A member that is no template (a declared static, the allocator synthesized for each instance) is named by the identity (TC_param_namespace_call_name). @field(method)"
+)
+fn TC_param_static_template(tc: *TypeChecker, bound: *Ty, method: string) -> i64
+    if bound == null or bound.ptrs > 0 or bound.args.length == 0 return 0 - 1 end
+    const gi: i64 = TC_generic_index_by_name(tc, TC_module_member(tc, String.concat(tc.arena, bound.base.concat(tc.arena, "_"), method)))
+    if gi < 0 return 0 - 1 end
+    if TC_method_head_len(tc, gi) == 0 return 0 - 1 end
+    if tc.generics.param_counts[gi] != bound.args.length return 0 - 1 end
+    return gi
+end
+
+// The namespace a type's static members are named under: its identifier
+// (`Hold`, `Box_i64`), and `String` for a `string`, as a receiver call names a
+// string's methods. Codegen reads it for the same call (CodeGen_namespace_text).
+fn TC_namespace_of_ty(arena: *Arena, t: *Ty) -> string
+    const ns: string = Ty_ident(arena, t)
+    if ns.eq("string") return "String" end
+    return ns
+end
+
+@doc(
+    purpose: "Does the static call @field(node) on a type parameter name, in the instance being walked, a member its bound GENERIC instance does not have — the symbol @field(name) neither declared, nor the exact name of something the instance is emitted with (its allocator, a helper it derives), nor a method template (TC_param_static_template)?"
+    why: "The admit-list E_UNKNOWN_FN reads accepts any `<Head>_<x>_<tail>` a generic method could mangle to, because a written call carries its type arguments and is checked through them; this call's name carries none, so the loose admit let `T.pick(1, 2)` with `T = Box<i64>` and a two-parameter `Box_pick<A, B>` reach GCC as `Box_i64_pick`. Asked of the name exactly as the instance is named instead."
+)
+fn TC_param_static_unknown(tc: *TypeChecker, node: *ASTNode, name: string) -> bool
+    const bound: *Ty = TC_param_namespace_bound(tc, node)
+    if bound == null or bound.args.length == 0 or name.length == 0 return false end
+    if TC_param_static_template(tc, bound, node.lexeme) >= 0 return false end
+    if Scope_lookup(tc.current_scope, name) != null return false end
+    if TC_generic_instance_of(tc, name).length > 0 return false end
+    if TC_helper_is_generated(tc, name) return false end
+    return true
+end
+
+// Is @field(node) a static call on a type parameter of the template being
+// walked (`T.alloc(a)`)? Its receiver is a namespace, never a value, in every
+// walk; only the instance walk names the declaration it calls.
+fn TC_call_on_param_namespace(tc: *TypeChecker, node: *ASTNode) -> bool
+    if node == null or node.left == null return false end
+    if TC_ident_is_namespace(tc, node.left) == false return false end
+    return TC_is_type_param(tc, node.left.lexeme)
+end
+
+// Can `print`/`println` render a value of this type? An ALLOW-list, so a type
+// nobody anticipated fails closed with a diagnostic instead of open with a C
+// error against a macro the author never typed. Enums are in (they emit as
+// their integer); pointers are out (the `_Generic` default would read the
+// address as a `string`).
+fn TypeChecker_is_printable_type(tc: *TypeChecker, t: string) -> bool
+    if t.eq("string") or Ty_is_scalar(t) return true end
+    if TC_is_enumerated(tc, t) return true end
+    return false
+end
+
+// A type annotation's arguments, comma-joined, each in canonical spelling AT
+// EVERY DEPTH: `Result<i64>` gives "i64", `HashMap<string, i64>` gives
+// "string,i64", and `Result<Vec<i64>>` gives "Vec<i64>" — not the bare "Vec",
+// which named no type a binding could be declared with. The separator matches
+// CodeGen_type_arg_string's, and for a flat list so does every component; the
+// readers that split a list (TC_ty_list) split at top-level commas only.
+fn TC_type_arg_string(tc: *TypeChecker, arg_node: *ASTNode) -> string
+    if arg_node == null return "" end
+    mut result: string = TC_canonical_type(tc, arg_node)
+    mut next: *ASTNode = arg_node.right
+    loop
+        if next == null break end
+        result = result.concat(tc.arena, ",")
+        result = result.concat(tc.arena, TC_canonical_type(tc, next))
+        next = next.right
+    end
+    return result
+end
+
+// The type an UNANNOTATED binding initialized by a plain call has: the
+// callee's declared return type, arguments included — `const r = pow_i64(5, 0)`
+// is a `Result<i64>` as surely as if it said so, and codegen declares it from
+// the type recorded from this. Null for anything else; asked before the
+// binding is defined (TypeChecker_visit_VariableDecl), so a name in the
+// initializer reads the binding it shadows.
+fn TC_initializer_call_ty(tc: *TypeChecker, init: *ASTNode) -> *Ty
+    // A struct literal's type is its initializer's (TC_adopt_initializer_type).
+    if init != null and TC_call_is_struct_literal(init) return null end
+    mut rt: *ASTNode = TypeChecker_callee_return_type_node(tc, init)
+    if rt == null or rt.left == null return null end
+    const t: *Ty = TC_denotes(tc, rt)
+    TC_canon_ty(tc, "symbol.call-ret", t, rt.line)
+    return t
+end
+
+// The `generic fn` template named `name`, or null.
+fn TypeChecker_generic_fn_template(tc: *TypeChecker, name: string) -> *ASTNode
+    if tc.program == null return null end
+    return DeclIndex_for(tc).generic_fns.get(name) ?? null
+end
+
+@doc(
+    purpose: "Does a binding's annotation NAME this template's type arguments — i.e. does it return `Base<its own type parameters>`?"
+    why: "True of every constructor (`Vec_new<T> -> Vec<T>`), which is why an annotation can supply the type arguments at all. FALSE for `assertOk<T>(r: Result<T>) -> Result<void>`, whose annotation describes the RESULT: reading type arguments off it would name `assert_ok_void` for a `Result<i64>` argument. TC_slot_targs_of draws the same line for every slot, and codegen asks it too."
+)
+fn TypeChecker_annotation_supplies_targs(tc: *TypeChecker, name: string) -> bool
+    mut g: *ASTNode = TypeChecker_generic_fn_template(tc, name)
+    if g == null return false end
+    mut rt: *ASTNode = g.body.condition
+    if rt == null or rt.left == null return false end
+    return String.eq(TC_type_arg_string(tc, rt.left), g.lexeme)
+end
+
+@doc(
+    purpose: "Does a binding's annotation supply the type argument for a template that returns its own bare type parameter — `generic fn abs<T>(x: T) -> T` under `mut m: i64 = abs(n)`?"
+    why: "A different source from the rule above: there the annotation's type ARGUMENTS are read (`Vec<i64>` gives i64), here the annotation's WHOLE type is the argument (`i64` gives i64). A bare `T` return carries no arguments to strip, so without this a `generic fn min<T>` would have to be written `min<i64>(a, b)` at every call site — the same information as a hand-monomorphized `min_i64` with more punctuation."
+    why: "Comparing the return type's NAME against the template's whole parameter list is what restricts this to a single type parameter: a two-parameter template's list is `T,U`, which no return-type name equals. So one annotation still binds the whole list and a deduction is never partial — the invariant the argument rule also rests on. TC_slot_targs_of draws the same line for every slot."
+)
+fn TypeChecker_annotation_supplies_bare_targ(tc: *TypeChecker, name: string) -> bool
+    mut g: *ASTNode = TypeChecker_generic_fn_template(tc, name)
+    if g == null return false end
+    mut rt: *ASTNode = g.body.condition
+    if rt == null or rt.left != null return false end
+    return rt.lexeme.eq(g.lexeme)
+end
+
+// The declared return-type node of a plainly-called function, or null. Codegen
+// has no twin of this: it reads the type the checker records from it, so the
+// diagnostic and the emission agree on what deduces.
+//
+// A MethodCall resolves through TC_ufcs_call_name, which answers for BOTH a
+// namespace call (`String.split(...)`) and a VALUE-receiver UFCS call
+// (`s.split(...)`, `"a".split(...)`) — the callee is `<receiver type>_<method>`
+// either way. Before this widening only the namespace half was covered, so an
+// unannotated `const parts = "a,b".split(arena, ",")` never had its type
+// ARGUMENTS recorded here (see TC_initializer_call_ty above), and a later
+// `parts.data[i]` read the field with the template's bare `T` still standing.
+fn TypeChecker_plain_callee_name(tc: *TypeChecker, call: *ASTNode) -> string
+    if call == null return "" end
+    // A call through a closure binding names no declaration, whatever
+    // function shares its name (TC_call_through_binding).
+    if TC_call_through_binding(tc, call) return "" end
+    if call.type == NodeType.FunctionCall
+        if call.left != null and call.left.left != null return "" end
+        return call.lexeme
+    end
+    return TC_ufcs_call_name(tc, call)
+end
+
+fn TypeChecker_callee_return_type_node(tc: *TypeChecker, call: *ASTNode) -> *ASTNode
+    if tc.program == null return null end
+    const cname: string = TypeChecker_plain_callee_name(tc, call)
+    if cname.length == 0 return null end
+    const f: Result<*ASTNode> = DeclIndex_for(tc).fns.get(cname)
+    if f.ok return f.value.condition end
+    return null
+end
+
+@doc(
+    purpose: "The parameter written argument @field(i) of a call fills when the call's receiver fills parameter @field(recv) — -1 for a call with no receiver: the written arguments fill the declared parameters in order, around the receiver's."
+    why: "The one mapping every pass that pairs a call's written arguments with its callee's parameters reads — deduction, the argument check, codegen's twins — so a receiver in parameter 1 (an arena-first callee, Recv_slot_rule) is paired as `String_tag(&a, s, 5)` is, not as if it always came first."
+)
+fn Call_written_param(i: i64, recv: i64) -> i64
+    if recv >= 0 and i >= recv return i + 1 end
+    return i
+end
+
+// Argument deduction restricted to one KIND of slot: a bare-`T` parameter filled
+// by a literal (@field(literal) true), or a `Base<T>` parameter filled by a typed
+// argument (false). The first slot of that kind that yields, in order. Written
+// argument `i` fills parameter Call_written_param(i, @field(recv)) — @field(recv)
+// the parameter a receiver call's receiver fills (matched on its own,
+// TC_dot_receiver_match), -1 for a call with none.
+fn TC_deduced_targs_of_kind(tc: *TypeChecker, node: *ASTNode, name: string, literal: bool, recv: i64) -> Vec<*Ty>
+    mut out: Vec<*Ty> = Vec_new<*Ty>(tc.arena, 2)
+    mut g: *ASTNode = TypeChecker_generic_fn_template(tc, name)
+    if g == null return out end
+    const params: string = g.lexeme
+    if params.length == 0 return out end
+    for ai in 0 .. node.children.length
+        const pi: i64 = Call_written_param(ai, recv)
+        if pi >= g.body.children.length break end
+        mut arg: *ASTNode = node.children[ai]
+        mut p: *ASTNode = g.body.children[pi]
+        if arg == null continue end
+        if p == null or p.condition == null continue end
+        // A BARE type parameter (`generic fn min<T>(a: T, b: T)`) filled by a
+        // LITERAL: the argument's whole type is the type argument. Mirrors
+        // CodeGen_deduce_slot — including the restriction to a literal, which is
+        // the documented rule for a bare `T` (CLAUDE.md, "A generic over a bare
+        // `T` infers its type argument").
+        if p.condition.left == null
+            if literal == false
+                if arg.type != NodeType.UnaryOp continue end
+                const pt: *Ty = TC_pointee_targ(tc, arg, TC_denotes(tc, p.condition), params)
+                if pt == null continue end
+                out.push(pt)
+                return out
+            end
+            if Ty_is_named(TC_denotes(tc, p.condition), params) == false continue end
+            const lit_t: string = ASTNode_literal_type_name(arg)
+            if lit_t.length > 0
+                out.push(TC_ty(tc, lit_t))
+                return out
+            end
+            continue
+        end
+        if literal continue end
+        if String.eq(TC_type_arg_string(tc, p.condition.left), params) == false continue end
+        const st: *Ty = TC_deduce_slot_type(tc, arg, TC_denotes(tc, p.condition))
+        if st != null return Ty_args_list(tc.arena, st) end
+    end
+    return out
+end
+
+@doc(
+    purpose: "The type argument an address-of @field(arg) (`&e`) supplies to a parameter declared `*T`: the type of `e`. Null for any other argument or slot."
+    why: "`&e` is a pointer to a value whose type is known, whatever `e` is — a binding, a field, an element — so it is a fact about `T` as `&v` is about a `*Vec<T>`, and it comes before the slot and before a literal: in `displace(flags, 0)` the place says `u8`, and `0` alone would say `i64`."
+)
+fn TC_pointee_targ(tc: *TypeChecker, arg: *ASTNode, declared: *Ty, params: string) -> *Ty
+    if Ty_is_param_pointer(declared, params) == false return null end
+    if arg == null or arg.type != NodeType.UnaryOp or arg.lexeme.eq("&") == false or arg.right == null return null end
+    // Asked of what has no address too: that is refused where the `&` is
+    // (E_ADDR_OF_VALUE), and a call left unbound would be a second error for it.
+    return TC_canonical_value_type(tc, arg.right)
+end
+
+@doc(
+    purpose: "The type @field(arg) has when it can fill a parameter declared `Base<the template's parameters>` whose base, pointer stars included, is that of @field(pslot) — or null when it cannot."
+    why: "The per-slot question of argument deduction, asked identically by all three passes. The ANSWER is the argument's resolved type — exactly what TC_record_value_type stamps on the node as value_ty, which is what codegen's CodeGen_deduce_slot reads — so the checker and both codegen passes read one type rather than three reconstructions of it. The shape gate (a binding, a call, a receiver call) is the documented set of argument shapes that carry a type."
+    why: "The base is compared WITH its stars: `*Vec<i64>` fills `v: *Vec<T>` and not `v: Vec<T>`. Comparing without them let a pointer-returning call deduce against a value parameter here while codegen, comparing with them, declined."
+    why: "An address-of of such a shape carries its operand's type one star deeper: `&v` with `v: Vec<i64>` is a `*Vec<i64>`, so it fills `*Vec<T>` exactly as a binding typed `*Vec<i64>` does. Every `*Vec<T>` / `*HashMap<K, V>` generic in std/ takes its container that way, and `Vec_sort(&v, cmp)` was E_TARG_CTX for want of this one step."
+)
+fn TC_deduce_slot_type(tc: *TypeChecker, arg: *ASTNode, pslot: *Ty) -> *Ty
+    if arg == null return null end
+    mut e: *ASTNode = arg
+    mut stars: i64 = 0
+    if e.type == NodeType.UnaryOp and e.lexeme.eq("&") and e.right != null
+        e = e.right
+        stars = 1
+    end
+    if e.type != NodeType.Identifier and e.type != NodeType.FunctionCall and e.type != NodeType.MethodCall return null end
+    mut at: *Ty = TC_canonical_value_type(tc, e)
+    if at == null or at.args.length == 0 return null end
+    if stars > 0 at = Ty_with_ptrs(tc.arena, at, at.ptrs + stars) end
+    if Ty_same_shape(at, pslot) == false return null end
+    return at
+end
+
+@doc(
+    purpose: "The type arguments the declared type @field(slot) supplies to template @field(g), canonical and comma-joined — its own arguments when @field(g) returns `Base<its type parameters>` and @field(slot) is a `Base<…>`, the whole of @field(slot) when @field(g) returns its bare parameter — or \"\" when it supplies none."
+    why: "A value that flows into a slot with a declared type is performed in that type, and a template whose return is spelled from its own type parameters is performed in exactly the instance that return names. So the slot IS the instantiation request, whichever position declares it — a binding, an assignment, an argument, a `return`, a struct-literal field, a constructor payload, a `??` default. It used to be read at two positions (a binding's annotation, a struct field) through per-position flags, so `return Vec.filled(a, 2, 5)` from a `-> Vec<u16>` function deduced `i64` from its literal and reached GCC as `returning Vec_i64 but Vec_u16 was expected`."
+    why: "Pure over the template and the slot, so codegen asks the same question of the same record (CodeGen_slot_tys) and names the instance the checker typed. A slot whose base is a `__` sentinel (`__type__`, a closure phantom) declares no type and supplies nothing."
+)
+fn TC_slot_targs_of(tc: *TypeChecker, g: *ASTNode, slot: *Ty) -> Vec<*Ty>
+    mut out: Vec<*Ty> = Vec_new<*Ty>(tc.arena, 2)
+    if g == null or g.body == null or slot == null return out end
+    if slot.base.startsWith("__") return out end
+    const params: string = g.lexeme
+    if params.length == 0 return out end
+    mut rt: *ASTNode = g.body.condition
+    if rt == null return out end
+    if rt.left == null
+        if rt.lexeme.eq(params) == false return out end
+        out.push(slot)
+        return out
+    end
+    if String.eq(TC_type_arg_string(tc, rt.left), params) == false return out end
+    // The return's base and stars against the slot's, its arguments aside.
+    if Ty_same_shape(slot, TC_denotes(tc, rt)) == false return out end
+    return Ty_args_list(tc.arena, slot)
+end
+
+@doc(
+    purpose: "The type arguments a generic call written WITHOUT them performs, for the template named @field(name): those a TYPED argument carries, else those the slot its value flows into declares, else those a LITERAL argument has; \"\" when none does."
+    why: "The one answer to \"which instance is this call\". The E_TARG_CTX gate, the call's type, the instance walk and the argument check all ask it, and codegen's two passes ask its twin (CodeGen_call_targs) in the same order, so the three passes name one instance."
+    why: "The order is how much each source KNOWS. A typed argument (`first(v)` with `v: Vec<i64>` filling `v: Vec<T>`) is a fact: any other instance would not accept it. The slot is the type the author declared for the result. A literal is only a default — `5` is an i64 because nothing said otherwise — so a `Vec<u16>` slot overrides it, and when the literal then does not fit the parameter the slot implies (`300` into a `Vec<u8>`'s `u8`), the argument check reports it at the argument (E_CONST_RANGE / E_INT_CONVERT): the conversion is judged, never made silently. A typed argument that disagrees with its slot is reported at the slot, as any value of the wrong type is. @field(call)"
+)
+fn TC_call_targs(tc: *TypeChecker, call: *ASTNode, name: string) -> Vec<*Ty>
+    return TC_call_targs_from(tc, call, name, 0 - 1)
+end
+
+// TC_call_targs for a call whose receiver fills parameter @field(recv) — -1 for
+// none — its written arguments filling the others (Call_written_param).
+fn TC_call_targs_from(tc: *TypeChecker, call: *ASTNode, name: string, recv: i64) -> Vec<*Ty>
+    if call == null return Vec_new<*Ty>(tc.arena, 1) end
+    mut slot: *Ty = null
+    if call.slot_fixed == false slot = TC_inst_ty(tc, call.slot_ty) end
+    return TC_call_targs_in(tc, call, name, slot, recv)
+end
+
+// TC_call_targs_from with the slot given explicitly — so the slot recorded
+// after the walk can be asked the same question (TC_check_slot_announced).
+fn TC_call_targs_in(tc: *TypeChecker, call: *ASTNode, name: string, slot: *Ty, recv: i64) -> Vec<*Ty>
+    mut g: *ASTNode = TypeChecker_generic_fn_template(tc, name)
+    if g == null return Vec_new<*Ty>(tc.arena, 1) end
+    const typed: Vec<*Ty> = TC_deduced_targs_of_kind(tc, call, name, false, recv)
+    if typed.length > 0 return typed end
+    const s: Vec<*Ty> = TC_slot_targs_of(tc, g, slot)
+    if s.length > 0 return s end
+    return TC_deduced_targs_of_kind(tc, call, name, true, recv)
+end
+
+// The yes/no form the E_TARG_CTX gate asks, read off the one deduction.
+fn TypeChecker_can_deduce_targs(tc: *TypeChecker, node: *ASTNode, name: string) -> bool
+    return TC_call_targs(tc, node, name).length > 0
+end
+
+// Is @field(node) a call of the generic template @field(name), written without
+// type arguments, that nothing binds — the call the E_TARG_CTX gate below
+// rejects? Asked by the gate and by the operand checks, so an expression built
+// on the call is not reported a second time for the type it therefore lacks.
+fn TC_generic_call_unbound(tc: *TypeChecker, node: *ASTNode, name: string) -> bool
+    if node.left != null and node.left.left != null return false end
+    const gi: i64 = TC_generic_index_by_name(tc, name)
+    if gi < 0 or tc.generics.is_fn[gi] != 1 return false end
+    return TypeChecker_can_deduce_targs(tc, node, name) == false
+end
+
+// E_ARG_TYPE for an argument of @field(node) whose parameter of @field(callee)
+// takes a function and that is a value: it says nothing of the type parameters
+// the function would bind, which are then not the mistake to report. Parameter
+// @field(recv) is the receiver's, -1 for none.
+fn TC_report_not_function(tc: *TypeChecker, node: *ASTNode, callee: string, recv: i64) -> bool
+    const decl: *ASTNode = TC_callee_decl(tc, callee)
+    if decl == null return false end
+    for i in 0 .. node.children.length
+        const p: i64 = Call_written_param(i, recv)
+        if p >= decl.children.length or node.children[i].type == NodeType.FunctionLiteral continue end
+        const declared: *Ty = TC_denotes(tc, decl.children[p].condition)
+        const actual: *Ty = TC_canonical_value_type(tc, node.children[i])
+        if Ty_names_fn_phantom(declared) == false or actual == null continue end
+        TCHint_arg_type(tc, callee, p, node.children[i], declared, actual, node.children[i].line)
+        return true
+    end
+    return false
+end
+
+// Is an argument of @field(node) a bare name that names nothing, or no value? It
+// is reported where it is written, and may be why the call's type arguments are
+// not known: `v.map(nope)`.
+fn TC_args_name_unknown(tc: *TypeChecker, node: *ASTNode) -> bool
+    for i in 0 .. node.children.length
+        if node.children[i].type == NodeType.Identifier and TC_mentions_unknown_name(tc, node.children[i]) return true end
+    end
+    return false
+end
+
+@doc(
+    purpose: "Reject a generic call written without type arguments where neither the slot its value flows into nor an argument supplies them (E_TARG_CTX)."
+    why: "`Vec.new(arena)` takes its type arguments from the type of the slot it flows into (TC_call_targs), so `mut v: Vec<i64> = Vec.new(arena)` names i64 once, and so does `return Vec.new(arena, 4)` from a `-> Vec<i64>` function. With no slot and no deducing argument there is nothing to read, and the call fell through to GCC as an implicit declaration of `Vec_new` — a template name that is never a C symbol, only its instances are."
+    why: "Fires only on a name that IS a registered generic template with no type arguments written, so an ordinary call is untouched."
+    why: "The message names both sources and what each lacked at THIS call — no argument of a deducing shape, and a slot that is absent or cannot supply them — and suggests an annotation only where one could: a template that does not return its own type parameter (`assertOk`) is told to take its type argument explicitly."
+)
+fn TypeChecker_check_bare_generic_call_named(tc: *TypeChecker, node: *ASTNode, name: string)
+    // A pipeline's call is judged whole, with its piped value
+    // (TC_check_pipe_generic).
+    if node == tc.pipeline_rhs return end
+    if TC_generic_call_unbound(tc, node, name) == false return end
+    if ASTNode_has_closure_arg(node) and TC_report_closure_unbound(tc, node) return end
+    if TC_args_name_unknown(tc, node) or TC_report_not_function(tc, node, name, 0 - 1) return end
+    // Two sources can supply the arguments — the slot the value flows into and
+    // an argument that carries them — and the message names what EACH lacked
+    // here, because the fix follows from which one it was. Saying "this binding
+    // has no annotation" on a line that HAS one sends the author to add what is
+    // already there; a slot that exists but cannot supply the arguments has a
+    // different fix from no slot at all; and an annotation is advice only for a
+    // template whose return an annotation can name.
+    const annot_can: bool = TypeChecker_annotation_supplies_targs(tc, name) or TypeChecker_annotation_supplies_bare_targ(tc, name)
+    mut m: string = "E_TARG_CTX: `".concat(tc.arena, name)
+    m = m.concat(tc.arena, "` is generic and no type argument was written, and neither source supplies one. An argument: none carries it — a literal fills a bare `T` parameter; a binding, a call or a receiver call typed `Base<...>` fills a `Base<T>` one, and its address `&e` a `*Base<T>` one; the address of any typed place fills a `*T` one. The slot its value flows into: ")
+    mut sty: *Ty = null
+    if node.slot_fixed == false sty = TC_inst_ty(tc, node.slot_ty) end
+    const slot: string = Ty_canonical(tc.ty_print, tc.arena, sty)
+    if slot.length > 0 and slot.startsWith("__") == false
+        // A slot whose type names nothing was reported where it is written
+        // (E_UNKNOWN_TYPE); that it cannot supply arguments is the same mistake.
+        const sbase: string = Ty_base_name(sty)
+        if TC_type_is_known(tc, sbase) == false and TC_type_is_param(tc, sty) == false return end
+        m = m.concat(tc.arena, "`").concat(tc.arena, Ty_source(tc.arena, sty)).concat(tc.arena, "` cannot supply them: ")
+        if annot_can
+            m = m.concat(tc.arena, "it is not the type `").concat(tc.arena, name)
+            m = m.concat(tc.arena, "` returns. ")
+        else
+            m = m.concat(tc.arena, "`").concat(tc.arena, name)
+            m = m.concat(tc.arena, "` does not return its own type parameter, so the declared type describes the RESULT rather than the type argument. ")
+        end
+        m = m.concat(tc.arena, "Give the call its type argument explicitly: `").concat(tc.arena, name)
+        m = m.concat(tc.arena, "<T>(...)`.")
+    elif annot_can
+        m = m.concat(tc.arena, "there is none with a declared type. Bind it with an annotation (`mut x: <Type> = ")
+        m = m.concat(tc.arena, name)
+        m = m.concat(tc.arena, "(...)`), or give the call its type argument explicitly: `").concat(tc.arena, name)
+        m = m.concat(tc.arena, "<T>(...)`.")
+    else
+        // `assertOk(r)` returns Result<void>: no annotation names its `T`, so
+        // advising one sends the author to write a binding that fails the same way.
+        m = m.concat(tc.arena, "there is none with a declared type, and none could supply them — `").concat(tc.arena, name)
+        m = m.concat(tc.arena, "` does not return its own type parameter, so a declared type describes the RESULT rather than the type argument. Give the call its type argument explicitly: `").concat(tc.arena, name)
+        m = m.concat(tc.arena, "<T>(...)`.")
+    end
+    TypeChecker_error(tc, m, node.line)
+end
+
+@doc(
+    purpose: "Reject a pipeline whose right-hand call names a generic template without its type arguments (E_TARG_CTX), naming the form with them written."
+    why: "The piped value fills the parameter whose declared type it fits (CodeGen_emit_pipeline), and a generic template's parameter types are its binding's — so which parameter the value fills and which instance the call performs are one question asked in a circle. The call was typed and instantiated without the piped value — `x |> Num.pick(3)` as `Num_pick<i64>` from its literal, with an f64 `x` — and emitted under the template's name, which GCC reported as an implicit declaration of `Num_pick`. Written type arguments decide both."
+)
+fn TC_check_pipe_generic(tc: *TypeChecker, node: *ASTNode)
+    if node == null or node.type != NodeType.Pipeline return end
+    mut rhs: *ASTNode = node.right
+    if rhs == null return end
+    mut name: string = ""
+    mut spelled: string = ""
+    if rhs.type == NodeType.FunctionCall
+        if rhs.left != null and rhs.left.left != null return end
+        name = rhs.lexeme
+        spelled = name
+    elif rhs.type == NodeType.MethodCall
+        name = TC_namespace_call_name(tc, rhs)
+        if rhs.left == null return end
+        // A static call on a type parameter is a namespace call, never a
+        // receiver one; its type arguments, where it names a template, are
+        // the bound instance's own (TC_param_static_template).
+        if TC_call_on_param_namespace(tc, rhs) return end
+        if name.length == 0
+            TC_report_pipe_receiver(tc, node)
+            return
+        end
+        spelled = rhs.left.lexeme.concat(tc.arena, ".").concat(tc.arena, rhs.lexeme)
+    end
+    if name.length == 0 return end
+    const gi: i64 = TC_generic_index_by_name(tc, name)
+    if gi < 0 return end
+    const shown: string = TC_template_display(tc, gi)
+    mut m: string = "E_TARG_CTX: a pipeline into `".concat(tc.arena, spelled)
+    m = m.concat(tc.arena, "(...)` calls the generic `").concat(tc.arena, shown)
+    m = m.concat(tc.arena, "` without its type arguments. The piped value fills the parameter its type fits, and the parameters' types are what the type arguments decide, so a pipeline's generic call takes them written: `")
+    m = m.concat(tc.arena, shown).concat(tc.arena, "(...)` with each parameter replaced by its type.")
+    TypeChecker_error(tc, m, node.line)
+end
+
+@doc(
+    purpose: "E_PIPE_RECEIVER: a pipeline whose right-hand call is a RECEIVER call (`5 |> v.push()`), naming the call with the value as its argument."
+    why: "The piped value fills the parameter its type fits among the callee's written arguments, and a receiver call already fills its first parameter with the receiver — so where the value goes is a second question with no rule behind it. Codegen lowered such a call as a bare `push(5)` and GCC reported an implicit declaration of a function the author never named. The right-hand call of a pipeline is a function or namespace call (`x |> String.concat(a, last)`); a receiver call takes the value as an argument."
+)
+fn TC_report_pipe_receiver(tc: *TypeChecker, pipe: *ASTNode)
+    mut rhs: *ASTNode = pipe.right
+    const recv: string = TC_receiver_text(tc, rhs.left, "x")
+    const val: string = TC_receiver_text(tc, pipe.left, "value")
+    mut m: string = "E_PIPE_RECEIVER: the right-hand call of a pipeline is a function or a namespace call, and `".concat(tc.arena, recv)
+    m = m.concat(tc.arena, ".").concat(tc.arena, rhs.lexeme).concat(tc.arena, "(...)` is a receiver call: its receiver already fills its first parameter, so nothing says where the piped value goes.")
+    mut h: string = "Pass the value as an argument — `".concat(tc.arena, recv).concat(tc.arena, ".").concat(tc.arena, rhs.lexeme).concat(tc.arena, "(")
+    if rhs.children.length > 0
+        h = h.concat(tc.arena, "..., ")
+    end
+    h = h.concat(tc.arena, val).concat(tc.arena, ")` with it where its parameter is — or pipe into the namespace form, `")
+    h = h.concat(tc.arena, val).concat(tc.arena, " |> <Type>.").concat(tc.arena, rhs.lexeme).concat(tc.arena, "(...)`.")
+    TypeChecker_error_with_fix(tc, m, pipe.line, TCHintAction_hint(), pipe.line, "", "", h)
+end
+
+// The prefix spelling: the callee's own lexeme is the template name.
+fn TypeChecker_check_bare_generic_call(tc: *TypeChecker, node: *ASTNode)
+    TypeChecker_check_bare_generic_call_named(tc, node, node.lexeme)
+end
+
+@doc(
+    purpose: "May argument @field(i) of the call @field(node) be a closure literal — is it passed to a parameter that takes one?"
+    why: "A closure lowers only as the argument of a `fn(...) -> R` parameter (the callee is monomorphized per call site). A plain callee answers from the slot the argument fills (TC_arg_slot) — the one the argument checks compare it against, so a pipeline's right-hand call, whose written arguments fill the slots the piped value leaves, is judged at the parameter the closure meets, not at its written index. A GENERIC callee answers from its template's parameter, and in a pipeline from whether it has one that takes a closure: a `T` takes none (`Vec_push(&v, fn ...)`), whatever it is bound to. A callee with no signature (the print and assert intrinsics) takes no closure."
+    why: "A callee that names nothing is E_UNKNOWN_FN, and there is no parameter to say the closure cannot go to: answering no added an E_CLOSURE_STORE that claimed one."
+)
+fn TC_arg_takes_closure(tc: *TypeChecker, node: *ASTNode, i: i64) -> bool
+    if node.children[i].type != NodeType.FunctionLiteral return false end
+    const name: string = TC_written_template_name(tc, node)
+    if TC_generic_index_by_name(tc, name) >= 0
+        const decl: *ASTNode = TC_settled_decl(tc, node)
+        if decl == null return true end
+        if node == tc.pipeline_rhs
+            for k in 0 .. decl.children.length
+                if Ty_names_fn_phantom(TC_denotes(tc, decl.children[k].condition)) return true end
+            end
+            return false
+        end
+        // A miscounted call is E_ARITY, and says nothing of its closure.
+        if decl.children.length != node.children.length return true end
+        return Ty_names_fn_phantom(TC_denotes(tc, decl.children[i].condition))
+    end
+    if TC_callee_unresolved(tc, name) return true end
+    return Ty_names_fn_phantom(TC_arg_slot(tc, node, i))
+end
+
+// A parameter type spelled `fn(...) -> R` — the closure phantom — in the
+// canonical spelling the signature registry records.
+fn TC_is_fn_phantom_type(t: string) -> bool
+    if t.startsWith("fn(") return true end
+    if t.startsWith(TY_FN_PHANTOM) return true end
+    return false
+end
+
+@doc(
+    purpose: "Check the assert intrinsics against the operation each lowers to: `assert(c)` is a branch on a bool, `assertEq(a, b)` / `assertNe(a, b)` a comparison of two values of one type."
+    why: "They are registered with no signature (arity -1) because codegen dispatches them on their operands' types, so the ordinary arity and argument checks never ran on them. Every mistake therefore reached GCC or, worse, compiled: `assertEq(7)` as an implicit declaration of `assertEq`, `assertEq(\"7\", 7)` inside `__blitz_streq`, a u64 against an i64 as a sign-compare error, `assert(7)` and `assertEq(true, 1)` silently passing."
+    why: "The comparison is judged by the operand KINDS the `==` table already knows (TC_op_admits), so a string, a struct and a Result each get the answer their own operator would: two strings compare by content, two values of ONE struct type compare through its `_equal` (and render through its `_toString` for the diff, so it needs both — derived by Equal and Show, or written by hand, the same stance as a hand-written `_toString` in an f-string), and a Result, a union and a machine are inspected, never compared — each told how (`?`/`??`, `.tag`, `.state`), since no deriver gives a union or machine an `_equal`. A type parameter or an unresolved operand stays silent, as everywhere else."
+)
+fn TC_check_assert_intrinsic(tc: *TypeChecker, node: *ASTNode)
+    const name: string = node.lexeme
+    const form: AssertForm = Intrinsic_assert_form(name)
+    if form == AssertForm.None return end
+    const is_bool: bool = form == AssertForm.Truth
+    mut want: i64 = 2
+    if is_bool want = 1 end
+    if node.children.length != want
+        mut m: string = "E_ARITY: '".concat(tc.arena, name)
+        m = m.concat(tc.arena, "' takes ")
+        m = m.concat(tc.arena, String.fromInt(tc.arena, want))
+        if want == 1
+            m = m.concat(tc.arena, " argument, but ")
+        else
+            m = m.concat(tc.arena, " arguments, but ")
+        end
+        m = m.concat(tc.arena, String.fromInt(tc.arena, node.children.length))
+        m = m.concat(tc.arena, " were given.")
+        TypeChecker_error(tc, m, node.line)
+        return
+    end
+    if is_bool
+        TC_check_fixed_slot(tc, node.children[0], "bool", "an `assert` condition")
+        return
+    end
+    mut a: *ASTNode = node.children[0]
+    mut b: *ASTNode = node.children[1]
+    const lty: *Ty = TC_resolve_expr_type(tc, a)
+    const rty: *Ty = TC_resolve_expr_type(tc, b)
+    const lk: string = TC_operand_kind_ty(tc, lty)
+    const rk: string = TC_operand_kind_ty(tc, rty)
+    if lk.eq("param") or rk.eq("param") return end
+    if lk.eq("unknown") or rk.eq("unknown")
+        // What it compares, and how it shows a failure, is chosen by the type.
+        mut bad: *ASTNode = a
+        if lk.eq("unknown") == false bad = b end
+        TC_report_untyped_arg(tc, bad)
+        return
+    end
+    const lt: string = Ty_canonical(tc.ty_print, tc.arena, lty)
+    const rt: string = Ty_canonical(tc.ty_print, tc.arena, rty)
+    mut why: string = ""
+    if lk.eq("string") or rk.eq("string")
+        if lk.eq(rk) == false why = "a string compares only with a string" end
+    elif lk.eq("aggregate") or rk.eq("aggregate")
+        const lb: string = Ty_base_name(lty)
+        const rb: string = Ty_base_name(rty)
+        // A union or a machine is an aggregate `==` has no meaning on and no
+        // deriver gives one: its value is a tag plus the variant's payload, so
+        // it is inspected rather than compared. The struct advice below
+        // (`@derive(Equal, Show)`) would send the author to a deriver that
+        // does not apply to it.
+        mut inspected: string = ""
+        if StringSet_contains(tc.unions, lb) or StringSet_contains(tc.machines, lb)
+            inspected = lb
+        elif StringSet_contains(tc.unions, rb) or StringSet_contains(tc.machines, rb)
+            inspected = rb
+        end
+        if inspected.length > 0
+            if StringSet_contains(tc.machines, inspected)
+                why = "a machine is not compared as a value: compare its state, `assertEq(m.state, ".concat(tc.arena, inspected)
+                why = why.concat(tc.arena, ".<State>)`")
+            else
+                why = "a union is not compared as a value: `match` on it, or compare its tag, `assertEq(u.tag, ".concat(tc.arena, inspected)
+                why = why.concat(tc.arena, ".<Variant>)`")
+            end
+        elif lk.eq(rk) == false or lb.eq(rb) == false
+            why = "a struct compares only with a value of the same struct"
+        else
+            // Derived, or written by hand with the derived signature
+            // (E_STANDIN_SIG holds a hand-written one to it where it is declared).
+            const has_eq: bool = TC_asks_helper(tc, lb, "Equal", node.line)
+            const has_show: bool = TC_asks_helper(tc, lb, "Show", node.line)
+            // Compared through `_equal`, shown on failure through `_toString`:
+            // both are calls of the emitted program.
+            TC_emit_assert_calls(tc, node, lb, has_eq, has_show)
+            if has_eq == false or has_show == false
+                why = "a struct is compared through its `".concat(tc.arena, lb)
+                why = why.concat(tc.arena, "_equal` and shown in the failure through its `")
+                why = why.concat(tc.arena, lb)
+                why = why.concat(tc.arena, "_toString`, so it needs both: `@derive(Equal, Show)`, or its own `")
+                why = why.concat(tc.arena, TC_helper_signature(tc, lb, "_equal")).concat(tc.arena, "` and `")
+                why = why.concat(tc.arena, TC_helper_signature(tc, lb, "_toString")).concat(tc.arena, "`")
+            end
+        end
+    elif TC_op_admits("==", lk, rk) == false
+        why = TC_op_fix_for(tc, "==", lk, lty)
+        if why.length == 0 why = TC_op_fix_for(tc, "==", rk, rty) end
+        if why.length == 0 why = "the two operands must be values `==` compares: two numbers, two bools or two pointers" end
+    elif TC_comparable(tc, lty, rty) == false
+        // The `==` rule's other half: its operands are values of ONE type.
+        why = "two values of different types are never the same value — two pointers compare when they point to the same type, two enums when they are the same enum"
+    elif lk.eq("int") and rk.eq("int") and TC_is_untyped_const(a) == false and TC_is_untyped_const(b) == false
+        const li: string = TC_enum_as_int(tc, lt)
+        const ri: string = TC_enum_as_int(tc, rt)
+        if Ty_int_width(li) > 0 and Ty_int_width(ri) > 0 and Ty_is_unsigned(li) != Ty_is_unsigned(ri)
+            TC_d4_mixed_sign(tc, node, li, ri)
+            return
+        end
+    end
+    if why.length == 0 return end
+    mut m: string = "E_ASSERT_OPERANDS: `".concat(tc.arena, name)
+    m = m.concat(tc.arena, "` compares `")
+    m = m.concat(tc.arena, TC_ty_display(tc, lty))
+    m = m.concat(tc.arena, "` with `")
+    m = m.concat(tc.arena, TC_ty_display(tc, rty))
+    m = m.concat(tc.arena, "`, which it cannot: ")
+    m = m.concat(tc.arena, why)
+    m = m.concat(tc.arena, ".")
+    TypeChecker_error(tc, m, node.line)
+end
+
+@doc(
+    purpose: "E_VOID_VALUE: a call of a runtime FFI builtin with no return type — the preamble's C `void` function — anywhere but as a statement (TypeChecker.stmt_call)."
+    why: "Such a call has no value of any type: `takes_i64(Random_seed())`, `Random_seed()?` and `const x = Random_seed()` reached GCC or codegen with a value C never produces (#651). A Blitz function or an `@extern` binding written with no return type is not this case — its call is the `Result<void>` it is emitted as (TC_noreturn_kind). A statement is the call itself, a deferred one, or a pipeline's right-hand call written as a statement; a `?` or `_ =` on it asks for its value, and is reported here too. @field(node) @field(name)"
+)
+fn TC_check_void_value(tc: *TypeChecker, node: *ASTNode, name: string)
+    if node == tc.stmt_call return end
+    if TC_noreturn_kind(tc, name) != TC_NORET_C_VOID return end
+    mut m: string = "E_VOID_VALUE: `".concat(tc.arena, TC_call_spelled(tc, node, name))
+    m = m.concat(tc.arena, "(...)` returns nothing — it is a runtime C function declared with no return type — so its call is a statement, with no value to use here.")
+    TypeChecker_error_with_fix(tc, m, node.line, TCHintAction_hint(), node.line, "", "", "Call it on a line of its own. A function written in Blitz (or bound with `@extern`) with no return type is a `Result<void>` and can be used as one; this one is the runtime's own C function.")
+end
+
+@doc(
+    purpose: "Reject a bare Ok(...)/Error(...) written where neither its slot nor the enclosing body declares a Result to give it a payload type (E_RESULT_CTX), and an `Ok` operand where that Result is `Result<void>` (E_OK_VOID_ARG)."
+    why: "The type argument is read off the Result the slot the value flows into declares — a parameter, an annotated binding, an assignment's target, a field, a payload, a `return` — else off the innermost enclosing body's declared Result return, a closure's own inside a closure (TC_bare_result_ctx_ty). So `Ok<i64>(v)` inside `fn f() -> Result<i64>` restates the signature, and `show(Error(\"x\"))` builds the `Result<i64>` that `show` declares, in any body. Where neither declares a Result there is nothing to read, and the call previously fell through to GCC as an implicit declaration of `Ok` — naming a symbol the author never wrote."
+    why: "Only the BARE spelling reaches here: the parser mangles a written `Ok<i64>` to `Ok_i64`, so an explicit type argument is unaffected and still works anywhere."
+)
+fn TypeChecker_check_bare_result_ctor(tc: *TypeChecker, node: *ASTNode)
+    const name: string = node.lexeme
+    if name.eq("Ok") == false and name.eq("Error") == false return end
+    const ret: *Ty = TC_bare_result_ctx_ty(tc, node)
+    // The Result came from a slot other than the body's own return — a
+    // parameter, a binding, a field — so a diagnostic about it names the slot.
+    const from_slot: bool = Ty_eq(ret, TC_written_ty(tc, TC_result_ctx_node(tc))) == false
+    mut owner: string = "'".concat(tc.arena, tc.current_func)
+    owner = owner.concat(tc.arena, "'")
+    if tc.closure_depth > 0 owner = "the closure" end
+    // Asked of the base (TC_ty_is_result): `Result<i64>`, and the pre-mangled
+    // `Result_void` a missing return is recorded as.
+    const is_result: bool = TC_ty_is_result(tc, ret)
+    const is_void: bool = Ty_names_result_void(ret)
+    if is_result
+        // `Ok`'s operand IS the payload, and `Result<void>` declares none — so
+        // a written operand has nowhere to go. Codegen sequences it for its
+        // effect and drops the value (which is what a monomorphized
+        // `Ok<R>(f())` at R=void needs), and that drop must not be silent when
+        // the author wrote the payload themselves.
+        if name.eq("Ok") and node.children.length > 0 and is_void
+            mut v: string = "E_OK_VOID_ARG: ".concat(tc.arena, owner)
+            v = v.concat(tc.arena, " returns `Result<void>`, which carries no payload, so this value would be computed and then discarded. Fix: write `Ok()`, or declare the payload the value has — `-> Result<T>`.")
+            if from_slot
+                v = "E_OK_VOID_ARG: this `Ok(...)` flows into a `Result<void>`, which carries no payload, so this value would be computed and then discarded. Fix: write `Ok()`, or declare the payload the value has — `Result<T>` — where that `Result<void>` is declared."
+            end
+            TypeChecker_error(tc, v, node.line)
+        end
+        return
+    end
+    mut m: string = "E_RESULT_CTX: `".concat(tc.arena, name)
+    m = m.concat(tc.arena, "(...)` takes its type argument from the `Result<T>` its position declares — a parameter, an annotated binding, a field — or else from the enclosing function's declared `Result<T>` return; this position declares none, and ")
+    m = m.concat(tc.arena, owner)
+    m = m.concat(tc.arena, " does not declare one. Annotate the binding (`const r: Result<T> = ...`), give the function a `-> Result<T>` return type, or write the type argument explicitly as `")
+    m = m.concat(tc.arena, name)
+    m = m.concat(tc.arena, "<T>(...)`.")
+    TypeChecker_error(tc, m, node.line)
+end
+
+// The four type-dispatched print intrinsics: print/println (stdout) and
+// their stderr twins eprint/eprintln. One predicate so the two call sites
+// that special-case them (arg-type coercion, E_PRINT_ARG) can't drift apart
+// on which names belong to the family.
+fn TC_is_print_family(name: string) -> bool
+    if name.eq("print") return true end
+    if name.eq("println") return true end
+    if name.eq("eprint") return true end
+    if name.eq("eprintln") return true end
+    return false
+end
+
+@doc(
+    purpose: "Reject a print/println (or its stderr twin eprint/eprintln) argument the type-dispatched macro cannot render (E_PRINT_ARG)."
+    why: "One print and one println take every scalar and string, dispatching on the C type via _Generic, and the call is checked here: a macro with an EMPTY typechecker signature lets an argument it cannot render reach GCC as 'request for member data in something not a structure', naming preamble.h and a macro the author never wrote. eprint/eprintln share the exact same macro shape (stderr instead of stdout), so they share this one checker rather than a duplicated copy."
+    why: "An allow-list, and silent when the argument type does not resolve: an unresolved expression is never reported, matching the conservative stance E_ARG_TYPE takes. A struct/union/machine value is the case worth naming, and the fix is an f-string — the one place that already renders aggregates, via @derive(Show)."
+    why: "Zero arguments is rejected here too. `fn println()` in std/io.blz is an arity-exempt FFI stub, not an advertised zero-argument form, so the call reached GCC as `_Generic` over nothing. `println(\"\")` already prints a blank line, so admitting a second spelling would buy no capability."
+)
+fn TypeChecker_check_print_arg(tc: *TypeChecker, node: *ASTNode)
+    const name: string = node.lexeme
+    if TC_is_print_family(name) == false return end
+    if node.children.length == 0
+        mut z: string = "E_PRINT_ARG: '".concat(tc.arena, name)
+        z = z.concat(tc.arena, "' needs one argument — the empty parameter list on its std/io.blz declaration is an FFI stub, not a zero-argument form, and the call expands to a type dispatch over nothing. Fix: `")
+        z = z.concat(tc.arena, name)
+        z = z.concat(tc.arena, "(\"\")` for a blank line.")
+        TypeChecker_error(tc, z, node.line)
+        return
+    end
+    if node.children.length > 1
+        // The Python/JS/printf prior: `println("total: {}", n)` or
+        // `println("a", n, "b")`. There is no format string — a call with
+        // more than one argument used to reach GCC as "too many arguments to
+        // function '__blitz_pln_str'" against the macro expansion, naming a
+        // preamble helper the author never wrote. The line it meant is built
+        // as one f-string from the author's own arguments.
+        const form: string = TC_print_fstring_form(tc, node)
+        mut mm: string = "E_PRINT_ARG: '".concat(tc.arena, name)
+        mm = mm.concat(tc.arena, "' prints exactly one value, but ")
+        mm = mm.concat(tc.arena, String.fromInt(tc.arena, node.children.length))
+        mm = mm.concat(tc.arena, " were given — there is no printf-style format string. Build the line as one f-string: `")
+        mm = mm.concat(tc.arena, form)
+        mm = mm.concat(tc.arena, "`.")
+        mut pexpl: string = "Or print the pieces one call each: `print(...)` for all but the last, `println(...)` for the last."
+        if TC_arena_in_scope(tc).length == 0
+            pexpl = "An f-string allocates its result, and no arena is in scope here: ".concat(tc.arena, TC_arena_take_here(tc)).concat(tc.arena, ". Without one, print the pieces one call each: `print(...)` for all but the last, `println(...)` for the last.")
+        end
+        TypeChecker_error_with_fix(tc, mm, node.line, TCHintAction_hint(), node.line, "", form, pexpl)
+        return
+    end
+    if node.children.length != 1 return end
+    const t: *Ty = TC_resolve_expr_type(tc, node.children[0])
+    if t == null
+        // `print` chooses its rendering by the type.
+        TC_report_untyped_arg(tc, node.children[0])
+        return
+    end
+    if TypeChecker_is_printable_type(tc, Ty_plain_name(t)) return end
+    // A type parameter is opaque in its template's walk: whether it prints is
+    // asked again in each instance walk, with the type bound.
+    if TC_ty_is_param(tc, t) return end
+    // The argument's own name (an unresolvable call, a binding built on one)
+    // already has its report; calling whatever placeholder type it resolved
+    // to an "aggregate" here would be the same mistake reported twice, in the
+    // wrong words.
+    if TC_mentions_unknown_name(tc, node.children[0]) return end
+    mut m: string = "E_PRINT_ARG: '".concat(tc.arena, name)
+    m = m.concat(tc.arena, "' takes one scalar or string, but this argument is '")
+    m = m.concat(tc.arena, Ty_source(tc.arena, t))
+    m = m.concat(tc.arena, "', which has no single text. Fix: ")
+    const fix: string = TC_text_fix(tc, t)
+    if fix.length > 0
+        m = m.concat(tc.arena, fix)
+    else
+        m = m.concat(tc.arena, "write it in an f-string, `").concat(tc.arena, TC_print_fstring_form(tc, node))
+        m = m.concat(tc.arena, "`, which renders a struct through its @derive(Show).")
+    end
+    TypeChecker_error(tc, m, node.line)
+end
+
+// Report @field(arg), an argument with no type of a builtin that does what the type
+// says; silent where the lack of one has its diagnostic (TC_untyped_has_reason).
+fn TC_report_untyped_arg(tc: *TypeChecker, arg: *ASTNode)
+    if TC_untyped_has_reason(tc, arg) == false TCHint_slot_value_untyped(tc, arg, TC_canonical_value_type(tc, arg), null) end
+end
+
+// The type a struct literal's field value is converted to. For a GENERIC
+// instance (`Box<u32> { v: 9 }`) the declaration spells the template's
+// parameter (`v: T`), which names no type outside the template, so it is
+// substituted with the literal's own type arguments — the ones written in its
+// type expression, the same carrier the literal's C type is mangled from.
+fn TC_literal_field_slot(tc: *TypeChecker, node: *ASTNode, want_t: string) -> string
+    if node.condition == null or node.condition.left == null return want_t end
+    mut tmpl: *ASTNode = TC_generic_struct_def(tc, Ty_base_name(TC_denotes(tc, node.condition)))
+    if tmpl == null return want_t end
+    const targs: Vec<*Ty> = TC_written_tys(tc, node.condition.left)
+    if targs.length == 0 return want_t end
+    return Ty_canonical(tc.ty_print, tc.arena, TC_subst_targs(tc, tmpl.lexeme, targs, TC_ty(tc, want_t)))
+end
+
+@doc(
+    purpose: "The slot field @field(field) of the struct literal @field(node) gives its value: the field's declared type, arguments included, under the literal's own type arguments (`HashMap<i64,bool>` for `map: HashMap<T, bool>` in `SetLike<i64> { ... }`); \"\" when the type has no such field."
+    why: "The one slot both passes read. TypeChecker_check_struct_literal_fields records it on the value (slot_ty), and a constructor written there reads its type arguments off the same record in the checker (TC_call_targs) and in codegen (CodeGen_call_targs) — so the gate and the emitted name cannot disagree."
+    why: "It used to be two answers. The gate read the RAW declaration and said yes to a generic struct's `map: HashMap<T, bool>`, while codegen re-read the declaration, found no plain StructDef, and named no instance: `SetLike<i64> { map: HashMap.new(a, 8) }` reached GCC as an implicit declaration of `HashMap_new`. And the recorded slot was the BASE alone (`HashMap`), which carries no arguments to read. Read through the literal's arguments, a field declared as a bare parameter supplies them too (`v: T` in `Box<Vec<i64>>`)."
+)
+fn TC_literal_field_slot_type(tc: *TypeChecker, node: *ASTNode, field: string) -> string
+    if TC_type_lacks_field(tc, node.lexeme, field) return "" end
+    const declared: string = TC_struct_field_canonical_type(tc, node.lexeme, field)
+    if declared.length == 0 return "" end
+    return TC_literal_field_slot(tc, node, declared)
+end
+
+@doc(
+    purpose: "Reject a struct literal that names a field the struct does not declare (T051)."
+    why: "The write half of T049. `P { x: 1, zz: 9 }` reached GCC as `'P' has no member named 'zz'` — against the emitted C's struct, with no fix offered. Reading `p.zz` has been diagnosed since T049; writing it in the literal was the half still leaking."
+    why: "Reuses TC_struct_lacks_field, which answers false for an out-of-file or generic struct, so imported and instantiated types never false-positive. Non-FieldInit children — a `...spread` source — carry no field name and are skipped."
+)
+fn TypeChecker_check_struct_literal_fields(tc: *TypeChecker, node: *ASTNode)
+    const sname: string = node.lexeme
+    // The literal's own TYPE NAME is a type position like any annotation. A
+    // generic instantiation (`Pair<i64> { ... }`) arrives pre-mangled, and the
+    // parser recognised it only because its base is a registered template, so
+    // its written type arguments are what is left to check (TC_check_call_type_args).
+    const has_targs: bool = node.left != null and node.left.left != null
+    // A literal NAMES its type, so the type's visibility is asked here as at
+    // any annotation — `Hidden { v: 1 }` and `alloc Hidden {...}` built a
+    // private struct from another directory with nothing said.
+    if has_targs
+        TC_check_name_visibility(tc, TC_mangled_type_template(tc, sname), node.line)
+    else
+        TC_check_name_visibility(tc, sname, node.line)
+    end
+    if has_targs == false
+        if TC_type_name_resolves(tc, sname) == false
+            TC_report_unknown_type(tc, sname, node.line)
+            return
+        end
+        // A generic struct's literal must carry its type arguments: the
+        // literal is emitted as `(Pair_i64){...}`, and with none there is no
+        // instantiation to name — `Pair { ... }` reached GCC as `'Pair' undeclared`.
+        if TC_generic_type_arity(tc, sname) > 0
+            TC_check_type_arg_count(tc, sname, null, node.line, true)
+            return
+        end
+    else
+        // Arguments written: the parser mangled them into the lexeme after the
+        // template's own name, so the template is the longest registered
+        // generic-struct name the lexeme extends, and its count is checked
+        // against what was written.
+        const lit_tmpl: string = TC_mangled_type_template(tc, sname)
+        if lit_tmpl.length > 0
+            TC_check_type_arg_count(tc, lit_tmpl, node.left.left, node.line, true)
+        end
+    end
+    for i in 0 .. node.children.length
+        mut f: *ASTNode = node.children[i]
+        if f == null continue end
+        // A `...spread` source is a language-fixed slot: the literal's own
+        // struct type, since the spread copies every field across. Nobody was
+        // asking, so `P { ...2.7 }` left the front end clean and reached GCC as
+        // "near initialization for 'p'" — the C initializer, not the source.
+        // Same predicate as the FieldInit case below, so a spread and a field
+        // cannot disagree about what fits.
+        if f.type == NodeType.SpreadField
+            if TC_type_is_known(tc, sname)
+                TC_note_slot(tc, f.left, sname)
+                const src_t: *Ty = TC_canonical_value_type(tc, f.left)
+                if TC_types_assignable(tc, TC_ty(tc, sname), src_t) == false
+                    TCHint_fixed_slot_type(tc, "a `...` spread source", TC_ty(tc, sname), src_t, node.line)
+                end
+            end
+            continue
+        end
+        if f.type != NodeType.FieldInit continue end
+        if f.lexeme.length == 0 continue end
+        // The field EXISTS: check the value against its declared type. This is
+        // the fourth position a value meets a declared type, and it was the one
+        // nobody checked — `P { n: 2.7 }` bound 2 in silence while the same
+        // value in a local, an argument or a return was rejected. Same
+        // predicate, so the four cannot disagree about what fits.
+        // The same predicate a field READ asks (T049), which knows the field
+        // set of every type whose set the language fixes — a scalar has none,
+        // `string` has data/length, a union tag/payload — and not only of an
+        // in-file StructDef. The narrower struct-only question answered "no
+        // opinion" for `i64 { a: 1 }` and `alloc i64 { a: 1 }`, which reached
+        // GCC as "field name not in record or union initializer".
+        if TC_type_lacks_field(tc, sname, f.lexeme) == false
+            // The declaration spells the STRUCT's parameters (`key: K`), so
+            // the slot is that type under the literal's OWN type arguments,
+            // matched to those parameters by position. Only then may an
+            // enclosing template's binding apply (TC_types_assignable does
+            // that) — to the names the literal's arguments spell. Applied to
+            // the raw declaration it bound `K` by the template's `K`, so
+            // `Entry<V, K> { key: e.val }` inside `swap<K, V>` was checked
+            // as if the literal were `Entry<K, V>`.
+            const want_t: string = TC_literal_field_slot_type(tc, node, f.lexeme)
+            TC_note_slot(tc, f.left, want_t)
+            const got_t: *Ty = TC_canonical_value_type(tc, f.left)
+            // The declared side must be a type this unit can NAME. On a generic
+            // template a field may be declared as a type PARAMETER (`second: B`),
+            // which is not a type at all — and TC_types_assignable answers about
+            // it anyway, because its "`string` is only itself" rule fires before
+            // any known-ness test and so rejected `B <- string`. Asking here
+            // keeps that rule correct for the two-known-types case it was
+            // written for, instead of loosening it for every caller.
+            const want_ty: *Ty = TC_ty(tc, want_t)
+            if TC_slot_type_is_known(tc, want_ty)
+                if TC_value_slot_assignable(tc, want_ty, got_t) == false
+                    TCHint_field_init_type(tc, sname, f.lexeme, want_ty, got_t, node.line)
+                end
+            end
+            continue
+        end
+        // The literal's type as written (`Vec_box<i64>`, the parser's type
+        // node), never its instance's C name.
+        mut shown: string = sname
+        if node.condition != null and node.condition.left != null shown = Ty_source(tc.arena, Ty_of_written(tc.arena, node.condition)) end
+        mut m: string = "T051: '".concat(tc.arena, shown)
+        m = m.concat(tc.arena, "' has no field '")
+        m = m.concat(tc.arena, f.lexeme)
+        if StringSet_contains(tc.machines, sname)
+            // A machine literal that DOES set its state (else E_MACHINE_STATE
+            // answered first): the extra field is the whole mistake.
+            m = m.concat(tc.arena, "', so this literal cannot set it: a machine's one field is `state`. Fix: delete it — `")
+            m = m.concat(tc.arena, sname).concat(tc.arena, " { state: … }` is the whole literal.")
+        elif TC_find_struct(tc, sname) == null
+            m = m.concat(tc.arena, "', so this literal cannot set it: a `Name { field: value }` literal builds a struct, and '")
+            m = m.concat(tc.arena, shown)
+            m = m.concat(tc.arena, "' is not one. Fix: write the value itself, or name a struct type.")
+        else
+            m = m.concat(tc.arena, "', so this literal cannot set it. Fix: correct the spelling, or add the field to the struct.")
+        end
+        TypeChecker_error(tc, m, node.line)
+    end
+end
+
+fn TypeChecker_check_call_arity(tc: *TypeChecker, node: *ASTNode) -> bool
+    return TypeChecker_check_call_arity_as(tc, node, node.lexeme)
+end
+
+@doc(
+    purpose: "E_ARITY for a plain or namespace call (@field(spelled) is the callee as written — `f` or `Ns.f`). Answers true when it reported, so the caller skips the per-argument type check that would pair arguments against the wrong slots."
+    why: "The count is read off the callee's declaration wherever one exists: the signature registry for a plain fn, and — when the name is a generic TEMPLATE called without type arguments (`Vec.new()`, `Vec_new(a)`) — the template's own arity. Arity does not depend on type arguments, yet a template call that wrote none bailed before counting, so `Vec.new()` reached GCC as 'too few arguments to function Vec_i64_new'."
+    why: "The print family is excluded: its declaration is an arity-exempting stub, and TypeChecker_check_print_arg answers its count (E_PRINT_ARG) with the f-string form."
+)
+fn TypeChecker_check_call_arity_as(tc: *TypeChecker, node: *ASTNode, spelled: string) -> bool
+    if TC_call_is_struct_literal(node) return false end
+    if TC_is_print_family(node.lexeme) return false end
+    // (One with its type arguments written is counted against its template, by the
+    // check that reads them: TC_check_generic_call.)
+    if TC_generic_call_targs(node) != null return false end
+    // A call through a closure parameter is counted against its signature —
+    // the binding first, since it shadows a function of its name.
+    mut sig: *ASTNode = TC_closure_param_sig(tc, node.lexeme)
+    mut want: i64 = 0 - 1
+    if sig != null
+        want = sig.children.length
+    else
+        want = FnSigRegistry_arity(tc.fn_sigs, node.lexeme)
+        if want < 0
+            const gi: i64 = TC_generic_index_by_name(tc, node.lexeme)
+            if gi >= 0 want = tc.generics.arities[gi] end
+        end
+    end
+    if want < 0 return false end
+    mut got: i64 = node.children.length
+    // `x |> f(a)` writes one argument fewer: codegen injects the piped value.
+    if node == tc.pipeline_rhs
+        got = got + 1
+    end
+    if got == want return false end
+    if sig != null
+        TCHint_closure_arity(tc, node.lexeme, sig, want, got, node.line)
+        return true
+    end
+    TCHint_arity(tc, node.lexeme, spelled, want, got, 0 - 1, node.line)
+    return true
+end
+
+// E_ARITY for a call through the closure parameter @field(name), whose written
+// signature @field(sig) declares @field(want) parameters.
+fn TCHint_closure_arity(tc: *TypeChecker, name: string, sig: *ASTNode, want: i64, got: i64, line: i64)
+    mut m: string = "E_ARITY: '".concat(tc.arena, name)
+    m = m.concat(tc.arena, "' takes ").concat(tc.arena, String.fromInt(tc.arena, want))
+    if want == 1
+        m = m.concat(tc.arena, " argument, but ")
+    else
+        m = m.concat(tc.arena, " arguments, but ")
+    end
+    m = m.concat(tc.arena, String.fromInt(tc.arena, got)).concat(tc.arena, " were given.")
+    mut expl: string = "It is a closure parameter, declared `".concat(tc.arena, name)
+    expl = expl.concat(tc.arena, ": ").concat(tc.arena, TC_closure_sig_display(tc, sig)).concat(tc.arena, "`.")
+    TypeChecker_error_with_fix(tc, m, line, TCHintAction_hint(), line, "", "", expl)
+end
+
+// The closure signature @field(sig) as written: `fn(i64, string) -> bool`.
+fn TC_closure_sig_display(tc: *TypeChecker, sig: *ASTNode) -> string
+    mut s: string = "fn("
+    for i in 0 .. sig.children.length
+        if i > 0 s = s.concat(tc.arena, ", ") end
+        s = s.concat(tc.arena, TC_ty_display(tc, TC_closure_param_ty(tc, sig, i)))
+    end
+    s = s.concat(tc.arena, ")")
+    if sig.condition != null
+        s = s.concat(tc.arena, " -> ").concat(tc.arena, TC_ty_display(tc, TC_written_ty(tc, sig.condition)))
+    end
+    return s
+end
+
+@doc(
+    purpose: "The parameter a dot-form call's receiver fills, given what the callee's declaration says about parameters 0 and 1 (@field(sig), RecvSig — computed once per signature), the receiver's type (@field(recv)), and whether the callee's parameter 1 takes that receiver (@field(p1_takes)): 1 when parameter 0 is an arena (`*Arena`) the receiver is not and parameter 1 takes the receiver — the arena-first shape, `s.concat(a, x)` lowering to `String_concat(a, s, x)` — and 0 otherwise."
+    why: "One rule for every callee and every receiver kind, read off the declaration: the checker for a plain callee (TC_ufcs_receiver_slot) and a generic template (TC_generic_recv_slot), and codegen's emission (CodeGen_recv_slot, CodeGen_dot_recv_slot), so the slot a call is checked in is the slot it is lowered in. It used to be three rules — the checker hoisted only a `string` receiver of a plain callee, codegen any receiver of a plain callee, and a generic template none — so `s.tag(&a, 5)` on `String_tag<T>(a: *Arena, s: string, x: T)` was checked and bound with the receiver in parameter 0, and `b.put(&a, 7)` on a struct reached GCC as an implicit declaration."
+    why: "An arena receiver fills parameter 0 even of an arena-first callee: `a.reset()` on `Arena_reset(a: *Arena)` is the arena's own method, not one hoisted past it."
+)
+fn Recv_slot_rule(sig: *RecvSig, recv: *Ty, p1_takes: bool) -> i64
+    if sig == null or sig.arena_first == false return 0 end
+    if p1_takes == false return 0 end
+    if Ty_base_name(recv).eq("Arena") return 0 end
+    return 1
+end
+
+@doc(
+    purpose: "The parameter slot dot-form call @field(node)'s RECEIVER fills in the callee it resolved to, @field(name): Recv_slot_rule over the callee's declared parameters — a generic template's through TC_generic_recv_slot."
+    why: "`v.push(x)` lowers receiver-first; an arena-first callee hoists its arena ahead of the receiver (`s.concat(a, x)` is `String_concat(a, s, x)`), so the receiver lands in slot 1 and written argument 0 stays in slot 0. Every check that pairs written arguments with declared parameters — types, arity, mutation, the unknown-name and missing-arena hints — reads the slot here, and codegen lowers by the same rule."
+)
+fn TC_ufcs_receiver_slot(tc: *TypeChecker, node: *ASTNode, name: string) -> i64
+    if node == null or node.left == null return 0 end
+    // A callee whose parameter 0 is no arena takes its receiver there; most do,
+    // and that is read off the declaration before the receiver is resolved.
+    const sig: *RecvSig = FnSigRegistry_recv(tc.fn_sigs, name)
+    if sig != null
+        if sig.arena_first == false return 0 end
+        const rt: *Ty = TC_receiver_canonical_type(tc, node.left)
+        return Recv_slot_rule(sig, rt, RecvSig_p1_same(sig, rt))
+    end
+    const gi: i64 = TC_ufcs_generic_index(tc, node, name)
+    if gi < 0 return 0 end
+    if tc.generics.recv_sigs[gi].arena_first == false return 0 end
+    return TC_generic_recv_slot(tc, gi, TC_receiver_canonical_type(tc, node.left))
+end
+
+@doc(
+    purpose: "The parameter a receiver of type @field(recv) fills in generic template @field(gi): Recv_slot_rule, with parameter 1 taking the receiver when the receiver matches its declared type (TC_param_match) — by binding the type parameters it names, or, when it names none, by being that type."
+    why: "A template's receiver is read off its declaration exactly as a plain callee's is, so an arena-first template (`String_tag<T>(a: *Arena, s: string, x: T)`) binds, checks and lowers `s.tag(&a, 5)` with the receiver in parameter 1, as `String_tag(&a, s, 5)` does."
+)
+fn TC_generic_recv_slot(tc: *TypeChecker, gi: i64, recv: *Ty) -> i64
+    if gi < 0 or tc.generics.arities[gi] < 2 return 0 end
+    const sig: *RecvSig = tc.generics.recv_sigs[gi]
+    if sig.arena_first == false return 0 end
+    if recv == null return 0 end
+    mut tp: *TyPattern = TC_recv_pattern(tc, gi, 1)
+    mut takes: bool = false
+    if tp.free
+        takes = RecvSig_p1_same(sig, recv)
+    else
+        mut m: TyMatch = TC_param_match_ty(tc, gi, 1, recv)
+        takes = m.ok
+    end
+    return Recv_slot_rule(sig, recv, takes)
+end
+
+@doc(
+    purpose: "The generic template a dot-form call instantiates, or -1: the receiver's own (`v.push` names Vec_push), or for a NUMERIC receiver the template of the bare method name (`n.clamp` names clamp_i64, an instance of `clamp`)."
+    why: "A numeric receiver names its callee in the SUFFIX form (TC_scalar_method_symbol), which is an instance's C name and never a template's, so an exact-name lookup found nothing and `n.clamp(0, \"x\")` escaped both E_ARITY and E_ARG_TYPE to GCC. A concrete wrapper of that name (`sqrt_f64`) keeps its plain signature and is not a template call, and a template of that name is another one: `n.send()` is `send`'s beside a `send_i64<T>`, as codegen has it (CodeGen_dot_template_index)."
+)
+fn TC_ufcs_generic_index(tc: *TypeChecker, node: *ASTNode, name: string) -> i64
+    if FnSigRegistry_arity(tc.fn_sigs, name) >= 0 return 0 - 1 end
+    // Through the receiver's memo: a chain link's type is read off this.
+    if TC_ty_is_numeric(TC_receiver_canonical_type(tc, node.left)) return TC_generic_index_by_name(tc, TC_module_member(tc, node.lexeme)) end
+    return TC_generic_index_by_name(tc, name)
+end
+
+@doc(
+    purpose: "Match receiver type @field(recv) against the parameter it fills in generic template @field(gi) — the one TC_generic_recv_slot names, parameter 0 unless the template is arena-first — taken as passed: by address when that parameter is a pointer and the receiver is not (TC_passes_by_address). The answer says which type parameters the receiver binds, and whether its type has the declared type's shape at all."
+    why: "A dot-form call's receiver is one argument of the template, so it binds exactly what matching its type against that parameter's DECLARED type binds (TyPattern_match_ty) — no more, and in the declared positions. It used to be read positionally — a container's own arguments as the template's leading parameters, a number as its first — so `Pair_second<B, A>(p: *Pair<A, B>)` was instantiated with A and B swapped, and `n.vlen()` on `vlen<T>(v: Vec<T>)` was `vlen<i64>` called with an i64: both reached GCC."
+    why: "Only a declared type that NAMES a type parameter is matched. One that names none binds nothing, and the receiver is then an argument like any other, judged by assignability where the written arguments are (TypeChecker_check_ufcs_generic_arg_types): an i32 receiver of `foo<T>(x: i64, y: T)` widens as `foo(n, 5)`'s does. Matching it by exact type rejected that call."
+)
+fn TC_dot_receiver_match(tc: *TypeChecker, gi: i64, recv: string) -> TyMatch
+    return TC_dot_receiver_match_ty(tc, gi, TC_ty(tc, recv))
+end
+
+// TC_dot_receiver_match for a receiver type held as a tree.
+fn TC_dot_receiver_match_ty(tc: *TypeChecker, gi: i64, recv: *Ty) -> TyMatch
+    return TC_param_match_ty(tc, gi, TC_generic_recv_slot(tc, gi, recv), recv)
+end
+
+// TyPattern_match_ty of receiver type @field(recv) against parameter @field(slot)
+// of generic template @field(gi), taken as passed (TC_passes_by_address).
+fn TC_param_match(tc: *TypeChecker, gi: i64, slot: i64, recv: string) -> TyMatch
+    return TC_param_match_ty(tc, gi, slot, TC_ty(tc, recv))
+end
+
+// TC_param_match for a receiver type held as a tree.
+fn TC_param_match_ty(tc: *TypeChecker, gi: i64, slot: i64, recv: *Ty) -> TyMatch
+    mut tp: *TyPattern = TC_recv_pattern(tc, gi, slot)
+    mut passed: *Ty = recv
+    if tp.free == false and TC_passes_by_address(TC_recv_declared(tc, gi, slot), recv) and recv != null passed = Ty_with_ptrs(tc.arena, recv, 1) end
+    return TyPattern_match_ty(tc.ty_print, tc.arena, tp, passed)
+end
+
+// The declared type of parameter @field(slot) — one a receiver can fill, 0 or
+// 1 (Recv_slot_rule) — of generic template @field(gi); null when it has none.
+fn TC_recv_declared(tc: *TypeChecker, gi: i64, slot: i64) -> *Ty
+    if slot == 0 return tc.generics.recv_sigs[gi].p0 end
+    return tc.generics.recv_sigs[gi].p1
+end
+
+// Parameter @field(slot) (0 or 1) of generic template @field(gi) as a pattern,
+// built once.
+fn TC_recv_pattern(tc: *TypeChecker, gi: i64, slot: i64) -> *TyPattern
+    return TyPatterns_get(tc.arena, &tc.recv_patterns, gi * 2 + slot, tc.generics.type_params[gi], TC_recv_declared(tc, gi, slot))
+end
+
+@doc(
+    purpose: "Does a deduced binding @field(deduced) (comma-joined, canonical) give every parameter @field(m) binds the type @field(m) binds it to? False for \"\"."
+    why: "A receiver that binds some type parameters and leaves others to the call's other sources is one more source of the same binding: the binding is the one the prefix form's own source supplies (TC_call_targs), and it stands only when it agrees with the receiver."
+)
+fn TC_binding_agrees(tc: *TypeChecker, m: *TyMatch, deduced: Vec<*Ty>) -> bool
+    return TyMatch_agrees_tys(m, &deduced)
+end
+
+@doc(
+    purpose: "Why receiver call @field(node) has no binding for the generic template it names, or \"\" when it has one (or names none): \"mismatch\" when the receiver's type fits no binding of the parameter it fills, \"conflict\" when the call's other sources bind every parameter but not as the receiver does, \"unbound\" when together they leave a type parameter unbound."
+    why: "The one question both the diagnostic (TC_check_receiver_binds) and the cascade guard (TC_mentions_unknown_name) ask, so an expression built on a rejected call is reported once — at the call — and never again as an operand whose type cannot be determined."
+    why: "A call with a closure argument is not asked about: one that names a declaration is a prefix call by now (TC_receiver_call_become_prefix), and one still written with a receiver has its own mistake reported."
+)
+fn TC_dot_binding_failure(tc: *TypeChecker, node: *ASTNode) -> string
+    if node == null or node.type != NodeType.MethodCall or node.left == null return "" end
+    // A receiver call as a pipeline's right-hand call is E_PIPE_RECEIVER.
+    if node == tc.pipeline_rhs return "" end
+    if TC_namespace_call_name(tc, node).length > 0 return "" end
+    if ASTNode_has_closure_arg(node) return "" end
+    const gi: i64 = TC_dot_generic_index(tc, node)
+    if gi < 0 return "" end
+    if TC_dot_call_binding(tc, node, tc.generics.names[gi], gi).length > 0 return "" end
+    const recv: *Ty = TC_receiver_canonical_type(tc, node.left)
+    if recv == null return "" end
+    mut m: TyMatch = TC_dot_receiver_match_ty(tc, gi, recv)
+    if m.ok == false return "mismatch" end
+    if TyMatch_complete(&m) return "" end
+    const deduced: Vec<*Ty> = TC_call_targs_from(tc, node, tc.generics.names[gi], TC_generic_recv_slot(tc, gi, recv))
+    if deduced.length == 0 return "unbound" end
+    if TC_binding_agrees(tc, &m, deduced) return "" end
+    return "conflict"
+end
+
+// The generic template receiver call @field(node) names, or -1. In the walk
+// that sees the program as written the declaration it names is already
+// recorded on it (ASTNode.callee, written before its checks run); an instance
+// walk, or a node not yet walked, resolves it from the receiver's type.
+fn TC_dot_generic_index(tc: *TypeChecker, node: *ASTNode) -> i64
+    if tc.inst == null and ASTNode_recorded_callee(node).length > 0 return TC_generic_index_by_name(tc, ASTNode_recorded_callee(node)) end
+    const name: string = TC_ufcs_call_name(tc, node)
+    if name.length == 0 return 0 - 1 end
+    return TC_ufcs_generic_index(tc, node, name)
+end
+
+@doc(
+    purpose: "Reject a dot-form call to a generic template that has no binding (TC_dot_binding_failure): E_ARG_TYPE when its receiver's type cannot fill the parameter it is passed to, E_TARG_CTX when a type parameter is left unbound. Answers true when it reported."
+    why: "A call with no binding performs no instance, and the emitted C would name the template, or an instance with a parameter standing in it — both reached GCC. The receiver is a source like the prefix form's typed argument, so the diagnostics are the prefix form's: the argument that does not fit, or the type arguments nothing supplies."
+    why: "The message names the template's own parameters and what the call does with them, which is the same in a generic body's template walk and in each instance walk, so the cause is reported once (TC_report_template_instances drops an instance's repeat of its template's message). The hint carries what differs between them — the receiver's type and the prefix form with the binding filled in, its unbound parameters left by name for the author to write, and a call-result receiver bound first, since `&mk()` takes the address of a call result (E_ADDR_OF_CALL)."
+)
+fn TC_check_receiver_binds(tc: *TypeChecker, node: *ASTNode) -> bool
+    const why: string = TC_dot_binding_failure(tc, node)
+    if why.length == 0 return false end
+    const gi: i64 = TC_dot_generic_index(tc, node)
+    const recv_t: *Ty = TC_receiver_canonical_type(tc, node.left)
+    const tmpl: string = tc.generics.names[gi]
+    const params: string = tc.generics.type_params[gi]
+    const rslot: i64 = TC_generic_recv_slot(tc, gi, recv_t)
+    const declared: *Ty = TC_recv_declared(tc, gi, rslot)
+    mut m: TyMatch = TC_dot_receiver_match_ty(tc, gi, recv_t)
+    const spelled: string = TC_receiver_text(tc, node.left, "x").concat(tc.arena, ".").concat(tc.arena, node.lexeme).concat(tc.arena, "(...)")
+    const shown: string = TC_template_display(tc, gi)
+    if why.eq("mismatch")
+        mut mm: string = "E_ARG_TYPE: the receiver of `".concat(tc.arena, spelled)
+        mm = mm.concat(tc.arena, "` is argument ").concat(tc.arena, String.fromInt(tc.arena, rslot + 1)).concat(tc.arena, " of `").concat(tc.arena, shown)
+        mm = mm.concat(tc.arena, "`, declared `").concat(tc.arena, TC_ty_display(tc, declared))
+        mm = mm.concat(tc.arena, "`, and no binding of its type parameters makes that the receiver's type.")
+        mut mh: string = "The receiver is `".concat(tc.arena, TC_ty_display(tc, recv_t))
+        mh = mh.concat(tc.arena, "`. A dot-form call passes its receiver as the argument of the function it names that its declaration puts it in — the first, or the second after a leading arena — and a declared type that names a type parameter binds it from the receiver's type, which must then have that type's shape — call the method on such a value, or call the function you meant.")
+        TypeChecker_error_with_fix(tc, mm, node.line, TCHintAction_hint(), node.line, "", "", mh)
+        return true
+    end
+    if why.eq("conflict")
+        mut cm: string = "E_ARG_TYPE: `".concat(tc.arena, spelled).concat(tc.arena, "` calls the generic `").concat(tc.arena, shown)
+        cm = cm.concat(tc.arena, "`, and the binding its other arguments or its slot make is not the one its receiver makes — no instance takes both.")
+        mut chh: string = "The receiver is `".concat(tc.arena, TC_ty_display(tc, recv_t)).concat(tc.arena, "`, and the rest of the call binds `")
+        chh = chh.concat(tc.arena, TC_joined_display(tc, TC_call_targs_from(tc, node, tmpl, rslot))).concat(tc.arena, "` (in the order `").concat(tc.arena, shown)
+        chh = chh.concat(tc.arena, "` declares them). Pass arguments of the receiver's types, or call the method on a receiver of theirs.")
+        TypeChecker_error_with_fix(tc, cm, node.line, TCHintAction_hint(), node.line, "", "", chh)
+        return true
+    end
+    if TC_args_name_unknown(tc, node) or TC_report_not_function(tc, node, tmpl, rslot) return true end
+    // Which parameters the receiver binds, and which nothing does.
+    mut by_recv: string = ""
+    mut unbound: string = ""
+    mut targs: string = ""
+    for i in 0 .. m.names.length
+        const q: string = "`".concat(tc.arena, m.names[i]).concat(tc.arena, "`")
+        if i > 0 targs = targs.concat(tc.arena, ", ") end
+        if m.bound[i].length > 0
+            if by_recv.length > 0 by_recv = by_recv.concat(tc.arena, ", ") end
+            by_recv = by_recv.concat(tc.arena, q)
+            targs = targs.concat(tc.arena, TC_ty_display(tc, m.bound_ty[i]))
+        else
+            if unbound.length > 0 unbound = unbound.concat(tc.arena, ", ") end
+            unbound = unbound.concat(tc.arena, q)
+            targs = targs.concat(tc.arena, m.names[i])
+        end
+    end
+    mut msg: string = "E_TARG_CTX: `".concat(tc.arena, spelled).concat(tc.arena, "` calls the generic `").concat(tc.arena, shown)
+    if by_recv.length > 0
+        msg = msg.concat(tc.arena, "`; its receiver binds ").concat(tc.arena, by_recv)
+        msg = msg.concat(tc.arena, ", and nothing binds ").concat(tc.arena, unbound)
+    else
+        msg = msg.concat(tc.arena, "`; its receiver binds none of its type parameters, and nothing binds ").concat(tc.arena, unbound)
+    end
+    msg = msg.concat(tc.arena, " — the rest come, as for its prefix form, from ONE argument or slot that supplies them all, and none does.")
+    // The prefix form, with the receiver as argument 0 and the `&` a pointer
+    // parameter takes. `&` needs a place, which a call result is not.
+    mut recv: string = TC_receiver_text(tc, node.left, "x")
+    mut pre: string = ""
+    if TC_passes_by_address(declared, recv_t)
+        if TC_expr_is_place(tc, node.left)
+            recv = "&".concat(tc.arena, recv)
+        else
+            pre = "bind the receiver first — `const r = ".concat(tc.arena, recv).concat(tc.arena, "` — then ")
+            recv = "&r"
+        end
+    end
+    mut call: string = tmpl.concat(tc.arena, "<").concat(tc.arena, targs).concat(tc.arena, ">(")
+    if rslot > 0 call = call.concat(tc.arena, "..., ") end
+    call = call.concat(tc.arena, recv)
+    if node.children.length > rslot call = call.concat(tc.arena, ", ...") end
+    call = call.concat(tc.arena, ")")
+    mut hint: string = "The receiver is `".concat(tc.arena, TC_ty_display(tc, recv_t)).concat(tc.arena, "`. Write the prefix form with every type argument: ")
+    hint = hint.concat(tc.arena, pre).concat(tc.arena, "`").concat(tc.arena, call).concat(tc.arena, "`, with ")
+    hint = hint.concat(tc.arena, unbound).concat(tc.arena, " written as the type you mean.")
+    TypeChecker_error_with_fix(tc, msg, node.line, TCHintAction_hint(), node.line, "", "", hint)
+    return true
+end
+
+@doc(
+    purpose: "E_ARG_TYPE for the dot form on a GENERIC callee: the written arguments against the template's parameters around the one the receiver fills (TC_generic_recv_slot) — parameter 0, or 1 after a leading arena."
+    why: "The same check the prefix form gets (TC_check_generic_args), bound by the same source (TC_generic_binding). It used to read the binding off an IDENTIFIER receiver's annotation alone, so `b.v.push(\"x\")` through a field, and every numeric receiver, reached GCC — while the instance walk, asking TC_instance_of_call, already knew both bindings."
+    why: "The receiver itself is not judged: it is the value whose type NAMED this template, and codegen supplies its `&`. A pipeline right-hand call is skipped, as every call form skips it — the piped value moves the positions. @field(node)"
+)
+fn TypeChecker_check_ufcs_generic_arg_types(tc: *TypeChecker, node: *ASTNode, gi: i64)
+    if node == tc.pipeline_rhs return end
+    const recv_t: *Ty = TC_receiver_canonical_type(tc, node.left)
+    const rslot: i64 = TC_generic_recv_slot(tc, gi, recv_t)
+    // A receiver whose parameter names no type parameter bound nothing
+    // (TC_dot_receiver_match): it is judged as the written arguments are.
+    const declared: *Ty = TC_recv_declared(tc, gi, rslot)
+    if declared != null and TC_recv_pattern(tc, gi, rslot).free
+        if recv_t != null
+            // Judged as passed (with the `&` a pointer parameter injects),
+            // reported as written.
+            mut passed: *Ty = recv_t
+            if TC_passes_by_address(declared, recv_t)
+                passed = Ty_with_ptrs(tc.arena, recv_t, 1)
+            else
+                TC_note_slot_ty(tc, node.left, declared)
+            end
+            if TC_types_assignable(tc, declared, passed) == false
+                TCHint_arg_type(tc, tc.generics.names[gi], rslot, null, declared, recv_t, node.line)
+                // The written arguments are paired with the parameters after
+                // a receiver that does not fill its own: judged against them
+                // they restate the receiver's mismatch.
+                return
+            end
+        end
+    end
+    TC_check_generic_args(tc, node, gi, TC_generic_binding(tc, node, gi), rslot, tc.generics.names[gi])
+end
+
+// A type list as a message prints it: `f64, f64`.
+fn TC_joined_display(tc: *TypeChecker, list: Vec<*Ty>) -> string
+    mut out: string = ""
+    for idx in 0 .. list.length
+        if idx > 0 out = out.concat(tc.arena, ", ") end
+        out = out.concat(tc.arena, TC_ty_display(tc, list[idx]))
+    end
+    return out
+end
+
+// Generic template @field(gi) as its declaration names it: `pick<T, U>`.
+fn TC_template_display(tc: *TypeChecker, gi: i64) -> string
+    mut out: string = tc.generics.names[gi].concat(tc.arena, "<")
+    mut idx: i64 = 0
+    loop
+        const p: string = String.trim(tc.arena, Parser_name_at(tc.arena, tc.generics.type_params[gi], idx))
+        if p.length == 0 break end
+        if idx > 0 out = out.concat(tc.arena, ", ") end
+        out = out.concat(tc.arena, p)
+        idx = idx + 1
+    end
+    return out.concat(tc.arena, ">")
+end
+
+// Is a receiver of type @field(recv) passed by ADDRESS to a parameter declared
+// @field(declared)? A value receiver of a pointer parameter is — codegen
+// injects the `&` — so the receiver's binding, the argument check and a hint
+// that spells the call as its prefix form all read it as that pointer.
+// No receiver type is not a pointer.
+fn TC_passes_by_address(declared: *Ty, recv: *Ty) -> bool
+    return declared != null and declared.ptrs > 0 and (recv == null or recv.ptrs == 0)
+end
+
+// TC_passes_by_address for receiver expression @field(recv).
+fn TC_receiver_takes_address(tc: *TypeChecker, recv: *ASTNode, declared: *Ty) -> bool
+    const rt: *Ty = TC_resolve_expr_type(tc, recv)
+    return declared != null and declared.ptrs > 0 and (rt == null or rt.ptrs == 0)
+end
+
+@doc(
+    purpose: "E_ARG_TYPE for the dot form, by building the argument list in the order the C symbol receives it."
+    why: "The check itself is TypeChecker_check_arg_types, unchanged; all that was missing was a node whose children are positionally what the callee declares. The receiver is spliced in at the slot TC_ufcs_receiver_slot names, which is what makes the arena-first methods safe to check rather than a source of false positives."
+    why: "A GENERIC callee goes to TypeChecker_check_ufcs_generic_arg_types instead, which judges the same arguments against the template's parameters with the call's binding substituted."
+)
+fn TypeChecker_check_ufcs_arg_types(tc: *TypeChecker, node: *ASTNode)
+    if node.type != NodeType.MethodCall return end
+    if TC_namespace_call_name(tc, node).length > 0 return end
+    const name: string = TC_ufcs_call_name(tc, node)
+    if name.length == 0 return end
+    const gi: i64 = TC_ufcs_generic_index(tc, node, name)
+    if gi >= 0
+        TypeChecker_check_ufcs_generic_arg_types(tc, node, gi)
+        return
+    end
+    if FnSigRegistry_arity(tc.fn_sigs, name) < 0 return end
+    const slot: i64 = TC_ufcs_receiver_slot(tc, node, name)
+    mut synth: *ASTNode = ASTNode_stand_in(tc.arena, node, NodeType.FunctionCall, name)
+    for i in 0 .. slot
+        if i < node.children.length ASTNode_addChild(synth, node.children[i]) end
+    end
+    // A VALUE receiver of a pointer parameter is passed by address — codegen
+    // injects the `&` — so the synthetic call carries that `&` too, and the
+    // receiver is judged as the pointer it becomes rather than through a
+    // value-to-pointer admission no other argument gets.
+    mut recv: *ASTNode = node.left
+    if TC_receiver_takes_address(tc, node.left, FnSigRegistry_param_type(tc.fn_sigs, name, slot))
+        recv = ASTNode.new(tc.arena, NodeType.UnaryOp, "&", node.line)
+        recv.right = node.left
+    end
+    ASTNode_addChild(synth, recv)
+    for i in slot .. node.children.length
+        ASTNode_addChild(synth, node.children[i])
+    end
+    TypeChecker_check_arg_types(tc, synth)
+end
+
+@doc(
+    purpose: "E_ARITY for the dot form on a VALUE receiver, counting the receiver as the parameter slot it occupies."
+    why: "The namespace form (`String.concat(a, b)`) has been arity-checked since it was given a synthetic FunctionCall; the form on a VALUE (`v.push()`) had no name to check against until TC_ufcs_call_name. Too few arguments reached GCC as 'too few arguments to function Vec_i64_push' — a mangled name the author never typed."
+    why: "Only the COUNT is checked here, never the argument types: an arena-first string method hoists the receiver to slot 1, so a positional type comparison would be wrong for exactly the calls CLAUDE.md documents. A count is invariant under that reordering; the types are checked by TypeChecker_check_ufcs_arg_types, which reorders first. @field(node)"
+)
+fn TypeChecker_check_ufcs_arity(tc: *TypeChecker, node: *ASTNode) -> bool
+    if node.type != NodeType.MethodCall return false end
+    // The namespace form is checked through its synthetic FunctionCall.
+    if TC_namespace_call_name(tc, node).length > 0 return false end
+    const name: string = TC_ufcs_call_name(tc, node)
+    if name.length == 0 return false end
+    mut want: i64 = FnSigRegistry_arity(tc.fn_sigs, name)
+    // A generic callee is named as its template, which a numeric receiver's
+    // suffix-form symbol (`clamp_i64`) is not.
+    mut shown: string = name
+    if want < 0
+        const gi: i64 = TC_ufcs_generic_index(tc, node, name)
+        if gi < 0 return false end
+        want = tc.generics.arities[gi]
+        shown = tc.generics.names[gi]
+    end
+    if want < 0 return false end
+    // The receiver fills one slot; a pipeline RHS is written one argument short
+    // because codegen injects the piped value.
+    mut got: i64 = node.children.length + 1
+    if node == tc.pipeline_rhs got = got + 1 end
+    if got == want return false end
+    if TC_arena_first_missing(tc, node, name, want, got) return true end
+    const slot: i64 = TC_ufcs_receiver_slot(tc, node, name)
+    const spelled: string = TC_receiver_text(tc, node.left, "x").concat(tc.arena, ".").concat(tc.arena, node.lexeme)
+    TCHint_arity(tc, shown, spelled, want, got, slot, node.line)
+    return true
+end
+
+@doc(
+    purpose: "The declaration a UFCS method call names — `<ReceiverBase>_<method>`, the same C symbol codegen lowers it to. \"\" when the receiver's type does not resolve."
+    why: "TC_namespace_call_name already names the calls whose receiver is a NAMESPACE (`String.concat`). This is the other half — a call on a VALUE, whose name depends on that value's type — and without it every check keyed on a callee name simply skipped the dot form. That is why a discarded `h.get(k)` was silent while the identical `h.get(k)` was E_UNUSED_RESULT: the checked spelling was the one CLAUDE.md tells authors NOT to write. @field(node)"
+    why: "`string` maps to the `String_` prefix, the one receiver whose type name and symbol prefix differ. Everything else concatenates, so a receiver reached through a field or a pointer resolves exactly as a plain binding does."
+)
+fn TC_ufcs_call_name(tc: *TypeChecker, node: *ASTNode) -> string
+    if node == null or node.type != NodeType.MethodCall return "" end
+    if node.lexeme.length == 0 return "" end
+    const ns: string = TC_namespace_call_name(tc, node)
+    if ns.length > 0 return ns end
+    return TC_value_call_name(tc, node, TC_resolve_expr_type(tc, node.left))
+end
+
+// The declaration value-receiver call @field(node) names, its receiver's type
+// resolved by the caller as @field(rt) — TC_ufcs_call_name past the namespace
+// form, for a caller that reads the receiver's type for more than the name.
+fn TC_value_call_name(tc: *TypeChecker, node: *ASTNode, rt: *Ty) -> string
+    if rt == null return "" end
+    mut recv: string = rt.base
+    if recv.length == 0 return "" end
+    if TC_is_numeric_scalar(recv) return TC_scalar_method_symbol(tc, recv, node.lexeme) end
+    if recv.eq("string") recv = "String" end
+    return TC_module_member(tc, String.concat(tc.arena, recv.concat(tc.arena, "_"), node.lexeme))
+end
+
+// Is receiver call @field(node)'s receiver typed by a type parameter of the
+// template being walked (`x.floor()` on `x: T`, or on a dependent type,
+// TC_dependent_type)? Such a call names a different declaration per
+// instantiation, and none in the template walk. False for a namespace call.
+fn TC_receiver_is_param(tc: *TypeChecker, node: *ASTNode) -> bool
+    if node == null or node.left == null return false end
+    if TC_namespace_call_name(tc, node).length > 0 return false end
+    return TC_ty_is_param_base(tc, TC_resolve_expr_type(tc, node.left))
+end
+
+// Is a receiver of type @field(rt) typed by a type parameter of the template
+// being walked — the question TC_receiver_is_param asks of a value receiver?
+fn TC_ty_is_param_base(tc: *TypeChecker, rt: *Ty) -> bool
+    return TC_type_is_param(tc, rt)
+end
+
+@doc(
+    purpose: "The DECLARATION a call names, given the symbol @field(sym) it resolved to: a generic instance's template (`Vec_i64_push` and `n.abs()`'s `abs_i64` name `Vec_push` and `abs`), any other symbol unchanged."
+    why: "Codegen needs the instance's C symbol; every analysis that asks what a call calls — effect, failure and mutation inference, `graph query`, the lifetime checker — needs the declaration, because that is what its registries are keyed by and what an author names in a query. Recorded once on the call (ASTNode_callee), so `abs<i64>(n)`, `abs(n)` and `n.abs()` are one callee. @field(node)"
+)
+fn TC_call_declaration(tc: *TypeChecker, node: *ASTNode, sym: string) -> string
+    if sym.length == 0 return sym end
+    mut gi: i64 = 0 - 1
+    if node.type == NodeType.MethodCall
+        // A receiver typed by a type PARAMETER (`x.floor()` on `x: T`) names a
+        // different declaration per instantiation, and none in the template
+        // walk — so it names none here, rather than a symbol nothing declares
+        // (`T_floor`); each instance walk adds the one it calls to the call's
+        // set (ASTNode_add_inst_callee), before inference reads it.
+        if TC_receiver_is_param(tc, node) return "" end
+        gi = TC_ufcs_generic_index(tc, node, sym)
+    elif node.type == NodeType.FunctionCall and TC_generic_call_targs(node) != null
+        // (`Ok<i64>(1)` is `Ok(1)`, and no call of a declaration that is named `Ok_i64`.)
+        if TC_fail_is_any_ctor(node) return TC_written_template_name(tc, node) end
+        gi = TC_generic_index_by_name(tc, TC_written_template_name(tc, node))
+    end
+    if gi < 0 return sym end
+    return tc.generics.names[gi]
+end
+
+@doc(
+    purpose: "The symbol a NUMERIC receiver's method names — `x.toFloat()` on an i64 is `toFloat_i64` — or "" when nothing declares it."
+    why: "Mirrors CodeGen_scalar_method_symbol, the name codegen actually emits: the SUFFIX form, admitted for every numeric receiver type that rule admits, and only when a declaration of that name or a generic template of the bare method name exists. The prefix construction every other receiver takes named `i64_toFloat`, a symbol nothing declares, so the checker knew neither the return type nor the signature of any method called on a number."
+)
+fn TC_scalar_method_symbol(tc: *TypeChecker, recv: string, method: string) -> string
+    const cand: string = TC_module_member(tc, String.concat(tc.arena, method.concat(tc.arena, "_"), recv))
+    if tc.program != null and DeclIndex_for(tc).fns.has(cand) return cand end
+    // A generic template of the bare method: its instance is named off the
+    // template, the calling module's own private one included.
+    const tmpl: string = TC_module_member(tc, method)
+    if TC_generic_index_by_name(tc, tmpl) >= 0 return Ty_instance_name(tc.arena, tmpl, Ty_arg_block(tc.arena, recv), "") end
+    return ""
+end
+
+@doc(
+    purpose: "Substitute the type arguments @field(args), in the order of the comma-joined parameter names @field(params), into one declared type."
+    why: "TC_subst_type_params reads the arguments off the call's own `<...>` chain, which a UFCS call does not have — it writes none, and its arguments come from the RECEIVER's declared type as the arguments of its Symbol's type. Same rule, other carrier: a type whose BASE is a declared parameter substitutes, at every depth of the tree (Ty_subst) — `T*` becomes `i64*`, `Result<PoolKey<T>>` becomes `Result<PoolKey<i64>>`, and `Vec*` is returned unchanged."
+    why: "The answer is the tree: its readers ask it structural questions (TC_names_type_param, TC_types_assignable) or record it, and printing it for them to parse again was the largest text cost the typechecker had left."
+)
+fn TC_subst_targs(tc: *TypeChecker, params: string, args: Vec<*Ty>, declared: *Ty) -> *Ty
+    if declared == null return null end
+    if params.length == 0 or args.length == 0 return declared end
+    mut bind: TyBindings = TyBindings_new(tc.arena, 4)
+    mut idx: i64 = 0
+    loop
+        const p: string = Parser_name_at(tc.arena, params, idx)
+        if p.length == 0 break end
+        if idx < args.length and args[idx] != null TyBindings_add(&bind, String.trim(tc.arena, p), args[idx]) end
+        idx = idx + 1
+    end
+    return Ty_subst(tc.arena, declared, &bind)
+end
+
+// The type ARGUMENTS a UFCS receiver carries, none when it carries none.
+//
+// Read off the binding's Symbol. See the Symbol @doc in
+// src/scope.blz for every shape a Symbol holds. A receiver that is not a plain binding answers "" and every caller
+// stays silent, which costs a missed check and never a false one.
+fn TC_receiver_targs(tc: *TypeChecker, recv: *ASTNode) -> Vec<*Ty>
+    if recv == null or recv.type != NodeType.Identifier return Vec_new<*Ty>(tc.arena, 1) end
+    mut sym: *Symbol = Scope_lookup(tc.current_scope, recv.lexeme)
+    if sym == null return Vec_new<*Ty>(tc.arena, 1) end
+    return Ty_args_list(tc.arena, sym.ty)
+end
+
+@doc(
+    purpose: "The type arguments an owner EXPRESSION @field(recv) carries — a binding's, a field's, a call's — read off its resolved type."
+    why: "Every arm of the resolver answers the whole type, arguments included: a binding's Symbol, a field's declaration under its own owner's arguments (TC_field_type_of), an element, a call's declared return. So the arguments are the resolved type's, and there is one source for them. A field used to be asked a second way, off its StructDef with its owner resolved again, which re-read the owner chain once per link and agreed with the resolved type everywhere it answered."
+    why: "Read by TYPE RESOLUTION. Type-argument DEDUCTION reads an argument's resolved type as a whole (TC_deduce_slot_type) — the type stamped on the node, which is what codegen deduces from too."
+)
+fn TC_owner_targs(tc: *TypeChecker, recv: *ASTNode) -> Vec<*Ty>
+    if recv == null return Vec_new<*Ty>(tc.arena, 1) end
+    if recv.type == NodeType.BinaryOp return Ty_args_list(tc.arena, TC_resolve_expr_type(tc, recv)) end
+    // A binding carries its arguments on its Symbol, either shape of it.
+    if recv.type == NodeType.Identifier return TC_receiver_targs(tc, recv) end
+    // Any other receiver — a call, a chain link, a `?` — carries its arguments
+    // in its canonical type, so `mk(9).get()` binds Box_get's `T` from
+    // `mk`'s declared `Box<i64>` exactly as a binding of it would.
+    return Ty_args_list(tc.arena, TC_receiver_canonical_type(tc, recv))
+end
+
+@doc(
+    purpose: "@field(recv)'s canonical type, computed at most once per node outside an instance walk and kept in its value_ty — the slot TC_record_value_type writes the same answer to."
+    why: "A chain link's type reads the link below it more than once — its return through TC_ufcs_generic_ret, its binding through TC_dot_call_binding — and each of those reads the next link down again, so typing `mk().wrap()…wrap().get()` grew about 4x per link: 13 s at twelve links, past 30 s at sixteen. The expression pass records types pre-order, parent before receiver, so the slot is still empty when the parent asks; filling it on that first ask makes every later read O(1)."
+    why: "An instance walk re-types a template's nodes with its parameters bound, so its answer differs from the one the template walk recorded; it neither reads nor writes that slot (the rule TC_record_value_type keeps). It remembers its own answer in the node's instance-walk memo instead, keyed by the walk's number (ASTNode.memo): unremembered, a 12-link chain in a generic body cost 2 GB."
+)
+fn TC_receiver_canonical_type(tc: *TypeChecker, recv: *ASTNode) -> *Ty
+    if tc.inst != null
+        if recv.memo != null and recv.memo.inst_walk == tc.inst_walk and recv.memo.inst_type != null return recv.memo.inst_type end
+        const it: *Ty = TC_canonical_value_type(tc, recv)
+        if it != null
+            mut mm: *ASTMemo = ASTNode_memo(tc.arena, recv)
+            mm.inst_type = it
+            mm.inst_walk = tc.inst_walk
+        end
+        return it
+    end
+    if recv.value_ty != null return recv.value_ty end
+    const t: *Ty = TC_canonical_value_type(tc, recv)
+    recv.value_ty = t
+    TC_canon_ty(tc, "record.receiver-memo", t, recv.line)
+    return t
+end
+
+@doc(
+    purpose: "The member a call through a receiver names, from the module it is written in: the calling module's own private declaration of @field(sym) — `<module qualifier>Vec_total` for `v.total()` in a module that declares a private `Vec_total` — when there is one, else @field(sym) itself."
+    why: "A receiver call builds its symbol from the receiver's TYPE (`<type>_<method>`, `<method>_<number type>`, `String_<method>`), never from a name the qualification walk renames, so a module's private member is reached only if resolution asks for it: two modules may each declare a private `Vec_total`, and each module's `v.total()` means its own. The module is the one of the file being checked (TC_qual_of_file), the member is read off the declarations — a function or a generic template — and a module with no such member, or the root module, gets @field(sym) unchanged. Codegen asks the same question (CodeGen_module_member) only where the checker records no callee: a receiver typed by a template's parameter."
+)
+fn TC_module_member(tc: *TypeChecker, sym: string) -> string
+    if sym.length == 0 or tc.program == null return sym end
+    return TC_module_member_in(tc, TC_qual_of_file(tc, tc.current_file), sym)
+end
+
+// TC_module_member in the module whose qualifier is @field(q).
+fn TC_module_member_in(tc: *TypeChecker, q: string, sym: string) -> string
+    if q.length == 0 or sym.length == 0 return sym end
+    const cand: string = PkgQ_apply(tc.arena, q, sym)
+    if DeclIndex_for(tc).fns.has(cand) or TC_generic_index_by_name(tc, cand) >= 0 return cand end
+    return sym
+end
+
+@doc(
+    purpose: "The module qualifier of the file the FileBoundary spelling @field(file) names: what PkgQ_qualify_program recorded on the boundary, \"\" for the root module or a file no boundary names."
+    why: "Read once per program off the boundaries the parse left, never recomputed from the path: the qualifier is the parse's decision, and every resolver must agree with the names it gave the declarations."
+)
+fn TC_qual_of_file(tc: *TypeChecker, file: string) -> string
+    if tc.imports == null or tc.program == null or file.length == 0 return "" end
+    if tc.imports.quals_ready == false
+        tc.imports.quals_ready = true
+        for i in 0 .. tc.program.children.length
+            const c: *ASTNode = tc.program.children[i]
+            if c != null and c.type == NodeType.FileBoundary and c.scope.length > 0
+                tc.imports.quals.insert(c.lexeme, c.scope)
+            end
+        end
+    end
+    return tc.imports.quals.get(file) ?? ""
+end
+
+// The generic template registered under exactly `name`, or -1. The by-prefix
+// TC_generic_index_for_call resolves a MANGLED call lexeme; a UFCS call is named
+// from its receiver's type and so arrives unmangled.
+fn TC_generic_index_by_name(tc: *TypeChecker, name: string) -> i64
+    return GenericTemplateRegistry_fn(tc.generics, name)
+end
+
+// The declared return of whatever `name` names — a plain fn or a generic
+// template — in the shape TypeChecker_declared_ret records; null for none.
+fn TC_declared_ret_of(tc: *TypeChecker, name: string) -> *Ty
+    const r: *Ty = FnSigRegistry_ret(tc.fn_sigs, name)
+    if r != null return r end
+    const gi: i64 = TC_generic_index_by_name(tc, name)
+    if gi < 0 return null end
+    return tc.generics.rets[gi]
+end
+
+// A receiver as the author wrote it when it is a name or a field path
+// (`m`, `cg.vars.keys`), else "" — the call is then spelled `.method(...)`.
+fn TC_path_text(arena: *Arena, e: *ASTNode) -> string
+    if e == null return "" end
+    if e.type == NodeType.Identifier return e.lexeme end
+    if e.type == NodeType.BinaryOp and e.lexeme.eq(".") and e.right != null and e.right.type == NodeType.Identifier
+        const head: string = TC_path_text(arena, e.left)
+        if head.length == 0 return "" end
+        return head.concat(arena, ".".concat(arena, e.right.lexeme))
+    end
+    return ""
+end
+
+@doc(
+    purpose: "The callee of call @field(node) as its author wrote it — `m.get` for a receiver call, `String.concat` for a namespace one, `HashMap_get<string, i64>` for a prefix generic with written type arguments — or @field(fname) for a plain call."
+    why: "A diagnostic whose fix is written at the call site has to name the call in the site's own spelling. The resolved name is a C symbol (`HashMap_get`, `HashMap_string_i64_get`) the author never typed; the generic's display is the one the arity and argument-type checks already print (TC_generic_call_display)."
+)
+fn TC_call_spelled(tc: *TypeChecker, node: *ASTNode, fname: string) -> string
+    if node.type == NodeType.MethodCall
+        const recv: string = TC_receiver_text(tc, node.left, TC_path_text(tc.arena, node.left))
+        return recv.concat(tc.arena, ".").concat(tc.arena, node.lexeme)
+    end
+    if node.type == NodeType.FunctionCall
+        const gi: i64 = TC_generic_call_template(tc, node)
+        if gi >= 0 return TC_generic_call_display(tc, gi, node) end
+    end
+    return fname
+end
+
+@doc(
+    purpose: "The call @field(call) whose Result the statement @field(node) drops, as the text a fix is written around: `f(...)`, or, where the statement is a pipeline that ends in it, the whole pipeline in parentheses."
+    why: "`2 |> f()?` puts the `?` on `f()`, which the piped value hasn't reached (E_ARITY). `(2 |> f())?` and `_ = (2 |> f())` are the forms that compile, so they are the ones the message names. @field(fname)"
+)
+fn TC_dropped_text(tc: *TypeChecker, node: *ASTNode, call: *ASTNode, fname: string) -> string
+    const written: string = TC_call_spelled(tc, call, fname).concat(tc.arena, "(...)")
+    if node.type != NodeType.Pipeline return written end
+    return "(... |> ".concat(tc.arena, written).concat(tc.arena, ")")
+end
+
+@doc(
+    purpose: "The sentence every E_UNUSED_RESULT for a bare call ends with: the discard spelling, written with the dropped expression @field(spelled) as the author wrote it."
+    why: "Dropping the Result is sometimes the intent — a best-effort cleanup — and `_ = f()` is the one spelling for it (R70 D9). A message that named only the consumers left binding the Result as the way to say so, which is the bound-and-never-read shape the same code rejects (tc_must_read.blz). One builder, so the three bare-call messages name the same fix."
+)
+fn TC_discard_hint(tc: *TypeChecker, spelled: string) -> string
+    mut h: string = " To discard it on purpose, write `_ = ".concat(tc.arena, spelled)
+    return h.concat(tc.arena, "`.")
+end
+
+@doc(
+    purpose: "The sentence an E_UNUSED_RESULT for a DEFERRED expression @field(spelled) ends with: the two forms a `defer` consumes a Result in."
+    why: "A `defer` runs at an exit, so the statement consumers do not fit it: there is no line after it to bind and branch on, and `??` has no reader. Its Result is propagated by the deferred call's own `?` — at the exit, unless an Error is already leaving, which is the one reported — or discarded on purpose with `_ =`, the same two spellings a statement call has for those intents."
+)
+fn TC_defer_consumers(tc: *TypeChecker, spelled: string) -> string
+    mut h: string = " A deferred call's Result is consumed in the `defer` itself: `defer ".concat(tc.arena, spelled)
+    h = h.concat(tc.arena, "?` propagates the Error when the defer fires (an Error already leaving the function is the one reported), and `defer _ = ").concat(tc.arena, spelled)
+    return h.concat(tc.arena, "` discards it on purpose.")
+end
+
+@doc(
+    purpose: "Report E_UNUSED_RESULT for a bare call @field(node) to a Result<void> command whose Error reports more than an allocation budget, naming the witness @field(why) the declaration supplied."
+    why: "The call is spelled back the way the author wrote it — `m.set(...)` for a receiver call, `HashMap_set(...)` for a prefix one — because the fix is written at this site. @field(implicit) marks a callee written with no return type, which the author may not know is a Result<void> at all, so the message says why it is one."
+)
+fn TC_report_dropped_failure(tc: *TypeChecker, node: *ASTNode, fname: string, why: string, implicit: bool, deferred: bool)
+    const arena: *Arena = tc.arena
+    if tc.closure_named.length > 0
+        mut args: string = ""
+        for i in 0 .. TC_value_call(node).children.length
+            if i > 0 args = args.concat(tc.arena, ", ") end
+            args = args.concat(tc.arena, "x")
+            if TC_value_call(node).children.length > 1 args = args.concat(tc.arena, String.fromInt(tc.arena, i + 1)) end
+        end
+        const given: string = tc.closure_named
+        const called: string = TC_named_spelled(tc, TC_value_call(node), given)
+        TypeChecker_error_with_fix(tc, f"E_UNUSED_RESULT: `{given}` is handed over where a function that returns nothing is taken, so its Error is dropped without a word. A function written with no return type is a `Result<void>`, and the Error of this one reports more than an allocation budget: {why}.", node.line, TCHintAction_hint(), node.line, "", "", f"Handle it in a closure, `fn({args}) match {called}({args}) case Ok => return case Error(e) => eprintln(e) end end`, or discard it on purpose there, `fn({args}) _ = {called}({args}) end`. Where the function that takes it is yours, `-> Result<void>` on its parameter gives its caller the Error.")
+        return
+    end
+    const call: *ASTNode = TC_value_call(node)
+    const text: string = TC_dropped_text(tc, node, call, fname)
+    mut m: string = "E_UNUSED_RESULT: the call to '".concat(tc.arena, TC_call_spelled(tc, call, fname))
+    if implicit
+        m = m.concat(tc.arena, "' discards an Error — a function written with no return type is a Result<void> command, and its Error reports more than an allocation budget: ")
+    else
+        m = m.concat(tc.arena, "' returns Result<void>, and its Error reports more than an allocation budget: ")
+    end
+    m = m.concat(tc.arena, why)
+    if deferred
+        m = m.concat(tc.arena, ". Discarding it here makes that failure silent — the call reads exactly like one that succeeded.")
+        TypeChecker_error(tc, m.concat(tc.arena, TC_defer_consumers(tc, text)), node.line)
+        return
+    end
+    m = m.concat(tc.arena, ". Discarding it here makes that failure silent — the call reads exactly like one that succeeded. Consume it: `")
+    m = m.concat(tc.arena, text)
+    m = m.concat(tc.arena, "?` to propagate it (the enclosing fn must return a Result, or have no return type), or bind it — `const r: Result<void> = ")
+    m = m.concat(tc.arena, text)
+    m = m.concat(tc.arena, "` — and branch on `r.ok` where the failure is handled.")
+    m = m.concat(tc.arena, TC_discard_hint(tc, text))
+    TypeChecker_error(tc, m, node.line)
+end
+
+// The type of the value that the statement @field(node) drops, null for a statement that has none. Every
+// statement is asked; one whose own check recorded the type (TC_record_value_type; an instance's walk
+// records nothing) isn't resolved a second time. A declaration's record is of what it binds, so it is no answer here.
+fn TC_dropped_ty(tc: *TypeChecker, node: *ASTNode) -> *Ty
+    if tc.inst == null and node.value_ty != null
+        if TC_is_expression_node(node) or node.type == NodeType.FunctionCall or node.type == NodeType.MethodCall or node.type == NodeType.Pipeline return node.value_ty end
+    end
+    return TC_inst_ty(tc, TC_resolve_expr_type(tc, node))
+end
+
+// The call that gives @field(node) its value: a pipeline's is the one it ends
+// in, and any other expression's is itself.
+fn TC_value_call(node: *ASTNode) -> *ASTNode
+    if node != null and node.type == NodeType.Pipeline and node.right != null return TC_value_call(node.right) end
+    return node
+end
+
+@doc(
+    purpose: "Reject the statement @field(node) when its value is a Result that nothing consumes (E_UNUSED_RESULT) — @field(deferred) when a `defer` runs it, whose consumers are written in the `defer`."
+    why: "Errors are values in Blitz, which only holds if the value is looked at. A discarded Result is the one shape where the whole discipline collapses in silence: no diagnostic, and a later `.value` read on the Error yields 0 as if it had succeeded."
+    why: "Asked of every statement by its TYPE. Asked of a list of node kinds, what the list left out dropped its Error with no word: a pipeline, a call of a closure, a `?` whose value is a Result itself. A declaration is read for one thing more: a Result<void> whose Error can only be an allocation budget may be dropped, and a callee written with no return type is one."
+    why: "A generic call is named by its template as written (TC_written_template_name), never by the C name of its instance, which another template may have for its own: `save<i64>(1)` beside a `save_i64<T>` was judged by the second, and dropped an Error in silence. The dot form is named from its receiver's type rather than by its own lexeme (TC_ufcs_call_name). The A5 brace marker (the call's `condition`) and FieldInit/SpreadField children are a struct literal, which shares the FunctionCall node shape."
+)
+fn TC_check_unused_result(tc: *TypeChecker, node: *ASTNode, deferred: bool)
+    const call: *ASTNode = TC_value_call(node)
+    if call == null return end
+    // An `Error` without its `return` that was refused where it is built was told; that
+    // nothing takes it is told once it has a kind, with a form that can be written.
+    if ASTNode_error_kind(call) == ERRK_REFUSED return end
+    mut fname: string = ""
+    if call.type == NodeType.MethodCall
+        // (Of a receiver typed by a type parameter the instance names the declaration.)
+        const sym: string = TC_ufcs_call_name(tc, call)
+        fname = TC_call_declaration(tc, call, sym)
+        if fname.length == 0 fname = sym end
+    elif call.type == NodeType.FunctionCall and TC_call_is_struct_literal(call) == false and TC_closure_param_sig(tc, call.lexeme) == null
+        // A closure's name is a binding, and shadows a function of that name.
+        fname = TC_written_template_name(tc, call)
+    end
+    const given: *Ty = TC_dropped_ty(tc, node)
+    if TC_holds_result(tc, given) and TC_ty_is_result(tc, given) == false
+        mut text: string = ContractVerifier_expr_str(tc.arena, node)
+        if fname.length > 0 text = TC_dropped_text(tc, node, call, fname) end
+        TC_check_dropped_holder(tc, node, given, text, deferred)
+        return
+    end
+    if fname.length == 0
+        TC_check_dropped_type(tc, node, given, deferred)
+        return
+    end
+    // Whether a dropped Result<void> is harmless is the failure summary's
+    // answer, inferred from every body's recorded callees — held until it
+    // exists (tc_inferred.blz).
+    if tc.inferred == false
+        mut held_slot: i64 = 0
+        if deferred held_slot = 1 end
+        TC_hold(tc, HeldKind.Result, node, fname, tc.closure_named, "", held_slot)
+        return
+    end
+    TC_check_dropped_result(tc, node, fname, deferred)
+end
+
+@doc(
+    purpose: "E_UNUSED_RESULT for the statement @field(node), whose value has the type @field(t) and comes from no declaration that says what its Error can be."
+    why: "A closure's Error is whatever the caller's literal returns, and the Result under a `?` was made elsewhere, so neither can be shown to be a mere allocation budget: a Result of either is must-use. An unresolved type says nothing here; it has its own diagnostic (E_TYPE_UNRESOLVED). @field(deferred)"
+)
+fn TC_check_dropped_type(tc: *TypeChecker, node: *ASTNode, t: *Ty, deferred: bool)
+    if t == null or TC_ty_is_result(tc, t) == false return end
+    mut text: string = ContractVerifier_expr_str(tc.arena, node)
+    const again: bool = node.type == NodeType.UnaryOp
+    if again or node.type == NodeType.Pipeline text = "(".concat(tc.arena, text).concat(tc.arena, ")") end
+    mut m: string = "E_UNUSED_RESULT: the value of `".concat(tc.arena, text)
+    m = m.concat(tc.arena, "` is a ").concat(tc.arena, TC_ty_display(tc, t))
+    m = m.concat(tc.arena, " and is discarded here, so an Error in it passes silently.")
+    if deferred and again
+        // A `defer` hands on the one Error of its own call (E_DEFER_EXIT).
+        TypeChecker_error(tc, m.concat(tc.arena, " A `defer` consumes the Result of its own call and none inside it: write the call in a function that consumes both, and defer that one."), node.line)
+        return
+    end
+    if deferred
+        TypeChecker_error(tc, m.concat(tc.arena, TC_defer_consumers(tc, text)), node.line)
+        return
+    end
+    if node.type == NodeType.FunctionCall and node.lexeme.eq("Error")
+        TypeChecker_error(tc, m.concat(tc.arena, " To hand it to the caller, write `return ").concat(tc.arena, text).concat(tc.arena, "`."), node.line)
+        return
+    end
+    m = m.concat(tc.arena, " Consume it: `").concat(tc.arena, text)
+    m = m.concat(tc.arena, "?` propagates the Error (the enclosing fn must return a Result, or have no return type), or bind it — `const r: ")
+    m = m.concat(tc.arena, Ty_source(tc.arena, t)).concat(tc.arena, " = ").concat(tc.arena, text)
+    m = m.concat(tc.arena, "` — and branch on `r.ok`.")
+    TypeChecker_error(tc, m.concat(tc.arena, TC_discard_hint(tc, text)), node.line)
+end
+
+@doc(
+    purpose: "The half of E_UNUSED_RESULT that reads the declaration @field(fname) that the call names: a Result<T> is always must-use, a Result<void> when its Error can report more than an allocation budget."
+    why: "Split from TC_check_unused_result because this half reads the effect and failure summaries, which are inferred over the whole program after the body pass has recorded every callee; the other half resolves the callee, which needs the body pass's scope. @field(node)"
+)
+fn TC_check_dropped_result(tc: *TypeChecker, node: *ASTNode, fname: string, deferred: bool)
+    const call: *ASTNode = TC_value_call(node)
+    mut ret: *Ty = FnSigRegistry_ret(tc.fn_sigs, fname)
+    const gi: i64 = TC_generic_index_by_name(tc, fname)
+    // A plain `fn` written with no return type records "" here, like a name
+    // no signature holds — but it is a declaration that has a set, so it
+    // skips the generic resolution below and meets the no-return-type rule.
+    // A generic TEMPLATE records "" too (its return lives in tc.generics), so
+    // it is excluded by name.
+    const plain_void: bool = ret == null and gi < 0 and tc.error_sets.fn_index.has(fname)
+    if ret == null and plain_void == false
+        if gi < 0
+            // No declaration answers for the name (`Error("x")` written without
+            // its `return`): the type the call was recorded with does. An
+            // `Ok(...)` has no Error to lose.
+            if fname.eq("Ok") return end
+            TC_check_dropped_type(tc, node, TC_inst_ty(tc, call.value_ty), deferred)
+            return
+        end
+        ret = tc.generics.rets[gi]
+        // A return that names the template's type parameters is not this
+        // call's type: `idv<T>` declares `T`, and `idv<Result<i64>>(r)` returns
+        // a Result. The call's TYPE is what the checker recorded for it — the
+        // declaration with this call's type arguments substituted — read in
+        // the walk's bindings; unrecorded, it is unknown and nothing is said.
+        if ret != null and TC_ty_mentions_type_param(tc, ret, tc.generics.type_params[gi])
+            ret = TC_inst_ty(tc, call.value_ty)
+            if ret == null or Ty_is_named(ret, "void") return end
+        end
+    end
+    // A function written with NO return type is emitted as a Result<void>
+    // (research: skills/03, "Automagic Void"): a `require` it declares and a `?`
+    // in its body both return an Error into that Result. So it is a command like
+    // any other, and a bare call drops whatever its Error reports — the same
+    // question as below, asked of the same set. Only a declaration the program
+    // wrote has one: an FFI `void` has no Result in C. A machine event records
+    // `Result_void` and is asked below.
+    if ret == null or Ty_is_named(ret, "void")
+        if tc.error_sets.fn_index.has(fname) == false return end
+        const vwhy: string = TC_dropped_why(tc, call, fname)
+        if vwhy.length > 0 TC_report_dropped_failure(tc, node, fname, vwhy, true, deferred) end
+        return
+    end
+    // `Result<T>` parses to lexeme "Result" + type args, and `Result<void>` is
+    // recorded pre-mangled, `Result_void`: asked of the base (TC_ty_is_result),
+    // so a program's own `Result_set` is a value like any struct.
+    if TC_ty_is_result(tc, ret) == false return end
+    // `Result<void>` is a CHANNEL, not a value — but that alone does not make it
+    // droppable, and drawing the line on the payload conflated two different
+    // losses: there being no VALUE to lose, and there being no FAILURE to lose.
+    //
+    // The line is what the callee's Error can be, its set (TC_dropped_why). `v.push(x)`
+    // mutates something the caller holds, and its only failure is an OOM budget
+    // the program opted into for itself — which the arena also records
+    // (`arena.overflowed()`) — so it keeps the bare spelling. Any other Error — an
+    // absent key, a stale handle, a file that could not be opened — is reported by
+    // nothing else, so dropping it is precisely the silent failure this check was
+    // written for: a `Dir_create` that could not create the directory read exactly
+    // like one that did.
+    if Ty_names_result_void(ret) and ret.ptrs == 0
+        const why: string = TC_dropped_why(tc, call, fname)
+        if why.length == 0 return end
+        const veff: string = TC_call_row(tc, call, fname)
+        if veff.length == 0
+            TC_report_dropped_failure(tc, node, fname, why, false, deferred)
+            return
+        end
+        const vtext: string = TC_dropped_text(tc, node, call, fname)
+        mut vm: string = "E_UNUSED_RESULT: the call to '".concat(tc.arena, TC_call_spelled(tc, call, fname))
+        vm = vm.concat(tc.arena, "' performs ")
+        vm = vm.concat(tc.arena, veff)
+        vm = vm.concat(tc.arena, " and returns Result<void>, so the error is the ONLY thing it reports — discarding it here makes a failure silent.")
+        if deferred
+            TypeChecker_error(tc, vm.concat(tc.arena, TC_defer_consumers(tc, vtext)), node.line)
+            return
+        end
+        vm = vm.concat(tc.arena, " Consume it: `")
+        vm = vm.concat(tc.arena, vtext)
+        vm = vm.concat(tc.arena, "?` to propagate the error (the enclosing fn must then return Result<T> too), or bind it — `mut r: Result<void> = ")
+        vm = vm.concat(tc.arena, vtext)
+        vm = vm.concat(tc.arena, "` — and branch on `r.ok` when the failure is handled here.")
+        vm = vm.concat(tc.arena, TC_discard_hint(tc, vtext))
+        TypeChecker_error(tc, vm, node.line)
+        return
+    end
+
+    const text: string = TC_dropped_text(tc, node, call, fname)
+    mut m: string = "E_UNUSED_RESULT: the call to '".concat(tc.arena, TC_call_spelled(tc, call, fname))
+    m = m.concat(tc.arena, "' returns Result<T> and its value is discarded here, so a failure passes silently — and reading `.value` on an Error yields 0 as if it had succeeded.")
+    if deferred
+        TypeChecker_error(tc, m.concat(tc.arena, TC_defer_consumers(tc, text)), node.line)
+        return
+    end
+    m = m.concat(tc.arena, " Consume it one of the three canonical ways: `")
+    m = m.concat(tc.arena, text)
+    m = m.concat(tc.arena, "?` to propagate the error (the enclosing fn must then return Result<T> too), `const x = ")
+    m = m.concat(tc.arena, text)
+    m = m.concat(tc.arena, " ?? <default>` to substitute a value, or `match ")
+    m = m.concat(tc.arena, text)
+    m = m.concat(tc.arena, "` with `case Ok(v) =>` and `case Error(msg) =>` arms when both outcomes do work.")
+    m = m.concat(tc.arena, TC_discard_hint(tc, text))
+    TypeChecker_error(tc, m, node.line)
+end
+
+// The coarse class a scalar type belongs to: "num", "string", "bool", or "" for
+// anything E_ARG_TYPE declines to reason about (pointers, structs, generics,
+// unannotated). Numeric widths deliberately collapse into one class — passing an
+// i64 literal where an f64 is declared is ordinary Blitz, not a mistake.
+fn TC_arg_type_class(t: string) -> string
+    if t.length == 0 return "" end
+    if TypeChecker_binop_numeric(t) return "num" end
+    if t.eq("string") return "string" end
+    if t.eq("bool") return "bool" end
+    return ""
+end
+
+@doc(
+    purpose: "The declared parameter types of the pipeline right-hand call @field(call) to the function named @field(name), in the order the C symbol receives them, with the call's type arguments substituted — or an empty list when the callee's signature does not resolve."
+    why: "The piped value's slot is chosen from these types, so they are read the way the equivalent WRITTEN call is judged: a plain or namespace callee's signature (FnSigRegistry), and a generic template's parameters under the type arguments the call writes, substituted as TC_check_generic_args substitutes them for a written call. Before the generic half existed, `x |> Num_pick<i64>(3)` with an f64 `x` found no signature, was judged by nothing and emitted as `Num_pick_i64(x, 3)`, silently converting 2.5 to 2 where `Num_pick<i64>(x, 3)` is E_ARG_TYPE."
+    why: "Codegen reads the same list (CodeGen_pipe_inject_slot) under its instance substitution, so the call that is emitted is the call that was judged."
+)
+fn TC_pipe_params(tc: *TypeChecker, call: *ASTNode, name: string) -> Vec<*Ty>
+    mut out: Vec<*Ty> = Vec_new<*Ty>(tc.arena, 4)
+    if call == null or name.length == 0 return out end
+    // A closure parameter's parameters are the ones its signature writes —
+    // the binding first, since it shadows a function of its name.
+    const csig: *ASTNode = TC_closure_param_sig(tc, name)
+    if csig != null
+        for p in 0 .. csig.children.length
+            out.push(TC_closure_param_ty(tc, csig, p))
+        end
+        return out
+    end
+    const arity: i64 = FnSigRegistry_arity(tc.fn_sigs, name)
+    if arity >= 0
+        for p in 0 .. arity
+            out.push(FnSigRegistry_param_type(tc.fn_sigs, name, p))
+        end
+        return out
+    end
+    // A static call on a type parameter that names a method template: its
+    // parameters under the bound instance's own arguments.
+    const pbound: *Ty = TC_param_namespace_bound(tc, call)
+    if pbound != null
+        const pgi: i64 = TC_param_static_template(tc, pbound, call.lexeme)
+        if pgi >= 0 and tc.generics.names[pgi].eq(name) return TC_generic_params_at(tc, pgi, Ty_args_list(tc.arena, pbound)) end
+    end
+    if call.type != NodeType.FunctionCall return out end
+    if call.left == null or call.left.left == null return out end
+    const gi: i64 = TC_generic_call_template(tc, call)
+    if gi < 0 return out end
+    if tc.generics.param_counts[gi] != TC_generic_call_targ_count(call) return out end
+    const want: i64 = tc.generics.arities[gi]
+    if want < 0 return out end
+    // The binding is the one written: a pipeline into a generic writes its type
+    // arguments (TC_check_pipe_generic), so they are what the call performs —
+    // the answer TC_instance_of_call gives a written call, read without the
+    // deduction it would otherwise attempt.
+    const targs: Vec<*Ty> = TC_written_tys(tc, TC_generic_call_targs(call))
+    for p in 0 .. want
+        out.push(TC_generic_param_slot_ty(tc, gi, targs, p))
+    end
+    return out
+end
+
+// The parameter types of generic template @field(gi) instantiated at
+// @field(targs), in order; empty when its arity is unknown.
+fn TC_generic_params_at(tc: *TypeChecker, gi: i64, targs: Vec<*Ty>) -> Vec<*Ty>
+    mut out: Vec<*Ty> = Vec_new<*Ty>(tc.arena, 4)
+    const want: i64 = tc.generics.arities[gi]
+    for p in 0 .. want
+        out.push(TC_generic_param_slot_ty(tc, gi, targs, p))
+    end
+    return out
+end
+
+@doc(
+    purpose: "The slot the piped value fills among the declared parameter types @field(params): the first k for which the piped value's type @field(piped_t) is assignable to parameter k and the written arguments' types @field(args), in order, to the others. -1 when the counts disagree or no arrangement fits."
+    why: "The one judgment of a pipeline's arrangement, asked by the checker with the types it resolves and by codegen with the types it recorded, under its instance substitution — TC_types_assignable in both. Codegen used to ask a coarser question of its own (every numeric width one class), so `2.5 |> h(1)` on `h(a: i64, b: f64)` was checked as `h(1, 2.5)` and emitted as `h(2.5, 1)`."
+    why: "No positional rule exists to use instead: `10 |> magic_add(5)` pipes into slot 0, `\"x\" |> append_to(&sb)` into slot 1 of 2. The piped value goes where its TYPE fits."
+    why: "A type parameter (`__type__`) takes a TYPE and nothing else, so it is judged by kind, not by assignability — to which an unknown pseudo-type answers yes. Judged by assignability it took the piped value: `x |> sizeof()` emitted `sizeof(x)`, a value where the language takes a type. The argument the parser read as the type stands for itself in @field(args) as that pseudo-type (TC_pipe_written_ty), so the arrangement found is the one the parse assumed."
+)
+fn TC_pipe_fit(tc: *TypeChecker, params: *Vec<*Ty>, piped_t: *Ty, args: *Vec<*Ty>) -> i64
+    const arity: i64 = params.length
+    if arity == 0 or arity != args.length + 1 return 0 - 1 end
+    for k in 0 .. arity
+        mut ok: bool = true
+        mut wi: i64 = 0
+        for pi in 0 .. arity
+            mut actual: *Ty = null
+            if pi == k
+                actual = piped_t
+            else
+                actual = args[wi]
+                wi = wi + 1
+            end
+            // A TYPE fills a type parameter and nothing else does: the piped
+            // value never, and the written argument the parser read as a type
+            // (TC_pipe_written_ty) always.
+            const want_type: bool = Ty_is_type_slot(params[pi])
+            const is_type: bool = actual != null and Ty_is_type_slot(actual)
+            if want_type or is_type
+                if want_type != is_type
+                    ok = false
+                    break
+                end
+                continue
+            end
+            // A closure parameter (`fn(...) -> R`) takes a closure literal and
+            // nothing else does: a piped value is never a closure (even when its
+            // type is a generic parameter `T`), and a closure literal never fills
+            // a non-closure slot.
+            const want_fn: bool = Ty_names_fn_phantom(params[pi])
+            const is_fn: bool = actual != null and Ty_names_fn_phantom(actual)
+            if want_fn or is_fn
+                if want_fn != is_fn
+                    ok = false
+                    break
+                end
+                continue
+            end
+            if TC_types_assignable(tc, params[pi], actual) == false
+                ok = false
+                break
+            end
+        end
+        if ok return k end
+    end
+    return 0 - 1
+end
+
+@doc(
+    purpose: "The parameter slot a pipeline's PIPED value @field(piped) fills in the right-hand call @field(node) to @field(name) (TC_pipe_fit over TC_pipe_params), or -1 when the signature does not resolve or no arrangement fits."
+)
+fn TC_pipe_inject_slot(tc: *TypeChecker, name: string, piped: *ASTNode, node: *ASTNode) -> i64
+    mut params: Vec<*Ty> = TC_pipe_params(tc, node, name)
+    if params.length != node.children.length + 1 return 0 - 1 end
+    mut args: Vec<*Ty> = Vec.new(tc.arena, node.children.length + 1)
+    for i in 0 .. node.children.length
+        args.push(TC_pipe_written_ty(tc, node, i, TC_canonical_value_type(tc, node.children[i])))
+    end
+    return TC_pipe_fit(tc, &params, TC_canonical_value_type(tc, piped), &args)
+end
+
+@doc(
+    purpose: "Record on the right-hand call of the pipeline @field(pipe) the value piped into it and the parameter slot it fills (ASTAnnex.piped, pipe_slot, pipe_inst): the slot the call was judged with — TC_pipe_inject_slot, else TC_pipe_fallback_slot, the slot E_ARG_TYPE reports against and codegen emits."
+    why: "The arrangement is the checker's judgment, so it is recorded where it is made and every later pass reads it instead of judging again. The lifetime checker read only the written arguments of the call a value is piped into — it had no arrangement of its own to put the piped value in — so `s |> put(h)` with `put` keeping `s` in `h` kept nothing, and a use-after-free compiled (#735)."
+    why: "An instance walk records too, against the convention that it records nothing: in a generic body the slot can depend on the type arguments (`x |> g<T>(h)` on `g<T>(h: *Hold, v: T)` puts `x` first when T is `*Hold`), and an instance is what codegen emits. The instances' answer is kept beside the as-written one, and two instances that disagree leave PIPE_SLOT_VARIES: one source line that is a different call in each instance, which no single reading of the template describes."
+)
+fn TC_record_pipe(tc: *TypeChecker, pipe: *ASTNode)
+    if pipe == null or pipe.left == null or pipe.right == null return end
+    mut rhs: *ASTNode = pipe.right
+    if rhs.type != NodeType.FunctionCall and rhs.type != NodeType.MethodCall return end
+    mut name: string = rhs.lexeme
+    if rhs.type == NodeType.MethodCall name = TC_namespace_call_name(tc, rhs) end
+    mut slot: i64 = 0 - 1
+    if name.length > 0 slot = TC_pipe_inject_slot(tc, name, pipe.left, rhs) end
+    if slot < 0 slot = TC_pipe_fallback_slot(rhs) end
+    mut ann: *ASTAnnex = ASTNode_annex(tc.arena, rhs)
+    ann.piped = pipe.left
+    if tc.inst == null
+        ann.pipe_slot = slot + 1
+    elif ann.pipe_inst == 0
+        ann.pipe_inst = slot + 1
+    elif ann.pipe_inst != slot + 1
+        ann.pipe_inst = 0 - 1
+    end
+end
+
+// The type TC_pipe_fit reads for written argument @field(i) of pipeline
+// right-hand call @field(call), whose value type is @field(t): the type
+// parameter's pseudo-type for the argument the parser read as a TYPE
+// (ASTNode_type_arg), which has no value type, and the closure phantom for a
+// FunctionLiteral, which has no slot_ty until its slot is chosen.
+fn TC_pipe_written_ty(tc: *TypeChecker, call: *ASTNode, i: i64, t: *Ty) -> *Ty
+    if i == ASTNode_type_arg(call) return Ty_named(tc.arena, TY_TYPE_SLOT) end
+    if call != null and i >= 0 and i < call.children.length and call.children[i] != null and call.children[i].type == NodeType.FunctionLiteral
+        return Ty_named(tc.arena, TY_FN_PHANTOM)
+    end
+    return t
+end
+
+@doc(
+    purpose: "E_ARG_TYPE for a pipeline's right-hand call, by building the argument list in the order the C symbol receives it."
+    why: "This check used to be SKIPPED WHOLE for a pipeline RHS, because codegen injected the piped value first or second depending on how the first written argument was SPELLED — positions could not be lined up against the declaration. That heuristic is gone (the slot is read off the signature), so the arguments line up again and the hole closes."
+    why: "Silent when the slot does not resolve, keeping the unknown-is-silent guarantee the rest of the checker relies on. @field(node)"
+)
+fn TC_pipe_fallback_slot(node: *ASTNode) -> i64
+    if node.children.length == 0 return 0 end
+    mut fa: *ASTNode = node.children[0]
+    if fa.type == NodeType.UnaryOp and fa.lexeme.eq("&") return 1 end
+    if fa.type == NodeType.Identifier and fa.lexeme.eq("arena") return 1 end
+    if fa.type == NodeType.Identifier and fa.lexeme.eq("ambient") return 1 end
+    return 0
+end
+
+@doc(
+    purpose: "The declared type of the slot written argument @field(i) of the call @field(call) flows into, read the way the argument checks read it after the walk — or null when that slot declares none."
+    why: "TC_announce_slot_ty needs the slot BEFORE the argument is walked, so a generic call written there is typed in it. Each branch answers from the source the matching post-walk check notes the slot from: a plain or namespace callee's signature (TypeChecker_check_arg_types, pipeline arrangement included), a Result or union constructor's payload (TC_note_result_ctor_slot, TC_check_ctor_payload), a generic callee's template with the call's binding substituted (TC_check_generic_args), a receiver call's signature past its receiver. TC_check_slot_announced holds this to the post-walk record, so a branch that answers differently is a coded compiler error rather than a GCC one."
+)
+fn TC_arg_slot(tc: *TypeChecker, call: *ASTNode, i: i64) -> *Ty
+    if call == null or i < 0 or i >= call.children.length return null end
+    if call.type == NodeType.FunctionCall
+        if TC_call_is_struct_literal(call) return null end
+        return TC_named_arg_slot(tc, call, call.lexeme, i)
+    end
+    if call.type != NodeType.MethodCall return null end
+    if i < Iter_link_inits(Iter_link_role(call.lexeme)) and TC_iter_chain_head(tc, call) != null return TC_chain_acc_ty(tc, call) end
+    const ns: string = TC_namespace_call_name(tc, call)
+    if ns.length > 0 return TC_named_arg_slot(tc, call, ns, i) end
+    const name: string = TC_ufcs_call_name(tc, call)
+    if name.length == 0 return null end
+    const gi: i64 = TC_ufcs_generic_index(tc, call, name)
+    if gi >= 0 return TC_generic_param_slot_ty(tc, gi, TC_generic_binding(tc, call, gi), i + 1) end
+    if FnSigRegistry_arity(tc.fn_sigs, name) < 0 return null end
+    mut p: i64 = i
+    if i >= TC_ufcs_receiver_slot(tc, call, name) p = i + 1 end
+    return TC_sig_param_slot(tc, name, p)
+end
+
+// The slot the PIPED value of @field(pipe) flows into: the parameter of the
+// right-hand callee that TypeChecker_check_pipeline_arg_types places it in, read
+// before the value is walked. The placement asks only whether the value's type
+// is ASSIGNABLE to each parameter, which compares a generic by its base, so a
+// constructor's base decides it before its type arguments are known.
+fn TC_pipe_lhs_slot(tc: *TypeChecker, pipe: *ASTNode) -> *Ty
+    if pipe == null or pipe.left == null or pipe.right == null return null end
+    mut rhs: *ASTNode = pipe.right
+    mut name: string = ""
+    if rhs.type == NodeType.FunctionCall
+        name = rhs.lexeme
+    elif rhs.type == NodeType.MethodCall
+        name = TC_namespace_call_name(tc, rhs)
+    end
+    if name.length == 0 or TC_is_print_family(name) return null end
+    return TC_pipe_param_at(tc, rhs, name, pipe.left, 0 - 1)
+end
+
+// The declared type of one slot of pipeline right-hand call @field(call) to
+// @field(name) whose piped value is @field(piped): the piped value's own slot
+// when @field(i) is -1, else the slot written argument i fills — the parameter
+// list TC_pipe_params reads, split at TC_pipe_inject_slot. null when the
+// signature does not resolve or the slot declares no type (TC_sig_param_slot).
+fn TC_pipe_param_at(tc: *TypeChecker, call: *ASTNode, name: string, piped: *ASTNode, i: i64) -> *Ty
+    if piped == null return null end
+    mut params: Vec<*Ty> = TC_pipe_params(tc, call, name)
+    if params.length != call.children.length + 1 return null end
+    mut slot: i64 = TC_pipe_inject_slot(tc, name, piped, call)
+    if slot < 0 slot = TC_pipe_fallback_slot(call) end
+    mut p: i64 = slot
+    if i >= 0
+        p = i
+        if i >= slot p = i + 1 end
+    end
+    // A plain signature answers through its own reader, which knows a type-name
+    // slot declares no type; a generic template's slot is the substituted one.
+    if FnSigRegistry_arity(tc.fn_sigs, name) >= 0 return TC_sig_param_slot(tc, name, p) end
+    return params[p]
+end
+
+// The slot of written argument @field(i) of a call to the function named
+// @field(name) — a prefix call's lexeme or a namespace call's flat name.
+fn TC_named_arg_slot(tc: *TypeChecker, call: *ASTNode, name: string, i: i64) -> *Ty
+    if TC_is_print_family(name) return null end
+    // A pipeline's right-hand call: its written arguments fill the slots the
+    // piped value leaves, for a plain and a generic callee alike.
+    if call == tc.pipeline_rhs return TC_pipe_param_at(tc, call, name, tc.pipeline_lhs, i) end
+    const csig: *ASTNode = TC_closure_param_sig(tc, name)
+    if csig != null
+        if call.children.length > csig.children.length return null end
+        return TC_closure_param_ty(tc, csig, i)
+    end
+    const arity: i64 = FnSigRegistry_arity(tc.fn_sigs, name)
+    if arity >= 0
+        if call.children.length > arity return null end
+        return TC_sig_param_slot(tc, name, i)
+    end
+    if ASTNode_is_error_ctor(call)
+        if i == call.children.length - 1 return TC_ty(tc, "string") end
+        return null
+    end
+    if call.children.length == 1
+        if TC_fail_is_ctor(call, "Error") return TC_ty(tc, "string") end
+        if TC_fail_is_ctor(call, "Ok")
+            const payload: *Ty = TC_result_ctor_payload(tc, call)
+            if payload == null or Ty_is_named(payload, "void") return null end
+            return payload
+        end
+        if UnionVariantRegistry_parent(tc.union_variants_reg, name).length > 0
+            return UnionVariantRegistry_payload(tc.union_variants_reg, name)
+        end
+    end
+    mut gi: i64 = 0 - 1
+    if call.type == NodeType.FunctionCall and call.left != null and call.left.left != null
+        gi = TC_generic_call_template(tc, call)
+        if gi < 0 return null end
+        if tc.generics.param_counts[gi] != TC_generic_call_targ_count(call) return null end
+    else
+        gi = TC_generic_index_by_name(tc, name)
+    end
+    if gi < 0 return null end
+    if call.children.length != tc.generics.arities[gi] return null end
+    return TC_generic_param_slot_ty(tc, gi, TC_named_generic_binding(tc, call, name, gi), i)
+end
+
+// The binding a call to generic @field(gi) performs, for either spelling: a
+// namespace call binds exactly what the prefix spelling of the same call binds.
+fn TC_named_generic_binding(tc: *TypeChecker, call: *ASTNode, name: string, gi: i64) -> Vec<*Ty>
+    if call.type == NodeType.FunctionCall return TC_generic_binding(tc, call, gi) end
+    return TC_call_targs(tc, call, name)
+end
+
+// Parameter @field(p) of the plain signature @field(name), null for a type-name
+// slot (`__type__`) or a position past the declaration.
+fn TC_sig_param_slot(tc: *TypeChecker, name: string, p: i64) -> *Ty
+    if p >= FnSigRegistry_arity(tc.fn_sigs, name) return null end
+    const d: *Ty = FnSigRegistry_param_type(tc.fn_sigs, name, p)
+    if Ty_is_type_slot(d) return null end
+    return d
+end
+
+// Parameter @field(p) of generic template @field(gi) under the binding
+// @field(targs) — the type TC_check_generic_args judges that argument against,
+// a closure parameter's signature included (its `fn(T) -> R` under the binding,
+// the slot a closure literal there is typed by, TC_closure_literal_ty); null
+// for a parameter naming a type parameter the binding leaves unbound.
+fn TC_generic_param_slot_ty(tc: *TypeChecker, gi: i64, targs: Vec<*Ty>, p: i64) -> *Ty
+    if p >= tc.generics.arities[gi] return null end
+    const params: string = tc.generics.type_params[gi]
+    const raw: *Ty = GenericTemplateRegistry_param(tc.generics, gi, p)
+    if raw == null return null end
+    if targs.length > 0 return TC_subst_targs(tc, params, targs, raw) end
+    if TC_ty_mentions_type_param(tc, raw, params) return null end
+    return raw
+end
+
+fn TypeChecker_check_pipeline_arg_types(tc: *TypeChecker, node: *ASTNode)
+    if tc.pipeline_lhs == null return end
+    if node.lexeme.length == 0 return end
+    // Separate "the signature does not resolve" (stay silent) from "no arrangement
+    // type-checks" (that IS the error). Conflating them made this check vacuous on
+    // exactly the calls it exists to catch: a mistyped pipeline finds no fitting
+    // slot, so returning -1 for both meant reporting nothing.
+    // A closure parameter is judged against its signature (TC_pipe_params),
+    // the binding first, since it shadows a function of its name.
+    const csig: *ASTNode = TC_closure_param_sig(tc, node.lexeme)
+    mut arity: i64 = 0 - 1
+    if csig != null
+        arity = csig.children.length
+    else
+        arity = FnSigRegistry_arity(tc.fn_sigs, node.lexeme)
+    end
+    const plain: bool = csig == null and arity >= 0
+    if arity < 0 return end
+    if arity != node.children.length + 1 return end
+    mut slot: i64 = TC_pipe_inject_slot(tc, node.lexeme, tc.pipeline_lhs, node)
+    if slot < 0
+        // Report against the slot codegen will actually emit, so the diagnostic
+        // describes the call that gets built rather than a hypothetical one.
+        slot = TC_pipe_fallback_slot(node)
+    end
+    // A value never fills a type parameter (TC_pipe_fit); a callee whose only
+    // free parameter is one has nowhere to put the piped value.
+    if plain and slot >= 0 and slot < arity and Ty_is_type_slot(FnSigRegistry_param_type(tc.fn_sigs, node.lexeme, slot))
+        mut m: string = "E_PIPE_TYPE_SLOT: the piped value is a VALUE, and the parameter of `".concat(tc.arena, node.lexeme)
+        m = m.concat(tc.arena, "` it would fill takes a TYPE — a pipeline fills a value parameter, and `").concat(tc.arena, node.lexeme).concat(tc.arena, "` leaves none.")
+        const h: string = "Write the call in the prefix form, with the type it takes written in its own place: `".concat(tc.arena, node.lexeme).concat(tc.arena, "(<type>)`.")
+        TypeChecker_error_with_fix(tc, m, node.line, TCHintAction_hint(), node.line, "", "", h)
+        return
+    end
+    mut synth: *ASTNode = ASTNode_stand_in(tc.arena, node, NodeType.FunctionCall, node.lexeme)
+    mut wi: i64 = 0
+    for p in 0 .. (node.children.length + 1)
+        if p == slot
+            ASTNode_addChild(synth, tc.pipeline_lhs)
+        else
+            ASTNode_addChild(synth, node.children[wi])
+            wi = wi + 1
+        end
+    end
+    TypeChecker_check_arg_types(tc, synth)
+end
+
+fn TypeChecker_check_arg_types(tc: *TypeChecker, node: *ASTNode)
+    if node == tc.pipeline_rhs
+        TypeChecker_check_pipeline_arg_types(tc, node)
+        return
+    end
+    // `print`/`println` (and their stderr twins eprint/eprintln) dispatch on
+    // the argument's type rather than coercing to a declared one, so the
+    // `string` in their stub signature is an arity, not a constraint.
+    // TypeChecker_check_print_arg is their checker.
+    if TC_is_print_family(node.lexeme) return end
+    // The binding first: a closure parameter shadows a function of its name.
+    if TC_closure_param_sig(tc, node.lexeme) != null
+        TC_check_closure_call_arg_types(tc, node)
+        return
+    end
+    const want_n: i64 = FnSigRegistry_arity(tc.fn_sigs, node.lexeme)
+    if want_n < 0
+        TC_check_closure_call_arg_types(tc, node)
+        return
+    end
+    for i in 0 .. node.children.length
+        if i >= want_n break end
+        const declared: *Ty = FnSigRegistry_param_type(tc.fn_sigs, node.lexeme, i)
+        if Ty_is_type_slot(declared) continue end
+        // Full assignability, not the old 3-way num/string/bool collapse. That
+        // classifier mapped everything else — pointers, structs, enums, generics
+        // — to "" and skipped, so a `*Arena` where an `Arena` was wanted, or a
+        // struct for a scalar, reached GCC. TC_types_assignable models pointers
+        // (and `null`), keeps numeric width blind, and still returns true for any
+        // shape it cannot pin down, so the unknown-is-silent guarantee is intact.
+        TC_note_slot_ty(tc, node.children[i], declared)
+        const actual: *Ty = TC_canonical_value_type(tc, node.children[i])
+        if TC_types_assignable(tc, declared, actual) continue end
+        TCHint_arg_type(tc, node.lexeme, i, node.children[i], declared, actual, node.line)
+    end
+end
+
+@doc(
+    purpose: "E_ARG_TYPE for a call through a closure parameter: each argument against the parameter type its written signature declares (TC_record_closure_param_sig)."
+    why: "A closure parameter's signature is checked where the closure is passed, but the call through it went unchecked: `body(\"text\")` with `body: fn(i64) -> i64` compiled and GCC rejected the call of the monomorphized helper (#645). Its arguments meet declared types like any call's, so they are judged by the same predicate and recorded as slots (TC_note_slot), which is what lets a generic call or a bare `Ok`/`Error` written there take its type from the parameter."
+)
+fn TC_check_closure_call_arg_types(tc: *TypeChecker, node: *ASTNode)
+    const sig: *ASTNode = TC_closure_param_sig(tc, node.lexeme)
+    if sig == null return end
+    for i in 0 .. node.children.length
+        if i >= sig.children.length break end
+        const declared: *Ty = TC_closure_param_ty(tc, sig, i)
+        if declared == null continue end
+        TC_note_slot_ty(tc, node.children[i], declared)
+        const actual: *Ty = TC_canonical_value_type(tc, node.children[i])
+        if TC_types_assignable(tc, declared, actual) continue end
+        TCHint_arg_type(tc, node.lexeme, i, node.children[i], declared, actual, node.line)
+    end
+end

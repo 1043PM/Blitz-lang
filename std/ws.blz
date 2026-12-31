@@ -1,0 +1,533 @@
+// Blitz Native Standard Library
+// WebSocket RFC 6455
+// Built on std/http.blz, std/crypto.blz, std/buffer.blz, std/net.blz
+
+import "std/error.blz"    // StreamEnd, LookupError, SystemError
+import "std/string.blz"
+import "std/crypto.blz"
+import "std/buffer.blz"
+import "std/net.blz"
+import "std/http.blz"
+
+// What can go wrong between two WebSocket peers, but for the socket itself (a
+// NetError): the request asks for no upgrade, a frame breaks the protocol, one is
+// longer than a receiver takes, the bytes hold less than a frame, or the
+// connection was closed here before. A CLOSE frame from the peer is no failure:
+// it is StreamEnd.Reached.
+pub enum WsError
+    NotAnUpgrade
+    BadProtocol
+    TooLong
+    Truncated
+    Closed
+end
+
+// Read buffer for Net_recv when reading a WebSocket frame header.
+pub const WS_RECV_BUF: i64 = 4096
+
+// WebSocket opcodes
+pub const WS_OPCODE_CONTINUATION: i64 = 0
+pub const WS_OPCODE_TEXT: i64 = 1
+pub const WS_OPCODE_BINARY: i64 = 2
+pub const WS_OPCODE_CLOSE: i64 = 8
+pub const WS_OPCODE_PING: i64 = 9
+pub const WS_OPCODE_PONG: i64 = 10
+
+// WebSocket connection state
+pub struct WsConn
+    sock: i64
+    arena: *Arena
+    isServer: bool
+    isOpen: bool        // frames may still be sent and received
+    holdsSock: bool     // Ws_close has yet to close `sock`
+end
+
+// WebSocket frame (parsed)
+pub struct WsFrame
+    fin: bool
+    opcode: i64
+    payload: string
+end
+
+// --- WebSocket Handshake (server side) ---
+// Given an HTTP request, compute the accept key and send the upgrade response.
+
+@doc(
+    purpose: "Derive the Sec-WebSocket-Accept value from a client key."
+    why: "Concatenates the RFC 6455 GUID, SHA-1s it and base64s the digest — a transposition in that constant once meant no client could complete a handshake, and nothing caught it because nothing connected."
+)
+pub fn Ws_computeAcceptKey(arena: *Arena, client_key: string) -> string
+    // Concatenate with the magic GUID per RFC 6455 §4.2.2. The literal below was
+    // TRANSPOSED in its last two groups (`...95CA-5AB5DC11D685`), so every accept
+    // key this produced was wrong and no real client would have completed a
+    // handshake. The old test printed "FAIL" and exited 0, and the golden pinned
+    // the wrong value as if it were expected — the exact blindness the assertion
+    // conversion was for. Verified against the RFC test vector:
+    // `dGhlIHNhbXBsZSBub25jZQ==` -> `s3pPLMBiTxaQ9kYGzzhZRbK+xOo=`.
+    mut combined: string = client_key.concat(arena, "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+    // SHA-1 hash
+    mut sha1_raw: string = Crypto.sha1(arena, combined)
+    // Base64 encode
+    return Crypto.base64Encode(arena, sha1_raw)
+end
+
+@doc(
+    purpose: "Complete the server side of the upgrade."
+    why: "Validates the required headers before answering, so a non-WebSocket request is refused rather than half-upgraded."
+    why: "Reads through HttpRequest_header, so the case a client chose cannot decide the outcome. RFC 6455 §4.1 leaves the field-name case free, and an exact-match read rejected every client that sent `upgrade:` in lowercase."
+)
+pub fn Ws_handshake(arena: *Arena, client: i64, req: *HttpRequest) -> Result<void, WsError.NotAnUpgrade | NetError> performs net
+    // Check for Upgrade: websocket header
+    mut upgrade_res: Result<string> = req.header(arena, "Upgrade")
+    if upgrade_res.ok == false
+        return Error(WsError.NotAnUpgrade, "Missing Upgrade header")
+    end
+
+    // Get Sec-WebSocket-Key
+    mut key_res: Result<string> = req.header(arena, "Sec-WebSocket-Key")
+    if key_res.ok == false
+        return Error(WsError.NotAnUpgrade, "Missing Sec-WebSocket-Key header")
+    end
+
+    mut accept_key: string = Ws_computeAcceptKey(arena, key_res.value)
+
+    // Build upgrade response
+    mut sb: StringBuilder = StringBuilder.new(arena, 256)
+    sb.append("HTTP/1.1 101 Switching Protocols\r\n")
+    sb.append("Upgrade: websocket\r\n")
+    sb.append("Connection: Upgrade\r\n")
+    sb.append("Sec-WebSocket-Accept: ")
+    sb.append(accept_key)
+    sb.append("\r\n\r\n")
+
+    const response: string = sb.build()
+    return Net_sendAll(arena, client, response)
+end
+
+@doc(
+    purpose: "Wrap a socket as a WebSocket connection."
+    why: "Carries isServer, which decides masking: a client MUST mask every frame and a server MUST NOT."
+)
+pub fn WsConn_new(arena: *Arena, sock: i64, isServer: bool) -> WsConn
+    return WsConn {
+        sock: sock,
+        arena: arena,
+        isServer: isServer,
+        isOpen: true,
+        holdsSock: true
+    }
+end
+
+@doc(
+    purpose: "Record that the connection is over without sending anything: every later send and receive is an Error, and Ws_close does nothing."
+    why: "For a peer that is already gone — the socket was closed elsewhere, or reading it failed — a close frame has nobody to reach. The socket itself is not closed here: whoever owns it closes it."
+)
+pub fn WsConn_markClosed(conn: *WsConn)
+ensure conn.isOpen == false
+ensure conn.holdsSock == false
+    conn.isOpen = false
+    conn.holdsSock = false
+end
+
+@doc(
+    purpose: "A frame with the given final-fragment flag, opcode and payload."
+    why: "Ws_readFrame and Ws_decodeFrameFull are how a frame comes off the wire; code that takes a frame is tested with one that never was on it, and a std struct's fields are set only by std."
+)
+pub fn WsFrame_new(fin: bool, opcode: i64, payload: string) -> WsFrame
+    return WsFrame { fin: fin, opcode: opcode, payload: payload }
+end
+
+// --- Frame Encoding ---
+
+@doc(
+    purpose: "Send a text frame."
+    why: "Performs `rng` because a client draws a fresh masking key per frame; a server never does, but the effect is declared per function."
+)
+pub fn Ws_send(conn: *WsConn, data: string) -> Result<void, WsError | NetError | SystemError> performs net, rng
+    return Ws_sendFrame(conn, WS_OPCODE_TEXT, data)
+end
+
+// A field of a frame that is one byte; a number that is none breaks the protocol.
+fn Ws_byte(n: Result<u8>) -> Result<u8, WsError.BadProtocol>
+    if const Error(e) = n return Error(WsError.BadProtocol, e) end
+    return Ok(n.value)
+end
+
+@doc(
+    purpose: "Build one RFC 6455 frame as bytes. Pure — no socket, no I/O — and the mask key is a parameter, not generated here."
+    why: "The codec used to end in Net_sendAll, so it could not be exercised without a live peer, and 155 lines of wire format went untested. That is why a client frame could set the MASK bit and carry no masking key at all: nothing could observe the bytes. Taking @field(k0)..@field(k3) as arguments rather than drawing them makes a frame byte-for-byte reproducible, so a test can assert the exact wire encoding instead of only a round-trip."
+    why: "Masking is REQUIRED of a client and FORBIDDEN of a server (RFC 6455 5.1). @field(isServer) picks, so one function serves both directions and they cannot drift apart."
+)
+pub fn Ws_encodeFrame(arena: *Arena, isServer: bool, opcode: i64, payload: string, k0: i64, k1: i64, k2: i64, k3: i64) -> Result<string, WsError.BadProtocol>
+    mut buf: Buffer = Buffer.new(arena, payload.length + 14)
+
+    // First byte: FIN + opcode
+    // opcode and the masking key arrive as i64 from the caller; a value that is
+    // not a byte is an Error here instead of a silently truncated frame.
+    Buffer_writeU8(&buf, Ws_byte(checked(128 | opcode))?) // 0x80 | opcode (FIN=1)
+
+    mut mask_bit: u8 = 0
+    if not isServer
+        mask_bit = 128 // a client MUST mask
+    end
+
+    mut plen: i64 = payload.length
+    if plen < 126
+        Buffer_writeU8(&buf, wrapping(mask_bit | plen))   // plen < 126: a byte
+    elif plen < 65536
+        Buffer_writeU8(&buf, mask_bit | 126)
+        Buffer_writeU16BE(&buf, plen)
+    else
+        Buffer_writeU8(&buf, mask_bit | 127)
+        Buffer_writeU32BE(&buf, 0) // high 32 bits
+        Buffer_writeU32BE(&buf, plen) // low 32 bits
+    end
+
+    if mask_bit == 0
+        Buffer_writeBytes(&buf, payload)
+    else
+        // The 4-byte masking key, then the payload XORed with it. Announcing
+        // MASK=1 without both is not a lenient frame, it is a different frame:
+        // the peer reads the first 4 payload bytes AS the key and decodes the
+        // rest against garbage.
+        const b0: u8 = Ws_byte(checked(k0))?
+        const b1: u8 = Ws_byte(checked(k1))?
+        const b2: u8 = Ws_byte(checked(k2))?
+        const b3: u8 = Ws_byte(checked(k3))?
+        Buffer_writeU8(&buf, b0)
+        Buffer_writeU8(&buf, b1)
+        Buffer_writeU8(&buf, b2)
+        Buffer_writeU8(&buf, b3)
+        for i in 0 .. plen
+            mut mb: u8 = b0
+            const m: i64 = i - ((i / 4) * 4) // i % 4
+            if m == 1 mb = b1 end
+            if m == 2 mb = b2 end
+            if m == 3 mb = b3 end
+            Buffer_writeU8(&buf, payload[i] ^ mb)
+        end
+    end
+
+    mut frame_str: Result<string> = Buffer_asString(&buf)
+    if frame_str.ok == false
+        return Error(WsError.BadProtocol, "Failed to build frame")
+    end
+    return Ok(frame_str.value)
+end
+
+@doc(
+    purpose: "Encode one frame for this connection and write it to the socket."
+    why: "Draws a fresh masking key per frame when the connection is a client, then defers the whole wire format to Ws_encodeFrame. RFC 6455 5.3 wants a key per frame that a proxy cannot predict, so it comes from the operating system's CSPRNG (Crypto_randomBytes), never the clock-seeded Random.range."
+)
+pub fn Ws_sendFrame(conn: *WsConn, opcode: i64, payload: string) -> Result<void, WsError | NetError | SystemError> performs net, rng
+    if not conn.isOpen
+        return Error(WsError.Closed, "WebSocket connection closed")
+    end
+
+    mut k0: i64 = 0
+    mut k1: i64 = 0
+    mut k2: i64 = 0
+    mut k3: i64 = 0
+    if not conn.isServer
+        const key: string = Crypto.randomBytes(conn.arena, 4)?
+        k0 = key[0]
+        k1 = key[1]
+        k2 = key[2]
+        k3 = key[3]
+    end
+
+    const frame: string = Ws_encodeFrame(conn.arena, conn.isServer, opcode, payload, k0, k1, k2, k3)?
+    return Net_sendAll(conn.arena, conn.sock, frame)
+end
+
+// --- Frame Decoding ---
+
+@doc(
+    purpose: "Decode one RFC 6455 frame from raw bytes to its payload. Pure — the socket read is the caller's."
+    why: "The mirror of Ws_encodeFrame, split out for the same reason: a decoder reachable only through a live peer is a decoder nothing tests. A CLOSE frame is reported as StreamEnd.Reached rather than by mutating a connection, so this function owns no state."
+    why: "A payload-only view of @Ws_decodeFrameFull, which is the one decoder: this wrapper exists for the callers that want a data frame's text and treat a close as the end."
+)
+pub fn Ws_decodeFrame(arena: *Arena, raw: string) -> Result<string, StreamEnd | WsError>
+    const frame: WsFrame = Ws_decodeFrameFull(arena, raw)?
+    if frame.opcode == WS_OPCODE_CLOSE
+        return Error(StreamEnd.Reached, "Connection closed by peer")
+    end
+    return Ok(frame.payload)
+end
+
+@doc(
+    purpose: "Decode one RFC 6455 frame from raw bytes: FIN, opcode and the unmasked payload. Pure — the socket read is the caller's."
+    why: "The one decoder. A receiver needs the opcode and FIN to tell a ping from a fragment from a close, and a CLOSE frame's payload (its status code) is what the reply echoes, so none of them can be thrown away here the way the payload-only wrapper does."
+)
+pub fn Ws_decodeFrameFull(arena: *Arena, raw: string) -> Result<WsFrame, WsError>
+    if raw.length < 2
+        return Error(WsError.Truncated, "Frame too short")
+    end
+
+    mut buf: Buffer = Buffer.new(arena, raw.length + 1)
+    Buffer_writeBytes(&buf, raw)
+    Buffer_seek(&buf, 0)
+
+    // Parse first byte
+    mut byte0_res: Result<i64> = Buffer_readU8(&buf)
+    if byte0_res.ok == false return Error(WsError.Truncated, "Read error") end
+    mut byte0: i64 = byte0_res.value
+    mut opcode: i64 = byte0 & 15 // lower 4 bits
+    const fin: bool = (byte0 & 128) > 0
+
+    // Parse second byte
+    mut byte1_res: Result<i64> = Buffer_readU8(&buf)
+    if byte1_res.ok == false return Error(WsError.Truncated, "Read error") end
+    mut byte1: i64 = byte1_res.value
+    mut is_masked: bool = (byte1 & 128) > 0
+    mut payload_len: i64 = byte1 & 127
+
+    if payload_len == 126
+        mut len16_res: Result<i64> = Buffer_readU16BE(&buf)
+        if len16_res.ok == false return Error(WsError.Truncated, "Read error") end
+        payload_len = len16_res.value
+    elif payload_len == 127
+        // 64-bit extended length: reject frames whose high 32 bits are set
+        // (payload > 4 GiB) instead of silently truncating to the low word.
+        mut hi_res: Result<i64> = Buffer_readU32BE(&buf)
+        if hi_res.ok == false return Error(WsError.Truncated, "Read error") end
+        if hi_res.value != 0
+            return Error(WsError.TooLong, "Frame payload too large")
+        end
+        mut len32_res: Result<i64> = Buffer_readU32BE(&buf)
+        if len32_res.ok == false return Error(WsError.Truncated, "Read error") end
+        payload_len = len32_res.value
+    end
+
+    // Read mask key if masked
+    mut mask_key_0: i64 = 0
+    mut mask_key_1: i64 = 0
+    mut mask_key_2: i64 = 0
+    mut mask_key_3: i64 = 0
+    if is_masked
+        // A masked frame MUST carry all 4 mask-key bytes. Swallowing a short
+        // read here would leave a mask byte at 0 and decode the payload with a
+        // partially-zero key — silently delivering corrupted plaintext as if
+        // valid. Reject the truncated frame instead.
+        mut mk0: Result<i64> = Buffer_readU8(&buf)
+        if mk0.ok == false return Error(WsError.Truncated, "Truncated mask key") end
+        mut mk1: Result<i64> = Buffer_readU8(&buf)
+        if mk1.ok == false return Error(WsError.Truncated, "Truncated mask key") end
+        mut mk2: Result<i64> = Buffer_readU8(&buf)
+        if mk2.ok == false return Error(WsError.Truncated, "Truncated mask key") end
+        mut mk3: Result<i64> = Buffer_readU8(&buf)
+        if mk3.ok == false return Error(WsError.Truncated, "Truncated mask key") end
+        mask_key_0 = mk0.value
+        mask_key_1 = mk1.value
+        mask_key_2 = mk2.value
+        mask_key_3 = mk3.value
+    end
+
+    // Extract payload
+    mut payload_start: i64 = buf.readPos
+    if payload_start + payload_len > Buffer_length(&buf)
+        return Error(WsError.Truncated, "Incomplete frame")
+    end
+
+    mut payload_res: Result<string> = Buffer_slice(&buf, payload_start, payload_len)
+    if payload_res.ok == false
+        return Error(WsError.Truncated, "Failed to extract payload")
+    end
+
+    mut payload: string = payload_res.value
+
+    // Unmask if needed (RFC 6455 XOR masking)
+    if is_masked
+        for i in 0 .. payload_len
+            mut p: *u8 = payload.data + i
+            mut mask_byte: i64 = 0
+            mut mod_i: i64 = i - ((i / 4) * 4) // i % 4
+            if mod_i == 0 mask_byte = mask_key_0 end
+            if mod_i == 1 mask_byte = mask_key_1 end
+            if mod_i == 2 mask_byte = mask_key_2 end
+            if mod_i == 3 mask_byte = mask_key_3 end
+            mut orig: i64 = raw(p[0])
+            // Both operands are bytes (a payload byte, and a key byte read by
+            // Buffer_readU8), so their XOR is one: the low 8 bits are all of it.
+            raw(p[0]) = wrapping(orig ^ mask_byte)
+        end
+    end
+
+    return Ok(WsFrame { fin: fin, opcode: opcode, payload: payload })
+end
+
+// Largest payload one frame may declare. A peer chooses the length, and the
+// receiver allocates it before reading a byte of it, so an uncapped length is a
+// remote request for 4 GiB of arena. Over the cap is an Error, never a clipped Ok.
+pub const WS_MAX_PAYLOAD: i64 = 16777216
+
+// The next @n bytes of a frame. A peer ends with a CLOSE frame: a stream that
+// ends without one was cut, between two frames as inside of one.
+fn Ws_take(conn: *WsConn, n: i64) -> Result<string, NetError> performs net
+    match Net_recvExactly(conn.arena, conn.sock, n)
+        case Ok(got) => return Ok(got)
+        case Error(StreamEnd.Reached, e) => return Error(NetError.Closed, e)
+        case Error(e) => return Error(e)
+    end
+end
+
+@doc(
+    purpose: "Read exactly one frame off the socket: FIN, opcode, unmasked payload."
+    why: "TCP delivers a byte stream, not messages, so one recv can hold half a frame or three. The header is read first (2 bytes, then the extended length and mask key it announces), then exactly the payload it declares, and the whole thing goes through the one decoder, @Ws_decodeFrameFull. The old receiver made a single 4096-byte recv and decoded whatever arrived, which lost every frame past the first in a segment and every frame longer than the buffer."
+    why: "Framing rules that make a frame invalid are checked here, because they live in the header bits the decoder has already consumed: a client frame MUST be masked and a server frame MUST NOT be (RFC 6455 5.1), reserved bits are 0 (5.2), a control frame is FIN with at most 125 payload bytes (5.5). Each is a WsError.BadProtocol, which Ws_recv answers with a 1002 close."
+)
+pub fn Ws_readFrame(conn: *WsConn) -> Result<WsFrame, WsError | NetError> performs net
+    const arena: *Arena = conn.arena
+    const head: string = Ws_take(conn, 2)?
+    const b0: i64 = head[0]
+    const b1: i64 = head[1]
+    const opcode: i64 = b0 & 15
+    const masked: bool = (b1 & 128) != 0
+    if (b0 & 112) != 0
+        return Error(WsError.BadProtocol, "protocol: reserved bits set")
+    end
+    if conn.isServer and not masked
+        return Error(WsError.BadProtocol, "protocol: client frame is not masked")
+    end
+    if not conn.isServer and masked
+        return Error(WsError.BadProtocol, "protocol: server frame is masked")
+    end
+
+    const len7: i64 = b1 & 127
+    mut ext: i64 = 0
+    if len7 == 126
+        ext = 2
+    elif len7 == 127
+        ext = 8
+    end
+    if masked
+        ext = ext + 4
+    end
+    const rest: string = Ws_take(conn, ext)?
+
+    mut n: i64 = len7
+    if len7 == 126
+        const r0: i64 = rest[0]
+        const r1: i64 = rest[1]
+        n = (r0 << 8) | r1
+    elif len7 == 127
+        mut hi: i64 = 0
+        for k in 0 .. 4
+            hi = hi | rest[k]
+        end
+        if hi != 0
+            return Error(WsError.TooLong, "Frame payload too large")
+        end
+        n = 0
+        for k in 4 .. 8
+            const rk: i64 = rest[k]
+            n = (n << 8) | rk
+        end
+    end
+    if n > WS_MAX_PAYLOAD
+        return Error(WsError.TooLong, "Frame payload too large")
+    end
+    if opcode >= 8 and (not (b0 & 128 != 0) or n > 125)
+        return Error(WsError.BadProtocol, "protocol: control frame must be final and at most 125 bytes")
+    end
+
+    const body: string = Ws_take(conn, n)?
+    const raw: string = head.concat(arena, rest).concat(arena, body)
+    return Ws_decodeFrameFull(arena, raw)
+end
+
+@doc(
+    purpose: "Answer a peer's violation: send a close with the given status and mark the connection shut."
+    why: "RFC 6455 7.1.7: an endpoint that finds a protocol violation closes the connection, and 1002 tells the peer why. The send is best-effort — the peer may already be gone — so its Result is deliberately not the function's."
+)
+fn Ws_close_with(conn: *WsConn, status: i64) performs net, rng
+    const hi: u8 = checked(status / 256) ?? 0
+    const lo: u8 = checked(status - (status / 256) * 256) ?? 0
+    mut code: StringBuilder = StringBuilder.new(conn.arena, 2)
+    code.appendChar(hi)
+    code.appendChar(lo)
+    _ = Ws_sendFrame(conn, WS_OPCODE_CLOSE, code.build())
+    conn.isOpen = false
+end
+
+@doc(
+    purpose: "Receive the next complete data message: reassembled, with control frames handled on the way."
+    why: "A message is what an application wants and a frame is what the wire carries (RFC 6455 5.4): a message may be split into fragments, and control frames may arrive in the middle of one. This loops over frames until a data message completes. PING is answered with a PONG echoing its payload and PONG is ignored (5.5.2, 5.5.3); a CLOSE is echoed back with its status and ends the connection, reported as StreamEnd.Reached (5.5.1), or as NetError.Closed when it cut a message; a protocol violation is answered with a 1002 close."
+    why: "Text and binary are not told apart here: the payload is the bytes, and Ws_send sends them as text."
+)
+pub fn Ws_recv(conn: *WsConn) -> Result<string, StreamEnd | WsError | NetError | SystemError> performs net, rng
+    if not conn.isOpen
+        return Error(WsError.Closed, "WebSocket connection closed")
+    end
+
+    mut message: StringBuilder = StringBuilder.new(conn.arena, 256)
+    mut in_message: bool = false
+    loop
+        const read: Result<WsFrame> = Ws_readFrame(conn)
+        if const Error(e) = read
+            match read
+                case Error(WsError.BadProtocol) => Ws_close_with(conn, 1002)
+                case _ => conn.isOpen = false
+            end
+            return Error(e)
+        end
+        const frame: WsFrame = read.value
+
+        if frame.opcode == WS_OPCODE_PING
+            Ws_sendFrame(conn, WS_OPCODE_PONG, frame.payload)?
+        elif frame.opcode == WS_OPCODE_PONG
+            // Unsolicited or not, a pong needs no answer.
+        elif frame.opcode == WS_OPCODE_CLOSE
+            // Echo the status code (the first two bytes) and stop.
+            mut echo: string = ""
+            if frame.payload.length >= 2
+                echo = frame.payload.slice(conn.arena, 0, 2)
+            end
+            _ = Ws_sendFrame(conn, WS_OPCODE_CLOSE, echo)
+            conn.isOpen = false
+            // The fragments so far are no message, and their rest never comes.
+            if in_message return Error(NetError.Closed, "Connection closed by peer inside a message") end
+            return Error(StreamEnd.Reached, "Connection closed by peer")
+        elif frame.opcode == WS_OPCODE_TEXT or frame.opcode == WS_OPCODE_BINARY
+            if in_message
+                Ws_close_with(conn, 1002)
+                return Error(WsError.BadProtocol, "protocol: new message inside an unfinished one")
+            end
+            if frame.fin
+                return Ok(frame.payload)
+            end
+            message.append(frame.payload)
+            in_message = true
+        elif frame.opcode == WS_OPCODE_CONTINUATION
+            if not in_message
+                Ws_close_with(conn, 1002)
+                return Error(WsError.BadProtocol, "protocol: continuation with nothing to continue")
+            end
+            message.append(frame.payload)
+            if frame.fin
+                return Ok(message.build())
+            end
+        else
+            Ws_close_with(conn, 1002)
+            return Error(WsError.BadProtocol, "protocol: unknown opcode")
+        end
+    end
+end
+
+// --- Close ---
+
+@doc(
+    purpose: "End the connection and close its socket: a CLOSE frame first, where the peer has not ended it already."
+    why: "`isOpen` says whether a frame may still be sent, and is over as soon as the peer closes, a read fails or a violation is answered. The socket is open in each of those states, so it has a field of its own: with one flag for both, a server that closed every connection ran out of descriptors."
+    why: "The first call closes the socket, and every later one is Ok and does nothing: the number may name another socket by then."
+    why: "Performs `rng` for the same reason Ws_send does: a CLOSE frame from a client is a frame, so it is masked and needs a key. Sending it is best-effort, as the peer may be gone."
+)
+pub fn Ws_close(conn: *WsConn) -> Result<void, NetError> performs net, rng
+ensure conn.isOpen == false
+ensure conn.holdsSock == false
+    if conn.isOpen _ = Ws_sendFrame(conn, WS_OPCODE_CLOSE, "") end
+    conn.isOpen = false
+    if not conn.holdsSock return Ok() end
+    conn.holdsSock = false
+    return Net_close(conn.sock)
+end

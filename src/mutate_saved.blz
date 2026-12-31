@@ -1,0 +1,242 @@
+// --- The results `blz mutate` keeps between runs, and when one is used ---
+//
+// The rule: a saved result is read only from the user's own cache directory,
+// only when everything that produced it is the same, compared whole; and a
+// certificate is computed from nothing (`blz cert --mutation` never comes here:
+// MutCtx.saves is off unless Mutate_main turns it on). Any doubt is a miss, and
+// a miss only measures again.
+//
+// WHAT PRODUCED A RESULT (MutSaved_key), written out as text and kept in the
+// entry in full beside the results it answers for:
+//   - what was asked: the root as it was written, the working directory, the
+//     time limit, one build for all or one each;
+//   - every file the program is made of, its text whole. The program and not
+//     the functions around a mutant: whether a test notices one can turn on any
+//     line that runs before the assertion, or on a constant's value;
+//   - what the installation is made of, each file by the SHA-256 of its bytes:
+//     this compiler, lib/ and std/, the C compiler's programs and the libraries
+//     they and the program load; and the program's C after the preprocessor (so
+//     every header of the system), its binary (so what was linked into it), the
+//     environment, and the system.
+//
+// WHAT IS NEVER SAVED: a program whose evidence can read anything else
+// (MutSaved_repeatable), and a declaration with a mutant that the machine
+// judged rather than the program (MutSaved_decided).
+//
+// AN ENTRY is one file per root, `<cache>/blitz/mutate/<SHA-256 of its path>`:
+// the SHA-256 of the rest, the key's length, the key, the results as JSON. One
+// that is damaged, cut short or not understood is a miss.
+//
+// Defines: MutSaved_dir, MutSaved_entry, MutSaved_repeatable, MutSaved_decided,
+//          MutSaved_tools, MutSaved_key, MutSaved_load, MutSaved_store,
+//          MutSaved_trim
+
+import "std/crypto.blz"
+import "std/json.blz"
+import "std/os.blz"
+import "std/process.blz"
+import "std/path.blz"
+import "src/grant.blz"
+import "src/mutate.blz"
+import "src/parser.blz"
+import "src/typechecker.blz"
+
+allow env, fs
+allow proc exec("/**")
+
+// The most entries the directory holds; the oldest go first. An entry is the
+// size of its program's text, some 140 KB for a small one with its std/ files.
+const MUT_SAVED_MAX: i64 = 64
+
+@doc(
+    purpose: "The directory saved results live in: `blitz/mutate` under $XDG_CACHE_HOME, or under ~/.cache where that is unset or not absolute; \"\" when the user has neither."
+    why: "The user's own directory, never the project's: a project can carry any file it likes, and one that says its own tests notice every mutant is a verdict nobody computed."
+)
+fn MutSaved_dir(arena: *Arena) -> string
+    const xdg: string = OS.getenv(arena, "XDG_CACHE_HOME")
+    if Path.isAbs(xdg) return xdg.concat(arena, "/blitz/mutate") end
+    const home: string = OS.getenv(arena, "HOME")
+    if Path.isAbs(home) return home.concat(arena, "/.cache/blitz/mutate") end
+    return ""
+end
+
+@doc(
+    purpose: "The path of the entry for the program rooted at @field(root), or \"\" when there is nowhere to keep one."
+    why: "One entry per root, the newest, so an edit replaces what it made stale. The name only finds the entry; what is in it decides whether it is used."
+)
+@path(root)
+fn MutSaved_entry(arena: *Arena, root: string) -> string
+    const dir: string = MutSaved_dir(arena)
+    const canon: Result<string> = Path_canonical(arena, root)
+    if dir.length == 0 or canon.ok == false return "" end
+    return f"{dir}/{Crypto.sha256Hex(arena, canon.value)}"
+end
+
+@doc(
+    purpose: "Does the evidence of the typechecked program @field(ast) depend on the program and nothing else: neither `main` nor any `test` block performs an effect, no C function is bound with `@extern`, and no block is a `rejects` one?"
+    why: "A result can stand for the next run only if the next run would be the same one. An effect reads something no key holds: a file, a clock, the network, another thread's turn. Bound C brings a header and a library whose code can run unasked. A `rejects` block is a program of its own, whose imports are not this program's files."
+)
+fn MutSaved_repeatable(tc: *TypeChecker, ast: *ASTNode) -> bool
+    for i in 0 .. ast.children.length
+        const n: *ASTNode = ast.children[i]
+        if n == null continue end
+        if ASTNode_is_extern(n) return false end
+        if n.type == NodeType.TestDef and TestDef_is_rejects(n) return false end
+        const is_evidence: bool = n.type == NodeType.TestDef or (n.type == NodeType.FunctionDef and n.lexeme.eq("main"))
+        if is_evidence and Grant_entry_effects(tc, n).length > 0 return false end
+    end
+    return true
+end
+
+@doc(
+    purpose: "Did the program decide the verdict of the mutant @field(m), rather than the machine it ran on?"
+    why: "A mutant ended by the time limit may only have been slow that day; a build gcc refused, or a child that was killed or left no status or no diagnostic, may have met a machine out of memory or disk. Measured again, each can answer otherwise with nothing in the key changed."
+)
+fn MutSaved_decided(m: *Mutant) -> bool
+    // A program is never ended by signal 9 on its own account.
+    if m.detail.startsWith("stopped by signal 9 ") return false end
+    match m.reason
+        case "timeout" | "gcc" | "front" | "run" | "io" => return false
+        case _ => return true
+    end
+end
+
+@doc(
+    purpose: "What this run's installation is made of, as text: a SHA-256 per file for the compiler, lib/, std/, gcc's programs and the libraries they and the baseline binary load; then the baseline binary, its preprocessed C, the environment and the system. \"\" when any of it cannot be told."
+    why: "Read off the C compiler itself (`-print-prog-name`, `ldd`), so the list is what this one runs and not a list kept here. The baseline binary answers for what the linker put in it and the preprocessed C for the headers, since both name every one that took part. sha256sum comes with the `timeout` every run already needs. The environment is compared by its hash alone: it can hold secrets, and an entry is a file. PWD is left out of it: the shell sets it, and the working directory is a line of its own."
+)
+fn MutSaved_tools(ctx: *MutCtx) -> string
+    const arena: *Arena = ctx.arena
+    mut sb = StringBuilder.new(arena, 2048)
+    sb.append("set -e\nexport LC_ALL=C\ncc=$(command -v gcc)\n")
+    // gcc compiles in cc1; clang, under gcc's name, in itself.
+    sb.append("cc1=$(gcc -print-prog-name=cc1)\ncase \"$cc1\" in /*) ;; *) cc1=$(gcc -print-prog-name=clang) ;; esac\n")
+    sb.append("case \"$cc $cc1\" in /*' '/*) ;; *) exit 1 ;; esac\n")
+    // A program gcc cannot name is one it does not run.
+    sb.append("{ printf '%s\\n' \"$cc1\"; for p in as ld collect2; do command -v \"$(gcc -print-prog-name=$p)\" || :; done; } > \"$4/programs\"\n")
+    // A script or a static binary loads nothing, and ldd says so; any other
+    // failure of ldd would leave a library out in silence.
+    sb.append("printf '%s\\n' \"$4/base\" | cat \"$4/programs\" - > \"$4/binaries\"\n")
+    sb.append("while IFS= read -r f; do\n  o=$(ldd \"$f\" 2>&1) || case $o in *'not a dynamic executable'*) ;; *) exit 1 ;; esac\n  printf '%s\\n' \"$o\"\ndone < \"$4/binaries\" > \"$4/loads\"\n")
+    sb.append("{ cat \"$4/programs\"; printf '%s\\n' \"$cc\" \"$1\"; find -L \"$2\" \"$3\" -type f\n")
+    sb.append("  sed -n 's/^.*=> \\(\\/.*\\) (0x.*$/\\1/p; s/^[[:space:]]*\\(\\/.*\\) (0x.*$/\\1/p' \"$4/loads\"\n")
+    sb.append("} | sort -u > \"$4/files\"\n")
+    sb.append("tr '\\n' '\\0' < \"$4/files\" | xargs -0 sha256sum\n")
+    sb.append("printf 'binary '; sha256sum < \"$4/base\"\nprintf 'preprocessed '; sha256sum < \"$4/base.i\"\n")
+    sb.append("printf 'environment '; env -u PWD | sort | sha256sum\nuname -a\necho whole\n")
+    const script: string = f"{ctx.work}/tools.sh"
+    const w: Result<void> = File.write(script, sb.build())
+    if w.ok == false return "" end
+    mut sh: Command = Command.new(arena, "/bin/sh")
+    sh.arg(script)
+    sh.arg(ctx.self)
+    sh.arg(ctx.lib)
+    sh.arg(ctx.std_dir)
+    sh.arg(ctx.work)
+    sh.stderrNull()
+    const ran: Result<ProcessOutput> = sh.run(arena)
+    if ran.ok == false return "" end
+    if ran.value.exit.succeeded() == false or ran.value.stdout.endsWith("\nwhole\n") == false return "" end
+    return ran.value.stdout
+end
+
+@doc(
+    purpose: "Everything that produces the results of @field(ctx)'s run, as one text; \"\" when some of it cannot be read, and then nothing is reused or saved."
+    why: "The text itself and not a hash of it: two programs that hash alike must not answer for each other. A file is preceded by its length, so no program's text can be read as another part of the key."
+)
+fn MutSaved_key(ctx: *MutCtx) -> string
+    const arena: *Arena = ctx.arena
+    const tools: string = MutSaved_tools(ctx)
+    const cwd: Result<string> = Path_canonical(arena, ".")
+    if tools.length == 0 or cwd.ok == false return "" end
+    // The limit as it was asked for: the default is ten times this machine's
+    // own run, a time and not an input.
+    mut limit: string = "default"
+    if ctx.timeout_given limit = String.fromInt(arena, ctx.timeout_s) end
+    mut sb = StringBuilder.new(arena, 512 * 1024)
+    sb.append(f"directory {cwd.value}\ntimeout {limit}\nseparate {ctx.separate}\n")
+    sb.append(tools)
+    // The root is the last one, named as it was asked for.
+    for i in 0 .. ctx.program_files.length
+        const text: Result<string> = File.read(arena, ctx.program_files[i])
+        if text.ok == false return "" end
+        sb.append(f"file {ctx.program_files[i]} {text.value.length}\n")
+        sb.append(text.value)
+        sb.append("\n")
+    end
+    return sb.build()
+end
+
+@doc(
+    purpose: "The results saved in the entry @field(path) under exactly the key @field(key) — an array of `{decl, mutants}` —, or null."
+    why: "Null for every way an entry can fail to be this run's: absent, not whole (its SHA-256), another key's, not JSON."
+)
+@path(path)
+fn MutSaved_load(arena: *Arena, path: string, key: string) -> *JSONNode
+    const fr: Result<string> = File.read(arena, path)
+    if fr.ok == false return null end
+    const nl: i64 = fr.value.indexOf("\n")
+    if nl < 0 return null end
+    const body: string = fr.value.slice(arena, nl + 1, fr.value.length)
+    if fr.value.slice(arena, 0, nl).eq(Crypto.sha256Hex(arena, body)) == false return null end
+    const head: string = f"{key.length}\n{key}"
+    if body.startsWith(head) == false return null end
+    const doc: Result<*JSONNode> = JSON_parse(arena, body.slice(arena, head.length, body.length))
+    if doc.ok == false or JSON_type(doc.value) != JSONType_Array return null end
+    return doc.value
+end
+
+@doc(
+    purpose: "Save the results @field(results) under the key @field(key) in the entry @field(path)."
+    why: "Written to a file of its own and renamed, so two runs at once leave one whole entry; readable by the user alone, because it holds the program's text. A cache that cannot be written is one that saves nothing: the run's report does not depend on it."
+)
+@path(path)
+fn MutSaved_store(ctx: *MutCtx, path: string, key: string, results: *JSONNode)
+    const arena: *Arena = ctx.arena
+    const dir: string = Path.dirname(arena, path)
+    if (Dir.create(dir)).ok == false return end
+    const body: string = f"{key.length}\n{key}{JSON_stringify(arena, results)}"
+    const tmp: string = f"{path}.{Path.basename(arena, ctx.work)}"
+    const opened: Result<File> = File.createOwnerOnly(arena, tmp)
+    if opened.ok == false return end
+    const out: File = opened.value
+    const w: Result<void> = out.writeStr(arena, Crypto.sha256Hex(arena, body).concat(arena, "\n").concat(arena, body))
+    const c: Result<void> = out.close()
+    if w.ok == false or c.ok == false or (File.rename(tmp, path)).ok == false
+        _ = File.remove(tmp)
+        return
+    end
+    MutSaved_trim(arena, dir, path)
+end
+
+@doc(
+    purpose: "Remove the oldest files of the directory @field(dir) while it holds more than MUT_SAVED_MAX, never the entry @field(newest)."
+    why: "A program measured in a scratch directory leaves an entry nobody will ask for again, and only the directory's size can say when that is too many."
+)
+@path(dir)
+fn MutSaved_trim(arena: *Arena, dir: string, newest: string)
+    mut paths: Vec<string> = Vec.new(arena, MUT_SAVED_MAX + 1)
+    mut times: Vec<i64> = Vec.new(arena, MUT_SAVED_MAX + 1)
+    const opened: Result<Dir> = Dir.open(arena, dir)
+    if opened.ok == false return end
+    const d: Dir = opened.value
+    defer _ = d.close()
+    loop
+        const entry = d.read(arena)
+        if entry.ok == false break end
+        const p: string = f"{dir}/{entry.value}"
+        if p.eq(newest) continue end
+        paths.push(p)
+        const st: Result<FileStat> = File.stat(arena, p)
+        if st.ok times.push(st.value.mtimeNs) else times.push(0) end
+    end
+    for gone in 0 .. paths.length - (MUT_SAVED_MAX - 1)
+        mut oldest: i64 = gone
+        for i in gone .. paths.length
+            if times[i] < times[oldest] oldest = i end
+        end
+        _ = File.remove(paths[oldest])
+        paths[oldest] = paths[gone]
+        times[oldest] = times[gone]
+    end
+end

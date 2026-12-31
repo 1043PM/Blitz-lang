@@ -1,0 +1,203 @@
+// std/iter.blz — eager iterator combinators over Vec<T>.
+//
+// These consume the closure immediately (each combinator is a generic
+// higher-order function that takes a closure-as-argument). They are EAGER:
+// Vec_map / Vec_filter allocate and return a fresh Vec; Vec_fold reduces to a
+// scalar. The result Vec is allocated into the SOURCE Vec's own arena (Vec
+// carries its arena).
+//
+// Not here: the LAZY chain `v.iter().filter(g).map(f)`, one loop with no Vec
+// between its links, is the compiler's own (CodeGen_emit_iter_chain). It ends in
+// a reduction or, with `.collect()`, in a Vec in the ambient arena.
+import "std/error.blz"
+import "std/vec.blz"
+
+// Transform every element through `body`, collecting into a fresh Vec<U>.
+@doc(
+    purpose: "A NEW Vec with the closure applied to each element."
+    why: "EAGER: it materialises a Vec. The lazy `.map` on Vec_iter fuses into one loop with no intermediate — two different evaluation strategies, which is why they do not share a spelling."
+)
+pub generic fn Vec_map<T, U>(v: *Vec<T>, body: fn(T) -> U) -> Vec<U>
+    mut out: Vec<U> = Vec.new(v.arena, v.length)
+    for i in 0 .. v.length
+        out.push(body(v[i]))
+    end
+    return out
+end
+
+// Keep the elements for which `body` returns true, collecting into a fresh Vec<T>.
+@doc(
+    purpose: "A new Vec of the elements satisfying the predicate."
+    why: "Eager, like Vec_map; the fused `.filter` allocates nothing."
+)
+pub generic fn Vec_filter<T>(v: *Vec<T>, body: fn(T) -> bool) -> Vec<T>
+    mut out: Vec<T> = Vec.new(v.arena, v.length)
+    for i in 0 .. v.length
+        if body(v[i])
+            out.push(v[i])
+        end
+    end
+    return out
+end
+
+// Reduce the elements left-to-right through `body`, starting from `init`.
+@doc(
+    purpose: "Reduce to a single value."
+    why: "Eager. Keeps the prefix form because a closure argument through a UFCS receiver is not walked by the closure-monomorphization path."
+)
+@takes(init)
+pub generic fn Vec_fold<T, R>(v: *Vec<T>, init: R, body: fn(R, T) -> R) -> R
+    mut acc: R = init
+    for i in 0 .. v.length
+        acc = body(acc, v[i])
+    end
+    return acc
+end
+
+// The length of the runs Vec_sort orders by insertion before it merges any.
+const VEC_SORT_RUN: i64 = 16
+
+// Stable merge sort: runs ordered by insertion, then merged bottom up. The
+// merges order INDICES, and the elements move once, at the end: O(n log n)
+// comparisons and O(n) moves of a T for any input past the runs. Sorted input
+// costs n - 1 comparisons, no move and no allocation. `cmp(a, b)` returns
+// <0 / 0 / >0 (same contract as C qsort comparators); equal elements preserve
+// their original relative order, and the Vec holds the same elements whatever
+// `cmp` answers.
+@doc(
+    purpose: "Sort with a comparator: stable, O(n log n) comparisons."
+    why: "Prefix form deliberately: routing the closure through a receiver would stop L001-C from seeing it, and that check is what stops a borrowed pointer escaping. The merge tables are in a scratch arena the call owns and frees: in the Vec's arena they would stay until its reset, so a sort in a loop would grow an arena whose owner never asked for it. They hold indices and not elements, so nothing of the caller's is ever stored in the scratch."
+)
+pub generic fn Vec_sort<T>(v: *Vec<T>, cmp: fn(T, T) -> i64)
+    const n: i64 = v.length
+    for i in 1 .. n
+        const run: i64 = i - i % VEC_SORT_RUN
+        // Out of its place while the run shifts; where nothing shifts it is
+        // back where it was, unwritten.
+        const key: T = __move_out(v[i])
+        mut j: i64 = i
+        loop
+            if j == run
+                break
+            end
+            if cmp(v[j - 1], key) <= 0
+                break
+            end
+            v[j] = __move_out(v[j - 1])
+            j = j - 1
+        end
+        if j < i
+            v[j] = key
+        end
+    end
+
+    // Runs that already follow one another are a sorted Vec.
+    mut sorted: bool = true
+    mut at: i64 = VEC_SORT_RUN
+    loop
+        if at >= n
+            break
+        end
+        if cmp(v[at - 1], v[at]) > 0
+            sorted = false
+            break
+        end
+        at = at + VEC_SORT_RUN
+    end
+    if sorted
+        return
+    end
+
+    // order[k] is the index of the element that belongs at k.
+    mut scratch = Arena.new(4096)
+    defer scratch.destroy()
+    mut order: Vec<i64> = Vec.new(&scratch, n)
+    for i in 0 .. n
+        order.push(i)
+    end
+    mut left: Vec<i64> = Vec.new(&scratch, n)
+    mut width: i64 = VEC_SORT_RUN
+    loop
+        if width >= n
+            break
+        end
+        mut lo: i64 = 0
+        loop
+            const mid: i64 = lo + width
+            if mid >= n
+                break
+            end
+            mut hi: i64 = mid + width
+            if hi > n
+                hi = n
+            end
+            const last: T = v[order[mid - 1]]
+            const next: T = v[order[mid]]
+            if cmp(last, next) > 0
+                // The left run steps aside; what remains of the right one when
+                // the left is used up is already in its place.
+                left.clear()
+                for i in lo .. mid
+                    left.push(order[i])
+                end
+                mut i: i64 = 0
+                mut j: i64 = mid
+                for k in lo .. hi
+                    if i == width
+                        break
+                    end
+                    mut from_right: bool = false
+                    if j < hi
+                        const x: T = v[left[i]]
+                        const y: T = v[order[j]]
+                        from_right = cmp(x, y) > 0
+                    end
+                    if from_right
+                        order[k] = order[j]
+                        j = j + 1
+                    else
+                        order[k] = left[i]
+                        i = i + 1
+                    end
+                end
+            end
+            lo = hi
+        end
+        width = width * 2
+    end
+
+    // Move each cycle of the permutation round, marking a place done by
+    // pointing it at itself.
+    for s in 0 .. n
+        if order[s] == s
+            continue
+        end
+        const first: T = __move_out(v[s])
+        mut k: i64 = s
+        loop
+            const from: i64 = order[k]
+            order[k] = k
+            if from == s
+                break
+            end
+            v[k] = __move_out(v[from])
+            k = from
+        end
+        v[k] = first
+    end
+end
+
+// Return the index of the first element for which `pred` returns true.
+// Returns Error(LookupError.NoMatch) when no element matches.
+@doc(
+    purpose: "The first element satisfying a predicate."
+    why: "Prefix form for the same closure-visibility reason as Vec_sort."
+)
+pub generic fn Vec_find<T>(v: *Vec<T>, pred: fn(T) -> bool) -> Result<i64, LookupError.NoMatch>
+    for i in 0 .. v.length
+        if pred(v[i])
+            return Ok<i64>(i)
+        end
+    end
+    return Error(LookupError.NoMatch, "not found")
+end

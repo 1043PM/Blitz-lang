@@ -1,0 +1,138 @@
+name: CI
+
+# Blitz is self-hosted: there is no third-party compiler that can build it. The
+# only way to bootstrap is from a previously-verified artifact, and the repo
+# already keeps one — `build/output.c` snapshotted on the `blitz-checkpoint` tag
+# (build/ is git-ignored, so the tag carries a synthetic parentless commit; see
+# the checkpoint block in blitz.sh). CI seeds gcc with that C, then lets the
+# fixpoint gate converge the seed onto HEAD.
+#
+# PREREQUISITE: the tag must exist ON THE REMOTE.
+#   git push origin blitz-checkpoint
+# It is created/moved by every local `blz rebuild`, but a local tag is invisible
+# to CI until pushed. The bootstrap step below fails loudly if it is missing.
+#
+# This workflow does NOT run on a pull request. A pull request's own run tested
+# the branch against whatever master it last saw, so every merge ahead of it made
+# the verdict stale, and each one cost a full gate. A tree is judged once, when
+# it is about to land: the merge train (merge-train.yml) tests the combined tree
+# of every `merge-ready` pull request with this same gate script, and that is
+# what reaches master. Before labelling, the author's evidence is a local
+# `./blitz.sh check`; `workflow_dispatch` runs this gate on a branch by hand
+# when a second machine's verdict is wanted (`gh workflow run ci.yml --ref <branch>`).
+# On a push to master this run publishes the checkpoint tag; for a train push
+# it reuses the train's verified output.c (the tree is the one the train tested).
+
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write # only the "refresh checkpoint tag" step uses this
+  actions: read   # reading the merge train's verified-tree artifact
+
+jobs:
+  check:
+    name: bootstrap + blz check
+    runs-on: ${{ fromJSON(vars.BLITZ_RUNS_ON || '["ubuntu-latest"]') }}
+    # A push that no train verified runs the whole gate here: 43 to 74 minutes in the
+    # trains of 2026-12-27. One that a train did ends in two.
+    timeout-minutes: 180
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Full history + tags: the bootstrap reads a blob from a tag that is
+          # NOT an ancestor of master, so a shallow clone cannot see it.
+          fetch-depth: 0
+          fetch-tags: true
+
+      # A TREE that passed `blz check` is not checked again. The commit the merge
+      # train pushes has exactly the tree its gate verified, so this push run
+      # would spend an hour re-deriving a verdict that already exists. The
+      # train records its verified output.c under the tree's hash; a push whose
+      # tree matches publishes that instead. Any other push — a direct one — has
+      # a tree nobody verified, finds no record, and runs the whole check.
+      - name: Has this exact tree already passed?
+        id: reuse
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tree=$(git rev-parse 'HEAD^{tree}')
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
+          run_id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=verified-tree-$tree&per_page=20" \
+                     --jq '[.artifacts[] | select(.expired | not)][0].workflow_run.id // empty')
+          if [ -n "$run_id" ]; then
+            echo "tree $tree passed blz check in run $run_id — reusing its output.c"
+            echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+          else
+            echo "tree $tree has no verified record — running the full check"
+          fi
+
+      - name: Fetch the verified output.c
+        if: steps.reuse.outputs.run_id != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: verified-tree-${{ steps.reuse.outputs.tree }}
+          run-id: ${{ steps.reuse.outputs.run_id }}
+          github-token: ${{ github.token }}
+          path: build
+
+      # The gate (bootstrap from the seed, then `blz check`) lives in
+      # .github/scripts/blitz_gate.sh and its toolchain in the composite
+      # action, so this run and the merge train (merge-train.yml, the actual
+      # merge gate) judge a tree by the same steps.
+      #
+      # The seed binary is older than HEAD, so its emission will not match what
+      # HEAD's compiler emits. That is the fixpoint gate's round-1 mismatch, and
+      # it self-converges by rebuilding once more with the new binary as the
+      # emitter. One self-compile before the suite detects it, so the FULL
+      # suite runs once, on the converged binary — the one published. A
+      # round-2 mismatch is a genuine non-fixpoint and fails.
+      - name: Gate setup (git identity + wasm32-wasip1 toolchain)
+        uses: ./.github/actions/blitz-gate-setup
+        with:
+          wasm: ${{ steps.reuse.outputs.run_id == '' }}
+
+      - name: blz check
+        if: steps.reuse.outputs.run_id == ''
+        run: .github/scripts/blitz_gate.sh blitz-checkpoint
+
+      - name: Record the verified tree
+        if: steps.reuse.outputs.run_id == ''
+        id: tree
+        run: echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+
+      - name: Upload the verified output.c
+        if: steps.reuse.outputs.run_id == ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: verified-tree-${{ steps.tree.outputs.tree }}
+          path: build/output.c
+          retention-days: 14
+          if-no-files-found: error
+
+      # The tag is the ONLY bootstrap seed and the last resort of `blz recover`.
+      # It moves on local rebuilds, so without this it drifts behind master until
+      # the seed can no longer converge. `blz check` above already produced a
+      # fixpoint-verified tag in this workspace; publish it.
+      - name: Refresh the checkpoint tag
+        if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+        run: |
+          set -euo pipefail
+          if [ -n "${{ steps.reuse.outputs.run_id }}" ]; then
+            tools/checkpoint_snapshot.sh build/output.c "$(git rev-parse --short HEAD)"
+          fi
+          if git rev-parse -q --verify refs/tags/blitz-checkpoint >/dev/null; then
+            git push -f origin refs/tags/blitz-checkpoint
+            echo "blitz-checkpoint -> $(git rev-parse --short refs/tags/blitz-checkpoint)"
+          else
+            echo "::warning::No local blitz-checkpoint tag after check; nothing to publish."
+          fi

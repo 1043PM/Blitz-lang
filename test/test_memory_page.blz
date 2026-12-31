@@ -1,0 +1,1861 @@
+// The examples of docs/ai/MEMORY.md, in the order of the page. A block that compiles and asserts shows what a program may
+// do and what it gets. A `rejects` block marks each refused line with EXPECT-AT; its EXPECT-ONLY says that the other lines
+// are accepted, and they hold the form that the page tells an author to write.
+// What the run does in a program the compiler refuses is in test/api_test_memory_page_builds.sh.
+import "std/concurrency.blz"
+import "std/crypto.blz"
+import "std/deque.blz"
+import "std/hashset.blz"
+import "std/http.blz"
+import "std/process.blz"
+struct Note
+    text: string
+end
+
+struct Tally
+    closed: i64
+    last: i64
+end
+
+@derive(Destroy)
+struct Conn
+    tally: *Tally
+    id: i64
+end
+
+// Reads the number of cleanups that ran before it off the tally, so the order shows.
+fn Conn_destroy(self: *Conn)
+    self.tally.closed = self.tally.closed * 10 + self.id
+end
+
+fn conn(a: *Arena, t: *Tally, id: i64)
+    mut c: *Conn = Conn_allocTracked(a)
+    c.tally = t
+    c.id = id
+end
+
+// ---- Core principle ----
+
+// EVIDENCE(memory-allocates): the arena's bytes in use rise by each one
+test "strings, containers and structs take their memory from an arena"
+    mut a = Arena.new(1024)
+    defer a.destroy()
+    mut used: i64 = a.footprint()
+    assertEq(used, 0)?
+    const s: string = "12345678".concat(&a, "x")
+    assert(a.footprint() >= used + s.length)?
+    used = a.footprint()
+    mut v: Vec<i64> = Vec.new(&a, 4)
+    assert(a.footprint() >= used + 32)?
+    used = a.footprint()
+    mut m: HashMap<i64, i64> = HashMap.new(&a, 8)
+    assert(a.footprint() >= used + 64)?
+    used = a.footprint()
+    mut sb = StringBuilder.new(&a, 64)
+    assert(a.footprint() >= used + 64)?
+    used = a.footprint()
+    const n: *Note = Note.alloc(&a)
+    assert(a.footprint() >= used + 16)?
+end
+
+// EVIDENCE(memory-freed-whole): 100 strings with no name left are there until the reset
+// EVIDENCE(memory-reset): no byte is in use after it
+test "what nothing points to any more stays until the reset"
+    mut a = Arena.new(1024)
+    defer a.destroy()
+    mut s: string = ""
+    for i in 0 .. 100
+        s = "0123456789".concat(&a, "abcdef")
+    end
+    assert(a.footprint() >= 1600)?
+    a.reset()
+    assertEq(a.footprint(), 0)?
+end
+
+// ---- Creating an arena ----
+
+// EVIDENCE(memory-ambient): refused in `helper` alone
+// EVIDENCE(memory-row-l013): the code
+test "main has an ambient arena, and a function has one if it asks for it" rejects "L013"
+    fn main()
+        println("a".concat(ambient, "b"))
+    end
+
+    fn helper() -> string
+        return "a".concat(ambient, "b")     // EXPECT-AT: L013
+    end
+
+    fn asks() -> string allocs
+        return "a".concat(ambient, "b")
+    end
+
+    fn opens() -> i64
+        with arena(256) as a
+            return "a".concat(ambient, "b").length
+        end
+    end
+    // EXPECT-ONLY
+end
+
+// EVIDENCE(memory-l004): refused where one path leaves it, by a return or a `?`; the `?` in main is accepted
+// EVIDENCE(memory-row-l004): the code, and its four accepted twins
+// EVIDENCE(memory-handed-over): `make` returns it and `finish` takes it by value
+test "an arena that a path leaves behind" rejects "L004: Arena handle 'a' created in 'one_path'"
+    fn one_path(n: i64) -> i64
+        mut a = Arena.new(4096)             // EXPECT-AT: is not consumed on every path
+        if n > 0
+            return 0
+        end
+        a.destroy()
+        return 1
+    end
+
+    fn deferred(n: i64) -> i64
+        mut a = Arena.new(4096)
+        defer a.destroy()
+        if n > 0
+            return 0
+        end
+        return 1
+    end
+
+    fn make() -> Arena
+        mut a = Arena.new(4096)
+        return a
+    end
+
+    fn finish(a: Arena)
+        a.destroy()
+    end
+
+    fn main()
+        println(one_path(1) + deferred(1))
+        mut b = make()
+        finish(b)
+        mut c = Arena.new(4096)
+        println("no number".toInt()?)       // it leaves main, and `c` isn't asked for
+        c.destroy()
+    end
+
+    fn by_question_mark() -> Result<i64>
+        mut a = Arena.new(4096)             // EXPECT-AT: is not consumed on every path
+        const n: i64 = "no number".toInt()?
+        a.destroy()
+        return Ok(n)
+    end
+    // EXPECT-ONLY
+end
+
+// EVIDENCE(memory-handed-over): who gets it and forgets it is refused
+test "who is given an arena ends it" rejects "L004"
+    fn make() -> Arena
+        mut a = Arena.new(4096)
+        return a
+    end
+
+    fn forgets(a: Arena)                    // EXPECT-AT: L004
+        println(a.footprint())
+    end
+
+    fn main()
+        mut b = make()                      // EXPECT-AT: L004
+        println(b.footprint())
+        forgets(make())
+    end
+    // EXPECT-ONLY
+end
+
+fn leaves(t: *Tally, way: i64) -> Result<i64>
+    mut a = Arena.new(1024)
+    defer a.destroy()
+    conn(&a, t, 1)
+    if way == 0
+        return Ok(0)
+    end
+    const n: i64 = "no number".toInt()?
+    return Ok(n)
+end
+
+// EVIDENCE(memory-defer): the arena's cleanup runs on both ways out
+test "a deferred destroy runs at a return and at a `?`"
+    mut t = Tally { closed: 0, last: 0 }
+    assertOk(leaves(&t, 0))?
+    assertEq(t.closed, 1)?
+    assertErr(leaves(&t, 1))?
+    assertEq(t.closed, 11)?
+end
+
+// EVIDENCE(memory-grows): 800 KB in an arena of 64 bytes, a pointer into it still good
+test "an arena grows past its first block, and nothing in it moves"
+    mut a = Arena.new(64)
+    defer a.destroy()
+    mut first: *Note = Note.alloc(&a)
+    first.text = "here"
+    mut v: Vec<i64> = Vec.new(&a, 4)
+    for i in 0 .. 100000
+        v.push(i)?
+    end
+    assertEq(first.text, "here")?
+    first.text = "still"
+    assertEq(v[0], 0)?
+    assertEq(v[99999], 99999)?
+end
+
+struct Link
+    text: string
+    n: i64
+    next: *Link
+end
+
+// EVIDENCE(memory-cleared): a struct in memory that held another one before the reset
+test "a new struct is cleared, in used memory too"
+    mut a = Arena.new(1024)
+    defer a.destroy()
+    mut used: *Link = Link.alloc(&a)
+    used.text = "old"
+    used.n = 7
+    used.next = used
+    a.reset()
+    const l: *Link = Link.alloc(&a)
+    assertEq(l.n, 0)?
+    assertEq(l.text.length, 0)?
+    assert(l.next == null)?
+    mut marks: Vec<i64> = Vec.filled(&a, 32, 0)
+    marks[31] = 1
+    assertEq(marks[30], 0)?
+end
+
+// ---- Resetting an arena ----
+
+// EVIDENCE(memory-reset-read): the read is refused
+// EVIDENCE(memory-reset): an allocation after the reset is accepted
+// EVIDENCE(memory-row-l015): memory used after a reset
+test "a read after the reset" rejects "L015: 's' is read"
+    fn main()
+        mut scratch = Arena.new(1024)
+        defer scratch.destroy()
+        const s = "hello".concat(&scratch, " world")
+        scratch.reset()
+        println(s)                          // EXPECT-AT: after `scratch.reset(…)` on line
+        const t = "hello".concat(&scratch, " again")
+        println(t)
+    end
+    // EXPECT-ONLY
+end
+
+test "a copy made before the reset, in an arena it does not reach"
+    mut scratch = Arena.new(1024)
+    defer scratch.destroy()
+    mut kept: Vec<string> = Vec.new(ambient, 4)
+    for i in 0 .. 3
+        const t = "item".concat(&scratch, f" {i}")
+        kept.push(t.clone(kept.arena))
+        scratch.reset()
+    end
+    assertEq(kept[0], "item 0")?
+    assertEq(kept[2], "item 2")?
+end
+
+// EVIDENCE(memory-reset-loop): refused in the first loop, accepted in the second
+test "a value of one turn read in the next, after its reset" rejects "L015: 'last' is read"
+    fn main()
+        mut scratch = Arena.new(1024)
+        defer scratch.destroy()
+        mut last: string = "none"
+        for i in 0 .. 3
+            scratch.reset()
+            println(last)                   // EXPECT-AT: L015
+            last = "item".concat(&scratch, f" {i}")
+        end
+        for i in 0 .. 3
+            scratch.reset()
+            const line = "item".concat(&scratch, f" {i}")
+            println(line)
+        end
+    end
+    // EXPECT-ONLY
+end
+
+// EVIDENCE(memory-container-keeps): `v[0]` in `in_container` is refused
+// EVIDENCE(memory-reset-places): in a helper and in a block
+test "a reset in a helper, in a block and of a container's element" rejects "L015"
+    fn clear(a: *Arena)
+        a.reset()
+    end
+
+    fn by_helper()
+        mut a = Arena.new(1024)
+        defer a.destroy()
+        const s = "x".concat(&a, "y")
+        clear(&a)
+        println(s)                          // EXPECT-AT: L015: 's' is read
+    end
+
+    fn in_block()
+        with arena(1024) as a
+            const s = "x".concat(ambient, "y")
+            clear(ambient)
+            println(s)                      // EXPECT-AT: L015: 's' is read
+        end
+    end
+
+    fn in_container()
+        mut a = Arena.new(1024)
+        defer a.destroy()
+        mut v: Vec<string> = Vec.new(&a, 4)
+        v.push("x".concat(&a, "y"))
+        a.reset()
+        println(v[0])                       // EXPECT-AT: L015: 'v' is read
+    end
+    // EXPECT-ONLY
+end
+
+// EVIDENCE(memory-holder-fields): by_fields, whole and by_result are accepted, the stale field of one_field is refused
+// EVIDENCE(memory-holder-calls): by_call and list are refused, and accepted when declared inside
+test "a holder refilled after each reset" rejects "L015"
+    struct Rec
+        name: string
+        tag: string
+    end
+
+    fn refill(r: *Rec, a: *Arena)
+        r.name = "n".concat(a, "1")
+        r.tag = "t".concat(a, "1")
+    end
+
+    fn by_fields(a: *Arena)
+        mut rec = Rec { name: "", tag: "" }
+        for i in 0 .. 3
+            a.reset()
+            rec.name = "n".concat(a, f"{i}")
+            rec.tag = "t".concat(a, f"{i}")
+            println(rec.name)
+            println(rec.tag)
+        end
+    end
+
+    fn whole(a: *Arena)
+        mut rec = Rec { name: "", tag: "" }
+        for i in 0 .. 3
+            a.reset()
+            rec = Rec { name: "n".concat(a, f"{i}"), tag: "t".concat(a, f"{i}") }
+            println(rec.name)
+        end
+    end
+
+    fn made(a: *Arena) -> Rec
+        return Rec { name: "n".concat(a, "1"), tag: "t".concat(a, "1") }
+    end
+
+    fn by_result(a: *Arena)
+        mut rec = Rec { name: "", tag: "" }
+        mut parts: Vec<string> = Vec.new(a, 4)
+        for i in 0 .. 3
+            a.reset()
+            rec = made(a)
+            println(rec.name)
+            parts = Vec.new(a, 4)
+            parts.push("p".concat(a, "q"))
+            println(parts[0])
+        end
+    end
+
+    fn one_field(a: *Arena)
+        mut rec = Rec { name: "", tag: "" }
+        for i in 0 .. 3
+            a.reset()
+            rec.name = "n".concat(a, f"{i}")
+            println(rec.name)
+            println(rec.tag)                // EXPECT-AT: L015: 'rec' is read
+            rec.tag = "t".concat(a, f"{i}")
+        end
+    end
+
+    fn by_call(a: *Arena)
+        mut rec = Rec { name: "", tag: "" }
+        for i in 0 .. 3
+            a.reset()
+            refill(&rec, a)
+            println(rec.name)               // EXPECT-AT: L015: 'rec' is read
+        end
+    end
+
+    fn by_call_inside(a: *Arena)
+        for i in 0 .. 3
+            a.reset()
+            mut rec = Rec { name: "", tag: "" }
+            refill(&rec, a)
+            println(rec.name)
+        end
+    end
+
+    fn list(a: *Arena, keep: *Arena)
+        mut parts: Vec<string> = Vec.new(keep, 4)
+        for i in 0 .. 3
+            parts.clear()
+            a.reset()
+            parts.push("p".concat(a, "q"))  // EXPECT-AT: L015: 'parts' is read
+            println(parts[0])
+        end
+    end
+
+    fn list_inside(a: *Arena, keep: *Arena)
+        for i in 0 .. 3
+            a.reset()
+            mut parts: Vec<string> = Vec.new(keep, 4)
+            parts.push("p".concat(a, "q"))
+            println(parts[0])
+        end
+    end
+    // EXPECT-ONLY
+end
+
+// ---- When a function you call frees the arena ----
+
+// EVIDENCE(memory-callee-frees): by a struct, a pointer and a value
+// EVIDENCE(memory-callee-ok): reads_first, and memory of another arena, are accepted
+test "a callee that frees the arena of its argument, and then reads the argument" rejects "L015: 'relay(…)' in 'main'"
+    struct Ctx
+        a: *Arena
+    end
+
+    fn relay(c: *Ctx, s: string)
+        c.a.reset()
+        println(s)
+    end
+
+    fn by_pointer(a: *Arena, s: string)
+        a.reset()
+        println(s)
+    end
+
+    fn by_value(a: Arena, s: string)
+        a.destroy()
+        println(s)
+    end
+
+    fn reads_first(a: *Arena, s: string)
+        println(s)
+        a.reset()
+    end
+
+    fn main()
+        mut a = Arena.new(4096)
+        defer a.destroy()
+        mut c = Ctx { a: &a }
+        const s = "x".concat(&a, "yz")
+        relay(&c, s)                        // EXPECT-AT: frees arena 'a' and may then read 's'
+        const t = "x".concat(&a, "yz")
+        by_pointer(&a, t)                   // EXPECT-AT: frees arena 'a' and may then read 't'
+        mut b = Arena.new(4096)
+        const u = "x".concat(&b, "yz")
+        by_value(b, u)                      // EXPECT-AT: L015
+        const v = "x".concat(&a, "yz")
+        reads_first(&a, v)
+        const w = "x".concat(ambient, "yz")
+        by_pointer(&a, w)
+    end
+    // EXPECT-ONLY
+end
+
+// EVIDENCE(memory-reset-places): in a defer, at the end of its block
+test "a deferred call that frees runs at the end of its block" rejects "L015"
+    fn clear(a: *Arena)
+        a.reset()
+    end
+
+    fn main()
+        mut a = Arena.new(4096)
+        defer a.destroy()
+        const s = "x".concat(&a, "y")
+        if s.length > 0
+            defer clear(&a)
+            println(s)
+        end
+        println(s)                          // EXPECT-AT: L015: 's' is read
+    end
+    // EXPECT-ONLY
+end
+
+// EVIDENCE(memory-holder-two): refused where a function made the struct
+test "a struct that holds two arenas" rejects "L015"
+    struct Pair
+        keep: *Arena
+        walk: *Arena
+    end
+
+    fn pair(keep: *Arena, walk: *Arena) -> Pair
+        return Pair { keep: keep, walk: walk }
+    end
+
+    fn frees_walk(a: *Arena, w: *Arena)
+        w.reset()
+    end
+
+    fn main()
+        mut a = Arena.new(1024)
+        defer a.destroy()
+        mut w = Arena.new(1024)
+        defer w.destroy()
+        const s = "x".concat(&a, "y")
+        const lit = Pair { keep: &a, walk: &w }
+        lit.walk.reset()
+        println(s)
+        frees_walk(&a, &w)
+        println(s)
+        const p = pair(&a, &w)
+        p.walk.reset()
+        println(s)                          // EXPECT-AT: L015: 's' is read
+    end
+    // EXPECT-ONLY
+end
+
+// EVIDENCE(memory-two-at-call): refused with one arena, accepted with two
+test "two arena parameters may be one arena" rejects "L015: 'tag(…)' is read in 'main'"
+    fn tag(keep: *Arena, scratch: *Arena) -> string
+        const s: string = "x".concat(keep, "y")
+        scratch.reset()
+        return s
+    end
+
+    fn main()
+        mut a = Arena.new(4096)
+        defer a.destroy()
+        mut b = Arena.new(4096)
+        defer b.destroy()
+        println(tag(&a, &b))
+        println(tag(&a, &a))                // EXPECT-AT: freed arena 'a'
+    end
+    // EXPECT-ONLY
+end
+
+// ---- What must not leave a function ----
+
+// EVIDENCE(memory-escape): returned, in a field, a Vec and a HashMap; the clones are accepted
+// EVIDENCE(memory-row-l015): memory left where it would be
+test "memory of an arena the function destroys, left with the caller" rejects "L015"
+    struct Box
+        s: string
+    end
+
+    fn returned() -> string
+        mut a = Arena.new(256)
+        defer a.destroy()
+        return "x".concat(&a, "y")          // EXPECT-AT: L015
+    end
+
+    fn stored(out: *Box)
+        mut a = Arena.new(256)
+        defer a.destroy()
+        out.s = "x".concat(&a, "y")         // EXPECT-AT: L015
+    end
+
+    fn pushed(out: *Vec<string>)
+        mut a = Arena.new(256)
+        defer a.destroy()
+        out.push("x".concat(&a, "y"))       // EXPECT-AT: L015
+    end
+
+    fn inserted(out: *HashMap<string, i64>)
+        mut a = Arena.new(256)
+        defer a.destroy()
+        out.insert("x".concat(&a, "y"), 1)  // EXPECT-AT: L015
+    end
+
+    fn cloned(out: *Vec<string>, keep: *Arena) -> string
+        mut a = Arena.new(256)
+        defer a.destroy()
+        const s = "x".concat(&a, "y")
+        out.push(s.clone(out.arena))
+        return s.clone(keep)
+    end
+    // EXPECT-ONLY
+end
+
+// EVIDENCE(memory-escape-spelling): one function for each spelling
+test "every way to write through the caller's pointer" rejects "L015"
+    struct Box
+        s: string
+    end
+
+    fn same(b: *Box) -> *Box
+        return b
+    end
+
+    fn whole(out: *Box)
+        mut a = Arena.new(256)
+        defer a.destroy()
+        *out = Box { s: "x".concat(&a, "y") }       // EXPECT-AT: L015
+    end
+
+    fn subscript(out: *Box)
+        mut a = Arena.new(256)
+        defer a.destroy()
+        raw(out[0]) = Box { s: "x".concat(&a, "y") }    // EXPECT-AT: L015
+    end
+
+    fn field_address(out: *Box)
+        mut a = Arena.new(256)
+        defer a.destroy()
+        mut q: *string = &out.s
+        *q = "x".concat(&a, "y")                    // EXPECT-AT: L015
+    end
+
+    fn handed_back(out: *Box)
+        mut a = Arena.new(256)
+        defer a.destroy()
+        mut q: *Box = same(out)
+        q.s = "x".concat(&a, "y")                   // EXPECT-AT: L015
+    end
+
+    fn pointer_to_pointer(out: *Box)
+        mut a = Arena.new(256)
+        defer a.destroy()
+        mut p: *Box = out
+        mut pp: **Box = &p
+        **pp = Box { s: "x".concat(&a, "y") }       // EXPECT-AT: L015
+    end
+
+    fn in_a_holder(out: *Box)
+        mut a = Arena.new(256)
+        defer a.destroy()
+        mut v: Vec<*Box> = Vec.new(&a, 1)
+        v.push(out)
+        v[0].s = "x".concat(&a, "y")                // EXPECT-AT: L015
+    end
+
+    fn from_the_caller(out: *Box, keep: *Arena)
+        *out = Box { s: "x".concat(keep, "y") }
+    end
+    // EXPECT-ONLY
+end
+
+struct Tree
+    name: string
+    kids: Vec<*Tree>
+end
+
+fn has_kid(root: *Tree, name: string) -> bool
+    mut scratch = Arena.new(1024)
+    defer scratch.destroy()
+    mut by_name: HashMap<string, *Tree> = HashMap.new(&scratch, 8)
+    for i in 0 .. root.kids.length
+        by_name.insert(root.kids[i].name, root.kids[i])
+    end
+    return by_name.has(name)
+end
+
+// EVIDENCE(memory-scratch-table): it compiles and finds the caller's nodes
+test "a table in a scratch arena may hold the caller's pointers"
+    mut root = Tree { name: "r", kids: Vec.new(ambient, 1) }
+    mut kid: *Tree = Tree.alloc(ambient)
+    kid.name = "k"
+    root.kids.push(kid)
+    assertTrue(has_kid(&root, "k"))?
+    assertFalse(has_kid(&root, "z"))?
+end
+
+// EVIDENCE(memory-helper-either): `cleaned` is refused, `always` accepted
+test "a helper that may hand its argument back" rejects "L015: 'k' is read"
+    fn cleaned(a: *Arena, s: string) -> string
+        if not s.startsWith("#")
+            return s
+        end
+        return s.slice(a, 1, s.length)
+    end
+
+    fn always(a: *Arena, s: string) -> string
+        if not s.startsWith("#")
+            return s.clone(a)
+        end
+        return s.slice(a, 1, s.length)
+    end
+
+    fn main()
+        mut scratch = Arena.new(1024)
+        const t = "#x".concat(&scratch, "y")
+        const k = cleaned(ambient, t)
+        const m = always(ambient, t)
+        scratch.destroy()
+        println(k)                          // EXPECT-AT: L015: 'k' is read
+        println(m)
+    end
+    // EXPECT-ONLY
+end
+
+// ---- A destroyed arena ----
+
+// EVIDENCE(memory-dead-handle): an allocation, a reset, a second destroy, and the owner's defer
+// EVIDENCE(memory-revive): new_arena is accepted
+// EVIDENCE(memory-row-l015): an arena used after its destroy
+test "a destroyed arena takes no allocation, no reset and no second destroy" rejects "L015"
+    fn zap(a: *Arena)
+        a.destroy()
+    end
+
+    fn allocates()
+        mut ar = Arena.new(4096)
+        ar.destroy()
+        println("x".concat(&ar, "y"))       // EXPECT-AT: is handed arena 'ar' after `ar.destroy(…)`
+    end
+
+    fn resets()
+        mut ar = Arena.new(4096)
+        ar.destroy()
+        ar.reset()                          // EXPECT-AT: resets arena 'ar' after
+    end
+
+    fn twice()
+        mut ar = Arena.new(4096)
+        ar.destroy()
+        ar.destroy()                        // EXPECT-AT: destroys arena 'ar' again
+    end
+
+    fn callee_and_defer()
+        mut ar = Arena.new(4096)
+        defer ar.destroy()                  // EXPECT-AT: destroys arena 'ar' again after `zap(…)`
+        zap(&ar)
+    end
+
+    fn new_arena(n: i64)
+        mut ar = Arena.new(4096)
+        if n > 0
+            ar.destroy()
+        else
+            println("x".concat(&ar, "y"))
+            ar.destroy()
+        end
+        ar = Arena.new(64)
+        println("x".concat(&ar, "y"))
+        ar.destroy()
+    end
+    // EXPECT-ONLY
+end
+
+// ---- A moved arena ----
+
+// EVIDENCE(memory-moved): by an assignment, a return and a call
+// EVIDENCE(memory-row-l015): an arena used after its move
+test "the binding an arena moved out of holds none" rejects "L015"
+    fn finish(a: Arena)
+        a.destroy()
+    end
+
+    fn assigned()
+        mut a = Arena.new(1024)
+        mut b: Arena = a
+        println("x".concat(&a, "y"))        // EXPECT-AT: 'a' is used in 'assigned' after
+        b.destroy()
+    end
+
+    fn returned() -> Arena
+        mut a = Arena.new(1024)
+        defer a.destroy()                   // EXPECT-AT: L015
+        return a
+    end
+
+    fn passed()
+        mut a = Arena.new(1024)
+        finish(a)
+        println(a.footprint())              // EXPECT-AT: L015
+    end
+
+    fn new_arena()
+        mut a = Arena.new(1024)
+        finish(a)
+        a = Arena.new(1024)
+        println("x".concat(&a, "y"))
+        a.destroy()
+    end
+    // EXPECT-ONLY
+end
+
+// EVIDENCE(memory-l020): a field and a payload; the `*Arena` is accepted
+// EVIDENCE(memory-row-l020): the code
+test "an Arena in a field or a payload" rejects "L020"
+    struct Held
+        a: Arena                            // EXPECT-AT: L020
+    end
+
+    union Slot
+        Full(Arena)                         // EXPECT-AT: L020
+        Empty
+    end
+
+    struct Handle
+        a: *Arena
+    end
+    // EXPECT-ONLY
+end
+
+// EVIDENCE(memory-l020): an element and a Result; the `*Arena` is accepted
+// EVIDENCE(memory-row-l020): the code
+test "an Arena in a container or a Result" rejects "L020"
+    fn many(keep: *Arena)
+        mut v: Vec<Arena> = Vec.new(keep, 2)      // EXPECT-AT: L020
+    end
+
+    fn may_fail(n: i64) -> Result<Arena>                // EXPECT-AT: L020
+        mut a = Arena.new(64)
+        return Ok(a)
+    end
+
+    fn pointers(keep: *Arena)
+        mut v: Vec<*Arena> = Vec.new(keep, 2)
+        v.push(keep)
+    end
+    // EXPECT-ONLY
+end
+
+// EVIDENCE(memory-moved-task): refused while the task may run, accepted after the reset
+test "an arena does not move while a task on it may run" rejects "L021"
+    fn work(n: i64)
+        println(n)
+    end
+
+    fn joined()
+        mut a = Arena.new(1024)
+        spawn(&a) work(1)
+        a.reset()
+        mut b: Arena = a
+        b.destroy()
+    end
+
+    fn running()
+        mut a = Arena.new(1024)
+        spawn(&a) work(1)
+        mut b: Arena = a                    // EXPECT-AT: L021
+        b.destroy()
+    end
+    // EXPECT-ONLY
+end
+
+// ---- Cleanups ----
+
+// EVIDENCE(memory-cleanups-run): the order is in the digits of `closed`
+test "a cleanup runs at a reset, at a destroy and at the end of a block, the last registered first"
+    mut t = Tally { closed: 0, last: 0 }
+    mut a = Arena.new(1024)
+    conn(&a, &t, 1)
+    conn(&a, &t, 2)
+    a.reset()
+    const at_reset: i64 = t.closed
+    a.reset()
+    const again: i64 = t.closed
+    conn(&a, &t, 3)
+    a.destroy()
+    assertEq(at_reset, 21)?
+    assertEq(again, 21)?
+    assertEq(t.closed, 213)?
+    with arena(1024) as b
+        conn(b, &t, 4)
+        assertEq(t.closed, 213)?
+    end
+    assertEq(t.closed, 2134)?
+end
+
+// EVIDENCE(memory-l019): both are refused
+// EVIDENCE(memory-row-l019): the code
+test "a cleanup that frees an arena it is handed, or starts a task" rejects "L019"
+    @derive(Destroy)
+    struct Frees
+        log: *Arena
+    end
+
+    fn Frees_destroy(self: *Frees)
+        self.log.reset()                    // EXPECT-AT: L019
+    end
+
+    @derive(Destroy)
+    struct Starts
+        tasks: *Arena
+    end
+
+    fn work(n: i64)
+        println(n)
+    end
+
+    fn Starts_destroy(self: *Starts)
+        spawn(self.tasks) work(1)           // EXPECT-AT: L019
+    end
+    // EXPECT-ONLY
+end
+
+// ---- allocs, ambient, with arena ----
+
+fn build_name(first: string, last: string) -> string allocs
+    return first.concat(ambient, " ")
+         |> String.concat(ambient, last)
+end
+
+// EVIDENCE(memory-allocs): the bytes in use rise in the one arena and not in the other
+test "an allocs function allocates in the arena of the block it is called from"
+    const before: i64 = ambient.footprint()
+    const outer = build_name("Ada", "L")
+    assert(ambient.footprint() > before)?
+    const after: i64 = ambient.footprint()
+    with arena(1024) as a
+        assertEq(a.footprint(), 0)?
+        const name = build_name("John", "Doe")
+        assert(a.footprint() >= 8)?
+        assert(name.eq("John Doe"))?
+    end
+    assertEq(ambient.footprint(), after)?
+    assertEq(outer, "Ada L")?
+end
+
+// EVIDENCE(memory-block-escape): returned, in a binding, in a field
+test "what leaves a block that owned it" rejects "L015"
+    struct Box
+        s: string
+    end
+
+    fn returned() -> string
+        with arena(256) as a
+            return "x".concat(ambient, "y")     // EXPECT-AT: L015
+        end
+    end
+
+    fn kept_in_a_binding()
+        mut s: string = ""
+        with arena(256) as a
+            s = "x".concat(ambient, "y")
+            println(s)
+        end
+        println(s)                              // EXPECT-AT: L015: 's' is read
+    end
+
+    fn kept_in_a_field()
+        mut b = Box { s: "" }
+        with arena(256) as a
+            b.s = "x".concat(ambient, "y")
+        end
+        println(b.s)                            // EXPECT-AT: L015: 'b' is read
+    end
+    // EXPECT-ONLY
+end
+
+// EVIDENCE(memory-l009): refused
+// EVIDENCE(memory-row-l009): the code
+test "allocs beside an arena parameter" rejects "L009"
+    fn both(a: *Arena) -> string allocs     // EXPECT-AT: L009
+        return "x".concat(ambient, "y")
+    end
+    // EXPECT-ONLY
+end
+
+// EVIDENCE(memory-l011): refused at the spawn
+// EVIDENCE(memory-row-l011): the code
+test "allocs as a task" rejects "L011"
+    fn work() -> Result<void> allocs
+        println("x".concat(ambient, "y"))
+        return Ok()
+    end
+
+    fn main()
+        mut a = Arena.new(1024)
+        defer a.destroy()
+        spawn(&a) work()                    // EXPECT-AT: L011
+    end
+    // EXPECT-ONLY
+end
+
+enum JobError
+    Bad
+end
+
+fn fails_in_scratch(n: i64) -> Result<i64> allocs
+    mut scratch = Arena.new(1024)
+    defer scratch.destroy()
+    return Error(JobError.Bad, "job ".concat(&scratch, String.fromInt(&scratch, n)))
+end
+
+fn hands_it_on(n: i64) -> Result<i64> allocs
+    with arena(1024) as a
+        const r: i64 = fails_in_scratch(n)?
+        return Ok(r)
+    end
+end
+
+// EVIDENCE(memory-message-moved): the text is read after two arenas under it are gone
+test "an Error's message outlives the arena it was made in"
+    const r: Result<i64> = hands_it_on(7)
+    mut other = Arena.new(1024)
+    defer other.destroy()
+    const junk: string = "########".concat(&other, "########")
+    assertEq(junk.length, 16)?
+    assertEq(r.error, "job 7")?
+end
+
+// EVIDENCE(memory-message-no-owner): refused with none, accepted with a `*Arena`
+test "an Error's message with no arena to go to" rejects "L015: the error message"
+    enum K
+        Bad
+    end
+
+    fn job() -> Result<i64>
+        mut scratch = Arena.new(1024)
+        defer scratch.destroy()
+        return Error(K.Bad, "job ".concat(&scratch, "7"))   // EXPECT-AT: L015
+    end
+
+    fn has_one(keep: *Arena) -> Result<i64>
+        mut scratch = Arena.new(1024)
+        defer scratch.destroy()
+        return Error(K.Bad, "job ".concat(&scratch, "7"))
+    end
+    // EXPECT-ONLY
+end
+
+// ---- Strings ----
+
+// EVIDENCE(memory-copies): each result is read after the source's arena is gone
+test "what is handed an arena answers with a copy in it"
+    mut a = Arena.new(1024)
+    const s = "name=x".concat(&a, "")
+    const copy = s.clone(ambient)
+    const trimmed = s.trim(ambient)
+    const joined = s.concat(ambient, "")
+    const part = s.slice(ambient, 0, s.length)
+    const swapped = s.replace(ambient, "nothing", "z")
+    a.destroy()
+    mut b = Arena.new(1024)
+    defer b.destroy()
+    const junk = "######".concat(&b, "######")
+    assertEq(junk.length, 12)?
+    assertEq(copy, "name=x")?
+    assertEq(trimmed, "name=x")?
+    assertEq(joined, "name=x")?
+    assertEq(part, "name=x")?
+    assertEq(swapped, "name=x")?
+end
+
+// EVIDENCE(memory-views): both are refused after the destroy
+test "a view goes with the bytes it reads" rejects "L015"
+    fn viewed()
+        mut a = Arena.new(1024)
+        const s = " name=x ".concat(&a, "")
+        const look = s.view(1, 4)
+        a.destroy()
+        println(look)                       // EXPECT-AT: L015: 'look' is read
+    end
+
+    fn trimmed()
+        mut a = Arena.new(1024)
+        const s = " name=x ".concat(&a, "")
+        const bare = s.trimView()
+        a.destroy()
+        println(bare)                       // EXPECT-AT: L015: 'bare' is read
+    end
+    // EXPECT-ONLY
+end
+
+// EVIDENCE(memory-sb-build): the view reads BYE, the clone doesn't
+test "a built string is the builder's buffer: copy it before the builder is used again"
+    mut sb = StringBuilder.new(ambient, 256)
+    sb.append("Hello")
+    sb.append(", ")
+    sb.append("world")
+    sb.appendChar(33)
+    const kept: string = sb.build().clone(ambient)
+    const view: string = sb.build()
+    assertEq(view, "Hello, world!")?
+    sb.clear()
+    sb.append("BYE")
+    assertEq(sb.build(), "BYE")?
+    assertEq(kept, "Hello, world!")?
+    assertFalse(view.eq("Hello, world!"))?
+    assertTrue(view.startsWith("BYE"))?
+end
+
+// ---- One arena for each lifetime ----
+
+struct Room
+    n: i64
+end
+
+struct Player
+    id: i64
+    room: i64
+end
+
+test "an object that outlives a level names its room by a number"
+    mut game = Arena.new(4096)
+    defer game.destroy()
+    mut level = Arena.new(4096)
+    defer level.destroy()
+    mut players: Vec<Player> = Vec.new(&game, 4)
+    for i in 0 .. 3
+        players.push(Player { id: i, room: 0 })
+    end
+    mut met: i64 = 0
+    for turn in 1 .. 4
+        level.reset()
+        mut rooms: Vec<Room> = Vec.new(&level, 4)
+        rooms.push(Room { n: turn })
+        rooms.push(Room { n: turn * 10 })
+        for i in 0 .. players.length
+            players[i].room = i % 2
+        end
+        met = met * 100 + rooms[players[1].room].n
+    end
+    assertEq(met, 102030)?
+end
+
+// EVIDENCE(memory-renewed-policy): the same loop, in a file that calls setOomPolicy
+test "objects that point into the level, all given a new room after the reset" rejects "L015"
+    struct Cell
+        n: i64
+    end
+
+    struct Piece
+        id: i64
+        at: *Cell
+    end
+
+    fn main()
+        mut game = Arena.new(65536)
+        defer game.destroy()
+        mut level = Arena.new(4096)
+        defer level.destroy()
+        mut pieces: Vec<*Piece> = Vec.new(&game, 4)
+        for i in 0 .. 3
+            mut p: *Piece = Piece.alloc(&game)
+            p.id = i
+            p.at = Cell.alloc(&level)
+            pieces.push(p)
+        end
+        level.reset()
+        for i in 0 .. pieces.length
+            pieces[i].at = Cell.alloc(&level)
+        end
+        println(pieces[0].at.n)             // EXPECT-AT: L015: 'pieces' is read
+    end
+    // EXPECT-ONLY
+end
+
+fn count_words(counts: *HashMap<string, i64>, text: string) -> Result<void>
+    mut scratch = Arena.new(1024)
+    defer scratch.destroy()
+    const words: Vec<string> = text.toLower(&scratch).split(&scratch, " ")
+    for i in 0 .. words.length
+        const word: string = words[i]
+        const seen: Result<i64> = counts.get(word)
+        if seen.ok
+            counts.set(word, seen.value + 1)?
+        else
+            counts.insert(word.clone(counts.arena), 1)?
+        end
+    end
+    return Ok()
+end
+
+test "a scratch arena for each item, and a clone of what stays"
+    mut counts: HashMap<string, i64> = HashMap.new(ambient, 8)
+    count_words(&counts, "To be or not to be")?
+    count_words(&counts, "to")?
+    assertEq(counts.length, 4)?
+    assertEq(counts.get("to")?, 3)?
+    assertEq(counts.get("be")?, 2)?
+end
+
+// EVIDENCE(memory-insert-set): insert is refused, set accepted
+test "insert keeps its key and set does not" rejects "L015"
+    fn adds(counts: *HashMap<string, i64>)
+        mut scratch = Arena.new(1024)
+        defer scratch.destroy()
+        const word = "a".concat(&scratch, "b")
+        counts.insert(word, 1)              // EXPECT-AT: L015
+    end
+
+    fn updates(counts: *HashMap<string, i64>)
+        mut scratch = Arena.new(1024)
+        defer scratch.destroy()
+        const word = "a".concat(&scratch, "b")
+        _ = counts.set(word, 1)
+    end
+    // EXPECT-ONLY
+end
+
+// EVIDENCE(memory-set-value): refused as set's value and as insert's; the clone is accepted
+test "a map keeps the value it is given" rejects "L015"
+    fn by_set(names: *HashMap<string, string>)
+        mut scratch = Arena.new(1024)
+        defer scratch.destroy()
+        _ = names.set("a", "a".concat(&scratch, "b"))      // EXPECT-AT: L015
+    end
+
+    fn by_insert(names: *HashMap<string, string>)
+        mut scratch = Arena.new(1024)
+        defer scratch.destroy()
+        names.insert("a", "a".concat(&scratch, "b"))        // EXPECT-AT: L015
+    end
+
+    fn cloned(names: *HashMap<string, string>)
+        mut scratch = Arena.new(1024)
+        defer scratch.destroy()
+        _ = names.set("a", "a".concat(&scratch, "b").clone(names.arena))
+    end
+    // EXPECT-ONLY
+end
+
+// EVIDENCE(memory-insert-set): set adds no key
+test "set of a key that is absent is an Error"
+    mut counts: HashMap<string, i64> = HashMap.new(ambient, 8)
+    assertErr(counts.set("none", 1))?
+    assertEq(counts.length, 0)?
+end
+
+// ---- Closures ----
+
+// EVIDENCE(memory-closure-keeps): the push is refused; the read and the copy are accepted
+test "a closure keeps what its callee frees" rejects "L015"
+    fn each_line(f: fn(string) -> i64) -> i64
+        mut scratch = Arena.new(1024)
+        defer scratch.destroy()
+        return f("a line".concat(&scratch, "!"))
+    end
+
+    fn keeps(keep: *Arena)
+        mut seen: Vec<string> = Vec.new(keep, 4)
+        const n = each_line(fn(s: string) -> i64
+            seen.push(s)                    // EXPECT-AT: L015
+            return s.length
+        end)
+        println(n)
+    end
+
+    fn copies(keep: *Arena)
+        mut seen: Vec<string> = Vec.new(keep, 4)
+        const n = each_line(fn(s: string) -> i64
+            seen.push(s.clone(seen.arena))
+            return s.length
+        end)
+        println(n)
+    end
+
+    // EXPECT-ONLY
+end
+
+// EVIDENCE(memory-closure-freed-first): refused at the call
+test "a closure reads what its callee freed first" rejects "L015"
+    fn run(a: *Arena, f: fn(i64) -> i64) -> i64
+        a.reset()
+        return f(1)
+    end
+
+    fn main()
+        mut a = Arena.new(1024)
+        defer a.destroy()
+        const s = "x".concat(&a, "y")
+        println(run(&a, fn(k: i64) -> i64   // EXPECT-AT: L015
+            println(s)
+            return k
+        end))
+    end
+    // EXPECT-ONLY
+end
+
+// ---- Safe programs that are refused ----
+
+// EVIDENCE(memory-branch): two ifs are refused, the else is accepted
+test "a free on one branch reaches the read after the join" rejects "on one branch of the `if`"
+    fn two_ifs(lines: *Vec<string>)
+        mut a = Arena.new(4096)
+        defer a.destroy()
+        for i in 0 .. lines.length
+            const line: string = lines[i].clone(&a)
+            if line.length == 0
+                a.reset()
+            end
+            if line.length > 0
+                println(line)               // EXPECT-AT: L015: 'line' is read
+            end
+        end
+    end
+
+    fn with_else(lines: *Vec<string>)
+        mut a = Arena.new(4096)
+        defer a.destroy()
+        for i in 0 .. lines.length
+            const line: string = lines[i].clone(&a)
+            if line.length == 0
+                a.reset()
+            else
+                println(line)
+            end
+        end
+    end
+    // EXPECT-ONLY
+end
+
+// EVIDENCE(memory-stored-twice): `twice` is refused, `last_alone` accepted
+test "what a callee stored through a pointer stays, though it stores there again" rejects "L015"
+    struct Box
+        s: string
+    end
+
+    fn twice(out: *Box)
+        mut a = Arena.new(256)
+        defer a.destroy()
+        out.s = "x".concat(&a, "!")         // EXPECT-AT: L015
+        println(out.s)
+        out.s = "y"
+    end
+
+    fn last_alone(out: *Box)
+        mut a = Arena.new(256)
+        defer a.destroy()
+        const s = "x".concat(&a, "!")
+        println(s)
+        out.s = "y"
+    end
+    // EXPECT-ONLY
+end
+
+// EVIDENCE(memory-l021): refused where both allocate, accepted when the task has its own
+// EVIDENCE(memory-row-l021): the code
+test "a task that allocates in its spawner's arena" rejects "L021"
+    fn shares(a: *Arena, n: i64)
+        println("task ".concat(a, String.fromInt(a, n)))
+    end
+
+    fn own(n: i64)
+        mut mine = Arena.new(1024)
+        defer mine.destroy()
+        println("task ".concat(&mine, String.fromInt(&mine, n)))
+    end
+
+    fn first()
+        mut a = Arena.new(1024)
+        defer a.destroy()
+        spawn(&a) shares(&a, 1)
+        println("x".concat(&a, "y"))        // EXPECT-AT: L021
+    end
+
+    fn second()
+        mut a = Arena.new(1024)
+        defer a.destroy()
+        spawn(&a) own(1)
+        println("x".concat(&a, "y"))
+    end
+    // EXPECT-ONLY
+end
+
+// ---- Lifetime annotations ----
+
+// EVIDENCE(memory-l001): refused under @global, accepted with one life
+// EVIDENCE(memory-row-l001): the code
+// EVIDENCE(memory-annotations-only): `returned` is accepted
+test "store under a longer-lived arena" rejects "L001"
+    lifetime global
+    lifetime request < global
+
+    fn keeps(arena: *Arena @global, store val: string @request)     // EXPECT-AT: L001
+        println(val)
+    end
+
+    fn same(arena: *Arena @global, store val: string @global)
+        println(val)
+    end
+
+    fn returned(arena: *Arena @global, name: string @request) -> string @global
+        return name
+    end
+    // EXPECT-ONLY
+end
+
+// EVIDENCE(memory-l002): refused in `outlives`, accepted in `shorter`
+// EVIDENCE(memory-row-l002): the code
+// EVIDENCE(memory-l002-vec): in_a_vec, in_a_map, from_a_function, in_the_arguments and no_names are accepted
+test "a channel in a task that outlives it" rejects "L002"
+    lifetime global
+    lifetime session < global
+    lifetime request < session
+
+    fn work(c: Channel<i64>) -> Result<void> performs sync
+        return Ok()
+    end
+
+    fn outlives(session: *Arena @session, req: *Arena @request) performs sync
+        const c: Channel<i64> = Channel.new(req, 4)
+        spawn(session) work(c)              // EXPECT-AT: L002
+    end
+
+    fn in_a_vec(session: *Arena @session, req: *Arena @request) performs sync
+        mut v: Vec<Channel<i64>> = Vec.new(req, 4)
+        v.push(Channel.new(req, 4))
+        spawn(session) work(v[0])
+    end
+
+    fn made(a: *Arena) -> Channel<i64>
+        return Channel.new(a, 4)
+    end
+
+    fn from_a_function(session: *Arena @session, req: *Arena @request) performs sync
+        const c: Channel<i64> = made(req)
+        spawn(session) work(c)
+    end
+
+    fn in_the_arguments(session: *Arena @session, req: *Arena @request) performs sync
+        spawn(session) work(Channel.new(req, 4))
+    end
+
+    fn no_names() performs sync
+        mut long_ = Arena.new(65536)
+        defer long_.destroy()
+        mut brief = Arena.new(65536)
+        const c: Channel<i64> = Channel.new(&brief, 4)
+        spawn(&long_) work(c)
+        brief.destroy()
+    end
+
+    fn in_a_map(session: *Arena @session, req: *Arena @request) -> Result<void> performs sync
+        mut m: HashMap<i64, Channel<i64>> = HashMap.new(req, 4)
+        m.insert(1, Channel.new(req, 4))
+        spawn(session) work(m.get(1)?)
+        return Ok()
+    end
+
+    fn shorter(session: *Arena @session, req: *Arena @request) performs sync
+        const c: Channel<i64> = Channel.new(session, 4)
+        spawn(req) work(c)
+    end
+    // EXPECT-ONLY
+end
+
+// ---- What the run checks ----
+
+// EVIDENCE(memory-reset-for-ever): 150,000 resets, past two retirements
+test "an arena that is reset for ever stays good"
+    mut a = Arena.new(1024)
+    defer a.destroy()
+    mut sum: i64 = 0
+    for i in 0 .. 150000
+        const n: *Room = Room.alloc(&a)
+        n.n = i % 7
+        const s: string = "ab".concat(&a, "cd")
+        sum = sum + n.n + s.length
+        a.reset()
+    end
+    assertEq(sum, 1049994)?
+end
+
+// EVIDENCE(memory-placed): the placement stops
+test "a text placed where no allocation reached" stops "a string placed in arena memory past every allocation"
+    mut a = Arena.new(1000000)
+    defer a.destroy()
+    const p: *u8 = a.allocBytes(8)
+    println(String.placed(p + 500000, 4).length)
+end
+
+// EVIDENCE(memory-placed-length): 500,000 bytes over an allocation of 8
+test "a placed text over the end of its allocation is taken"
+    mut a = Arena.new(1000000)
+    defer a.destroy()
+    const p: *u8 = a.allocBytes(8)
+    assertEq(String.placed(p, 500000).length, 500000)?
+    assertEq(String.placed(p + 100, 4).length, 4)?
+end
+
+// EVIDENCE(memory-size-limits): -1 stops
+test "an allocation of a size below 0" stops "Arena: rejected invalid allocation size -1"
+    mut a = Arena.new(1024)
+    defer a.destroy()
+    a.setOomPolicy(1)
+    const p: *u8 = a.tryAllocBytes(0 - 1)
+    println(p == null)
+end
+
+// EVIDENCE(memory-size-limits): 2^40 stops
+test "an allocation of 2^40 bytes" stops "is past the 1099511627776 bytes one allocation may hold"
+    const p: *u8 = ambient.allocBytes(1 << 40)
+    println(p == null)
+end
+
+// ---- Tasks ----
+
+fn waits(started: Channel<i64>, ch: Channel<i64>, tally: *Tally) -> Result<void> performs sync
+    mut a = Arena.new(64)
+    defer a.destroy()
+    started.send(1)?
+    const got: Result<i64> = ch.recv(&a)
+    if not got.ok
+        tally.closed = 1
+    end
+    return Ok()
+end
+
+fn works(started: Channel<i64>, tasks: *Arena, tally: *Tally) -> Result<void> performs sync, time
+    started.send(1)?
+    Time.sleepMillis(50)
+    const asked: Result<void> = tasks.checkCancelled()
+    if not asked.ok
+        tally.closed = 1
+    end
+    tally.last = 1
+    return Ok()
+end
+
+// EVIDENCE(memory-reset-cancels): both tasks saw it, and had ended when the reset returned
+test "a reset cancels what its tasks do, and returns after they end" performs sync, time
+    mut t = Tally { closed: 0, last: 0 }
+    mut u = Tally { closed: 0, last: 0 }
+    mut started: Channel<i64> = Channel.new(ambient, 4)
+    mut a = Arena.new(65536)
+    defer a.destroy()
+    mut ch: Channel<i64> = Channel.new(&a, 4)
+    spawn(&a) waits(started, ch, &t)
+    spawn(&a) works(started, &a, &u)
+    started.recv(ambient)?
+    started.recv(ambient)?
+    a.reset()
+    assertEq(t.closed, 1)?
+    assertEq(u.closed, 1)?
+    assertEq(u.last, 1)?
+end
+
+fn counts(ran: Channel<i64>) -> Result<void> performs sync
+    ran.send(1)?
+    return Ok()
+end
+
+// 200 tasks and a reset at once: their threads don't all begin before it, in one of 50 rounds at the latest.
+// EVIDENCE(memory-reset-unstarted): fewer than 200 ran, and none after the reset
+test "a task that had not begun when the reset came never runs" performs sync
+    mut ran: Channel<i64> = Channel.new(ambient, 300)
+    mut a = Arena.new(65536)
+    defer a.destroy()
+    mut dropped: i64 = 0
+    for round in 0 .. 50
+        for i in 0 .. 200
+            spawn(&a) counts(ran)
+        end
+        a.reset()
+        ran.send(0)?
+        mut n: i64 = 0
+        loop
+            if ran.recv(ambient)? == 0 break end
+            n = n + 1
+        end
+        dropped = dropped + 200 - n
+        if dropped > 0 break end
+    end
+    assert(dropped > 0)?
+end
+
+test "a destroy lets its tasks end their work" performs sync, time
+    mut t = Tally { closed: 0, last: 0 }
+    mut started: Channel<i64> = Channel.new(ambient, 4)
+    mut a = Arena.new(65536)
+    spawn(&a) works(started, &a, &t)
+    a.destroy()
+    assertEq(t.last, 1)?
+    assertEq(t.closed, 0)?
+end
+
+// EVIDENCE(memory-l018): refused at the free
+// EVIDENCE(memory-row-l018): the code
+test "a task that shares memory freed before its arena" rejects "L018"
+    fn show(s: *string)
+        println(*s)
+    end
+
+    fn main()
+        mut tasks = Arena.new(1024)
+        defer tasks.destroy()
+        mut data = Arena.new(1024)
+        defer data.destroy()                // EXPECT-AT: L018
+        mut n: Note = Note { text: "x".concat(&data, "y") }
+        spawn(&tasks) show(&n.text)
+    end
+    // EXPECT-ONLY
+end
+
+// ---- A budget ----
+
+// EVIDENCE(memory-cap): 4096 of 4096 fit, and 0 takes the cap away
+// EVIDENCE(memory-peak): footprint is 0 after the reset, peak isn't
+test "a cap counts the bytes in use, and an allocation that reaches it exactly fits"
+    mut a = Arena.new(1024)
+    defer a.destroy()
+    a.setGrowthCap(4096)
+    const p: *u8 = a.allocBytes(4096)
+    assert(p != null)?
+    assertEq(a.footprint(), 4096)?
+    assertFalse(a.overflowed())?
+    a.reset()
+    assertEq(a.footprint(), 0)?
+    assertEq(a.peak(), 4096)?
+    a.setGrowthCap(0)
+    const q: *u8 = a.allocBytes(1000000)
+    assert(q != null)?
+end
+
+struct Cap
+    call: string
+end
+
+// Fills `a` by the call named, until it answers an Error; false where it never did in 4,000 elements.
+fn refuses(a: *Arena, keep: *Arena, call: string) -> bool
+    mut v: Vec<i64> = Vec.new(a, 4)
+    mut m: HashMap<i64, i64> = HashMap.new(a, 4)
+    mut s: HashSet<i64> = HashSet.new(a, 4)
+    mut d: Deque<i64> = Deque.new(a, 4)
+    for i in 0 .. 4000
+        mut ok: bool = true
+        match call
+            case "push" =>
+                ok = v.push(i).ok
+            case "append" =>
+                mut one: Vec<i64> = Vec.filled(keep, 1, i)
+                ok = v.append(one).ok
+            case "insert" =>
+                ok = m.insert(i, i).ok
+            case "refOr" =>
+                ok = m.refOr(i, i).ok
+            case "set insert" =>
+                ok = s.insert(i).ok
+            case "pushBack" =>
+                ok = d.pushBack(i).ok
+            case _ =>
+                ok = d.pushFront(i).ok
+        end
+        if not ok return true end
+    end
+    return false
+end
+
+// EVIDENCE(memory-cap-stops): each of the seven calls stops
+test "a call that names the budget, under the default policy" stops "budget: the arena made at" cases [
+    Cap { call: "push" },
+    Cap { call: "append" },
+    Cap { call: "insert" },
+    Cap { call: "refOr" },
+    Cap { call: "set insert" },
+    Cap { call: "pushBack" },
+    Cap { call: "pushFront" },
+]
+    mut a = Arena.new(1024)
+    defer a.destroy()
+    a.setGrowthCap(4096)
+    println(refuses(&a, ambient, case.call))
+end
+
+// EVIDENCE(memory-push-error): each of the seven calls answers an Error
+test "a call that names the budget, under Fail" cases [
+    Cap { call: "push" },
+    Cap { call: "append" },
+    Cap { call: "insert" },
+    Cap { call: "refOr" },
+    Cap { call: "set insert" },
+    Cap { call: "pushBack" },
+    Cap { call: "pushFront" },
+]
+    mut a = Arena.new(1024)
+    defer a.destroy()
+    a.setGrowthCap(4096)
+    a.setOomPolicy(1)
+    assertTrue(refuses(&a, ambient, case.call))?
+end
+
+// EVIDENCE(memory-try-null): both stop
+test "a try under the default policy" stops "budget: the arena made at" cases [
+    Cap { call: "bytes" },
+    Cap { call: "typed" },
+]
+    mut a = Arena.new(1024)
+    defer a.destroy()
+    a.setGrowthCap(4096)
+    if case.call.eq("bytes")
+        println(a.tryAllocBytes(8192) == null)
+    else
+        println(arenaTryAllocTyped(&a, 1000, i64) == null)
+    end
+end
+
+// EVIDENCE(memory-try-null): both are null
+test "a try under Fail is null"
+    mut a = Arena.new(1024)
+    defer a.destroy()
+    a.setGrowthCap(4096)
+    a.setOomPolicy(1)
+    assert(a.tryAllocBytes(8192) == null)?
+    assert(arenaTryAllocTyped(&a, 1000, i64) == null)?
+end
+
+// Allocates more than 4096 bytes in `a` by the call named; false where the result isn't whole.
+fn goes_on(a: *Arena, keep: *Arena, call: string) -> bool
+    const text: string = "QUJD".repeat(keep, 2500)
+    match call
+        case "concat" =>
+            return text.concat(a, "x").length == 10001
+        case "append" =>
+            mut sb = StringBuilder.new(a, 16)
+            for i in 0 .. 2500
+                sb.append("QUJD")
+            end
+            return sb.build().length == 10000
+        case "alloc" =>
+            mut last: *Note = Note.alloc(a)
+            for i in 0 .. 1000
+                last = Note.alloc(a)
+                last.text = "x"
+            end
+            return last.text.length == 1
+        case "insertAt" =>
+            mut v: Vec<i64> = Vec.new(a, 4)
+            for i in 0 .. 2000
+                v.insertAt(0, i)
+            end
+            return v.length == 2000 and v[0] == 1999
+        case _ =>
+            const r: Result<string> = Crypto.base64Decode(a, text)
+            if not r.ok return false end
+            return r.value.length == 7500
+    end
+end
+
+// EVIDENCE(memory-overflowed): each of the five calls stops
+test "any other call under the default policy" stops "budget: the arena made at" cases [
+    Cap { call: "concat" },
+    Cap { call: "append" },
+    Cap { call: "alloc" },
+    Cap { call: "insertAt" },
+    Cap { call: "base64Decode" },
+]
+    mut a = Arena.new(1024)
+    defer a.destroy()
+    a.setGrowthCap(4096)
+    println(goes_on(&a, ambient, case.call))
+end
+
+// EVIDENCE(memory-overflowed): each result is whole, and the mark goes with the reset
+test "any other call goes on under Fail, and marks the arena until the reset" cases [
+    Cap { call: "concat" },
+    Cap { call: "append" },
+    Cap { call: "alloc" },
+    Cap { call: "insertAt" },
+    Cap { call: "base64Decode" },
+]
+    mut a = Arena.new(1024)
+    defer a.destroy()
+    a.setGrowthCap(4096)
+    a.setOomPolicy(1)
+    assertFalse(a.overflowed())?
+    assertTrue(goes_on(&a, ambient, case.call))?
+    assertTrue(a.overflowed())?
+    a.reset()
+    assertFalse(a.overflowed())?
+end
+
+// EVIDENCE(memory-fail-short): a push and extend leave elements out, and the arena is marked
+test "a push whose Error nobody reads leaves its element out"
+    mut a = Arena.new(1024)
+    defer a.destroy()
+    a.setGrowthCap(4096)
+    a.setOomPolicy(1)
+    const src: Vec<i64> = Vec.filled(ambient, 4000, 1)
+    mut v: Vec<i64> = Vec.new(&a, 4)
+    for i in 0 .. 4000
+        v.push(i)
+    end
+    assert(v.length < 4000)?
+    assertTrue(a.overflowed())?
+    a.reset()
+    mut w: Vec<i64> = Vec.new(&a, 4)
+    w.extend(&src)
+    assert(w.length < 4000)?
+    assertTrue(a.overflowed())?
+end
+
+// EVIDENCE(memory-fail-short): collect, arg, env and a header leave some out, and the arena is marked
+test "what collect, a Command and a request's headers build may be short"
+    const src: Vec<i64> = Vec.filled(ambient, 4000, 1)
+    mut all: i64 = 0
+    mut marked: bool = false
+    with arena(1024) as a
+        ambient.setGrowthCap(4096)
+        ambient.setOomPolicy(1)
+        const more: Vec<i64> = src.iter().map(fn(x: i64) -> i64
+            return x + 1
+        end).collect()
+        all = more.length
+        marked = ambient.overflowed()
+    end
+    assert(all < 4000)?
+    assertTrue(marked)?
+
+    mut b = Arena.new(1024)
+    defer b.destroy()
+    b.setGrowthCap(2048)
+    b.setOomPolicy(1)
+    mut echo: Command = Command.new(&b, "/bin/echo")
+    for i in 0 .. 100
+        echo.arg("x")
+    end
+    assert(echo.args.length < 100)?
+    assertTrue(b.overflowed())?
+    b.reset()
+    mut env: Command = Command.new(&b, "/bin/env")
+    for i in 0 .. 100
+        env.env("NAME", "x")
+    end
+    assert(env.vars.length < 200)?
+    assertTrue(b.overflowed())?
+    b.reset()
+    mut req: HttpRequest = HttpRequest.new(&b, "GET", "/", "")
+    for i in 0 .. 100
+        req.setHeader(&b, "X-H".concat(ambient, String.fromInt(ambient, i)), "v")
+    end
+    assert(req.headers.length < 100)?
+    assertTrue(b.overflowed())?
+end
+
+fn worker(text: string) -> Result<i64>
+    mut local = Arena.new(1024)
+    defer local.destroy()
+    local.setGrowthCap(4096)
+    local.setOomPolicy(1)
+    mut buf: *u8 = local.tryAllocBytes(text.length)
+    if buf == null
+        return Error(LimitError.ArenaBudget, "the text is over the budget")
+    end
+    return Ok(text.length)
+end
+
+test "a worker that runs out of its budget returns an Error and the program goes on"
+    assertEq(worker("short")?, 5)?
+    const big: string = "0123456789".repeat(ambient, 1000)
+    const r: Result<i64> = worker(big)
+    assertEq(r.error, "the text is over the budget")?
+end
+
+// EVIDENCE(memory-unobserved): the reset stops the program
+test "a mark that nobody reads" stops "and the program never observed it"
+    mut a = Arena.new(1024)
+    a.setGrowthCap(4096)
+    a.setOomPolicy(1)
+    const big: string = "0123456789".repeat(&a, 1000)
+    println(big.length)
+    a.reset()
+    println("never reached")
+    a.destroy()
+end
+
+struct Policy
+    policy: i64
+end
+
+// EVIDENCE(memory-hard-cap): under both policies
+test "the hard cap stops under either policy" stops "hard cap" cases [
+    Policy { policy: 0 },
+    Policy { policy: 1 },
+]
+    mut a = Arena.new(1024)
+    defer a.destroy()
+    a.setOomPolicy(case.policy)
+    a.setHardCap(4096)
+    const p: *u8 = a.tryAllocBytes(8192)
+    println(p == null)
+end

@@ -1,0 +1,667 @@
+// codegen_units.blz — a program's C in several units beside the one, so that a
+// build can compile again only the units whose text an edit changed (#1427).
+// Nothing here runs unless BLITZ_UNITS_DIR names a directory. CodeGen_close
+// writes the one unit then as always, and the units after it. They are of the one
+// program the command was given (src/main.blz), and a `manifest` says that they
+// are all there: one that was there before goes first.
+//
+// The units are cut from the one unit codegen wrote, with the definitions and
+// uses the reachability pass reads off it (codegen_reach.blz), so no emitter
+// takes part and what is emitted does not depend on how it is cut:
+//   * a function's body is in ONE unit: that of the .blz file codegen stood in
+//     when it wrote it — a generic instance's is its template's file, so an
+//     instance is emitted once wherever it is used. A body written for no file
+//     (a trampoline, a derived helper) goes with the one unit that reaches it,
+//     or to unit 0 when several do. Every other unit that reaches it holds its
+//     prototype. `static` is dropped, since its callers are elsewhere now: the
+//     name is one that only the compiler writes (codegen_reach.blz);
+//   * a type, a macro and an author's `const` (a value) are repeated in each
+//     unit that reaches them, in the order of the one unit;
+//   * an object codegen synthesizes (`__blitz_…`: a grant's table, which the
+//     runtime compares by address) is defined in unit 0 and `extern` elsewhere;
+//   * the headers `@extern` bindings name are included in one unit, which holds
+//     every function that names a binding and nothing else: a header may hold
+//     state of its own (a `static` in it), which a second inclusion would copy;
+//   * a `Result<T>`, its constructors with it, is in the units that name one of
+//     the three: in all of them, the type a user changes, or an edit that is the
+//     first to need one, would be a change of every unit;
+//   * the table of frame names, the last thing in the unit, is unit 0's.
+// The runtime's own state has one owner, an object compiled from `prefix.h`
+// alone (lib/preamble.h, "Whose the runtime is").
+//
+// `#line` is kept in function bodies, where a stop's chain reads it, and left
+// out of everything else, so a line added to a file changes that file's unit
+// and no other's. A `<generated>` line is numbered 1: its number named a line
+// of the one unit.
+//
+// Defines:
+//   Units_cut — the pieces of the one unit (Reach_unit), and the units with
+//               their `manifest`, written to a directory
+import "src/cg_registries.blz"
+import "src/codegen_reach.blz"
+
+const UNITS_GAP: i64 = 0
+const UNITS_DECL: i64 = 1
+const UNITS_TYPE: i64 = 2
+const UNITS_FN: i64 = 3
+const UNITS_OBJ: i64 = 4
+
+// One stretch of the one unit, in order: @field(def) is the definition a
+// declaration declares, or the definition itself; -1 for none.
+struct UnitsSeg
+    kind: i64
+    def: i64
+    from: i64
+    to: i64
+    // The `.blz` position of its first line, for a function: a `#line` body.
+    line: string
+    // What a unit other than the owner holds of it (all of them, for a gap).
+    decl: string
+    // The one unit that holds it, -1 for any that needs it.
+    only: i64
+end
+
+// What bodies and declarations name that is no definition of the unit, so that
+// no edge of the scan holds it.
+struct UnitsAsks
+    // 1 for each definition whose body names an `@extern` binding.
+    bound: Vec<i64>
+    // Definition @field(made_by) names a constructor of the plan's Result
+    // @field(made): `Ok_T` and `Error_T` are macros.
+    made_by: Vec<i64>
+    made: Vec<i64>
+end
+
+struct Units
+    r: *Reach
+    arena: *Arena
+    // The unit each function's body is in, by definition; -1 for the rest.
+    unit_of: Vec<i64>
+    is_fn: Vec<i64>
+    is_obj: Vec<i64>
+    segs: Vec<UnitsSeg>
+    names: Vec<string>
+    // The edges made outside bodies, indexed by the definition that uses.
+    x_start: Vec<i64>
+    x_to: Vec<i64>
+    // The plan's Results, by the definition of the type of each; -1 for one
+    // that is no definition of the unit.
+    res_def: Vec<i64>
+    // The lines put into the unit, all in the bindings' section.
+    adds: Vec<ReachAdd>
+    // How many of them have their stretch.
+    added: i64
+end
+
+fn Units_word_at(u: *Units, at: i64, end_at: i64, w: string) -> bool
+    if at + w.length > end_at return false end
+    return Reach_word(u.r, at, w.length, w)
+end
+
+fn Units_eol(u: *Units, at: i64, end_at: i64) -> i64
+    mut e: i64 = at
+    loop
+        if not (e < end_at and u.r.src[e] != 10) break end
+        e = e + 1
+    end
+    if e < end_at return e + 1 end
+    return e
+end
+
+@doc(
+    purpose: "The lines @field(from) up to @field(to) of the one unit without the comments, the blank lines and, but for the C headers' unit (@field(binds)), the `#line` directives."
+    why: "A directive numbers a line of the one unit, which an edit elsewhere moves, and the text is what a kept object is found by. The headers' unit is never kept, and a header reads the name of the C file that includes it (`__BASE_FILE__`)."
+)
+fn Units_clean(u: *Units, from: i64, to: i64, binds: bool) -> string
+    mut sb: StringBuilder = StringBuilder.new(u.arena, to - from + 1)
+    mut ls: i64 = from
+    loop
+        if ls >= to break end
+        const le: i64 = Units_eol(u, ls, to)
+        const c: i64 = u.r.src[ls]
+        const skip: bool = c == 10 or (Units_word_at(u, ls, le, "#line ") and not binds) or Units_word_at(u, ls, le, "//")
+        if skip == false Units_line(u, &sb, ls, le) end
+        ls = le
+    end
+    return sb.build()
+end
+
+@doc(
+    purpose: "Append the header text @field(from) up to @field(to) to @field(sb) with the words `static` and `inline` outside its parentheses left out."
+    why: "A body in one unit and its callers in others: the name needs external linkage. A word inside an attribute's or a parameter list's parentheses is not the item's."
+)
+fn Units_header(u: *Units, sb: *StringBuilder, from: i64, to: i64)
+    mut depth: i64 = 0
+    mut k: i64 = from
+    loop
+        if k >= to break end
+        const c: i64 = u.r.src[k]
+        if c == 40 depth = depth + 1 end
+        if c == 41 depth = depth - 1 end
+        if u.r.cls[c] == 1
+            const len: i64 = Reach_name_len(u.r, k)
+            const drop: bool = depth == 0 and (Reach_word(u.r, k, len, "static") or Reach_word(u.r, k, len, "inline"))
+            if drop == false Reach_copy(sb, u.r.src, u.r.own, k, k + len) end
+            k = k + len
+            continue
+        end
+        const b: u8 = u.r.src[k]
+        sb.appendChar(b)
+        k = k + 1
+    end
+end
+
+// The first line of @field(from)..@field(to) that is no directive or blank.
+fn Units_item_start(u: *Units, from: i64, to: i64) -> i64
+    mut ls: i64 = from
+    loop
+        if ls >= to return from end
+        const c: i64 = u.r.src[ls]
+        if c != 10 and c != 35 return ls end
+        ls = Units_eol(u, ls, to)
+    end
+end
+
+// Where the byte @field(b) first stands outside parentheses from @field(at).
+fn Units_find_top(u: *Units, at: i64, to: i64, b: i64) -> i64
+    mut depth: i64 = 0
+    for k in at .. to
+        const c: i64 = u.r.src[k]
+        if c == 40 depth = depth + 1 end
+        if c == 41 depth = depth - 1 end
+        if c == b and depth == 0 return k end
+    end
+    return to
+end
+
+@doc(
+    purpose: "The prototype of the function, or the `extern` declaration of the object, whose definition is the lines @field(from) up to @field(to)."
+)
+fn Units_declaration(u: *Units, j: i64, from: i64, to: i64, obj: bool) -> string
+    const at: i64 = Units_item_start(u, from, to)
+    mut stop: i64 = 123
+    if obj stop = 61 end
+    mut e: i64 = Units_find_top(u, at, to, stop)
+    if obj
+        const semi: i64 = Units_find_top(u, at, to, 59)
+        if semi < e e = semi end
+    end
+    mut sb: StringBuilder = StringBuilder.new(u.arena, e - at + 16)
+    if obj sb.append("extern ") end
+    Units_header(u, &sb, at, e)
+    sb.append(";\n")
+    return sb.build()
+end
+
+@doc(
+    purpose: "Append the function's definition, its `static` dropped and each `<generated>` directive numbered 1."
+)
+fn Units_body(u: *Units, sb: *StringBuilder, seg: *UnitsSeg)
+    const at: i64 = Units_item_start(u, seg.from, seg.to)
+    const open: i64 = Units_find_top(u, at, seg.to, 123)
+    // Where the line before left the count, unless the cut says it itself: that
+    // would be another function's line, and its edit would change this unit.
+    if Units_word_at(u, seg.from, seg.to, "#line ") == false sb.append(seg.line) end
+    // Directives between the cut's start and the header are the header's.
+    mut ls: i64 = seg.from
+    loop
+        if ls >= at break end
+        const le: i64 = Units_eol(u, ls, at)
+        Units_line(u, sb, ls, le)
+        ls = le
+    end
+    Units_header(u, sb, at, open)
+    ls = open
+    loop
+        if ls >= seg.to break end
+        const le: i64 = Units_eol(u, ls, seg.to)
+        Units_line(u, sb, ls, le)
+        ls = le
+    end
+end
+
+fn Units_line(u: *Units, sb: *StringBuilder, ls: i64, le: i64)
+    if Units_word_at(u, ls, le, "#line ")
+        mut st: ReachLines = ReachLines { kind: REACH_LINES_PHYS, file_at: 0, file_len: 0, next: 0 }
+        mut e: i64 = le
+        if e > ls and u.r.src[e - 1] == 10 e = e - 1 end
+        Reach_directive_state(u.r, ls, e, &st)
+        if st.kind == REACH_LINES_GEN
+            sb.append("#line 1 \"<generated>\"\n")
+            return
+        end
+    end
+    Reach_copy(sb, u.r.src, u.r.own, ls, le)
+end
+
+@doc(
+    purpose: "The definitions unit @field(k) needs: 1 for each its own bodies, or the text every unit holds, reaches — through a body only when the body is its own, through what a declaration names always. The unit of the `@extern` bindings needs every type and constant of the program's."
+    why: "A name that a bound header gives to something else is an error of the one unit, and of `--release`. The header is in that unit alone, so it is one of the units' too only where that unit declares all those names. A function's can't meet one of a header's (codegen_reach.blz)."
+)
+fn Units_need(u: *Units, plan: *UnitsPlan, asks: *UnitsAsks, live: Vec<i64>, k: i64) -> Vec<i64>
+    const nf: i64 = u.r.name_at.length
+    const binds: bool = k == 1 and plan.ext_to > plan.ext_from
+    mut need: Vec<i64> = Vec.filled(u.arena, nf, 0)
+    mut work: Vec<i64> = Vec.new(u.arena, nf + 1)
+    for j in 0 .. nf
+        if live[j] == 1 and (u.unit_of[j] == k or (binds and u.is_fn[j] == 0)) work.push(j) end
+    end
+    for e in 0 .. u.r.roots.length
+        if Units_res_at(u, plan, u.r.root_at[e]) < 0 work.push(u.r.roots[e]) end
+    end
+    for e in 0 .. asks.made.length
+        const by: i64 = asks.made_by[e]
+        const d: i64 = u.res_def[asks.made[e]]
+        if d >= 0 and (by < 0 or (live[by] == 1 and u.unit_of[by] == k)) work.push(d) end
+    end
+    loop
+        if work.length == 0 break end
+        const j: i64 = work.pop() ?? -1
+        if j < 0 or need[j] == 1 continue end
+        need[j] = 1
+        if u.r.dup_next[j] >= 0 work.push(u.r.dup_next[j]) end
+        if u.unit_of[j] == k
+            for e in u.r.edge_begin[j] .. u.r.edge_end[j]
+                if need[u.r.edges[e]] == 0 work.push(u.r.edges[e]) end
+            end
+        end
+        for e in u.x_start[j] .. u.x_start[j + 1]
+            if need[u.x_to[e]] == 0 work.push(u.x_to[e]) end
+        end
+    end
+    return need
+end
+
+// The first of the plan's Results whose lines end after @field(at).
+fn Units_res_after(plan: *UnitsPlan, at: i64) -> i64
+    mut lo: i64 = 0
+    mut hi: i64 = plan.res_from.length
+    loop
+        if lo >= hi break end
+        const mid: i64 = (lo + hi) / 2
+        if at >= plan.res_to[mid]
+            lo = mid + 1
+        else
+            hi = mid
+        end
+    end
+    return lo
+end
+
+// The type of the plan's Result whose lines hold @field(at), -1 for none.
+fn Units_res_at(u: *Units, plan: *UnitsPlan, at: i64) -> i64
+    const i: i64 = Units_res_after(plan, at)
+    if i < plan.res_from.length and at >= plan.res_from[i] return u.res_def[i] end
+    return -1
+end
+
+// The definition of each of the plan's Results: the first of its name, which the
+// scan chains the others to.
+fn Units_results(u: *Units, plan: *UnitsPlan)
+    if plan.res_from.length == 0 return end
+    mut types: HashMap<string, i64> = HashMap.new(u.arena, 64)
+    for i in 0 .. plan.res_from.length
+        types.insert(plan.res_names[i * 3], -1)
+    end
+    for k in 0 .. u.r.name_at.length
+        const j: i64 = u.r.name_at.length - 1 - k
+        const name: string = u.r.src.view(u.r.name_at[j], u.r.name_len[j])
+        if types.has(name) types.insert(name, j) end
+    end
+    for i in 0 .. plan.res_from.length
+        u.res_def[i] = types.get(plan.res_names[i * 3]) ?? -1
+    end
+end
+
+fn Units_edges(u: *Units)
+    const nf: i64 = u.r.name_at.length
+    u.x_start = Vec.filled(u.arena, nf + 1, 0)
+    const nx: i64 = u.r.xedge_from.length
+    for e in 0 .. nx
+        const f: i64 = u.r.xedge_from[e] + 1
+        u.x_start[f] = u.x_start[f] + 1
+    end
+    for j in 0 .. nf
+        u.x_start[j + 1] = u.x_start[j + 1] + u.x_start[j]
+    end
+    mut fill: Vec<i64> = Vec.filled(u.arena, nf + 1, 0)
+    u.x_to = Vec.filled(u.arena, nx + 1, 0)
+    for e in 0 .. nx
+        const f: i64 = u.r.xedge_from[e]
+        u.x_to[u.x_start[f] + fill[f]] = u.r.xedge_to[e]
+        fill[f] = fill[f] + 1
+    end
+end
+
+@doc(
+    purpose: "Give each function a unit: unit 1 when it names an `@extern` binding (@field(forced)), its file's, else the one unit that reaches it, else 0."
+    why: "Which unit a body is in changes how much an edit compiles, never what the program does: every body has external linkage and every unit that reaches it declares it."
+)
+fn Units_assign(u: *Units, plan: *UnitsPlan, live: Vec<i64>, forced: Vec<i64>)
+    const nf: i64 = u.r.name_at.length
+    mut index: HashMap<string, i64> = HashMap.new(u.arena, 64)
+    mut m: i64 = 0
+    mut work: Vec<i64> = Vec.new(u.arena, 256)
+    mut fixed: Vec<i64> = Vec.filled(u.arena, nf, 0)
+    for j in 0 .. nf
+        if live[j] == 0 continue end
+        if u.is_obj[j] == 1
+            u.unit_of[j] = 0
+            fixed[j] = 1
+            continue
+        end
+        if u.is_fn[j] == 0 continue end
+        loop
+            if not (m + 1 < plan.at.length and plan.at[m + 1] <= u.r.name_at[j]) break end
+            m = m + 1
+        end
+        mut file: string = ""
+        if plan.at.length > 0 and plan.at[m] <= u.r.name_at[j] file = plan.files[m] end
+        if forced[j] == 1
+            u.unit_of[j] = 1
+            fixed[j] = 1
+        elif u.r.is_root[j] == 1 and file.length == 0
+            u.unit_of[j] = 0
+            fixed[j] = 1
+        elif file.length > 0
+            mut k: i64 = index.get(file) ?? -1
+            if k < 0
+                k = u.names.length
+                const name: string = file.clone(u.arena)
+                u.names.push(name)
+                index.insert(name, k)
+            end
+            u.unit_of[j] = k
+            fixed[j] = 1
+        end
+        if fixed[j] == 1 work.push(j) end
+    end
+    loop
+        if work.length == 0 break end
+        const j: i64 = work.pop() ?? -1
+        if j < 0 continue end
+        for e in u.r.edge_begin[j] .. u.r.edge_end[j]
+            const d: i64 = u.r.edges[e]
+            if u.is_fn[d] == 0 or fixed[d] == 1 or u.unit_of[d] == u.unit_of[j] continue end
+            if u.unit_of[d] < 0
+                u.unit_of[d] = u.unit_of[j]
+            elif u.unit_of[d] == 0
+                continue
+            else
+                u.unit_of[d] = 0
+            end
+            work.push(d)
+        end
+    end
+    for j in 0 .. nf
+        if live[j] == 1 and u.is_fn[j] == 1 and u.unit_of[j] < 0 u.unit_of[j] = 0 end
+    end
+end
+
+// The one unit the text at @field(at) belongs to: the bindings' unit for the
+// `@extern` section, unit 0 for the frame table, -1 for the rest.
+fn Units_only(plan: *UnitsPlan, at: i64) -> i64
+    if at >= plan.ext_from and at < plan.ext_to return 1 end
+    if at >= plan.frames_from return 0 end
+    return -1
+end
+
+fn Units_gap(u: *Units, plan: *UnitsPlan, from: i64, to: i64)
+    // Cut where the @extern bindings begin and end, where the frame table
+    // does, unit 0's alone, where the lines of a Result do, and where lines
+    // are put in.
+    mut a: i64 = from
+    loop
+        // Lines put in where the stretch ends are here too: what begins there
+        // comes after them.
+        loop
+            if not (u.added < u.adds.length and u.adds[u.added].at <= a) break end
+            u.segs.push(UnitsSeg { kind: UNITS_GAP, def: -1, from: a, to: a, line: "", decl: u.adds[u.added].text, only: 1 })
+            u.added = u.added + 1
+        end
+        if a >= to break end
+        mut b: i64 = to
+        if u.added < u.adds.length and u.adds[u.added].at < b b = u.adds[u.added].at end
+        if plan.ext_from > a and plan.ext_from < b b = plan.ext_from end
+        if plan.ext_to > a and plan.ext_to < b b = plan.ext_to end
+        if plan.frames_from > a and plan.frames_from < b b = plan.frames_from end
+        const i: i64 = Units_res_after(plan, a)
+        if i < plan.res_from.length
+            if plan.res_from[i] > a and plan.res_from[i] < b b = plan.res_from[i] end
+            if plan.res_to[i] < b b = plan.res_to[i] end
+        end
+        const only: i64 = Units_only(plan, a)
+        const res: i64 = Units_res_at(u, plan, a)
+        const text: string = Units_clean(u, a, b, only == 1)
+        if text.length > 0 and res >= 0
+            u.segs.push(UnitsSeg { kind: UNITS_DECL, def: res, from: a, to: b, line: "", decl: text, only: only })
+        elif text.length > 0
+            u.segs.push(UnitsSeg { kind: UNITS_GAP, def: -1, from: a, to: b, line: "", decl: text, only: only })
+        end
+        a = b
+    end
+end
+
+@doc(
+    purpose: "Cut the one unit from @field(body), past the include of the runtime, into its stretches, in order: each definition, each declaration, and what lies between."
+)
+fn Units_segments(u: *Units, plan: *UnitsPlan, live: Vec<i64>, body: i64)
+    const r: *Reach = u.r
+    const n: i64 = r.src.length
+    mut c: i64 = 0
+    mut d: i64 = 0
+    mut at: i64 = body
+    // The position C gives the line at `scan`: the last directive, and how many
+    // lines after it.
+    mut st: ReachLines = ReachLines { kind: REACH_LINES_PHYS, file_at: 0, file_len: 0, next: 0 }
+    mut scan: i64 = 0
+    loop
+        loop
+            if not (c < r.cut_from.length and r.cut_from[c] < 0) break end
+            c = c + 1
+        end
+        loop
+            if not (d < r.decl_from.length and r.decl_from[d] < 0) break end
+            d = d + 1
+        end
+        const cf: i64 = r.cut_from.at(c) ?? n
+        const df: i64 = r.decl_from.at(d) ?? n
+        if cf >= n and df >= n break end
+        if df < cf
+            Units_gap(u, plan, at, df)
+            const j: i64 = r.decl_def[d]
+            const only: i64 = Units_only(plan, df)
+            mut text: string = Units_clean(u, df, r.decl_to[d], false)
+            if df < plan.frames_from and r.src[df] != 35
+                mut sb: StringBuilder = StringBuilder.new(u.arena, r.decl_to[d] - df + 1)
+                Units_header(u, &sb, df, r.decl_to[d])
+                text = sb.build()
+            end
+            u.segs.push(UnitsSeg { kind: UNITS_DECL, def: j, from: df, to: r.decl_to[d], line: "", decl: text, only: only })
+            at = r.decl_to[d]
+            d = d + 1
+            continue
+        end
+        Units_gap(u, plan, at, cf)
+        at = r.cut_to[c]
+        if live[c] == 1
+            mut line: string = ""
+            if u.is_fn[c] == 1
+                loop
+                    if scan >= cf break end
+                    const le: i64 = Units_eol(u, scan, n)
+                    if Units_word_at(u, scan, le, "#line ")
+                        Reach_directive_state(r, scan, le - 1, &st)
+                    else
+                        st.next = st.next + 1
+                    end
+                    scan = le
+                end
+                if st.kind == REACH_LINES_MAP
+                    line = "#line ".concat(u.arena, String.fromInt(u.arena, st.next)).concat(u.arena, " ").concat(u.arena, r.src.view(st.file_at, st.file_len)).concat(u.arena, "\n")
+                elif st.kind == REACH_LINES_GEN
+                    line = "#line 1 \"<generated>\"\n"
+                end
+            end
+            mut kind: i64 = UNITS_TYPE
+            if u.is_fn[c] == 1 kind = UNITS_FN end
+            if u.is_obj[c] == 1 kind = UNITS_OBJ end
+            mut decl: string = ""
+            if kind == UNITS_TYPE
+                decl = Units_clean(u, cf, at, false)
+            else
+                decl = Units_declaration(u, c, cf, at, kind == UNITS_OBJ)
+            end
+            u.segs.push(UnitsSeg { kind: kind, def: c, from: cf, to: at, line: line, decl: decl, only: -1 })
+        end
+        c = c + 1
+    end
+    Units_gap(u, plan, at, n)
+end
+
+fn Units_text(u: *Units, plan: *UnitsPlan, asks: *UnitsAsks, live: Vec<i64>, k: i64) -> string
+    const need: Vec<i64> = Units_need(u, plan, asks, live, k)
+    mut sb: StringBuilder = StringBuilder.new(u.arena, 65536)
+    for s in 0 .. u.segs.length
+        const seg: *UnitsSeg = &u.segs[s]
+        if seg.only >= 0 and k != seg.only continue end
+        const j: i64 = seg.def
+        match seg.kind
+            case UNITS_GAP => sb.append(seg.decl)
+            case UNITS_DECL =>
+                mut keep: bool = j < 0
+                if j >= 0
+                    if seg.only == 0
+                        keep = live[j] == 1
+                    else
+                        keep = need[j] == 1
+                    end
+                end
+                if keep sb.append(seg.decl) end
+            case UNITS_TYPE =>
+                if need[j] == 1 sb.append(seg.decl) end
+            case UNITS_FN =>
+                if u.unit_of[j] == k
+                    Units_body(u, &sb, seg)
+                elif need[j] == 1
+                    sb.append(seg.decl)
+                end
+            case _ =>
+                if k == 0
+                    Units_header(u, &sb, Units_item_start(u, seg.from, seg.to), seg.to)
+                elif need[j] == 1
+                    sb.append(seg.decl)
+                end
+        end
+    end
+    return sb.build()
+end
+
+@doc(
+    purpose: "What the bodies and declarations of the scanned program @field(r) name that is no definition of it: @field(externs), its `@extern` bindings, and the constructors of the plan's Results."
+    why: "Asked before the uses are resolved: a name the unit defines nowhere is one the resolution drops, and both are such names — a binding is C's, a constructor a macro."
+)
+fn Units_asks(r: *Reach, arena: *Arena, externs: Vec<string>, plan: *UnitsPlan) -> UnitsAsks
+    mut a: UnitsAsks = UnitsAsks { bound: Vec.filled(arena, r.name_at.length, 0), made_by: Vec.new(arena, 64), made: Vec.new(arena, 64) }
+    if externs.length == 0 and plan.res_from.length == 0 return a end
+    // A name to the Result it constructs; -1 for a binding.
+    mut names: HashMap<string, i64> = HashMap.new(arena, 64)
+    for i in 0 .. plan.res_from.length
+        names.insert(plan.res_names[i * 3 + 1], i)
+        names.insert(plan.res_names[i * 3 + 2], i)
+    end
+    for i in 0 .. externs.length
+        names.insert(externs[i], -1)
+    end
+    for j in 0 .. r.name_at.length
+        for e in r.edge_begin[j] .. r.edge_end[j]
+            const at: i64 = r.uses[e]
+            const hit: i64 = names.get(r.src.view(at, Reach_name_len(r, at))) ?? -2
+            if hit == -1 a.bound[j] = 1 end
+            if hit >= 0
+                a.made_by.push(j)
+                a.made.push(hit)
+            end
+        end
+    end
+    // One a declaration names, or text no definition owns, is every unit's.
+    for e in 0 .. r.item_at.length
+        const at: i64 = r.item_at[e]
+        const hit: i64 = names.get(r.src.view(at, Reach_name_len(r, at))) ?? -2
+        if hit < 0 continue end
+        const i: i64 = Units_res_after(plan, at)
+        if i < plan.res_from.length and at >= plan.res_from[i] continue end
+        a.made_by.push(-1)
+        a.made.push(hit)
+    end
+    return a
+end
+
+@doc(
+    purpose: "Write the units of the scanned program @field(r) to the directory the plan names: `prefix.h`, what every unit begins with; `u<k>.c`, the rest of each; and `manifest`, written last — `unit <k> <file>` a unit, `link <lib>` a library."
+    why: "A program this cannot cut gets no manifest, and is compiled as the one unit, which is written either way: the cut is how a program is compiled, never whether it can be. A definition that shares a line with another item is such a program, since a stretch is whole lines."
+)
+fn Units_write(r: *Reach, arena: *Arena, live: Vec<i64>, asks: UnitsAsks, adds: Vec<ReachAdd>, plan: *UnitsPlan) -> Result<void>
+    const nf: i64 = r.name_at.length
+    const src: string = r.src
+    const include: string = "#include <preamble.h>\n"
+    const head: i64 = src.indexOf(include)
+    if head < 0 return Ok() end
+    mut u: Units = Units {
+        r: r, arena: arena, unit_of: Vec.filled(arena, nf, -1), is_fn: Vec.filled(arena, nf, 0),
+        is_obj: Vec.filled(arena, nf, 0), segs: Vec.new(arena, 1024), names: Vec.new(arena, 32),
+        x_start: Vec.new(arena, 1), x_to: Vec.new(arena, 1), res_def: Vec.filled(arena, plan.res_from.length, -1), adds: adds, added: 0
+    }
+    u.names.push("(shared)")
+    if plan.ext_to > plan.ext_from u.names.push("(extern)") end
+    for k in 0 .. r.fn_defs.length
+        u.is_fn[r.fn_defs[k]] = 1
+    end
+    for k in 0 .. r.obj_defs.length
+        const j: i64 = r.obj_defs[k]
+        if Reach_is_runtime_name(r, r.name_at[j], r.name_len[j]) u.is_obj[j] = 1 end
+    end
+    mut forced: Vec<i64> = Vec.filled(arena, nf, 0)
+    for j in 0 .. nf
+        if asks.bound[j] == 1 or (r.name_at[j] >= plan.ext_from and r.name_at[j] < plan.ext_to) forced[j] = 1 end
+        if live[j] == 1 and u.is_fn[j] == 1 and r.cut_from[j] < 0 return Ok() end
+    end
+    Units_results(&u, plan)
+    Units_edges(&u)
+    Units_assign(&u, plan, live, forced)
+    const body: i64 = head + include.length
+    Units_segments(&u, plan, live, body)
+    File.write(f"{plan.dir}/prefix.h", Units_clean(&u, 0, body, false))?
+    mut manifest: StringBuilder = StringBuilder.new(arena, 1024)
+    for k in 0 .. u.names.length
+        // A line is one unit, whatever its file is called.
+        manifest.append(f"unit {k} {u.names[k].replace(arena, "\n", " ")}\n")
+        File.write(f"{plan.dir}/u{k}.c", Units_text(&u, plan, &asks, live, k))?
+    end
+    mut ls: i64 = plan.ext_from
+    loop
+        if ls >= plan.ext_to break end
+        const le: i64 = Units_eol(&u, ls, plan.ext_to)
+        if Units_word_at(&u, ls, le, "// blitz-link: ")
+            manifest.append(f"link {src.view(ls + 15, le - ls - 15)}")
+        end
+        ls = le
+    end
+    return File.write(f"{plan.dir}/manifest", manifest.build())
+end
+
+@doc(
+    purpose: "Reach_unit's pieces for the scanned unit @field(r), and the units it is cut into, written where the plan says; @field(externs) are the C names of the program's `@extern` bindings, @field(adds) the lines put into their section."
+    why: "One scan answers both: what the one unit keeps is what the units hold between them. The program is the one unit's, so units that cannot be written, on a full disk say, are no failure of the compile: they are left without the manifest, as a program that is not cut is."
+    why: "The manifest that is there is of another compile, and is removed before anything can end this one early: left there, it would make another program's units this one's."
+)
+fn Units_cut(r: *Reach, arena: *Arena, names: ReachNames, externs: Vec<string>, adds: Vec<ReachAdd>, plan: *UnitsPlan) -> ReachUnit
+    _ = File.remove(f"{plan.dir}/manifest")
+    const asks: UnitsAsks = Units_asks(r, arena, externs, plan)
+    const live: Vec<i64> = Reach_live(r, arena, names)
+    const wrote: Result<void> = Units_write(r, arena, live, asks, adds, plan)
+    if wrote.ok == false
+        _ = File.remove(f"{plan.dir}/manifest")
+    end
+    return Reach_kept(r, arena, live, adds)
+end

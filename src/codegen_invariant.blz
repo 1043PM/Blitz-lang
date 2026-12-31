@@ -1,0 +1,325 @@
+// =========================================================================
+// codegen_invariant.blz — where a struct invariant is checked
+// =========================================================================
+// A struct `invariant` holds of every value of the struct wherever the program
+// can observe it. A value comes into existence at a struct literal (plain,
+// spread, or the heap form `alloc Foo {...}`) and changes at a write to one of
+// its fields — directly, or through a field of a field at any depth. Both are
+// checked here. The checker bodies themselves are emitted beside the other
+// type definitions (CodeGen_emit_invariant_checker in codegen_types.blz).
+//
+// Defines: CodeGen_has_invariant, CodeGen_emit_invariant_write, CodeGen_inv_path,
+//          CodeGen_inv_literal_needs_check, CodeGen_inv_omitted_deep,
+//          CodeGen_inv_omitted_deep_count, CodeGen_inv_construct_open,
+//          CodeGen_inv_construct_close, CodeGen_inv_check_constructed,
+//          CodeGen_is_deep, CodeGen_register_zero_checks,
+//          CodeGen_emit_deep_checkers, CodeGen_zero_alloc_params,
+//          CodeGen_emit_zero_alloc_check
+
+import "src/cg_registries.blz"
+import "src/codegen.blz"
+import "src/codegen_compose.blz"
+import "src/codegen_contract.blz"
+import "src/codegen_overflow.blz"
+import "src/codegen_typeresolve.blz"
+import "src/codegen_types.blz"
+import "src/contract_verifier.blz"
+import "src/parser.blz"
+import "src/tc_call.blz"
+import "src/ty.blz"
+import "src/codegen_generics.blz"
+
+// Does the struct whose C name is @field(name) declare an invariant?
+fn CodeGen_has_invariant(cg: *CodeGen, name: string) -> bool
+    if name.length == 0 return false end
+    for i in 0 .. cg.invariants.struct_names.length
+        if cg.invariants.struct_names[i].eq(name) return true end
+    end
+    return false
+end
+
+@doc(
+    purpose: "Emit the field write @field(node) with the check of every struct invariant the write can break; false (nothing emitted) when it can break none."
+    why: "A write changes the struct that owns the written field AND every struct holding that one by value, so each of them whose type declares an invariant is checked after the write, innermost first. The walk outward from the written field follows value fields only: it stops at a pointer (the write changes the pointee, never the struct holding the pointer) and at an element (a Vec's elements live behind its data pointer). The rule is read off each owner's recorded type, so a write through a pointer, a field of a field, an element `v[i].f` and any mix of them are one case."
+    why: "The value is evaluated first, then the outermost checked owner, ONCE, into a pointer temporary, and the write and every check address through it: an owner such as `v[next()]` or `get()` must not run twice, and a value that grows the Vec an element owner lives in must not leave the place in the old buffer. Every owner inside the outermost one is reached from the temporary by value fields alone, which evaluate nothing."
+)
+fn CodeGen_emit_invariant_write(cg: *CodeGen, node: *ASTNode) -> bool
+    const target: *ASTNode = node.left
+    if target == null or node.right == null return false end
+    if target.type != NodeType.BinaryOp or target.lexeme.eq(".") == false return false end
+    if target.right == null return false end
+    // A program whose structs declare no invariant has nothing a write can break.
+    if cg.invariants.struct_names.length == 0 return false end
+    // The field names on the way from the current owner to the written field,
+    // the written field first.
+    mut fields_rev: Vec<string> = Vec.new(cg.arena, 4)
+    fields_rev.push(target.right.lexeme)
+    // Each owner whose struct declares an invariant: its C name, and how many
+    // field steps lie between it and the written field.
+    mut own_names: Vec<string> = Vec.new(cg.arena, 2)
+    mut own_depths: Vec<i64> = Vec.new(cg.arena, 2)
+    mut outer: *ASTNode = null
+    mut outer_ptr: bool = false
+    mut outer_depth: i64 = 0
+    mut outer_name: string = ""
+    mut r: *ASTNode = target.left
+    loop
+        if r == null break end
+        const t: *Ty = CodeGen_expr_ty(cg, r)
+        if t == null
+            mut m: string = "E_TYPE_UNRESOLVED: the owner of the field written by `".concat(cg.arena, ContractVerifier_expr_str(cg.arena, target))
+            m = m.concat(cg.arena, "` has no resolved type, so whether the write can break a struct invariant cannot be decided.")
+            CodeGen_error(cg, node.line, m, "  hint: annotate the binding the owner is read from (`const c: Counter = ...`).")
+            return true
+        end
+        const is_ptr: bool = t.ptrs > 0
+        const base: string = Ty_c(cg.ty_print, cg.arena, Ty_pointee(cg.arena, t))
+        if CodeGen_has_invariant(cg, base)
+            own_names.push(base)
+            own_depths.push(fields_rev.length)
+            outer = r
+            outer_ptr = is_ptr
+            outer_depth = fields_rev.length
+            outer_name = base
+        end
+        if is_ptr break end
+        if r.type != NodeType.BinaryOp or r.lexeme.eq(".") == false or r.right == null break end
+        fields_rev.push(r.right.lexeme)
+        r = r.left
+    end
+    if outer == null return false end
+    if outer_ptr == false and CodeGen_expr_is_lvalue(cg, outer) == false
+        // The typechecker rejects a write to a field of a temporary
+        // (E_ASSIGN_TEMP), so an owner with no address cannot reach here.
+        mut m: string = "internal: `".concat(cg.arena, ContractVerifier_expr_str(cg.arena, target))
+        m = m.concat(cg.arena, "` writes a field of a temporary value, which the typechecker rejects (E_ASSIGN_TEMP).")
+        CodeGen_error(cg, node.line, m, "  hint: a compiler defect — TC_reject_temporary_write and CodeGen_expr_is_lvalue disagree about this owner.")
+        return true
+    end
+    const field_c: string = CodeGen_recorded_c_type(cg, target)
+    if field_c.length == 0
+        mut m: string = "E_TYPE_UNRESOLVED: the field written by `".concat(cg.arena, ContractVerifier_expr_str(cg.arena, target))
+        m = m.concat(cg.arena, "` has no resolved type, so the value cannot be held while its owner is checked.")
+        CodeGen_error(cg, node.line, m, "  hint: annotate the binding the owner is read from (`const c: Counter = ...`).")
+        return true
+    end
+    const k: string = CodeGen_ovf_fresh(cg)
+    const tmp: string = "__blitz_iw".concat(cg.arena, k)
+    const val: string = "__blitz_iwv".concat(cg.arena, k)
+    mut wtext: string = ContractVerifier_expr_str(cg.arena, target)
+    wtext = wtext.concat(cg.arena, " = ").concat(cg.arena, ContractVerifier_expr_str(cg.arena, node.right))
+    const site: string = CodeGen_site_literal(cg, CodeGen_at_site(cg, wtext, node.line))
+    // The value first, then the place: a value whose evaluation grows the Vec
+    // an element owner lives in must not leave the place in the old buffer.
+    CodeGen_indent(cg)
+    CodeGen_emit4(cg, "{ ", field_c, " ", val)
+    CodeGen_emit(cg, " = ")
+    CodeGen_emit_stored(cg, CodeGen_place_owner(cg, target), node.right)
+    CodeGen_emit_line(cg, ";")
+    CodeGen_indent(cg)
+    CodeGen_emit3(cg, outer_name, "* ", tmp)
+    if outer_ptr
+        CodeGen_emit(cg, " = (")
+    else
+        CodeGen_emit(cg, " = &(")
+    end
+    CodeGen_visit_expr(cg, outer)
+    CodeGen_emit_line(cg, ");")
+    CodeGen_indent(cg)
+    CodeGen_emit4(cg, CodeGen_inv_path(cg, tmp, &fields_rev, outer_depth, 0), " = ", val, ";")
+    CodeGen_emit_line(cg, "")
+    for k in 0 .. own_names.length
+        CodeGen_indent(cg)
+        CodeGen_emit2(cg, own_names[k], "__check_invariants(")
+        if own_depths[k] == outer_depth
+            CodeGen_emit(cg, tmp)
+        else
+            CodeGen_emit2(cg, "&", CodeGen_inv_path(cg, tmp, &fields_rev, outer_depth, own_depths[k]))
+        end
+        CodeGen_emit3(cg, ", ", site, ");")
+        CodeGen_emit_line(cg, "")
+    end
+    CodeGen_indent(cg)
+    CodeGen_emit_line(cg, "}")
+    return true
+end
+
+// The C place `tmp->a.b.c` reached from the owner pointer @field(tmp) (at
+// @field(from) field steps from the written field) down to the owner at
+// @field(to) steps; the pointer itself when the two are the same owner.
+fn CodeGen_inv_path(cg: *CodeGen, tmp: string, fields_rev: *Vec<string>, from: i64, to: i64) -> string
+    if from == to return tmp end
+    mut out: string = tmp.concat(cg.arena, "->")
+    mut d: i64 = from - 1
+    loop
+        if d < to break end
+        out = out.concat(cg.arena, fields_rev[d])
+        if d > to out = out.concat(cg.arena, ".") end
+        d = d - 1
+    end
+    return out
+end
+
+@doc(
+    purpose: "Does the struct literal @field(lit) of the struct whose C name is @field(type_name) need checking where it is built: the struct declares an invariant, is a composition's (whose literal must hold its start state, codegen_compose.blz), or the literal leaves out a field whose zero value holds one?"
+    why: "A field a literal does not write is zero, and a zero value is a value the program can observe like any other — `Outer { link: null }` holds a zero `Counter` no literal built. A spread copies every field it does not override from its source, a value already checked, so only a literal without one leaves fields zero. A literal with no fields at all leaves them all out."
+)
+fn CodeGen_inv_literal_needs_check(cg: *CodeGen, type_name: string, lit: *ASTNode) -> bool
+    if CodeGen_has_invariant(cg, type_name) return true end
+    if CodeGen_compose_named(cg, type_name) != null return true end
+    return CodeGen_inv_omitted_deep_count(cg, type_name, lit) > 0
+end
+
+// How many of @field(type_name)'s deep fields (CodeGen_register_zero_checks)
+// the literal @field(lit) leaves zero; with `emit` set, also emit each one's
+// deep check on the value at the C pointer expression @field(at).
+fn CodeGen_inv_omitted_deep(cg: *CodeGen, type_name: string, lit: *ASTNode, emit: bool, at: string, site: string) -> i64
+    const r: *InvariantRegistry = cg.invariants
+    mut n: i64 = 0
+    for k in 0 .. r.zf_owner.length
+        if r.zf_owner[k].eq(type_name) == false continue end
+        if TC_literal_leaves_out(lit, r.zf_field[k]) == false continue end
+        n = n + 1
+        if emit
+            CodeGen_emit4(cg, r.zf_cname[k], "__check_deep(&(", at, ")->")
+            CodeGen_emit4(cg, r.zf_field[k], ", ", site, "); ")
+        end
+    end
+    return n
+end
+
+fn CodeGen_inv_omitted_deep_count(cg: *CodeGen, type_name: string, lit: *ASTNode) -> i64
+    return CodeGen_inv_omitted_deep(cg, type_name, lit, false, "", "")
+end
+
+@doc(
+    purpose: "Open the checked construction of the struct literal @field(node) of the struct whose C name is @field(type_name): emit `({ T tmp = ` and return the temporary's name, or \"\" (nothing emitted) when the literal needs no check (CodeGen_inv_literal_needs_check)."
+    why: "A literal is where a value of the struct comes into existence — its written fields, its declared defaults, a spread source and the zero of every field it leaves out all meet there — so it is checked as a whole before anything can read it. The value is held in a temporary, so a literal used inside an expression is still evaluated once."
+)
+fn CodeGen_inv_construct_open(cg: *CodeGen, type_name: string, node: *ASTNode) -> string
+    if CodeGen_inv_literal_needs_check(cg, type_name, node) == false return "" end
+    // An enclosing `alloc` checks the value it stores (CodeGen_inv_check_constructed).
+    if cg.site.inv_owned == node return "" end
+    const tmp: string = "__blitz_iv".concat(cg.arena, CodeGen_ovf_fresh(cg))
+    CodeGen_emit4(cg, "({ ", type_name, " ", tmp)
+    CodeGen_emit(cg, " = ")
+    return tmp
+end
+
+@doc(
+    purpose: "Close what CodeGen_inv_construct_open opened (@field(tmp); nothing when it is \"\"): check the constructed value, then yield it."
+    why: "The site a violation names is the construction as written — the literal @field(node), rendered by the one renderer contracts use — at its line, the construction-site counterpart of a write's `c.value = n`."
+)
+fn CodeGen_inv_construct_close(cg: *CodeGen, type_name: string, tmp: string, node: *ASTNode)
+    if tmp.length == 0 return end
+    CodeGen_emit(cg, "; ")
+    CodeGen_inv_check_constructed(cg, type_name, "&".concat(cg.arena, tmp), node, node)
+    CodeGen_emit2(cg, tmp, "; })")
+end
+
+@doc(
+    purpose: "Emit the checks of a value just built at the C pointer expression @field(at): the invariant of the struct whose C name is @field(type_name), and the deep check of every field the literal @field(lit) leaves zero. @field(site_node) is the construction as written, the site a violation names."
+    why: "The one emitter of a construction-site check, shared by a literal and by the heap form `alloc Foo {...}`, which checks the value it stores — so the report names the construction as written, `alloc Cfg {}` and `Counter { value: n }` alike. @field(lit) is null for an empty `alloc Foo {}`, which leaves every field out."
+)
+fn CodeGen_inv_check_constructed(cg: *CodeGen, type_name: string, at: string, site_node: *ASTNode, lit: *ASTNode)
+    const own: bool = CodeGen_has_invariant(cg, type_name)
+    const cdef: *ASTNode = CodeGen_compose_named(cg, type_name)
+    if own == false and cdef == null and CodeGen_inv_omitted_deep_count(cg, type_name, lit) == 0 return end
+    const site: string = CodeGen_site_literal(cg, CodeGen_at_site(cg, ContractVerifier_expr_str(cg.arena, site_node), site_node.line))
+    if own
+        CodeGen_emit4(cg, type_name, "__check_invariants(", at, ", ")
+        CodeGen_emit2(cg, site, "); ")
+    end
+    if cdef != null CodeGen_emit_compose_start_check(cg, cdef, at, site) end
+    CodeGen_inv_omitted_deep(cg, type_name, lit, true, at, site)
+end
+
+// ── Zero values ──────────────────────────────────────────────────────────────
+
+// Is the C type @field(name) one whose value holds a struct with an invariant
+// at any depth by value (CodeGen_register_zero_checks)?
+fn CodeGen_is_deep(cg: *CodeGen, name: string) -> bool
+    if name.length == 0 return false end
+    for i in 0 .. cg.invariants.deep_names.length
+        if cg.invariants.deep_names[i].eq(name) return true end
+    end
+    return false
+end
+
+@doc(
+    purpose: "Register the struct or union @field(node), emitted under the C name @field(c_name), as DEEP when its value holds a struct with an invariant by value — its own invariant, or a value field (a union: a variant payload) of a deep type — record each such field, and emit the prototype of its `<T>__check_deep` checker."
+    why: "A zero value is a value nobody constructed: the zeroing allocators (`Foo.alloc(arena)`, `_allocTracked`, a generic instance's `_alloc`) hand one out, and a literal leaves every field it does not write zero. It holds a struct whose invariant may read `value > 0` at any depth, so it is checked where it comes into existence, through the deep checker. Called right after the type's body, under a generic instance's substitution, and after the body of every type it holds by value (the type emitter orders those first), so a field's type is already registered when it is asked about."
+)
+fn CodeGen_register_zero_checks(cg: *CodeGen, node: *ASTNode, c_name: string)
+    const is_union: bool = node.type == NodeType.UnionDef
+    mut any: bool = false
+    for i in 0 .. node.children.length
+        const c: *ASTNode = node.children[i]
+        if c == null or c.condition == null continue end
+        const ft: string = CodeGen_type_node_c_name(cg, c.condition)
+        if ft.length == 0 or CodeGen_node_ty(cg, c.condition).ptrs > 0 continue end
+        if CodeGen_is_deep(cg, ft)
+            cg.invariants.zf_owner.push(c_name)
+            cg.invariants.zf_field.push(c.lexeme)
+            cg.invariants.zf_cname.push(ft)
+            any = true
+        end
+    end
+    if any == false and (is_union or CodeGen_has_invariant(cg, c_name) == false) return end
+    cg.invariants.deep_names.push(c_name)
+    cg.invariants.deep_union.push(is_union)
+    CodeGen_emit4(cg, "void ", c_name, "__check_deep(", c_name)
+    CodeGen_emit_line(cg, "* self, const char* __blitz_site);")
+end
+
+@doc(
+    purpose: "Emit the body of every `<T>__check_deep`: the type's own invariant check, then each deep field's — for a union, the payload of the variant its tag holds."
+    why: "Emitted with the invariant checkers, after every function prototype, for the same reason: the checks they call may call any function."
+)
+fn CodeGen_emit_deep_checkers(cg: *CodeGen)
+    const r: *InvariantRegistry = cg.invariants
+    for k in 0 .. r.deep_names.length
+        const name: string = r.deep_names[k]
+        const is_union: bool = r.deep_union[k]
+        CodeGen_emit4(cg, "void ", name, "__check_deep(", name)
+        CodeGen_emit_line(cg, "* self, const char* __blitz_site) {")
+        if is_union == false and CodeGen_has_invariant(cg, name)
+            CodeGen_emit3(cg, "    ", name, "__check_invariants(self, __blitz_site);")
+            CodeGen_emit_line(cg, "")
+        end
+        if is_union CodeGen_emit_line(cg, "    switch (self->tag) {") end
+        for z in 0 .. r.zf_owner.length
+            if r.zf_owner[z].eq(name) == false continue end
+            if is_union
+                CodeGen_emit4(cg, "    case ", name, "_", r.zf_field[z])
+                CodeGen_emit4(cg, ": ", r.zf_cname[z], "__check_deep(&self->payload.", r.zf_field[z])
+                CodeGen_emit_line(cg, ", __blitz_site); break;")
+            else
+                CodeGen_emit4(cg, "    ", r.zf_cname[z], "__check_deep(&self->", r.zf_field[z])
+                CodeGen_emit_line(cg, ", __blitz_site);")
+            end
+        end
+        if is_union
+            CodeGen_emit_line(cg, "    default: break;")
+            CodeGen_emit_line(cg, "    }")
+        end
+        CodeGen_emit_line(cg, "}")
+    end
+end
+
+@doc(
+    purpose: "The parameter list of a zeroing allocator for the type whose C name is @field(sname); when the type is deep, its C name @field(alloc_name) is registered as one that takes the caller's site."
+    why: "The zero value an allocator hands out is checked inside it, and a violation names the call that asked for it (`Counter.alloc(&arena) at f.blz:9`) through the same hidden site parameter a `require`-bearing function takes, so every call path — plain, receiver, namespace — supplies it unchanged."
+)
+fn CodeGen_zero_alloc_params(cg: *CodeGen, sname: string, alloc_name: string) -> string
+    if CodeGen_is_deep(cg, sname) == false return "(Arena* a)" end
+    CodeGen_site_register(cg, alloc_name, SITE_CALL)
+    return "(Arena* a, const char* __blitz_site)"
+end
+
+// The deep check of the zero value at `ptr` a deep type's allocator hands out.
+fn CodeGen_emit_zero_alloc_check(cg: *CodeGen, sname: string)
+    if CodeGen_is_deep(cg, sname) == false return end
+    CodeGen_emit3(cg, "    ", sname, "__check_deep(ptr, __blitz_site);")
+    CodeGen_emit_line(cg, "")
+end

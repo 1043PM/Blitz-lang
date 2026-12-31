@@ -1,0 +1,608 @@
+// =========================================================================
+// tc_clone.blz — struct-definition validation passes
+//   @derive(Clone) composition · @derive(Equal/Hash/Show) composition
+//   · field-default validation
+// =========================================================================
+// Defines: TypeChecker_scope_has_clone,
+//          TypeChecker_struct_scope, TypeChecker_decl_kind, TypeChecker_is_scalar_field_type,
+//          TypeChecker_unrenderable_reason, TypeChecker_deriver_fix_hint,
+//          TypeChecker_check_clone_composition, TypeChecker_check_container_field_trait,
+//          TypeChecker_check_struct_value_trait, TypeChecker_check_derive_composition,
+//          TypeChecker_default_literal_kind, TypeChecker_default_type_class,
+//          TypeChecker_check_struct_defaults, TypeChecker_check_field_defaults
+// Inbound: TypeChecker_check (calls _check_clone_composition,
+//          _check_derive_composition, _check_field_defaults). Everything else is
+//          internal to this cluster; nothing here calls back into
+//          typechecker.blz except the shared TypeChecker_error.
+// =========================================================================
+
+// --- @derive(Clone) composition check ------------------------------------
+// A struct that derives Clone deep-clones each struct-VALUE field by calling
+// that field type's own `_clone`. If a struct-value field's type does NOT
+// derive Clone, the generated clone silently falls back to a shallow C copy —
+// a latent bug (the "deep" clone still aliases the source's sub-strings).
+// Reject it at typecheck with an actionable fix hint. Exempt: pointer fields
+// (`*Inner`) — an alias may be intentional, matching a raw pointer's
+// always-shallow semantics. Container fields carry the same rule one level
+// down, applied to each type argument.
+
+import "src/destroy_parts.blz"
+import "src/lexer.blz"
+import "src/decl_index.blz"
+import "src/parser.blz"
+import "src/tc_bounds.blz"
+import "src/tc_cnames.blz"
+import "src/tc_copy.blz"
+import "src/tc_generated.blz"
+import "src/tc_imports.blz"
+import "src/tc_registries.blz"
+import "src/tc_typeresolve.blz"
+import "src/ty.blz"
+import "src/typechecker.blz"
+
+fn TypeChecker_scope_has_clone(tc: *TypeChecker, scope: string) -> bool
+    return Derive_scope_has(tc.arena, scope, "Clone")
+end
+
+// Returns the @derive scope string of the top-level StructDef named `name`.
+// out_found[0] = 1 iff such a StructDef exists (so an empty scope — a struct
+// that derives nothing — is distinguishable from "not a struct at all", e.g.
+// a primitive/string/enum/union field type).
+fn TypeChecker_struct_scope(tc: *TypeChecker, name: string, out_found: *i64) -> string
+    raw(out_found[0]) = 0
+    if tc.program == null return "" end
+    const sd: Result<*ASTNode> = DeclIndex_for(tc).struct_defs.get(name)
+    if sd.ok == false return "" end
+    raw(out_found[0]) = 1
+    return sd.value.scope
+end
+
+// Which kind of top-level declaration does `name` refer to — "struct", "enum",
+// "union", "machine", "resource", or "" when this compilation unit declares no
+// type by that name (a primitive, an FFI opaque typedef, or a typo)?
+// TypeChecker_struct_scope answers the same question for StructDef only; the
+// deriver checks need to tell a union/machine apart from a primitive, which is
+// exactly the distinction struct_scope cannot make.
+fn TypeChecker_decl_kind(tc: *TypeChecker, name: string) -> string
+    if tc.program == null return "" end
+    // A GenericDef is not found by its lexeme, which is its type-parameter
+    // list; the index keys every other declaration of a type kind by name.
+    const d: Result<*ASTNode> = DeclIndex_for(tc).kinded.get(name)
+    if d.ok return TC_node_type_kind(d.value) end
+    return ""
+end
+
+// The scalar type names the Equal/Hash/Show derivers render directly: `==`
+// compares them, the FNV-1a mix hashes them, and Show's `(i64)` cast — or its
+// string/bool special cases — is well-formed on every one. `ptr` and
+// `blitz_socket_t` are preamble scalar typedefs, so they belong here too.
+// This list is the ALLOW side of the inverted rule below: a field type that is
+// neither in it, nor an enum, nor a trait-deriving struct, nor a pointer, is
+// diagnosed rather than handed to the `(i64)` fallback.
+fn TypeChecker_is_scalar_field_type(t: string) -> bool
+    if Ty_is_scalar(t) or t.eq("int") return true end
+    if t.eq("string") return true end
+    if t.eq("ptr") or t.eq("blitz_socket_t") return true end
+    return false
+end
+
+fn TypeChecker_check_clone_composition(tc: *TypeChecker, tree: *ASTNode)
+    if tree == null return end
+    if tree.type != NodeType.Program return end
+    for i in 0 .. tree.children.length
+        mut s: *ASTNode = tree.children[i]
+        if TC_enter_file(tc, s) continue end
+        if s.type != NodeType.StructDef continue end
+        if TypeChecker_scope_has_clone(tc, s.scope) == false continue end
+        // A handle itself: L016 holds its values to one release, and a clone is
+        // a second value it never sees opened.
+        const releases: string = TC_release_fn_of(tc, s.lexeme)
+        if releases.length > 0
+            mut hm: string = "E_DERIVE_FIELD: @derive(Clone) on '".concat(tc.arena, s.lexeme)
+            hm = hm.concat(tc.arena, "', which `").concat(tc.arena, releases).concat(tc.arena, "` releases once: the clone would release it again. Fix: remove Clone, and pass the handle by pointer (`*").concat(tc.arena, s.lexeme)
+            TypeChecker_error(tc, hm.concat(tc.arena, "`) where two places use it."), s.line)
+            continue
+        end
+        for fi in 0 .. s.children.length
+            mut field: *ASTNode = s.children[fi]
+            if field.condition == null continue end
+            mut scan: CopyScan = TC_copy_scan(tc, TC_denotes(tc, field.condition), s.lexeme.concat(tc.arena, ".").concat(tc.arena, field.lexeme))
+            if scan.why != CopyFault.None
+                mut rm: string = "E_DERIVE_FIELD: @derive(Clone) on '".concat(tc.arena, s.lexeme)
+                rm = rm.concat(tc.arena, "' would copy ").concat(tc.arena, TC_copy_why(tc.arena, &scan, "clone"))
+                rm = rm.concat(tc.arena, ". Fix: hold it by pointer (`*").concat(tc.arena, scan.ty).concat(tc.arena, "`), which the clone shares, or remove Clone")
+                if scan.why == CopyFault.Own rm = rm.concat(tc.arena, " and write `").concat(tc.arena, TC_helper_signature(tc, s.lexeme, "_clone")).concat(tc.arena, "`, which calls it") end
+                rm = rm.concat(tc.arena, ".")
+                TypeChecker_error(tc, rm, field.line)
+                continue
+            end
+            // An owner's storage has one holder, and a pointer the clone shares
+            // gives it two.
+            if ASTNode_owner(s)
+                mut seen: Vec<string> = Vec.new(tc.arena, 4)
+                const shared: string = TC_shared_pointer(tc, TC_denotes(tc, field.condition), s.lexeme.concat(tc.arena, ".").concat(tc.arena, field.lexeme), &seen)
+                if shared.length > 0
+                    mut om: string = "E_DERIVE_FIELD: @derive(Clone) on the `@owner` '".concat(tc.arena, s.lexeme).concat(tc.arena, "' would share `").concat(tc.arena, shared)
+                    om = om.concat(tc.arena, "` with its copy, and what an owner points to has one holder; one it only borrows cannot be told apart. Fix: drop Clone and write `").concat(tc.arena, TC_helper_signature(tc, s.lexeme, "_clone")).concat(tc.arena, "`, which copies it.")
+                    TypeChecker_error(tc, om, field.line)
+                    continue
+                end
+            end
+            // Generic container field (Vec<E>/Deque<E>/Result<E>/Pool<E>/HashMap<K,V>):
+            // the codegen deep-clones the container, cloning each element by its
+            // type. A struct-VALUE element whose type does NOT derive Clone would
+            // be silently shallow-copied (its sub-strings aliasing the source) —
+            // the same footgun the direct-field check rejects. Check it.
+            if field.condition.left != null
+                const cbase: string = Ty_value_base(TC_denotes(tc, field.condition))
+                if cbase.eq("Vec") or cbase.eq("Deque") or cbase.eq("Result") or cbase.eq("Pool") or cbase.eq("HashMap")
+                    // Render the FULL type-arg list for the message
+                    // (e.g. `HashMap<ConnId, string>`, not just `HashMap<ConnId>`).
+                    const full_args: string = Ty_args_source(tc.arena, TC_denotes(tc, field.condition))
+                    // Walk EVERY type arg: HashMap<K, V> deep-clones both its
+                    // keys and values, so K and V are each checked; the
+                    // 1-param containers loop once (unchanged behavior).
+                    mut elem: *ASTNode = field.condition.left
+                    loop
+                        if elem == null break end
+                        if elem.left == null
+                            const etype: string = elem.lexeme
+                            if etype.length > 0
+                                if TC_denotes(tc, elem).ptrs == 0
+                                    mut efound: i64 = 0
+                                    const escope: string = TypeChecker_struct_scope(tc, etype, &efound)
+                                    if efound == 1
+                                        if TypeChecker_scope_has_clone(tc, escope) == false and DeclIndex_clones_itself(DeclIndex_for(tc), tc.arena, TC_denotes(tc, elem)) == false
+                                            mut emsg: string = "E_DERIVE_FIELD: @derive(Clone) on '"
+                                            emsg = emsg.concat(tc.arena, s.lexeme)
+                                            emsg = emsg.concat(tc.arena, "' deep-clones the container field '")
+                                            emsg = emsg.concat(tc.arena, field.lexeme)
+                                            emsg = emsg.concat(tc.arena, ": ")
+                                            emsg = emsg.concat(tc.arena, cbase)
+                                            emsg = emsg.concat(tc.arena, "<")
+                                            emsg = emsg.concat(tc.arena, full_args)
+                                            emsg = emsg.concat(tc.arena, ">', so its element type '")
+                                            emsg = emsg.concat(tc.arena, etype)
+                                            emsg = emsg.concat(tc.arena, "' must @derive(Clone) too (else each element is silently shallow-copied). Fix: add Clone to ")
+                                            emsg = emsg.concat(tc.arena, etype)
+                                            emsg = emsg.concat(tc.arena, "'s @derive list, or use a pointer element type (`*")
+                                            emsg = emsg.concat(tc.arena, etype)
+                                            emsg = emsg.concat(tc.arena, "`) if a shared alias is intended.")
+                                            TypeChecker_error(tc, emsg, field.line)
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                        elem = elem.right
+                    end
+                end
+                continue
+            end
+            // A pointer field (`*Inner`) is an alias, allowed: it has no plain name.
+            const ftype: string = Ty_plain_name(TC_denotes(tc, field.condition))
+            if ftype.length == 0 continue end
+            // is the field a user struct that does NOT derive Clone?
+            mut found: i64 = 0
+            const fscope: string = TypeChecker_struct_scope(tc, ftype, &found)
+            if found == 0 continue end
+            if TypeChecker_scope_has_clone(tc, fscope) or DeclIndex_clones_itself(DeclIndex_for(tc), tc.arena, TC_denotes(tc, field.condition)) continue end
+            mut msg: string = "E_DERIVE_FIELD: @derive(Clone) on '"
+            msg = msg.concat(tc.arena, s.lexeme)
+            msg = msg.concat(tc.arena, "' requires struct-value field '")
+            msg = msg.concat(tc.arena, field.lexeme)
+            msg = msg.concat(tc.arena, ": ")
+            msg = msg.concat(tc.arena, ftype)
+            msg = msg.concat(tc.arena, "' to be clonable, but '")
+            msg = msg.concat(tc.arena, ftype)
+            msg = msg.concat(tc.arena, "' does not @derive(Clone). Fix: add Clone to ")
+            msg = msg.concat(tc.arena, ftype)
+            msg = msg.concat(tc.arena, "'s @derive list (a struct-value field is deep-cloned, so its type must derive Clone too); or make the field a pointer (`*")
+            msg = msg.concat(tc.arena, ftype)
+            msg = msg.concat(tc.arena, "`) if a shared alias is intended.")
+            TypeChecker_error(tc, msg, field.line)
+        end
+    end
+end
+
+// --- @derive(Equal/Hash/Show) composition check ---------------------------
+// A struct deriving Equal/Hash/Show recurses into each struct-VALUE field by
+// calling that field type's own `_equal`/`_hash`/`_toString`. If the field type
+// does not derive the same trait, the generated call is undefined → a C link
+// error. Reject it at typecheck with a clean diagnostic (mirrors the Clone check
+// above). Exempt: pointer fields (shallow/address, matching Equal's pointer
+// semantics). Generic-container fields go through
+// TypeChecker_check_container_field_trait below.
+//
+// The rule is stated the ALLOW way round: a field renders iff it is a pointer,
+// a scalar/string/bool (TypeChecker_is_scalar_field_type), an enum, a struct
+// deriving the same trait, or — under Show — a Vec<E> of one of those.
+// EVERYTHING else is a diagnostic. Enumerating the broken kinds instead let a
+// union- or machine-typed field pass as if it were a primitive and reach the
+// deriver's `(i64)` cast, which GCC rejects on an aggregate; stating the rule
+// this way means a type kind added later fails closed, with a diagnostic,
+// rather than open, with broken C.
+
+// A container-typed field (`Vec<E>`, `HashMap<K, V>`, `Result<E>`, a generic
+// user struct, …) inside an Equal/Hash/Show-deriving struct.
+//
+// `@derive(Show)` renders `Vec<E>` as `[e1, e2]`, each element by its own type.
+// Every other container — and a `Vec<E>` whose element does not itself render —
+// would be handed to the deriver's `(i64)` fallback cast, which is an aggregate
+// in C ("aggregate value used where an integer was expected"). Equal/Hash walk
+// no container at all (`a->f == b->f` on an aggregate is equally ill-formed).
+// So: reject here, naming the field, instead of emitting broken C.
+// Why `ftype` (declared kind `kind`) has no rendering rule. Shared by the
+// plain-field and Vec-element diagnostics so both name the same cause.
+// Reads as a clause after "— " or after "its element type ", so it always
+// opens with the type name.
+fn TypeChecker_unrenderable_reason(tc: *TypeChecker, kind: string, ftype: string) -> string
+    mut r: string = "'"
+    r = r.concat(tc.arena, ftype)
+    if kind.eq("union")
+        return r.concat(tc.arena, "' is a union value, a C aggregate (tag + payload) that no deriver walks")
+    end
+    if kind.eq("machine")
+        return r.concat(tc.arena, "' is a machine value, a C aggregate (state + fields) that no deriver walks")
+    end
+    if kind.eq("resource")
+        return r.concat(tc.arena, "' is a resource value, a C aggregate that no deriver walks")
+    end
+    return r.concat(tc.arena, "' names no struct, enum, union or machine here, so the deriver has no rendering rule for it")
+end
+
+// The closing "here is what you can do" clause, identical across the
+// unrenderable-field diagnostics.
+fn TypeChecker_deriver_fix_hint(tc: *TypeChecker, trait: string, sname: string) -> string
+    mut h: string = ". Fix: drop "
+    h = h.concat(tc.arena, trait)
+    h = h.concat(tc.arena, " from ")
+    h = h.concat(tc.arena, sname)
+    h = h.concat(tc.arena, "'s @derive list and write the function by hand, or replace the field with one the deriver handles (a scalar/string/bool/enum field, a pointer, a struct that derives ")
+    h = h.concat(tc.arena, trait)
+    h = h.concat(tc.arena, ", or a Vec<E> under Show).")
+    return h
+end
+
+fn TypeChecker_check_container_field_trait(tc: *TypeChecker, tree: *ASTNode, s: *ASTNode, field: *ASTNode, trait: string)
+    const cbase: string = Ty_value_base(TC_denotes(tc, field.condition))
+    const ftype: string = TC_source_type(tc, field.condition)
+    if trait.eq("Show") and cbase.eq("Vec")
+        mut elem: *ASTNode = field.condition.left
+        if elem != null and elem.left == null
+            const etype: string = elem.lexeme
+            if etype.length > 0
+                // Pointer element → rendered as `null` or `<*T>`, matching a
+                // pointer FIELD's rendering. Scalars/string/bool and enums
+                // render directly. A struct element must derive Show itself;
+                // anything else reaches the same `(i64)` cast a plain field
+                // would, so it is diagnosed with the same reason.
+                if Ty_is_pointer(TC_denotes(tc, elem)) return end
+                if TypeChecker_is_scalar_field_type(etype) return end
+                mut efound: i64 = 0
+                const escope: string = TypeChecker_struct_scope(tc, etype, &efound)
+                if efound == 0
+                    const ekind: string = TypeChecker_decl_kind(tc, etype)
+                    if ekind.eq("enum") return end
+                    mut umsg: string = "E_DERIVE_FIELD: @derive(Show) on '"
+                    umsg = umsg.concat(tc.arena, s.lexeme)
+                    umsg = umsg.concat(tc.arena, "' cannot handle the container field '")
+                    umsg = umsg.concat(tc.arena, field.lexeme)
+                    umsg = umsg.concat(tc.arena, ": ")
+                    umsg = umsg.concat(tc.arena, ftype)
+                    umsg = umsg.concat(tc.arena, "' — its element type ")
+                    umsg = umsg.concat(tc.arena, TypeChecker_unrenderable_reason(tc, ekind, etype))
+                    umsg = umsg.concat(tc.arena, TypeChecker_deriver_fix_hint(tc, trait, s.lexeme))
+                    TypeChecker_error(tc, umsg, field.line)
+                    return
+                end
+                if TC_asks_helper(tc, etype, "Show", field.line) return end
+                mut emsg: string = "E_DERIVE_FIELD: @derive(Show) on '"
+                emsg = emsg.concat(tc.arena, s.lexeme)
+                emsg = emsg.concat(tc.arena, "' renders the container field '")
+                emsg = emsg.concat(tc.arena, field.lexeme)
+                emsg = emsg.concat(tc.arena, ": ")
+                emsg = emsg.concat(tc.arena, ftype)
+                emsg = emsg.concat(tc.arena, "' element by element, so its element type '")
+                emsg = emsg.concat(tc.arena, etype)
+                emsg = emsg.concat(tc.arena, "' must @derive(Show) too. Fix: add Show to ")
+                emsg = emsg.concat(tc.arena, etype)
+                emsg = emsg.concat(tc.arena, "'s @derive list, write `").concat(tc.arena, TC_helper_signature(tc, etype, "_toString"))
+                emsg = emsg.concat(tc.arena, "` by hand, or use a pointer element type (`*")
+                emsg = emsg.concat(tc.arena, etype)
+                emsg = emsg.concat(tc.arena, "`), which renders as an address.")
+                TypeChecker_error(tc, emsg, field.line)
+                return
+            end
+        end
+    end
+    mut why: string = "' — @derive(Equal)/@derive(Hash) walk no container type. Fix: drop "
+    if trait.eq("Show")
+        why = "' — @derive(Show) walks only Vec<E>, rendered `[e1, e2]`. Fix: drop "
+    end
+    mut msg: string = "E_DERIVE_FIELD: @derive("
+    msg = msg.concat(tc.arena, trait)
+    msg = msg.concat(tc.arena, ") on '")
+    msg = msg.concat(tc.arena, s.lexeme)
+    msg = msg.concat(tc.arena, "' cannot handle the container field '")
+    msg = msg.concat(tc.arena, field.lexeme)
+    msg = msg.concat(tc.arena, ": ")
+    msg = msg.concat(tc.arena, ftype)
+    msg = msg.concat(tc.arena, why)
+    msg = msg.concat(tc.arena, trait)
+    msg = msg.concat(tc.arena, " from ")
+    msg = msg.concat(tc.arena, s.lexeme)
+    msg = msg.concat(tc.arena, "'s @derive list and write the function by hand, or replace the field with one the deriver handles (a Vec<E> under Show, or a scalar/string summary field).")
+    TypeChecker_error(tc, msg, field.line)
+end
+
+fn TypeChecker_check_struct_value_trait(tc: *TypeChecker, tree: *ASTNode, s: *ASTNode, trait: string)
+    for fi in 0 .. s.children.length
+        mut field: *ASTNode = s.children[fi]
+        if field.condition == null continue end
+        // A pointer is exempt, whatever it points at (`*Vec<i64>` included):
+        // Equal compares its identity, Hash mixes in whether it is null, Show
+        // renders `null` or `<*T>`. Read off the resolved type, so a pointer
+        // to a container is a pointer, not a container.
+        if Ty_is_pointer(TC_denotes(tc, field.condition)) continue end
+        if field.condition.left != null
+            TypeChecker_check_container_field_trait(tc, tree, s, field, trait)
+            continue
+        end
+        const ftype: string = Ty_plain_name(TC_denotes(tc, field.condition))
+        if ftype.length == 0 continue end
+        if TypeChecker_is_scalar_field_type(ftype) continue end                // rendered by the deriver's own table
+        mut found: i64 = 0
+        const fscope: string = TypeChecker_struct_scope(tc, ftype, &found)
+        if found == 0
+            // Not a struct and not a scalar. An enum is a C integer constant,
+            // so the `(i64)`/`==`/`(u64)` forms are well-formed on it; every
+            // other type here is an aggregate (union, machine, resource) or a
+            // name with no declaration at all, and would compile to C that GCC
+            // rejects. Diagnose, naming the field.
+            const kind: string = TypeChecker_decl_kind(tc, ftype)
+            if kind.eq("enum") continue end
+            mut umsg: string = "E_DERIVE_FIELD: @derive("
+            umsg = umsg.concat(tc.arena, trait)
+            umsg = umsg.concat(tc.arena, ") on '")
+            umsg = umsg.concat(tc.arena, s.lexeme)
+            umsg = umsg.concat(tc.arena, "' cannot handle the field '")
+            umsg = umsg.concat(tc.arena, field.lexeme)
+            umsg = umsg.concat(tc.arena, ": ")
+            umsg = umsg.concat(tc.arena, ftype)
+            umsg = umsg.concat(tc.arena, "' — ")
+            umsg = umsg.concat(tc.arena, TypeChecker_unrenderable_reason(tc, kind, ftype))
+            umsg = umsg.concat(tc.arena, TypeChecker_deriver_fix_hint(tc, trait, s.lexeme))
+            TypeChecker_error(tc, umsg, field.line)
+            continue
+        end
+        // The field's own helper: derived, or written by hand (Equal, Hash and
+        // Show accept a stand-in — TC_struct_has_helper).
+        if TC_asks_helper(tc, ftype, trait, field.line) continue end
+        mut msg: string = "E_DERIVE_FIELD: @derive("
+        msg = msg.concat(tc.arena, trait)
+        msg = msg.concat(tc.arena, ") on '")
+        msg = msg.concat(tc.arena, s.lexeme)
+        msg = msg.concat(tc.arena, "' requires struct-value field '")
+        msg = msg.concat(tc.arena, field.lexeme)
+        msg = msg.concat(tc.arena, ": ")
+        msg = msg.concat(tc.arena, ftype)
+        msg = msg.concat(tc.arena, "' to also @derive(")
+        msg = msg.concat(tc.arena, trait)
+        msg = msg.concat(tc.arena, ") — a struct-value field is recursed into via its own ")
+        msg = msg.concat(tc.arena, trait)
+        msg = msg.concat(tc.arena, ". Fix: add ")
+        msg = msg.concat(tc.arena, trait)
+        msg = msg.concat(tc.arena, " to ")
+        msg = msg.concat(tc.arena, ftype)
+        msg = msg.concat(tc.arena, "'s @derive list")
+        const helper: string = ftype.concat(tc.arena, TC_trait_helper_suffix(trait))
+        const private_in: string = TC_private_helper_file(tc, helper)
+        if trait.eq("Clone") == false and private_in.length > 0
+            msg = msg.concat(tc.arena, ", mark the `").concat(tc.arena, helper).concat(tc.arena, "` of ").concat(tc.arena, private_in).concat(tc.arena, " `pub` (a private one is found in its own module alone)")
+        elif trait.eq("Clone") == false
+            msg = msg.concat(tc.arena, ", write `").concat(tc.arena, TC_helper_signature(tc, ftype, TC_trait_helper_suffix(trait))).concat(tc.arena, "` by hand")
+        end
+        msg = msg.concat(tc.arena, ", or make the field a pointer (`*")
+        msg = msg.concat(tc.arena, ftype)
+        msg = msg.concat(tc.arena, "`).")
+        TypeChecker_error(tc, msg, field.line)
+    end
+end
+
+fn TypeChecker_check_derive_composition(tc: *TypeChecker, tree: *ASTNode)
+    if tree == null return end
+    if tree.type != NodeType.Program return end
+    for i in 0 .. tree.children.length
+        mut s: *ASTNode = tree.children[i]
+        if TC_enter_file(tc, s) continue end
+        if s.type == NodeType.ResourceDef TC_check_destroy_parts(tc, s) end
+        if s.type != NodeType.StructDef continue end
+        if Derive_scope_has(tc.arena, s.scope, "Equal")
+            TypeChecker_check_struct_value_trait(tc, tree, s, "Equal")
+        end
+        if Derive_scope_has(tc.arena, s.scope, "Hash")
+            TypeChecker_check_struct_value_trait(tc, tree, s, "Hash")
+        end
+        if Derive_scope_has(tc.arena, s.scope, "Show")
+            TypeChecker_check_struct_value_trait(tc, tree, s, "Show")
+        end
+        if Derive_scope_has(tc.arena, s.scope, "Destroy") TC_check_destroy_parts(tc, s) end
+    end
+end
+
+@doc(
+    purpose: "E_DERIVE_FIELD where the struct @field(s), which derives Destroy, or E_RESOURCE_FIELD where the resource @field(s), holds by value what its cleanup can't reach (Destroy_fault): a resource, or a channel whose values have something to clean up."
+    why: "Every other value is cleaned up wherever it is held, so leaving one of these out in silence would be read as cleaning it up."
+)
+fn TC_check_destroy_parts(tc: *TypeChecker, s: *ASTNode)
+    const a: *Arena = tc.arena
+    for i in 0 .. s.children.length
+        const field: *ASTNode = s.children[i]
+        if field == null or field.condition == null continue end
+        const t: *Ty = TC_denotes(tc, field.condition)
+        if t == null or Destroy_derives(DeclIndex_for(tc), a, t) continue end
+        mut met: HashMap<string, bool> = HashMap.new(a, 4)
+        mut why: Vec<string> = Vec.new(a, 1)
+        const at: string = Destroy_fault(DeclIndex_for(tc), a, t, field.lexeme, &met, &why)
+        if at.length == 0 continue end
+        mut m: string = f"E_DERIVE_FIELD: @derive(Destroy) on '{s.lexeme}' can't clean up `{at}`, which it holds by value. "
+        if s.type == NodeType.ResourceDef m = f"E_RESOURCE_FIELD: the close of resource '{s.lexeme}' can't clean up `{at}`, which it holds by value. " end
+        if why[0].eq("resource")
+            m = m.concat(a, "A resource is closed through the pointer its `_newTracked` gave, once, and a copy of it here would be closed again or never. Fix: hold the pointer (`").concat(a, "*").concat(a, why[1]).concat(a, "`), which the arena it was made in closes.")
+        else
+            m = m.concat(a, "What waits in a channel is in memory of the channel's own, and only a `recv` takes it out. Fix: receive what is left in it and keep that in a field, or send a value with nothing to clean up.")
+        end
+        TypeChecker_error(tc, m, field.line)
+    end
+end
+
+// --- Struct field-default validation --------------------------------------
+// `struct Config port: i64 = 8080 ... end` — a declared default must be a
+// literal constant, the field type must be scalar/string/bool, and generic
+// struct fields cannot carry defaults (their types reference unresolved type
+// params). All v1 bounds. Codegen fills the validated default into any struct
+// literal that OMITS the field (explicit values + spread sources always win).
+
+// Classify the default expression: "int" | "float" | "string" | "bool",
+// or "" when it is not a literal constant at all.
+fn TypeChecker_default_literal_kind(d: *ASTNode) -> string
+    if d == null return "" end
+    if d.type == NodeType.NumberLiteral
+        if Lexer_lexemeIsFloat(d.lexeme) return "float" end
+        return "int"
+    end
+    if d.type == NodeType.UnaryOp and d.lexeme.eq("-")
+        if d.right != null and d.right.type == NodeType.NumberLiteral
+            return TypeChecker_default_literal_kind(d.right)
+        end
+        return ""
+    end
+    if d.type == NodeType.StringLiteral return "string" end
+    if d.type == NodeType.Identifier
+        if d.lexeme.eq("true") or d.lexeme.eq("false") return "bool" end
+    end
+    return ""
+end
+
+// Classify the annotated field type: same four classes, or "" when the type
+// cannot carry a default in v1 (pointers, structs, enums, generics).
+fn TypeChecker_default_type_class(t: string) -> string
+    if Ty_int_width(t) > 0 or t.eq("int") return "int" end
+    if Ty_is_float(t) return "float" end
+    if t.eq("string") return "string" end
+    if t.eq("bool") return "bool" end
+    return ""
+end
+
+fn TypeChecker_check_struct_defaults(tc: *TypeChecker, s: *ASTNode, is_generic: bool)
+    for fi in 0 .. s.children.length
+        mut field: *ASTNode = s.children[fi]
+        if field.type != NodeType.Identifier continue end
+        if field.right == null continue end
+        // A default is emitted into every literal that omits its field, so it
+        // is a value meeting the field's declared type like any initializer.
+        TC_record_constant_tree(tc, field.right)
+        if field.condition != null TC_note_slot_ty(tc, field.right, TC_denotes(tc, field.condition)) end
+        if is_generic
+            mut gmsg: string = "E_FIELD_DEFAULT: field defaults are not supported on generic structs (v1) — field '"
+            gmsg = gmsg.concat(tc.arena, field.lexeme)
+            gmsg = gmsg.concat(tc.arena, "' of '")
+            gmsg = gmsg.concat(tc.arena, s.lexeme)
+            gmsg = gmsg.concat(tc.arena, "' declares one. Fix: remove the default, or provide an explicit constructor fn per instantiation.")
+            TypeChecker_error(tc, gmsg, field.line)
+            continue
+        end
+        // Allow global const references (Identifier naming a global const) as defaults.
+        mut is_global_const_ref: bool = false
+        if field.right != null and field.right.type == NodeType.Identifier
+            TC_scope_use(tc, field.right.lexeme, field.line)
+            const ref_kind: string = GlobalConstRegistry_kind(tc.global_consts, field.right.lexeme)
+            if ref_kind.length > 0
+                is_global_const_ref = true
+                // Use ref_kind as the default kind for type-class checking below
+                const ftype2: string = Ty_plain_name(TC_denotes(tc, field.condition))
+                const cls2: string = TypeChecker_default_type_class(ftype2)
+                if cls2.length > 0
+                    mut kind2_ok: bool = false
+                    if ref_kind.eq("i64") and (cls2.eq("int") or cls2.eq("float")) kind2_ok = true end
+                    if ref_kind.eq("f64") and cls2.eq("float") kind2_ok = true end
+                    if ref_kind.eq("bool") and cls2.eq("bool") kind2_ok = true end
+                    if ref_kind.eq("string") and cls2.eq("string") kind2_ok = true end
+                    if kind2_ok == false
+                        mut mmsg2: string = "E_FIELD_DEFAULT: struct field default kind mismatch on '"
+                        mmsg2 = mmsg2.concat(tc.arena, s.lexeme)
+                        mmsg2 = mmsg2.concat(tc.arena, ".")
+                        mmsg2 = mmsg2.concat(tc.arena, field.lexeme)
+                        mmsg2 = mmsg2.concat(tc.arena, ": ")
+                        mmsg2 = mmsg2.concat(tc.arena, ftype2)
+                        mmsg2 = mmsg2.concat(tc.arena, "' — the global const '")
+                        mmsg2 = mmsg2.concat(tc.arena, field.right.lexeme)
+                        mmsg2 = mmsg2.concat(tc.arena, "' has kind ")
+                        mmsg2 = mmsg2.concat(tc.arena, ref_kind)
+                        TypeChecker_error(tc, mmsg2, field.line)
+                    end
+                end
+                continue
+            end
+        end
+        const kind: string = TypeChecker_default_literal_kind(field.right)
+        if kind.length == 0
+            mut kmsg: string = "E_FIELD_DEFAULT: struct field default for '"
+            kmsg = kmsg.concat(tc.arena, s.lexeme)
+            kmsg = kmsg.concat(tc.arena, ".")
+            kmsg = kmsg.concat(tc.arena, field.lexeme)
+            kmsg = kmsg.concat(tc.arena, "' must be a literal constant (number, string, true/false, or a global const name) — v1. Fix: move computed defaults into an explicit constructor fn.")
+            TypeChecker_error(tc, kmsg, field.line)
+            continue
+        end
+        const ftype: string = Ty_plain_name(TC_denotes(tc, field.condition))
+        const cls: string = TypeChecker_default_type_class(ftype)
+        if cls.length == 0
+            mut cmsg: string = "E_FIELD_DEFAULT: only scalar, string, and bool struct fields can declare a default (v1) — '"
+            cmsg = cmsg.concat(tc.arena, field.lexeme)
+            cmsg = cmsg.concat(tc.arena, ": ")
+            cmsg = cmsg.concat(tc.arena, TC_source_type(tc, field.condition))
+            cmsg = cmsg.concat(tc.arena, "' cannot. Fix: drop the default, or wrap construction in an explicit constructor fn.")
+            TypeChecker_error(tc, cmsg, field.line)
+            continue
+        end
+        // An int literal on a float field widens exactly; everything else
+        // must match its class.
+        mut kind_ok: bool = kind.eq(cls)
+        if cls.eq("float") and kind.eq("int") kind_ok = true end
+        if kind_ok == false
+            mut mmsg: string = "E_FIELD_DEFAULT: struct field default kind mismatch on '"
+            mmsg = mmsg.concat(tc.arena, s.lexeme)
+            mmsg = mmsg.concat(tc.arena, ".")
+            mmsg = mmsg.concat(tc.arena, field.lexeme)
+            mmsg = mmsg.concat(tc.arena, ": ")
+            mmsg = mmsg.concat(tc.arena, ftype)
+            mmsg = mmsg.concat(tc.arena, "' — the default is a ")
+            mmsg = mmsg.concat(tc.arena, kind)
+            mmsg = mmsg.concat(tc.arena, " literal.")
+            TypeChecker_error(tc, mmsg, field.line)
+        end
+    end
+end
+
+fn TypeChecker_check_field_defaults(tc: *TypeChecker, tree: *ASTNode)
+    if tree == null return end
+    if tree.type != NodeType.Program return end
+    const prev_file: string = tc.current_file
+    for i in 0 .. tree.children.length
+        mut child: *ASTNode = tree.children[i]
+        // The file a default is written in is the file its constant must be
+        // visible from (per-file import scope).
+        if TC_enter_file(tc, child) continue end
+        if child.type == NodeType.StructDef or child.type == NodeType.ResourceDef
+            TypeChecker_check_struct_defaults(tc, child, false)
+        end
+        if child.type == NodeType.GenericDef
+            if child.body != null and child.body.type == NodeType.StructDef
+                TypeChecker_check_struct_defaults(tc, child.body, true)
+            end
+        end
+    end
+    tc.current_file = prev_file
+end

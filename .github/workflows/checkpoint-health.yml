@@ -1,0 +1,92 @@
+name: Checkpoint health
+
+# Blitz is self-hosted with no fallback compiler: the `blitz-checkpoint` tag on
+# the REMOTE is what CI bootstraps from and the last resort of `blz recover`.
+# CI refreshes it on every push to master, so it can only rot silently — a
+# failed refresh, a local rebuild pushed by hand from a branch, a seed that
+# drifts until it can no longer compile HEAD. This asks the one question that
+# matters, weekly: can the published seed bring master's source to a fixpoint?
+#
+#   seed -> gen1 (HEAD's source, compiled by the old compiler)
+#   gen1 -> gen2 (HEAD's compiler compiling itself)
+#   gen2 -> gen3, and gen2.c == gen3.c byte for byte
+#
+# A failure, or a cancellation (the job's timeout), opens one issue labelled
+# `checkpoint`, with the step that broke.
+
+on:
+  schedule:
+    - cron: "41 13 * * 1" # Mondays, 07:41 at UTC-6
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  health:
+    runs-on: ${{ fromJSON(vars.BLITZ_RUNS_ON || '["ubuntu-latest"]') }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: The tag exists and points at master's history
+        id: tag
+        run: |
+          set -euo pipefail
+          if ! git rev-parse -q --verify refs/tags/blitz-checkpoint >/dev/null; then
+            echo "::error::blitz-checkpoint is not on the remote."; exit 1
+          fi
+          subject=$(git log -1 --format=%s blitz-checkpoint)
+          src=$(sed -nE 's/.*\(src @ ([0-9a-f]+)\).*/\1/p' <<<"$subject")
+          echo "snapshot: $subject"
+          head=$(git rev-parse --short HEAD)
+          if [ -z "$src" ]; then
+            echo "::error::The snapshot names no source commit ($subject)."; exit 1
+          fi
+          if ! git merge-base --is-ancestor "$src" HEAD; then
+            # A re-run, a delayed run or a dispatch on another ref sees a tag
+            # master has moved since; that is not the seed's fault.
+            if git merge-base --is-ancestor HEAD "$src"; then
+              echo "::error::The snapshot's source ($src) is LATER than this run's commit ($head): master moved since. Run the check again on master."
+            elif git merge-base --is-ancestor "$src" origin/master; then
+              echo "::error::The snapshot's source ($src) is on master but not under this run's commit ($head), which is not master. Run the check on master."
+            else
+              echo "::error::The snapshot's source ($src) is not on master — it was built from a branch."
+            fi
+            exit 1
+          fi
+          behind=$(git rev-list --count "$src"..HEAD -- src std lib)
+          echo "master is $behind compiler-affecting commit(s) past the snapshot."
+          {
+            echo "### blitz-checkpoint"
+            echo "- snapshot source: \`$src\`"
+            echo "- compiler-affecting commits since: **$behind**"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # The chain is .github/scripts/head_compiler.sh's, forced to start from
+      # the published seed: each round compiles HEAD's source with the round
+      # before's compiler, until two rounds emit the same C.
+      - name: The seed brings HEAD to a fixpoint
+        run: |
+          set -euo pipefail
+          .github/scripts/head_compiler.sh --seed blitz-checkpoint | tee build.log
+          echo "- fixpoint from the published seed: **reached** ($(tail -n 1 build.log))" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Report
+        if: failure() || cancelled()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh label create checkpoint --color D93F0B --description "The bootstrap seed / recovery chain" 2>/dev/null || true
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          num=$(gh issue list --label checkpoint --state open --json number --jq '.[0].number // empty')
+          msg="The weekly checkpoint check failed: $url
+
+          The published seed may no longer bootstrap master. From a healthy checkout on master:
+          \`blz rebuild\`, then \`git push -f origin blitz-checkpoint\` (see docs/ai/skills/06_checkpoint_recovery.md)."
+          if [ -n "$num" ]; then gh issue comment "$num" --body "$msg"
+          else gh issue create --title "Checkpoint health check failed" --label checkpoint --body "$msg"; fi
