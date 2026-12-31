@@ -18,6 +18,15 @@ One part of the runtime,
 TweetNaCl and ref10, which their authors released into the public domain and on
 which they impose no conditions ([NOTICE](../../NOTICE)).<!-- CLAIM(lic-crypto) -->
 
+**What this means for the C that Blitz writes:** the C generated from your program is
+yours to use, change and distribute, as source or compiled, under terms of your
+choice, with the parts of the standard library that are in it.<!-- CLAIM(lic-generated) -->
+A second exception in [LICENSE](../../LICENSE) says so, because the LLVM one speaks
+of object code.<!-- CLAIM(lic-generated-why) --> It does not cover Blitz's own
+files: that C includes headers of `lib/`, `preamble.h` first, and if you pass them on
+too, they stay under Blitz's licence, as does the C of the Blitz compiler itself.<!-- CLAIM(lic-generated-not) -->
+A package that your program uses keeps its own licence, in the C as well.<!-- INTENT -->
+
 **Attribution is a convention here, not a term:** `blz` writes one static
 comment line at the top of the C it generates.<!-- CLAIM(lic-line) --> A
 "Made with Blitz" mention is appreciated and never required — strip the line if
