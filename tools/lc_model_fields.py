@@ -75,6 +75,33 @@ NOT_COMPARED = {
     "sum_tick": "which walks are made again, by when each was: the replay's begin at nothing",
     "last_over": "a program where it is set keeps nothing (LcmAgain_group)",
 }
+# What one walk writes and another reads, and that is neither in a walk's note nor emptied before its turn (LcmAgain_empty): why no
+# question can be answered by it unnoted.
+ONE_WALK = "set as a group, a body's walk or a call's question begins, before it is read"
+A_NUMBER = "a number or a part of a text: what is in it is worked out of the text, and nothing is asked"
+A_TYPE = "of a type, worked out of the type as it is written: nothing is asked"
+IF_FILLED = "read only where `{}` says that it is filled, and that is emptied"
+CHECKED = "of BLITZ_LC_MODEL_CHECK=1, which compares, and with which nothing is kept"
+WHEN = "when a body was walked, or its summary changed: a number of this compile, by which it is told what to walk again"
+NOT_EMPTIED = {
+    **{f: "a count that is printed, and nothing is decided by" for f in COUNTS + ["split", "work", "mid_first", "walks"]},
+    **{f: ONE_WALK for f in "in_comp in_rounds asks_two trying_all trying blk_want blk_on asking want_v want_j exact exact_n clean_group clean_still gave_up made_mid mid sum_reads waits path_plain_now walk_rounds walk_cells walk_edges walk_w walk_p walk_pt coarse met reports whys".split()},
+    **{f: A_NUMBER for f in "path_text path_ix path_pre path_segs path_segs_ok pl_texts pl_tix overlap ap_head buffers flat_sets flat_set_ix flat_ones flat_joined path_down".split()},
+    **{f: A_TYPE for f in "btys by_hash hash_next tid_to tid_by ty_down".split()},
+    **{f: IF_FILLED.format(f + "_ok") for f in "tid_ptr tid_hd tid_ms tid_mp".split()},
+    **{f: CHECKED for f in "chk_whole chk_bi chk_need chk_ns pairs_anew ord_whole stood_sums".split()},
+    **{f: WHEN for f in "tick sum_tick walk_tick less_tick more_tick stood stood_asks read_at read_sums group_no blk_no".split()},
+    "mark": "stamps, none given twice (`gen`): what an earlier walk marked is not marked in this one",
+    "gen": "stamps, none given twice (`gen`): what an earlier walk marked is not marked in this one",
+    "ran_met": "which lines a cleanup was said of: it is asked before one more is noted, and no question comes after",
+    "last_over": "a program where it is set keeps nothing",
+    "whole": "the last reading's alone, and a program that needed one keeps nothing",
+    "apart_was": "which index an exact reading takes, not what it says",
+    "reading_of": "of a reading in the note: the body it is of",
+    "var_j": "of a reading in the note: its pairs",
+    "push_fails": "a question by itself, noted each time that it is asked (LcmRenew_push_may_fail)",
+    "reach": "what `goes` and `unseen` are answered by, and those are noted each time that they are asked",
+}
 NOT_OF_A_BODY = {
     "unit": "whose body it is, for a message: a refused program is walked again to say why, with nothing kept",
     "of": "whose body it is, for a message: a refused program is walked again to say why, with nothing kept",
@@ -124,7 +151,7 @@ def others(s, inside):
 def judge(src, s=None):
     s = s or Source(src)
     bad = []
-    for n in [WALK] + NOTE + COMPARES + ["LcmNote_putSum", "LcmNote_sum", "LcmAgain_sums", "LcmNote_putForm", "LcmNote_putKnown"]:
+    for n in [WALK] + NOTE + COMPARES + ["LcmNote_putSum", "LcmNote_sum", "LcmAgain_sums", "LcmNote_putForm", "LcmNote_putKnown", "LcmAgain_empty", "LcmAgain_digest"]:
         if n not in s.fn: sys.exit(f"lc_model_fields: no function {n}")
     inside = s.reached(WALK)
     if len(inside) < 500: sys.exit(f"lc_model_fields: a walk reaches {len(inside)} functions: the scan reads the source wrong")
@@ -147,11 +174,21 @@ def judge(src, s=None):
          lambda f: f"LcmProg.{f} is read by a walk and written outside of it ({wrote_out[f]}), and the note of a walk doesn't have it: note it, or say in NOT_HANDED why not")
     rows("NOT_COMPARED", [f for f in of if f in wrote_in and f in read_out], compared, NOT_COMPARED,
          lambda f: f"LcmProg.{f} is written by a walk and read outside of it ({read_out[f]}), and the replay compares it with nothing: compare it, or say in NOT_COMPARED why not")
+    # (A field handed on by its address may be written by whoever has that.)
+    lent = {m for n in inside for m in re.findall(r"&\s*(?:\w+\.)?sh\.(\w+)\b(?![\[.])", s.fn[n][1]) if m in of}
+    emptied = set(use["LcmAgain_empty"][1])
+    carried = [f for f in of if f in read_in and (f in wrote_in or f in lent)]
+    rows("NOT_EMPTIED", carried, noted | emptied, NOT_EMPTIED,
+         lambda f: f"LcmProg.{f} is written by one walk and read by another: a question that it answers is in no note. Empty it in LcmAgain_empty, or say in NOT_EMPTIED why it can hide none")
+    for f in sorted(emptied - set(carried)): bad.append(f"LcmAgain_empty empties LcmProg.{f}, which no walk hands to another")
     # What the replay hands and no walk reads is no part of what a walk is of.
     for f in of:
         if f in given(NOTE + ["LcmAgain_prog"]) and f not in read_in and not f.startswith("ag_"): bad.append(f"LcmProg.{f} is handed to a walk that is made again, and no walk reads it")
     found = dict(others(s, inside))
     rows("OWN_BODY", list(found), (), OWN_BODY, lambda n: f"{n} reads more than the head of a body that may not be the walk's own, which the replay doesn't have: `{found[n]}`")
+    # The number of a form is of all that its note has.
+    has = lambda n: {f for f in s.fields("VirBody") if re.search(r"\bb\." + f + r"\b", s.fn[n][1])}
+    for f in sorted(has("LcmNote_putForm") - has("LcmAgain_digest")): bad.append(f"VirBody.{f} is in the note of a form, and not in its digest (LcmAgain_digest)")
     for f in s.fields("LcmSum"):
         for n in ("LcmNote_putSum", "LcmNote_sum", "LcmAgain_sums"):
             if not re.search(r"\b\w+\." + f + r"\b", s.fn[n][1]): bad.append(f"LcmSum.{f} is not in {n}")
@@ -186,9 +223,12 @@ def self_test(src):
     planted([(model, "fn Lcm_sum_of(", "fn Lcm_sum_planted(sh: *LcmProg, k: i64) -> i64\n    const b: *VirBody = sh.bodies[k]\n    return b.s_kind.length\nend\n\nfn Lcm_sum_of("),
              (model, walk, walk + "    if Lcm_sum_planted(sh, comp[0]) == 0 return end\n")], "Lcm_sum_planted reads more than the head")
     planted([("lcm_again.blz", "    r.wide = sh.wide\n", "    r.wide = sh.wide\n    r.stands_for = sh.stands_for\n")], "LcmProg.stands_for is handed to a walk")
+    planted([("lcm_again.blz", "    if LcmAgain_leaves(a, drop, \"table two_memo\") == false sh.two_memo = Vec.new(a, 8) end\n", "")], "LcmProg.two_memo is written by one walk and read by another")
+    planted([("lcm_again.blz", "        if LcmAgain_leaves(a, drop, \"table tid_ms_ok\") == false sh.tid_ms_ok[i] = false end\n", "")], "LcmProg.tid_ms_ok is written by one walk and read by another")
+    planted([("lcm_again.blz", "    d = LcmAgain_digestNums(d, &b.s_flags)\n", "")], "VirBody.s_flags is in the note of a form")
     NOT_HANDED["work"] = "planted"
     planted([], "`work` has a row in NOT_HANDED, and needs none")
-    print("✅ lc_model_fields self-test: a field handed, one left, one of a summary, one of a body, the statements of another body, one that no walk reads and a row too many are each reported, alone")
+    print("✅ lc_model_fields self-test: a field handed, one left, one of a summary, one of a body, the statements of another body, one that no walk reads, two tables left filled, a column that a form's digest lacks and a row too many are each reported, alone")
 
 
 def main():
@@ -198,7 +238,7 @@ def main():
     bad, walk, of = judge(src)
     for b in bad: print("✗ lc_model_fields: " + b)
     if bad: sys.exit(1)
-    print(f"✅ lc_model_fields: {of} fields of the model, {walk} functions of a walk: what it is handed is in its note, and what it leaves is compared, but for {len(NOT_HANDED) + len(NOT_COMPARED) + len(NOT_OF_A_BODY)} that say why")
+    print(f"✅ lc_model_fields: {of} fields of the model, {walk} functions of a walk: what it is handed is in its note, and what it leaves is compared, but for {len(NOT_HANDED) + len(NOT_COMPARED) + len(NOT_EMPTIED) + len(NOT_OF_A_BODY)} that say why")
 
 
 if __name__ == "__main__": main()
