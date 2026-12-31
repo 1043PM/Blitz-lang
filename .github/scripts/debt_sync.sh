@@ -82,7 +82,9 @@ body_for() {
 run gh label create debt --repo "$repo" --color B60205 \
     --description "A deliberate limitation recorded with a DEBT(<slug>) marker" 2>/dev/null || true
 
-issues=$(gh issue list --repo "$repo" --label debt --state all --limit 500 --json number,title,state,body)
+# Every one of them, from where they are kept: a debt that the search index leaves
+# out would be opened a second time (issues.sh).
+issues=$(GH_REPO="$repo" "$(dirname "$0")/issues.sh" list debt all)
 
 for slug in $slugs; do
     title="DEBT($slug)"
