@@ -137,6 +137,7 @@ end
 // rebound between the call and the match: another call, a constructor, a branch
 fn r_rebound(x: i64) -> i64
     mut r = rpos(x)
+    _ = r
     r = rid(x)
     match r
         case Ok(v) => return need(v)
@@ -146,6 +147,7 @@ end
 
 fn r_rebound_ctor(x: i64) -> i64
     mut r = rpos(x)
+    _ = r
     r = Ok(x)
     match r
         case Ok(v) => return need(v)

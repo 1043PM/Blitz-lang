@@ -92,6 +92,14 @@ right form. A wrong one is mended in this line, even where a program with it ran
 - **`result` in an `ensure` is the returned value in every module** (#2174). In a module with a private
   `const result` of its own it was that constant, so a false clause passed there and stops now.
 
+**What `0.13.3` mends:**
+
+- **A Result that is written over before anything reads it is lost, and refused** (`E_UNUSED_RESULT`,
+  #2263), as one that nothing reads is: `mut r = save(5)` … `r = save(1)` … `r?` passed the failure of
+  `save(5)` in silence. So is one whose name ends first, in a loop's turn too. Read it before, or write
+  `_ = r`. A write that is read on one path only is accepted, and so is a copy, or what a call gives that
+  was handed something with a Result in it (#2286).
+
 **`0.13.2` is the first version released from this repository.** Its language is that of `0.13.1`: a program means the
 same in both. `v0.13.1` is a tag with no release, because its check failed on GitHub's machine, in a test that took the
 order of a folder's names for granted. A release tag is never moved ([09_github.md](skills/09_github.md)).
