@@ -241,3 +241,5 @@ Report a vulnerability in private, as [SECURITY.md](SECURITY.md) says.<!-- INTEN
 [Apache License 2.0 with the LLVM Exception](LICENSE).<!-- CLAIM(readme-license-name) ref=https://github.com/1043PM/Blitz-lang/blob/master/LICENSE --> The exception waives the
 conditions on attribution, notices and including a copy of the licence for the
 parts of Blitz that are compiled into your binaries ([details](docs/ai/LICENSING.md)).<!-- CLAIM(readme-license-exception) ref=https://spdx.org/licenses/LLVM-exception.html -->
+The C that Blitz generates from your program is yours, under terms of your choice;
+Blitz's own headers, which that C includes, stay under Blitz's licence.<!-- CLAIM(readme-license-generated) -->
