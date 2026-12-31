@@ -11,7 +11,7 @@
 # EVIDENCE(lic-grant): the licence grants use, copies, derivative works and sale without royalty
 # EVIDENCE(lic-optional): the licence asks no mention of Blitz of a binary
 # EVIDENCE(lic-invitation): the licence asks no mention of Blitz of a binary
-# EVIDENCE(contrib-license): the licence's section 5 puts a contribution under the same terms
+# EVIDENCE(contrib-license): the licence's section 5 puts a contribution under the License
 # EVIDENCE(contrib-s5): section 5 is the Apache text for what is submitted
 # EVIDENCE(contrib-no-cla): no workflow and no hook asks for a CLA or a sign-off
 set -euo pipefail
@@ -30,7 +30,7 @@ grep -q 'embedded into an Object form.*without complying with the conditions of 
 grep -q 'royalty-free, irrevocable copyright license to reproduce, prepare Derivative Works' < <(flat LICENSE) || fail "the copyright grant is not there"
 grep -q 'offer to sell, sell' < <(flat LICENSE) || fail "the grant to sell is not there"
 grep -q 'GPLv2 (.Combined Software.) and if a court of competent jurisdiction determines.*conflicts with the conditions of the GPLv2.*deem waived.*only in their entirety and only with respect to the Combined Software' < <(flat LICENSE) || fail "the GPLv2 clause is not there"
-grep -q 'A binary produced by Blitz carries no attribution obligation' < <(flat NOTICE) || fail "NOTICE says otherwise of a binary"
+grep -q 'A binary of your program carries no attribution obligation' < <(flat NOTICE) || fail "NOTICE says otherwise of a binary"
 [ "$(grep -c '^lib/' "$REPO/NOTICE")" -eq 1 ] || fail "NOTICE names another third-party part"
 grep -q '^lib/preamble_crypto_ed25519.h$' "$REPO/NOTICE" || fail "NOTICE names another file"
 grep -q 'TweetNaCl' < <(flat NOTICE) && grep -q 'ref10' < <(flat NOTICE) || fail "NOTICE does not say what it derives from"
