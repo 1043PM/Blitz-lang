@@ -518,24 +518,25 @@ dd if=/dev/zero of="$DIR/big/zeros" bs=1 count=1 seek=$((512 * 1024 * 1024)) 2>/
 rm "$DIR/big/zeros"
 install_from "a package past the size limit" 1 "expands to more than" "file://$DIR/mirror"
 
-# ── a folder whose listing fails after its first names ──
+# ── a folder whose listing fails after its first name ──
+# The name is ".", made here: a file system promises no order, and one that gives
+# "std" first has the package refused for that before its listing breaks off.
 if [ "$(uname -s)" = Linux ]; then
     cat > "$DIR/few.c" <<'C'
 #define _GNU_SOURCE
 #include <dirent.h>
-#include <dlfcn.h>
 #include <errno.h>
 #include <stddef.h>
+static struct dirent first = { .d_type = DT_DIR, .d_name = "." };
 static int given;
 struct dirent* readdir(DIR* d) {
-    struct dirent* (*next)(DIR*) = (struct dirent* (*)(DIR*))dlsym(RTLD_NEXT, "readdir");
-    if (given++ == 0) return next(d);
+    if (given++ == 0) return &first;
     errno = EIO;
     return NULL;
 }
 struct dirent64* readdir64(DIR* d) { return (struct dirent64*)readdir(d); }
 C
-    gcc -shared -fPIC -O1 -w "$DIR/few.c" -o "$DIR/few.so" -ldl   # cflags: not Blitz-emitted C
+    gcc -shared -fPIC -O1 -w "$DIR/few.c" -o "$DIR/few.so"   # cflags: not Blitz-emitted C
     few() { LD_PRELOAD="$DIR/few.so" pkg "$@"; }
     mkdir -p "$DIR/list/.blitz" "$DIR/list/layout/std"; cd "$DIR/list/.blitz"
     mkdir -p tmp/manifests; manifest greeter > tmp/manifests/greeter-1.0.0.toml; cd ..

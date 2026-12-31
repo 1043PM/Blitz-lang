@@ -448,7 +448,7 @@ needs the network.
   name (`-2`, or the next version).
 - **A release** is a `v<version>` tag equal to `src/pkg.blz`'s `Blitz_version()`, on a
   line that is **frozen** (below). **Nobody pushes the tag.** On every push to master the
-  Release workflow asks whether master's version is due — its line frozen and no release of
+  Release workflow asks whether master's version is due — its line frozen and no tag of
   it yet — and when it is, tags master, runs the gate on the tagged commit and publishes.
   So the change that asks for a release is the merged change that **freezes a line**
   (`tools/std_surface.sh --freeze`, committing `std/surface.txt`) or **moves the version on
@@ -467,8 +467,10 @@ needs the network.
   release, is not a release.
 
   **A failed release arrives as an issue** labelled `release`. The tag stays (it is
-  immutable); fix the cause on master, and the next push that names the version releases it
-  — or run the Release workflow by hand with the tag, once master has moved past it.
+  immutable), and a push to master never tries it again: the gate runs on the tagged tree,
+  which no push changes. A cause **in** that tree is mended on master and released as the
+  **next version**; for a cause **outside** it (the network, the machine), run the Release
+  workflow by hand with the tag.
 - **A build's identity is read off git when it is linked, never typed.** `blitz.sh rebuild`
   passes `-DBLITZ_BUILD_ID="442.gf7d9bf48[.dirty]"` (commits past the last `v<x.y.z>` tag, the
   commit, dirt — `tools/build_id.sh`) to every link of its emission, and the runtime holds it
