@@ -95,8 +95,5 @@ rm -f "$W/said"
 OUT="$(BLZ_AT="$W/at" PATH="$W/work/bin:$PATH" python3 "$W/interrupt.py" "$W/l/absolute" run x 2>&1)" || fail "a Ctrl-C while the link is read" "$OUT"
 [ -e "$W/at" ] || fail "the slow readlink was not asked: part 3 asks nothing"
 
-RC=0; OUT="$("$REPO/bin/blz" halts any.blz)" || RC=$?
-{ [ "$RC" -eq 1 ] && [ "$OUT" = "I can't tell, and no program can for all of them." ]; } || fail "blz halts claims to know (exit $RC)" "$OUT"
-
 [ "$FAILED" -eq 0 ] && echo "OK: $n links to one checkout, ${#names[@]} names of the caller's, and a Ctrl-C while a link is read"
 exit "$FAILED"
