@@ -616,6 +616,12 @@ entry points can never drift:
 >   carries the version. `tool` is never null.
 > - **Compact** — one line, no space after any `:` or `,`. The examples in this file are
 >   wrapped and spaced so they can be read; they are not byte-exact.
+> - **Escaped** — a path, a word of the command line or a name may hold any byte, as a value and as a
+>   key: the quote, the backslash and every control character in it are escaped, and a byte that is no
+>   part of a UTF-8 character is written `\ufffd`. So the document is always UTF-8 and always parses,
+>   and a file name that isn't UTF-8 can't be read back from it exactly.
+> - **A failure to write is a document too** — where `--json` is asked for and the output can't be
+>   opened or written, `error` says why, as it does for an input that can't be read.
 > - **Match by parsing, not by grepping literal text**: `jq -e '.errors[0].code ==
 >   "T044"'` holds across formatting, `grep '"code": "T044"'` does not.
 >
@@ -675,7 +681,8 @@ blz run app.blz --trace=all --trace-file=trace.jsonl # every record to a file, e
 | `all` | every mode above |
 
 Every line is one JSON object, and every string in it is a JSON string that
-decodes to the text it names: `require s.eq("x")` traces as
+decodes to the text it names (but for a byte that is in no UTF-8 character, which
+is written `\ufffd`): `require s.eq("x")` traces as
 `"expr":"s.eq(\"x\")"`, and a spawn in a file named `a"b.blz` has
 `"at":"a\"b.blz:12"`.
 
@@ -3234,7 +3241,7 @@ codes, each in the section of the feature it belongs to.
 | `E_TRY_CTX` | typecheck | `?` in a function or closure that does not return a Result |
 | `E_RETURN_VALUE` | typecheck | `return <value>` in a function or closure with no declared return type, or a bare `return` in one that declares a value |
 | `E_EXPR_STMT` | typecheck | An expression statement whose value is discarded |
-| `E_UNUSED_RESULT` | typecheck | A `Result` nothing consumes: a must-use call left as a bare statement, a bare `checked(...)`, or a Result bound by a declaration or a `match` arm and never read; and a value that holds a Result at any depth (`v.map(save)`, a struct with a `Result` field), dropped or never read. The message names the consumers (`?`, `??`, `match`, `.ok`) and the discard spelling `_ = f()` |
+| `E_UNUSED_RESULT` | typecheck | A `Result` nothing consumes: a must-use call left as a bare statement, a bare `checked(...)`, or a Result bound by a declaration or a `match` arm and never read, or that no path reads before its name is written again or ends; and a value that holds a Result at any depth (`v.map(save)`, a struct with a `Result` field), dropped or never read. The message names the consumers (`?`, `??`, `match`, `.ok`) and the discard spelling `_ = f()` |
 | `E_MACHINE_STATE` | typecheck | A machine that no literal put in a state: `Door {}`, a struct literal that leaves its machine out, `S.alloc(arena)` of such a struct, `p?.door` with no `??`, `p?.door.state` (write `(p?.door ?? Door { … }).state`), a template's `mut x: T = 0` |
 | `E_ZERO_RESULT` | typecheck | A zero that is or holds a `Result`, which would be an Error that nobody built: a struct literal that leaves such a field out, `S.alloc(arena)` of such a struct, `p?.r` with no `??`, a template's `mut x: T = 0` |
 | `E_DISCARD_TYPE` | typecheck | `_ = <expr>` on an expression that is not a `Result` and holds none — `_ =` is the one spelling that discards a Result on purpose, not a general discard |
