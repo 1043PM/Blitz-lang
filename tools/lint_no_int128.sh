@@ -26,7 +26,8 @@
 # NON-VACUITY. `--self-test` feeds the header scanner a file with `__int128` in
 # comments (admitted) and in code (reported), and feeds the emitted-C scanner a
 # `#line`-mapped `__int128` temporary (reported at its source line), a string that
-# names the type (admitted), and a cast to it beside such a string (reported).
+# names the type (admitted), a cast to it beside such a string (reported), and
+# one between the character `'"'` and a string (reported).
 #
 # Usage:
 #   tools/lint_no_int128.sh [--bin <blitzc>] [file.blz ...]
@@ -93,7 +94,7 @@ scan_emitted() {
         {
             sline++
             if ($0 ~ /(__int128|__SIZEOF_INT128__)/) {
-                code = $0; gsub(/"([^"\\]|\\.)*"/, "\"\"", code)
+                code = $0; gsub(/"([^"\\]|\\.)*"|\047([^\047\\]|\\.)*\047/, "\"\"", code)
                 if (code !~ /(__int128|__SIZEOF_INT128__)/) next
                 text = $0; sub(/^[ \t]+/, "", text)
                 where = (src != "") ? src ":" sline : cfile ":" FNR
@@ -119,11 +120,13 @@ EOF
     __int128 wide = 0;
     say("a \"typedef __int128 t;\"");
     say("__int128", (__int128)1);
+    if (c == '"') { __int128 w = 0; say("x"); }
+    if (c == '\'') say("__int128");
 EOF
     h_out="$(scan_header "$tmp/bad.h" | sed "s#^$tmp/##")"
     c_out="$(scan_emitted bad.c "$tmp/bad.c")"
     want_h=$'bad.h:4: typedef unsigned __int128 u128;\nbad.h:5: #ifdef __SIZEOF_INT128__'
-    want_c=$'probe.blz:17: __int128 wide = 0;\nprobe.blz:19: say("__int128", (__int128)1);'
+    want_c=$'probe.blz:17: __int128 wide = 0;\nprobe.blz:19: say("__int128", (__int128)1);\nprobe.blz:20: if (c == \'"\') { __int128 w = 0; say("x"); }'
     if [ "$h_out" = "$want_h" ] && [ "$c_out" = "$want_c" ]; then
         echo "self-test: __int128 in headers and emitted C is reported; comments, and strings of emitted C, are admitted ✓"
         exit 0
