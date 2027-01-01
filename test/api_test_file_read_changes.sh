@@ -171,7 +171,28 @@ if got != "0: a 0, b 0, c 0" or fcntl.fcntl(fd, fcntl.F_GETFL) != flags: print(f
 sys.exit(wrong)
 PY
 asked=$((asked + 7)); rm -r t held
-# The files themselves: through a path, and through a grant that names one.
+# The files themselves: through a path, and through a grant that names one. Such a file is the kernel's to change at any time (a
+# module or a BPF program that loads is a line of /proc/kallsyms, and it can go again), so no second reading of it says what the
+# program should have got. What the system gave THIS program does: each read of it writes that to descriptor 9 as well, and its
+# length to 8. The answer is all of it, and the last read gave 0, which is the end.
+cat > given.c <<'C'
+#define _GNU_SOURCE
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+ssize_t read(int fd, void* p, size_t n) {
+    const ssize_t got = syscall(SYS_read, fd, p, n);
+    for (ssize_t at = 0; at < got;) {
+        const ssize_t w = write(9, (char*)p + at, got - at);
+        if (w <= 0) abort();
+        at += w;
+    }
+    dprintf(8, "%zd\n", got);
+    return got;
+}
+C
+gcc -shared -fPIC -O1 -w given.c -o given.so || { echo "FAIL: gcc, the read that tells"; exit 1; }   # cflags: not Blitz-emitted C
 cat > whole.blz <<'BLZ'
 allow fs path("/proc/**")
 allow fs path("/sys/**")
@@ -188,15 +209,10 @@ for f in /proc/version /proc/devices /proc/kallsyms /sys/kernel/mm/transparent_h
     BLITZ_HOME="$REPO" "$BLITZC" run w.blz w.c > log 2>&1 || { cat log; echo "FAIL: $f: the program doesn't compile"; exit 1; }
     # shellcheck disable=SC2086
     gcc $BLZ_CSEM -O1 -w -I "$REPO/lib" w.c -o w -lm -lpthread || { echo "FAIL: gcc"; exit 1; }
-    # Such a file is the kernel's to change at any time (a module or a BPF program that loads is a line of /proc/kallsyms), so
-    # the program is judged only where the file was the same before it ran and after.
-    for _ in $(seq 20); do
-        want="$(sha256sum < "$f")"; got="$(./w | sha256sum)"; after="$(sha256sum < "$f")"
-        [ "$want" != "$after" ] || break
-        sleep 0.2
-    done
-    if [ "$want" != "$after" ]; then echo "FAIL: $f never stood still in 20 tries, so nothing was compared"; bad=1
-    elif [ "$got" != "$want" ]; then echo "FAIL: $f is not what cat reads: $(./w 2>&1 | head -c 200)"; bad=1; fi
+    LD_PRELOAD="$TMP/given.so" ./w > got 9> given 8> lengths; rc=$?
+    if [ "$rc" != 0 ] || [ ! -s given ]; then echo "FAIL: $f: exit $rc, $(wc -c < given) bytes given: $(head -c 200 got)"; bad=1
+    elif [ "$(tail -n 1 lengths)" != 0 ]; then echo "FAIL: $f: the program stopped before the end, its last read gave $(tail -n 1 lengths)"; bad=1
+    elif ! cmp given got; then echo "FAIL: $f is not what the system gave, $(wc -c < given) bytes in $(wc -l < lengths) reads, and $(wc -c < got) told"; bad=1; fi
 done
 [ "$there" -gt 0 ] || { echo "FAIL: this system has none of the files of /proc that the test reads"; bad=1; }
 [ "$bad" = 0 ] && echo "PASS: $asked reads of a file that another changes"
