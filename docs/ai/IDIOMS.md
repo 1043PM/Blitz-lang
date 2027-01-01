@@ -5602,7 +5602,8 @@ end
     program calls. `blz verify` and `blz cert`, which compile no C, don't.
 - **No answer is no yes: `E_EXTERN_UNJUDGED`.** Where the C compiler was stopped before it could say, was told to say
   nothing, or can't compile the question (a macro of the function's name that adds an argument), the program isn't built, and the message has what it said. Build again; if it stays, look at `BLITZ_CC` (one that
-  adds `-w` answers nothing) and at the header.
+  adds `-w` answers nothing) and at the header. A gcc for 32 bits before 14 can't tell whether an enum of 8 bytes has a
+  sign: declare such a parameter `u32`.
 - **`header:` is required.** `"<stdlib.h>"` is the toolchain's; a quoted
   `"wrap.h"` is the program's own, found next to the file that declares the
   function — a header written for the program sees the runtime's `string` and

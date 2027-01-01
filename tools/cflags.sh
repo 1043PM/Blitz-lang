@@ -82,6 +82,7 @@ export -f blz_extern_libs
 # nobody reads it, and it was most of what the question took. A precompiled header that the compiler
 # won't take is no reason to have no answer: it is asked again without. EXPORTED, as above, with the
 # path of the judge.
+# own tree: the judge is this tree's compiler by its path, and it reads the emitted C and no library.
 case "${BASH_SOURCE[0]}" in
     /*) BLZ_JUDGE="${BASH_SOURCE[0]%/*}/../build/blitzc" ;;
     */*) BLZ_JUDGE="$PWD/${BASH_SOURCE[0]%/*}/../build/blitzc" ;;

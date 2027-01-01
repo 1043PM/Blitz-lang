@@ -17,7 +17,9 @@
 #  11. a question without an answer is E_EXTERN_UNJUDGED, and the program isn't built;
 #  12. no setting that a header leaves behind is an answer or takes one away, in any language (13);
 #  14. a header that ends the question and not the program stops each way that compiles C;
-#  15. two builds at once have each its own answer, and a stopped one leaves nothing.
+#  15. two builds at once have each its own answer, and a stopped one leaves nothing;
+#  16. a C compiler for 32 bits is asked as strictly, and one that has no integer of 128 bits says no
+#      where it can't be asked: of an enum of 8 bytes, in gcc.
 set -euo pipefail
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 BLITZC="${1:-$REPO/build/blitzc}"
@@ -459,7 +461,7 @@ printf 'fn main()\n    println(1)\nend\n' > none.blz; "$BLITZC" none.blz none.c
 { cat kept.h; printf 'static inline long c_two(int n, int m) { return n + m; }\n#define c_two(n) (c_two)(n, 1)\n'; } > own.h
 program c_two 'n: i32' i32 'println(bound(7) != 0)'
 each_build refused E_EXTERN_UNJUDGED "a question that does not compile"
-{ cat kept.h; echo '#pragma GCC poison __int128'; } > own.h
+{ cat kept.h; echo '#pragma GCC poison __builtin_classify_type'; } > own.h
 program c_int 'n: i32' i32 'println(bound(7) != 0)'
 each_build refused E_EXTERN_UNJUDGED "a header that ends the question"
 if command -v clang > /dev/null; then
@@ -498,4 +500,87 @@ for by in TERM HUP; do
     ! kill -0 "$(cat asked)" 2> /dev/null || fail "a build that was sent $by left its question running"
     [ -z "$(ls -A scratch)" ] || fail "a build that was sent $by left a file" "$(ls -A scratch)"
 done
+
+# 16. <C function> <declared parameter> <declared answer> <argument> <who is named, or = and what it prints>
+# A `long` and a `size_t` have 32 bits there, and no compiler has `__int128`. An enum of 8 bytes is the hard one: only
+# a constant that is wider than it tells whether it has a sign. gcc before 14 (`old32`) has none, and the rows that name
+# E_EXTERN_UNJUDGED after a `/` are refused so there.
+cat >> own.h <<'C'
+typedef enum { Near, Far = 1LL << 40 } big;
+typedef enum { Least = -1, Most = 1LL << 40 } bigside;
+static inline unsigned long long c_ullong(unsigned long long n) { return n; }
+static inline int c_big(big n) { return n == (big)-1 ? 2 : 1; }
+static inline int c_bigside(bigside n) { return n < 0 ? 2 : 1; }
+C
+M32="-m32 -msse2 -mfpmath=sse"
+printf '#!/bin/sh\nexec gcc %s "$@"\n' "$M32" > fake/cc32
+# (What the runtime does with a number of 64 bits in one step is in a library there, which clang isn't told of.)
+printf '#!/bin/sh\nexec clang %s "$@" -latomic\n' "$M32" > fake/clang32
+printf '#!/bin/sh\nexec gcc %s -U__BITINT_MAXWIDTH__ "$@"\n' "$M32" > fake/old32; chmod +x fake/cc32 fake/clang32 fake/old32
+printf '#include <math.h>\n#include <stdio.h>\nint main(void) { return puts("32") < 0; }\n' > probe.c
+. "$REPO/tools/unchecked.sh"
+for cc in cc32 old32 clang32; do
+    if ! "fake/$cc" probe.c -o probe -lm > probe.err 2>&1 || ! ./probe > /dev/null 2>&1; then   # cflags: not Blitz-emitted C
+        [ $cc = clang32 ] || blz_part_unchecked "the questions that gcc -m32 is asked (api_test_extern_signature.sh)" "gcc -m32 (gcc-multilib)" || exit 1
+        continue
+    fi
+    rows=0
+    while read -r symbol takes answers arg want; do
+        program "$symbol" "n: $takes" "$answers" "println(bound($arg))"
+        rc=0; out=$(BLITZ_CC="$WORK/fake/$cc" run) || rc=$?
+        case "$cc$want" in
+            old32*/*) [ $rc != 0 ] && grep -qE "^main\.blz:2:.*E_EXTERN_UNJUDGED: bound__${want#*/}: .*Declare the parameter u32" <<< "$out" || fail "$cc: $symbol($takes) -> $answers: E_EXTERN_UNJUDGED isn't said" "$out"
+                rows=$((rows + 1)); continue ;;
+        esac
+        want=${want%%/*}
+        case "$want" in
+            =*) [ $rc = 0 ] && [ "$out" = "${want#=}" ] || fail "$cc: $symbol($takes) -> $answers was refused, or isn't ${want#=}" "$out" ;;
+            *) [ $rc != 0 ] && grep -qE "^main\.blz:2:.*E_EXTERN_SIGNATURE__bound__$want" <<< "$out" || fail "$cc: $symbol($takes) -> $answers was built, or another is named" "$out"
+               ! grep -qE "_BitInt|__int128|__blitz_wide" <<< "$out" || fail "$cc: $symbol($takes): the question's own type is told" "$out" ;;
+        esac
+        rows=$((rows + 1))
+    done <<'T'
+c_int i32 i32 -7 =-7
+c_long i32 i32 -7 =-7
+c_size u32 u32 4294967295 =4294967295
+c_llong i64 i64 -4294967297 =-4294967297
+c_ullong u64 u64 18446744073709551615 =18446744073709551615
+c_big u64 i32 1 =1/n__u64
+c_big u32 i32 1 =1
+c_bigside i64 i32 -1 =2/n__i64
+c_bigside u32 i32 1 =1
+c_level u32 i32 1 =1
+c_side i32 i32 -1 =-1
+c_bool bool bool true =true
+c_char char char 97 =a
+c_double f64 f64 1.5 =1.5
+c_double i32 f64 7 =7
+c_int f64 i32 1.5 n__f64
+c_int i64 i32 1 n__i64
+c_int u32 i32 1 n__u32
+c_int i32 u32 1 returns__u32
+c_uint i32 u32 1 n__i32
+c_uint u32 i32 1 returns__i32
+c_long i64 i32 1 n__i64
+c_size u64 u32 1 n__u64
+c_size u32 i32 1 returns__i32
+c_llong u64 i64 1 n__u64
+c_llong i64 u64 1 returns__u64
+c_llong i64 i32 1 returns__i32
+c_ullong i64 u64 1 n__i64
+c_ullong u64 i64 1 returns__i64
+c_big i64 i32 1 n__i64/n__i64
+c_big i32 i32 1 n__i32/n__i32
+c_bigside u64 i32 1 n__u64/n__u64
+c_level i32 i32 1 n__i32
+c_level f64 i32 1.5 n__f64
+c_side u32 i32 1 n__u32
+c_bool i32 bool 1 n__i32
+c_byte i32 u8 1 n__i32
+c_float f64 f32 1.5 n__f64
+c_double i64 f64 1 n__i64
+T
+    [ "$rows" = 39 ] || fail "39 bindings are asked for 32 bits, and $rows were"
+done
+
 echo "PASS: a number that C would convert and could change is refused at the binding, and every other binding builds"
