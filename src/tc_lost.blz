@@ -1,0 +1,961 @@
+// =========================================================================
+// tc_lost.blz — a Result that no path reads before its place is written again
+// or ends is E_UNUSED_RESULT
+// =========================================================================
+// A binding that nothing reads consumes nothing (tc_must_read.blz), and neither
+// does one that is read later, when it holds another value: `r = save(1)` drops
+// the failure of the `save(5)` that `r` held. So the question is asked of each
+// WRITE of a local's place — the binding, or a field of it, `s.r` — whose value
+// is known to be a Result that some work gave (Lost_gives): is there a path from it
+// to a read? With none, the write is refused, and the message names what drops it.
+//
+// One walk of the body, forward, keeps for each place the write that reaches the
+// point it is at. A read marks it as read; a write drops it. Where two paths meet
+// that bring different ones, the place has a write of the meeting's own
+// (LostWrite.from), which stands for both: what is said of it is said of those.
+// A loop's turn begins with such a one too, for what reached the loop and for what
+// reached the end of a turn, so the body is walked once. A branch is walked on the
+// state that is there, and what it changed is undone after it (LostWalk.trail):
+// what is kept grows with the text, however many places a body has.
+//
+// What isn't asked: a value that is not known to come from work, such as a literal
+// `Ok(…)`, a copy of a name, a field or an element, which still has it, or what a call
+// gives that was handed something with a Result in it (`v.at(0)?`); a write whose every
+// path leaves by `?` or by `return Error(…)`, for the caller hears of a failure; a write
+// through a pointer, to an element, or of a container, which the program may read
+// by another name. A name that a closure, a `spawn` or a `defer` has, or whose
+// address is taken, by `&` or for a method, is read at a time that the walk doesn't
+// know; and so is one whose struct has an `invariant` that reads the Result.
+//
+// The typechecker notes the writes while it has their types (TC_note_write), so
+// a declaration that writes no such binding again is not walked at all.
+//
+// Defines: LostWrites, LostNote, LostWrite, LostRoot, LostUndo, LostMeet, LostIndex, LostLoop, LostPart, LostWalk, TC_note_write, TC_note_lent, TC_lost_flush
+
+import "src/ast_flow.blz"
+import "src/decl_index.blz"
+import "src/destroy_parts.blz"
+import "src/intrinsics.blz"
+import "src/parser.blz"
+import "src/tc_call.blz"
+import "src/tc_emitted.blz"
+import "src/tc_failure.blz"
+import "src/tc_generated.blz"
+import "src/tc_held.blz"
+import "src/tc_must_read.blz"
+import "src/tc_registries.blz"
+import "src/tc_typenames.blz"
+import "src/tc_typeresolve.blz"
+import "src/ty.blz"
+import "src/typechecker.blz"
+
+// The writes that the typechecker has met in the declaration it is in.
+struct LostWrites
+    // Each write of a value with a Result in it that some work gave.
+    all: Vec<LostNote>
+    // The bindings that some assignment writes, or writes a part of. (One that is written where it is made
+    // alone is tc_must_read.blz's.) One may stand here more than once.
+    again: Vec<i64>
+    // The bindings that a method has the address of, or that an `invariant` reads.
+    lent: Vec<i64>
+    // The hidden name that the last destructure reads its fields from, and each Result in it that some work gave.
+    parts: string
+    given: Vec<LostPart>
+end
+
+struct LostNote
+    // The VariableDecl or the Assignment.
+    at: *ASTNode
+    // Where the Result is in the value, for its message; a type of null for a write that gives none.
+    part: LostPart
+    // The side of a `??` that gives it, "left" or "right", where the other doesn't; else "".
+    side: string
+end
+
+fn LostWrites_none(a: *Arena) -> LostWrites
+    return LostWrites { all: Vec.new(a, 4), again: Vec.new(a, 8), lent: Vec.new(a, 8), parts: "", given: Vec.new(a, 1) }
+end
+
+struct LostWrite
+    // The write, by its place in LostWrites.all; -1 for one that stands for others.
+    note: i64
+    place: i64
+    read: bool
+    // The line on which its place is written again; 0 for none.
+    over: i64
+    // Its place ends with no read: its block, or the function by a `return` that hands on no Error.
+    ended: bool
+    // The writes it stands for.
+    from: Vec<i64>
+end
+
+// A binding that some assignment writes and that is given the Result of some work.
+struct LostRoot
+    // Its places, by number, and the noted writes to them, by their place in LostWrites.all.
+    places: Vec<i64>
+    noted: Vec<i64>
+    // It is read at a time that the walk doesn't know.
+    held: bool
+    // It is read somewhere.
+    met: bool
+    // The walk is where the name is.
+    alive: bool
+end
+
+// The write that a place had before the last change of it.
+struct LostUndo
+    place: i64
+    was: i64
+end
+
+// Where paths meet that part after @field(mark) changes: for each place that one of them changed, the write that comes there.
+struct LostMeet
+    mark: i64
+    came: i64
+    places: Vec<i64>
+    // The write, -1 for none; whether it is the meeting's own; how many of the paths changed the place; the last of them.
+    ids: Vec<i64>
+    own: Vec<bool>
+    times: Vec<i64>
+    last: Vec<i64>
+    // Where a place stands in those; null while no path has changed any.
+    at: *LostIndex
+end
+
+struct LostIndex
+    of: HashMap<i64, i64>
+end
+
+struct LostLoop
+    // What leaves by `break`.
+    out: *LostMeet
+    // The writes that each turn begins with.
+    heads: Vec<i64>
+    // How many bindings there were before the loop: a later one is of its body.
+    before: i64
+end
+
+struct LostWalk
+    tc: *TypeChecker
+    a: *Arena
+    // The bindings asked, and where each is by its id.
+    roots: Vec<LostRoot>
+    at: HashMap<i64, i64>
+    // The places: the binding, by its place in `roots`, and the fields that lead to it from there, `.in.r`.
+    of: Vec<i64>
+    paths: Vec<string>
+    writes: Vec<LostWrite>
+    // The write that reaches the point in each place, -1 for none, and what was there before each change.
+    now: Vec<i64>
+    trail: Vec<LostUndo>
+    // Does the walk stand where no path comes?
+    dead: bool
+    loops: Vec<*LostLoop>
+    // The bindings asked that the body has made and that have not ended.
+    made: Vec<i64>
+    // The `ensure` clauses of the body.
+    ensures: *ASTNode
+end
+
+@doc(
+    purpose: "Is the Result at @field(path) in the value of @field(e) known to be one that some work gave? A path is the fields that lead to it, `.part.r`: \"\" for the value itself, and a field of no name, `.`, for what an `Ok` has in it."
+    why: "No is the answer of every form that isn't known to give one, for a refusal of a program that is right is the worse fault. A call is known to (Lost_call_gives). What hands a value on is asked of its own operand: `?`, `??`, a field, a literal, `Ok`, a variant, the hidden name of a destructure. The rest copies what its source still has, or can't give a Result."
+    why: "Each kind of node has its verdict here and there is no `case _`, so a new kind doesn't compile until it has one. An operator that isn't listed works on scalars alone (T044)."
+)
+fn Lost_gives(tc: *TypeChecker, e: *ASTNode, path: string) -> bool
+    if e == null return false end
+    const a: *Arena = tc.arena
+    match e.type
+        case NodeType.FunctionCall =>
+            if TC_call_is_struct_literal(e)
+                // The last that gives the field, a spread or the field itself; one that none gives has its default.
+                for i in 0 .. e.children.length
+                    const f: *ASTNode = e.children[e.children.length - 1 - i]
+                    if f.type == NodeType.SpreadField return Lost_gives(tc, f.left, path) end
+                    if f.type == NodeType.FieldInit and f.lexeme.eq(Lost_first(a, path)) return Lost_gives(tc, f.left, Lost_rest(a, path)) end
+                end
+                return false
+            end
+            // `Ok(e)` gives what is in it, and a variant too. (The typechecker wrote a variant's name into the call: `Kept_One`.)
+            const owner: string = UnionVariantRegistry_parent(tc.union_variants_reg, e.lexeme)
+            if owner.length > 0 or TC_fail_is_any_ctor(e)
+                if path.length == 0 or e.children.length != 1 or TC_fail_is_ctor(e, "Error") return false end
+                if owner.length > 0 and e.lexeme.eq(f"{owner}_{Lost_first(a, path)}") == false return false end
+                return Lost_gives(tc, e.children[0], Lost_rest(a, path))
+            end
+            return Lost_call_gives(tc, e)
+        case NodeType.MethodCall | NodeType.Pipeline => return Lost_call_gives(tc, e)
+        case NodeType.UnaryOp => return e.lexeme.eq("?") and Lost_gives(tc, e.right, ".".concat(a, path))
+        case NodeType.BinaryOp =>
+            if e.lexeme.eq("??") return Lost_gives(tc, e.left, ".".concat(a, path)) or Lost_gives(tc, e.right, path) end
+            if e.lexeme.eq(".") == false or e.right == null return false end
+            // (What a pointer leads to has its place, whatever gave the pointer.)
+            const base: *Ty = TC_resolve_expr_type(tc, e.left)
+            if base == null or base.ptrs > 0 return false end
+            mut field: string = e.right.lexeme
+            if Ty_is_result(base) field = "" end
+            return Lost_gives(tc, e.left, ".".concat(a, field).concat(a, path))
+        case NodeType.Identifier =>
+            if e.lexeme.eq(tc.lost.parts)
+                for i in 0 .. tc.lost.given.length
+                    if tc.lost.given[i].path.eq(path) return true end
+                end
+            end
+            return false
+        // (A Result of its own arithmetic; the other two are a value of it and an element.)
+        case NodeType.OverflowForm => return path.length == 0 and e.lexeme.eq("checked")
+        case NodeType.NumberLiteral | NodeType.StringLiteral | NodeType.InterpolatedString | NodeType.FormatSpec |
+             NodeType.FunctionLiteral | NodeType.SpawnExpr | NodeType.AllocExpr | NodeType.OldExpr => return false
+        // No expression.
+        case NodeType.Program | NodeType.FunctionDef | NodeType.VariableDecl | NodeType.Assignment | NodeType.IfStmt |
+             NodeType.LoopStmt | NodeType.ReturnStmt | NodeType.Block | NodeType.FieldInit | NodeType.StructDef |
+             NodeType.ResourceDef | NodeType.EnumDef | NodeType.UnionDef | NodeType.UnionVariant | NodeType.MatchStmt |
+             NodeType.MachineDef | NodeType.Import | NodeType.ForStmt | NodeType.ProtocolDef | NodeType.ProtocolFuncDecl |
+             NodeType.ImplementDef | NodeType.LifetimeDef | NodeType.RequireClause | NodeType.EnsureClause |
+             NodeType.InvariantDecl | NodeType.TransitionDef | NodeType.FileBoundary | NodeType.AllowDecl |
+             NodeType.CapConstraint | NodeType.TraceDecl | NodeType.GenericDef | NodeType.ChannelType | NodeType.ComposeDef |
+             NodeType.ComposeGuard | NodeType.SpreadField | NodeType.DeferStmt | NodeType.WithArenaStmt | NodeType.TestDef |
+             NodeType.Unread => return false
+    end
+end
+
+@doc(
+    purpose: "Is a Result that the call @field(e) gives known to be the work of the call, and no copy of one that the program has?"
+    why: "A call that the compiler writes stands for something else: a variant with no payload, an allocator, a derived helper. So a call is work where a declaration answers for it, the program's, std's or a C function's, or where it runs something itself: a machine's event, and an assertion, which give a Result of their own. Any other isn't known."
+    why: "What the called function can copy is what it was given. So it is known where nothing that it was given can lead to a Result (TC_reaches_result): no argument, no receiver, no piped value, and no closure, for that may have captured one, the one that is called too. `save(5)` is; `v.at(0)?`, `m.get(k)?` and `x.clone(a)` are copies where the elements are Results. Whether the function can fail isn't asked, as it isn't of a value that nothing reads (TC_check_unread_results)."
+)
+fn Lost_call_gives(tc: *TypeChecker, e: *ASTNode) -> bool
+    if e == null return false end
+    if e.type == NodeType.Pipeline
+        return TC_reaches_result(tc, TC_resolve_expr_type(tc, e.left)) == false and Lost_call_gives(tc, e.right)
+    end
+    if e.type != NodeType.FunctionCall and e.type != NodeType.MethodCall return false end
+    if TC_call_through_binding(tc, e) or Lost_runs(tc, e) == false return false end
+    // (The name that a namespace call begins with is no value: `String.fromInt(a, 5)`.)
+    if e.type == NodeType.MethodCall and TC_namespace_call_name(tc, e).length == 0
+        if TC_reaches_result(tc, TC_resolve_expr_type(tc, e.left)) return false end
+    end
+    for i in 0 .. e.children.length
+        if TC_reaches_result(tc, TC_resolve_expr_type(tc, e.children[i])) return false end
+    end
+    return true
+end
+
+// Does the call @field(e) run a declared function, a machine's event or an assertion?
+fn Lost_runs(tc: *TypeChecker, e: *ASTNode) -> bool
+    mut name: string = e.lexeme
+    if e.type == NodeType.MethodCall name = TC_ufcs_call_name(tc, e) end
+    if DeclIndex_resolve_callable(DeclIndex_for(tc), name) != null return true end
+    return Intrinsic_assert_form(name) != AssertForm.None or TC_machine_of_event(tc, name) != null
+end
+
+// The first field of the path @field(path), and the path after it.
+fn Lost_first(a: *Arena, path: string) -> string
+    if path.length == 0 return "" end
+    return path.slice(a, 1, path.length - Lost_rest(a, path).length)
+end
+
+fn Lost_rest(a: *Arena, path: string) -> string
+    if path.length == 0 return "" end
+    const next: i64 = path.slice(a, 1, path.length).indexOf(".")
+    if next < 0 return "" end
+    return path.slice(a, next + 1, path.length)
+end
+
+// A value that is in another one: its type, what leads to it, and how far of that is fields, which a program can write:
+// past them it is in an `Ok` or a union.
+struct LostPart
+    ty: *Ty
+    path: string
+    fields: string
+end
+
+@doc(
+    purpose: "The Results in the value of @field(e), of the type @field(t), that some work gave (Lost_gives): each, or the first alone unless @field(all)."
+    why: "A `Vec` is a handle, and a second one reads what the first wrote. So the Result that a write can lose is one in the value's own bytes: a `Result`, what an `Ok` has in it, a field of a struct, a union's payload, at any depth."
+)
+fn Lost_given(tc: *TypeChecker, e: *ASTNode, t: *Ty, all: bool) -> Vec<LostPart>
+    mut out: Vec<LostPart> = Vec.new(tc.arena, 1)
+    if TC_holds_result(tc, t)
+        mut parts: Vec<LostPart> = Vec.new(tc.arena, 4)
+        parts.push(LostPart { ty: t, path: "", fields: "" })
+        mut at: i64 = 0
+        loop
+            // (A value has no value of its own type in it, so this ends.)
+            if at >= parts.length break end
+            const one: LostPart = parts[at]
+            at = at + 1
+            if TC_holds_result(tc, one.ty) == false or Ty_copies_elements(one.ty) continue end
+            if TC_ty_is_result(tc, one.ty) and Lost_gives(tc, e, one.path)
+                out.push(one)
+                if all == false return out end
+            end
+            const held: Vec<DestroyPart> = Destroy_held(DeclIndex_for(tc), tc.arena, one.ty)
+            for i in 0 .. held.length
+                const path: string = one.path.concat(tc.arena, ".").concat(tc.arena, held[i].name)
+                mut fields: string = one.fields
+                if held[i].kind == DestroyPartKind.Field and fields.eq(one.path) fields = path end
+                parts.push(LostPart { ty: held[i].ty, path: path, fields: fields })
+            end
+        end
+    end
+    return out
+end
+
+// Does @field(n), of an `invariant` of a struct with the parts @field(parts), name one that has a Result in it, or hand something to a call?
+fn Lost_clause_reads(tc: *TypeChecker, n: *ASTNode, parts: *Vec<DestroyPart>) -> bool
+    if n == null return false end
+    if n.type == NodeType.FunctionCall or n.type == NodeType.MethodCall or n.type == NodeType.Pipeline return true end
+    if n.type == NodeType.Identifier
+        for i in 0 .. parts.length
+            if parts[i].name.eq(n.lexeme) and TC_holds_result(tc, parts[i].ty) return true end
+        end
+    end
+    if Lost_clause_reads(tc, n.left, parts) or Lost_clause_reads(tc, n.right, parts) or Lost_clause_reads(tc, n.condition, parts) return true end
+    for i in 0 .. n.children.length
+        if Lost_clause_reads(tc, n.children[i], parts) return true end
+    end
+    return false
+end
+
+// Is there in a value of the type @field(t) a struct whose `invariant` reads a Result of it? That is checked at each write.
+fn Lost_invariant_reads(tc: *TypeChecker, t: *Ty) -> bool
+    mut seen: HashMap<string, bool> = HashMap.new(tc.arena, 4)
+    mut out: Vec<string> = Vec.new(tc.arena, 1)
+    mut of: Vec<*Ty> = Vec.new(tc.arena, 1)
+    TC_invariants_reached(tc, t, &seen, &out, &of)
+    for i in 0 .. out.length
+        const sd: *ASTNode = TC_emit_struct_def(tc, out[i])
+        const parts: Vec<DestroyPart> = Destroy_held(DeclIndex_for(tc), tc.arena, of[i])
+        if sd == null or Lost_clause_reads(tc, sd.alt_body, &parts) return true end
+    end
+    return false
+end
+
+// The Identifier that the place @field(e) begins with, where only fields of values lead on from it; else null.
+fn Lost_root(e: *ASTNode) -> *ASTNode
+    mut cur: *ASTNode = e
+    loop
+        if cur == null return null end
+        if cur.type == NodeType.Identifier return cur end
+        if cur.type != NodeType.BinaryOp or cur.lexeme.eq(".") == false return null end
+        cur = cur.left
+    end
+end
+
+// The fields that lead from Lost_root to the place @field(e): `.in.r`, "" for the binding itself.
+fn Lost_path(a: *Arena, e: *ASTNode) -> string
+    if e.type != NodeType.BinaryOp or e.right == null return "" end
+    return Lost_path(a, e.left).concat(a, ".").concat(a, e.right.lexeme)
+end
+
+@doc(
+    purpose: "What the write @field(node), a declaration or an assignment of a value of the type @field(t), gives: the first Result in it that some work gave, for TC_note_write."
+    why: "The value is judged in the scope that it is evaluated in, once: before the declaration makes its name, which may be one that the value reads (`mut h = conv(h)`). So for a destructure every Result in the value is found here, while none of its names exists."
+)
+fn TC_ask_write(tc: *TypeChecker, node: *ASTNode, t: *Ty) -> LostNote
+    mut note: LostNote = LostNote { at: node, part: LostPart { ty: null, path: "", fields: "" }, side: "" }
+    if t == null or node.right == null or tc.current_scope.parent == null return note end
+    const hidden: bool = node.type == NodeType.VariableDecl and node.lexeme.startsWith(DESTRUCT_TEMP)
+    const given: Vec<LostPart> = Lost_given(tc, node.right, t, hidden)
+    if hidden
+        tc.lost.parts = node.lexeme
+        tc.lost.given = given
+    end
+    if given.length == 0 return note end
+    note.part = given[0]
+    if node.right.type == NodeType.BinaryOp and node.right.lexeme.eq("??")
+        const left: bool = Lost_gives(tc, node.right.left, ".".concat(tc.arena, note.part.path))
+        if left == false note.side = "right" elif Lost_gives(tc, node.right.right, note.part.path) == false note.side = "left" end
+    end
+    return note
+end
+
+@doc(
+    purpose: "Note the write that TC_ask_write gave @field(note) for, of a value of the type @field(t), where it may lose a failure (TC_lost_flush asks whether it does)."
+    why: "Asked where the typechecker is at the write, which has the types of each step to the place: past a pointer the place is another value's."
+)
+fn TC_note_write(tc: *TypeChecker, note: LostNote, t: *Ty)
+    const node: *ASTNode = note.at
+    mut id: i64 = node.binding_id
+    mut whole: *Ty = t
+    if node.type == NodeType.Assignment
+        const root: *ASTNode = Lost_root(node.left)
+        if root == null or root.binding_id == 0 return end
+        id = root.binding_id
+        tc.lost.again.push(id)
+        if note.part.ty == null return end
+        mut cur: *ASTNode = node.left
+        loop
+            if cur == root break end
+            whole = TC_resolve_expr_type(tc, cur.left)
+            if whole == null or whole.ptrs > 0 return end
+            cur = cur.left
+        end
+    end
+    if note.part.ty == null return end
+    if Lost_invariant_reads(tc, whole) tc.lost.lent.push(id) end
+    tc.lost.all.push(note)
+end
+
+// The address of the place @field(e) goes to a method, which no `&` says: the name is read at a time that nobody knows.
+fn TC_note_lent(tc: *TypeChecker, e: *ASTNode)
+    const root: *ASTNode = Lost_root(e)
+    if root != null and root.binding_id != 0 tc.lost.lent.push(root.binding_id) end
+end
+
+fn Lost_has(ids: *Vec<i64>, id: i64) -> bool
+    for i in 0 .. ids.length
+        if ids[i] == id return true end
+    end
+    return false
+end
+
+// The write number @field(id) is the one that reaches the point in the place @field(p).
+fn Lost_set(w: *LostWalk, p: i64, id: i64)
+    if w.now[p] == id return end
+    w.trail.push(LostUndo { place: p, was: w.now[p] })
+    w.now[p] = id
+end
+
+// Back to where the walk was after @field(mark) changes.
+fn Lost_undo(w: *LostWalk, mark: i64)
+    loop
+        if w.trail.length <= mark return end
+        const last: LostUndo = w.trail[w.trail.length - 1]
+        w.now[last.place] = last.was
+        w.trail.truncate(w.trail.length - 1)
+    end
+end
+
+// A write of the walk's own in the place @field(p), which stands for the number @field(id) so far, or for none.
+fn Lost_standing(w: *LostWalk, p: i64, id: i64) -> i64
+    mut from: Vec<i64> = Vec.new(w.a, 2)
+    if id >= 0 from.push(id) end
+    w.writes.push(LostWrite { note: 0 - 1, place: p, read: false, over: 0, ended: false, from: from })
+    return w.writes.length - 1
+end
+
+fn Lost_part(w: *LostWalk) -> *LostMeet
+    mut m: *LostMeet = LostMeet.alloc(w.a)
+    raw(m[0]) = LostMeet { mark: w.trail.length, came: 0, places: Vec.new(w.a, 1), ids: Vec.new(w.a, 1), own: Vec.new(w.a, 1), times: Vec.new(w.a, 1), last: Vec.new(w.a, 1), at: null }
+    return m
+end
+
+// The write number @field(id) comes to the meeting too, at its place number @field(k).
+fn Lost_join(w: *LostWalk, m: *LostMeet, k: i64, id: i64)
+    const had: i64 = m.ids[k]
+    if id < 0 or id == had return end
+    if had < 0
+        m.ids[k] = id
+        return
+    end
+    if m.own[k] == false
+        m.ids[k] = Lost_standing(w, m.places[k], had)
+        m.own[k] = true
+    end
+    // (Nothing was said yet of one that no point has seen.)
+    if Lost_has(&w.writes[m.ids[k]].from, id) == false w.writes[m.ids[k]].from.push(id) end
+end
+
+// The path that the walk is on comes to @field(m), if one does.
+fn Lost_comes(w: *LostWalk, m: *LostMeet)
+    if w.dead return end
+    m.came = m.came + 1
+    for i in m.mark .. w.trail.length
+        const p: i64 = w.trail[i].place
+        if m.at == null
+            m.at = LostIndex.alloc(w.a)
+            m.at.of = HashMap.new(w.a, 4)
+        end
+        mut k: i64 = m.at.of.get(p) ?? 0 - 1
+        if k < 0
+            k = m.places.length
+            m.at.of.insert(p, k)
+            m.places.push(p)
+            m.ids.push(0 - 1)
+            m.own.push(false)
+            m.times.push(0)
+            m.last.push(0)
+        end
+        if m.last[k] == m.came continue end
+        m.last[k] = m.came
+        m.times[k] = m.times[k] + 1
+        Lost_join(w, m, k, w.now[p])
+    end
+end
+
+// The walk goes on from where the paths of @field(m) meet.
+fn Lost_meets(w: *LostWalk, m: *LostMeet)
+    Lost_undo(w, m.mark)
+    w.dead = m.came == 0
+    if w.dead return end
+    for k in 0 .. m.places.length
+        if m.times[k] < m.came Lost_join(w, m, k, w.now[m.places[k]]) end
+        Lost_set(w, m.places[k], m.ids[k])
+    end
+end
+
+@doc(
+    purpose: "Say of the write number @field(id) that it is read, or that its place is written again on line @field(over), or, with neither, that its place ends; and, of one that stands for others, the same of each of those."
+    why: "Each is said of a write once, so what one stands for is gone through at most three times."
+)
+fn Lost_say(w: *LostWalk, id: i64, read: bool, over: i64)
+    if Lost_is_said(w, id, read, over) return end
+    // (Most stand for no other, and are told without a list.)
+    if w.writes[id].from.length == 0 return end
+    mut todo: Vec<i64> = Vec.new(w.a, 4)
+    todo.push(id)
+    mut at: i64 = 0
+    loop
+        if at >= todo.length return end
+        const from: Vec<i64> = w.writes[todo[at]].from
+        at = at + 1
+        for i in 0 .. from.length
+            if Lost_is_said(w, from[i], read, over) == false todo.push(from[i]) end
+        end
+    end
+end
+
+// Was that said of the write number @field(id)? It is from here on.
+fn Lost_is_said(w: *LostWalk, id: i64, read: bool, over: i64) -> bool
+    mut d: LostWrite = w.writes[id]
+    if (read and d.read) or (read == false and over > 0 and d.over > 0) or (read == false and over == 0 and d.ended) return true end
+    if read d.read = true elif over > 0 d.over = over else d.ended = true end
+    w.writes[id] = d
+    return false
+end
+
+// The loop's write number @field(id) stands for the number @field(x) too.
+fn Lost_stands_for(w: *LostWalk, id: i64, x: i64)
+    if x < 0 or x == id or Lost_has(&w.writes[id].from, x) return end
+    w.writes[id].from.push(x)
+    const d: LostWrite = w.writes[id]
+    if d.read Lost_say(w, x, true, 0) end
+    if d.over > 0 Lost_say(w, x, false, d.over) end
+    if d.ended Lost_say(w, x, false, 0) end
+end
+
+// Does the path @field(x) lead to a part of what the path @field(y) leads to, or to all of it?
+fn Lost_within(a: *Arena, x: string, y: string) -> bool
+    return x.eq(y) or y.length == 0 or x.startsWith(y.concat(a, "."))
+end
+
+// The binding asked whose id is @field(id), by its place in LostWalk.roots; -1 for one that isn't.
+fn Lost_asked(w: *LostWalk, id: i64) -> i64
+    if id == 0 return 0 - 1 end
+    return w.at.get(id) ?? 0 - 1
+end
+
+fn Lost_reads(w: *LostWalk, id: i64, path: string)
+    const root: i64 = Lost_asked(w, id)
+    if root < 0 return end
+    w.roots[root].met = true
+    if w.dead return end
+    const places: Vec<i64> = w.roots[root].places
+    for i in 0 .. places.length
+        const p: i64 = places[i]
+        if w.now[p] < 0 continue end
+        if Lost_within(w.a, w.paths[p], path) or Lost_within(w.a, path, w.paths[p]) Lost_say(w, w.now[p], true, 0) end
+    end
+end
+
+// The place @field(path) of the binding @field(root) is written on @field(line), or ends: what reaches it, and every part of it, is dropped there.
+fn Lost_drops(w: *LostWalk, root: i64, path: string, line: i64)
+    const places: Vec<i64> = w.roots[root].places
+    for i in 0 .. places.length
+        const p: i64 = places[i]
+        if w.now[p] < 0 or Lost_within(w.a, w.paths[p], path) == false continue end
+        Lost_say(w, w.now[p], false, line)
+        Lost_set(w, p, 0 - 1)
+    end
+end
+
+// The write @field(n) of the place @field(path) of the binding @field(id).
+fn Lost_writes(w: *LostWalk, n: *ASTNode, id: i64, path: string)
+    const root: i64 = Lost_asked(w, id)
+    if w.dead or root < 0 return end
+    if n.right != null Lost_drops(w, root, path, n.line) end
+    if w.roots[root].held return end
+    const noted: Vec<i64> = w.roots[root].noted
+    mut asked: i64 = 0 - 1
+    for i in 0 .. noted.length
+        if w.tc.lost.all[noted[i]].at == n asked = noted[i] end
+    end
+    if asked < 0 return end
+    const places: Vec<i64> = w.roots[root].places
+    for i in 0 .. places.length
+        if w.paths[places[i]].eq(path) == false continue end
+        w.writes.push(LostWrite { note: asked, place: places[i], read: false, over: 0, ended: false, from: Vec.new(w.a, 1) })
+        Lost_set(w, places[i], w.writes.length - 1)
+    end
+end
+
+// The body makes the binding @field(id).
+fn Lost_makes(w: *LostWalk, id: i64)
+    const root: i64 = Lost_asked(w, id)
+    if root < 0 return end
+    w.made.push(root)
+    w.roots[root].alive = true
+end
+
+// The names made since there were @field(from) of them end here.
+fn Lost_ends(w: *LostWalk, from: i64)
+    if w.dead return end
+    for i in from .. w.made.length Lost_drops(w, w.made[i], "", 0) end
+end
+
+// ... and the walk leaves the block that made them.
+fn Lost_leaves(w: *LostWalk, from: i64)
+    Lost_ends(w, from)
+    for i in from .. w.made.length w.roots[w.made[i]].alive = false end
+    w.made.truncate(from)
+end
+
+// The function ends with a value: its `ensure` clauses are read, and its names end. (`old(e)` was read on entry.)
+fn Lost_function_ends(w: *LostWalk)
+    mut c: *ASTNode = w.ensures
+    loop
+        if c == null break end
+        if c.type == NodeType.EnsureClause Lost_walk(w, c.condition) end
+        c = c.right
+    end
+    Lost_ends(w, 0)
+end
+
+// The bindings that a declaration under @field(n) makes, into @field(out).
+fn Lost_made_in(n: *ASTNode, out: *HashMap<i64, bool>)
+    if n == null return end
+    if n.type == NodeType.VariableDecl and n.binding_id != 0 out.insert(n.binding_id, true) end
+    if n.type == NodeType.FunctionLiteral
+        for i in 0 .. n.children.length
+            if n.children[i] != null and n.children[i].binding_id != 0 out.insert(n.children[i].binding_id, true) end
+        end
+    end
+    Lost_made_in(n.left, out)
+    Lost_made_in(n.right, out)
+    Lost_made_in(n.condition, out)
+    Lost_made_in(n.body, out)
+    Lost_made_in(n.alt_body, out)
+    for i in 0 .. n.children.length Lost_made_in(n.children[i], out) end
+end
+
+fn Lost_holds(w: *LostWalk, id: i64)
+    const root: i64 = Lost_asked(w, id)
+    if root < 0 return end
+    w.roots[root].held = true
+    w.roots[root].met = true
+end
+
+// Every name under @field(n) but those of @field(own) is read at a time that the walk doesn't know.
+fn Lost_hold(w: *LostWalk, n: *ASTNode, own: *HashMap<i64, bool>)
+    if n == null return end
+    if n.type == NodeType.Identifier and n.binding_id != 0 and own.has(n.binding_id) == false
+        Lost_holds(w, n.binding_id)
+    end
+    Lost_hold(w, n.left, own)
+    Lost_hold(w, n.right, own)
+    Lost_hold(w, n.condition, own)
+    Lost_hold(w, n.body, own)
+    Lost_hold(w, n.alt_body, own)
+    for i in 0 .. n.children.length Lost_hold(w, n.children[i], own) end
+end
+
+// Lost_hold of what each closure and `spawn` under @field(n) captures, and of what each `defer` and `&` names.
+fn Lost_find_held(w: *LostWalk, n: *ASTNode)
+    if n == null return end
+    const body: bool = n.type == NodeType.FunctionLiteral or n.type == NodeType.SpawnExpr
+    if body or n.type == NodeType.DeferStmt or (n.type == NodeType.UnaryOp and n.lexeme.eq("&"))
+        mut own: HashMap<i64, bool> = HashMap.new(w.a, 8)
+        if body Lost_made_in(n, &own) end
+        Lost_hold(w, n, &own)
+        if body == false return end
+    end
+    Lost_find_held(w, n.left)
+    Lost_find_held(w, n.right)
+    Lost_find_held(w, n.condition)
+    Lost_find_held(w, n.body)
+    Lost_find_held(w, n.alt_body)
+    for i in 0 .. n.children.length Lost_find_held(w, n.children[i]) end
+end
+
+// The bodies under @field(n): each that a function, a test, an event or a closure has is walked by itself.
+// @field(of) is the function whose parts are asked, for its parameters, or null.
+fn Lost_bodies(w: *LostWalk, n: *ASTNode, of: *ASTNode)
+    if n == null return end
+    if n.type == NodeType.Block
+        const mark: i64 = w.trail.length
+        const dead: bool = w.dead
+        const loops: Vec<*LostLoop> = w.loops
+        const made: Vec<i64> = w.made
+        const ensures: *ASTNode = w.ensures
+        w.dead = false
+        w.loops = Vec.new(w.a, 2)
+        w.made = Vec.new(w.a, 8)
+        w.ensures = null
+        // A parameter has no declaration that TC_check_unread_results asks, so its write is told here in any case.
+        if of != null
+            w.ensures = of.alt_body
+            for i in 0 .. of.children.length
+                const p: *ASTNode = of.children[i]
+                if p == null or Lost_asked(w, p.binding_id) < 0 continue end
+                Lost_makes(w, p.binding_id)
+                w.roots[Lost_asked(w, p.binding_id)].met = true
+            end
+        end
+        Lost_walk(w, n)
+        if w.dead == false Lost_function_ends(w) end
+        Lost_leaves(w, 0)
+        Lost_undo(w, mark)
+        w.dead = dead
+        w.loops = loops
+        w.made = made
+        w.ensures = ensures
+        return
+    end
+    mut fun: *ASTNode = null
+    if n.type == NodeType.FunctionDef or n.type == NodeType.FunctionLiteral or n.type == NodeType.TransitionDef fun = n end
+    Lost_bodies(w, n.left, fun)
+    Lost_bodies(w, n.right, fun)
+    Lost_bodies(w, n.condition, fun)
+    Lost_bodies(w, n.body, fun)
+    Lost_bodies(w, n.alt_body, fun)
+    for i in 0 .. n.children.length Lost_bodies(w, n.children[i], fun) end
+end
+
+// The places that are written under @field(n), the body of a loop, of a name that is there before it, into @field(out).
+fn Lost_written_in(w: *LostWalk, n: *ASTNode, seen: *HashMap<i64, bool>, out: *Vec<i64>)
+    if n == null return end
+    if n.type == NodeType.Assignment and TC_is_discard(n) == false
+        const e: *ASTNode = Lost_root(n.left)
+        mut root: i64 = 0 - 1
+        if e != null root = Lost_asked(w, e.binding_id) end
+        if root >= 0 and w.roots[root].alive and w.roots[root].held == false and seen.has(root) == false
+            seen.insert(root, true)
+            for i in 0 .. w.roots[root].places.length out.push(w.roots[root].places[i]) end
+        end
+    end
+    Lost_written_in(w, n.left, seen, out)
+    Lost_written_in(w, n.right, seen, out)
+    Lost_written_in(w, n.condition, seen, out)
+    Lost_written_in(w, n.body, seen, out)
+    Lost_written_in(w, n.alt_body, seen, out)
+    for i in 0 .. n.children.length Lost_written_in(w, n.children[i], seen, out) end
+end
+
+// A turn of the loop ends: the next one begins with what reaches this point.
+fn Lost_turns(w: *LostWalk, l: *LostLoop)
+    if w.dead return end
+    for i in 0 .. l.heads.length Lost_stands_for(w, l.heads[i], w.now[w.writes[l.heads[i]].place]) end
+end
+
+fn Lost_loop(w: *LostWalk, n: *ASTNode)
+    Lost_walk(w, n.left)
+    Lost_walk(w, n.right)
+    if w.dead return end
+    // The write that each turn begins with, in each place that a turn writes.
+    mut seen: HashMap<i64, bool> = HashMap.new(w.a, 4)
+    mut places: Vec<i64> = Vec.new(w.a, 2)
+    mut heads: Vec<i64> = Vec.new(w.a, 2)
+    Lost_written_in(w, n.body, &seen, &places)
+    for i in 0 .. places.length
+        heads.push(Lost_standing(w, places[i], w.now[places[i]]))
+        Lost_set(w, places[i], heads[i])
+    end
+    mut l: *LostLoop = LostLoop.alloc(w.a)
+    raw(l[0]) = LostLoop { out: Lost_part(w), heads: heads, before: w.made.length }
+    w.loops.push(l)
+    Lost_walk(w, n.body)
+    w.loops.truncate(w.loops.length - 1)
+    Lost_turns(w, l)
+    // A `for` ends before a turn: with what the next one would have begun with.
+    Lost_undo(w, l.out.mark)
+    w.dead = n.type == NodeType.LoopStmt
+    Lost_comes(w, l.out)
+    Lost_meets(w, l.out)
+end
+
+// `break` and `continue`: the names of the body end.
+fn Lost_leaves_turn(w: *LostWalk, n: *ASTNode)
+    if w.loops.length == 0 return end
+    mut l: *LostLoop = w.loops[w.loops.length - 1]
+    Lost_ends(w, l.before)
+    if n.lexeme.eq("break") Lost_comes(w, l.out) else Lost_turns(w, l) end
+    w.dead = true
+end
+
+fn Lost_walk(w: *LostWalk, n: *ASTNode)
+    if n == null return end
+    const t: NodeType = n.type
+    if t == NodeType.Block
+        const from: i64 = w.made.length
+        for i in 0 .. n.children.length
+            Lost_walk(w, n.children[i])
+            // (What no path comes to is not judged: it is refused by itself, or it is a function's.)
+            if w.dead break end
+        end
+        // (The names of a destructure are of the block that it stands in.)
+        if n.lexeme.eq(DESTRUCT_BLOCK) == false Lost_leaves(w, from) end
+    elif t == NodeType.VariableDecl
+        Lost_walk(w, n.right)
+        Lost_makes(w, n.binding_id)
+        Lost_writes(w, n, n.binding_id, "")
+    elif t == NodeType.Assignment
+        Lost_walk(w, n.right)
+        const root: *ASTNode = Lost_root(n.left)
+        if root == null
+            Lost_walk(w, n.left)
+        elif TC_is_discard(n) == false
+            Lost_writes(w, n, root.binding_id, Lost_path(w.a, n.left))
+        end
+    elif t == NodeType.IfStmt
+        Lost_walk(w, n.condition)
+        const dead: bool = w.dead
+        const m: *LostMeet = Lost_part(w)
+        Lost_walk(w, n.body)
+        Lost_comes(w, m)
+        Lost_undo(w, m.mark)
+        w.dead = dead
+        Lost_walk(w, n.alt_body)
+        Lost_comes(w, m)
+        Lost_meets(w, m)
+    elif t == NodeType.MatchStmt
+        Lost_walk(w, n.condition)
+        const dead: bool = w.dead
+        const m: *LostMeet = Lost_part(w)
+        for i in 0 .. n.children.length
+            Lost_undo(w, m.mark)
+            w.dead = dead
+            const from: i64 = w.made.length
+            // An arm is its pattern, its guard and its body.
+            Lost_walk_parts(w, n.children[i])
+            Lost_leaves(w, from)
+            Lost_comes(w, m)
+        end
+        Lost_meets(w, m)
+    elif t == NodeType.LoopStmt or t == NodeType.ForStmt
+        Lost_loop(w, n)
+    elif t == NodeType.ReturnStmt
+        Lost_walk(w, n.right)
+        const e: *ASTNode = n.right
+        const failed: bool = e != null and TC_fail_is_ctor(e, "Error")
+        if failed == false and w.dead == false Lost_function_ends(w) end
+        w.dead = true
+    elif t == NodeType.Identifier
+        if n.binding_id == 0 and (n.lexeme.eq("break") or n.lexeme.eq("continue"))
+            Lost_leaves_turn(w, n)
+        else
+            Lost_reads(w, n.binding_id, "")
+        end
+    elif t == NodeType.FunctionLiteral or t == NodeType.SpawnExpr
+        Lost_bodies(w, n, null)
+    elif t == NodeType.BinaryOp and n.lexeme.eq(".")
+        const root: *ASTNode = Lost_root(n)
+        if root == null Lost_walk(w, n.left) else Lost_reads(w, root.binding_id, Lost_path(w.a, n)) end
+    elif t == NodeType.BinaryOp and (n.lexeme.eq("and") or n.lexeme.eq("or") or n.lexeme.eq("??"))
+        Lost_walk(w, n.left)
+        const m: *LostMeet = Lost_part(w)
+        Lost_comes(w, m)
+        Lost_walk(w, n.right)
+        Lost_comes(w, m)
+        Lost_meets(w, m)
+    elif t == NodeType.OldExpr
+        // It ran on entry.
+    elif t == NodeType.DeferStmt
+        // It runs later (Lost_find_held).
+    else
+        Lost_walk_parts(w, n)
+        if w.dead == false and (t == NodeType.FunctionCall or t == NodeType.MethodCall or t == NodeType.Pipeline) and AST_always_exits(n)
+            Lost_ends(w, 0)
+            w.dead = true
+        end
+    end
+end
+
+fn Lost_walk_parts(w: *LostWalk, n: *ASTNode)
+    if n == null return end
+    Lost_walk(w, n.left)
+    Lost_walk(w, n.right)
+    Lost_walk(w, n.condition)
+    for i in 0 .. n.children.length Lost_walk(w, n.children[i]) end
+    Lost_walk(w, n.body)
+    Lost_walk(w, n.alt_body)
+end
+
+@doc(
+    purpose: "E_UNUSED_RESULT for each write noted in the declaration @field(d) (TC_note_write) that no path reads before its place is written again or ends."
+    why: "Told at the write, with the line that drops it: that is the call whose failure is lost, and the author mends it there or before that line. A binding that nothing reads at all has its one message already (TC_check_unread_results)."
+    why: "Only a binding that an assignment writes has places here, and a declaration without one isn't walked. A test of a thousand Results that are each written once costs nothing."
+)
+fn TC_lost_flush(tc: *TypeChecker, d: *ASTNode)
+    if tc.lost.all.length > 0 and tc.lost.again.length > 0 and d != null TC_lost_judge(tc, d) end
+    tc.lost.all.truncate(0)
+    tc.lost.again.truncate(0)
+    tc.lost.lent.truncate(0)
+end
+
+fn TC_lost_judge(tc: *TypeChecker, d: *ASTNode)
+    const noted: Vec<LostNote> = tc.lost.all
+    const a: *Arena = tc.arena
+    mut again: HashMap<i64, bool> = HashMap.new(a, 16)
+    for i in 0 .. tc.lost.again.length again.insert(tc.lost.again[i], true) end
+    mut w: LostWalk = LostWalk {
+        tc: tc, a: a, roots: Vec.new(a, 4), at: HashMap.new(a, 8), of: Vec.new(a, 4), paths: Vec.new(a, 4), writes: Vec.new(a, 16), now: Vec.new(a, 4),
+        trail: Vec.new(a, 16), dead: false, loops: Vec.new(a, 2), made: Vec.new(a, 8), ensures: null
+    }
+    for i in 0 .. noted.length
+        const n: *ASTNode = noted[i].at
+        mut id: i64 = n.binding_id
+        mut path: string = ""
+        if n.type == NodeType.Assignment
+            id = Lost_root(n.left).binding_id
+            path = Lost_path(a, n.left)
+        end
+        if again.has(id) == false continue end
+        mut root: i64 = Lost_asked(&w, id)
+        if root < 0
+            root = w.roots.length
+            w.roots.push(LostRoot { places: Vec.new(a, 1), noted: Vec.new(a, 2), held: false, met: false, alive: false })
+            w.at.insert(id, root)
+        end
+        w.roots[root].noted.push(i)
+        mut there: bool = false
+        for k in 0 .. w.roots[root].places.length
+            if w.paths[w.roots[root].places[k]].eq(path) there = true end
+        end
+        if there continue end
+        w.roots[root].places.push(w.paths.length)
+        w.of.push(root)
+        w.paths.push(path)
+        w.now.push(0 - 1)
+    end
+    if w.roots.length == 0 return end
+    for i in 0 .. tc.lost.lent.length Lost_holds(&w, tc.lost.lent[i]) end
+    Lost_find_held(&w, d)
+    Lost_bodies(&w, d, null)
+    for i in 0 .. w.writes.length
+        const x: LostWrite = w.writes[i]
+        if x.note < 0 or x.read or (x.over == 0 and x.ended == false) or w.roots[w.of[x.place]].met == false continue end
+        const note: LostNote = noted[x.note]
+        TC_lost_report(tc, &note, x.over)
+    end
+end
+
+// The write @field(x) is lost: its place is written again on line @field(over), or ends where that is 0.
+fn TC_lost_report(tc: *TypeChecker, x: *LostNote, over: i64)
+    const a: *Arena = tc.arena
+    const n: *ASTNode = x.at
+    mut place: string = n.lexeme
+    if n.type == NodeType.Assignment place = Lost_root(n.left).lexeme.concat(a, Lost_path(a, n.left)) end
+    mut what: string = "the Result"
+    mut first: string = f"Read it first (`{place}?`, `{place} ?? …`, a `match`, `.ok`)"
+    if x.part.path.length > 0
+        what = f"the value, which holds a Result,"
+        const of: string = place.concat(a, x.part.fields)
+        if x.part.fields.eq(x.part.path) first = f"Read the Result first (`{of}?`, `{of} ?? …`, a `match` on it, `{of}.ok`)" else first = f"Read it first (a `match` on `{of}`)" end
+    end
+    if x.side.length > 0 what = f"{what} of the {x.side} side of the `??`," end
+    mut how: string = f"nothing reads it before '{place}' ends"
+    if over > 0 how = f"line {over} writes over it, and nothing reads it before" end
+    TypeChecker_error(tc, f"E_UNUSED_RESULT: {what} that is written to '{place}' here is lost: {how}. An Error in it passes in silence. {first}, or write `_ = {place}` after it to discard it on purpose.", n.line)
+end

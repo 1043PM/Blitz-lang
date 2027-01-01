@@ -246,8 +246,8 @@ cmd_pick() {
     r=$(repo); t=$(mktemp -d)
     UNATTENDED_SCRATCH+=("$BASHPID $t"); trap unattended_cleanup EXIT
     for l in $TAKE_LABELS; do
-        gh issue list -R "$r" --state open --label "$l" --limit 5000 \
-            --json number,title,labels,createdAt --jq ".[] | . + {kind: \"$l\"}" >> "$t/all.jsonl"
+        GH_REPO="$r" "$(dirname "${BASH_SOURCE[0]}")/issues.sh" list "$l" open \
+            | jq -c --arg kind "$l" '.[] | {number, title, labels, createdAt, kind: $kind}' >> "$t/all.jsonl"
     done
     # Issues an open pull request already names.
     open_prs "$r" | taken_from > "$t/taken"
@@ -313,6 +313,7 @@ cmd_digest() {
     echo
     echo "### Decisions waiting for you"
     { gh pr list -R "$r" --state open --label "$LABEL_OWNER" --json number,title --jq '.[] | "- PR #\(.number) \(.title)"'
+      # search-index-ok: the digest prints this list for a reader
       gh issue list -R "$r" --state open --label "$LABEL_OWNER" --json number,title --jq '.[] | "- #\(.number) \(.title)"'; } \
         | grep . || echo "- none"
     echo
@@ -328,6 +329,7 @@ cmd_digest() {
     UNATTENDED_SCRATCH+=("$BASHPID $t_red"); trap unattended_cleanup EXIT
     { gh run list -R "$r" --limit 300 --json workflowName,conclusion,createdAt,url,headBranch > "$t_red"
       red_from "$t_red" "$(date +%s)"
+      # search-index-ok: the digest prints this list for a reader
       gh issue list -R "$r" --state open --search 'label:benchmark,release,checkpoint' --json number,title \
         --jq '.[] | "- #\(.number) \(.title)"'; } | grep . || echo "- nothing"
     rm -f "$t_red"
@@ -336,13 +338,17 @@ cmd_digest() {
     if command -v sqlite3 >/dev/null && [ -f "${OPENCODE_DB:-$HOME/.local/share/opencode/opencode.db}" ]; then
         echo "- OpenRouter critics: \$$(critic_spend 1) today (cap \$$CRITIC_DAY_USD), \$$(critic_spend 7) in 7 days (cap \$$CRITIC_WEEK_USD)"
     fi
+    # search-index-ok: the digest prints this count for a reader
     echo "- open \`$LABEL_PRIORITY\`: $(gh issue list -R "$r" --state open --label "$LABEL_PRIORITY" --limit 200 --json number --jq length)"
     echo
     echo "### Issues"
     local opened closed
+    # search-index-ok: the digest prints this count for a reader
     opened=$(gh issue list -R "$r" --state all --search "created:>=$since" --limit 200 --json number --jq length)
+    # search-index-ok: the digest prints this count for a reader
     closed=$(gh issue list -R "$r" --state closed --search "closed:>=$since" --limit 200 --json number --jq length)
     echo "- opened $opened, closed $closed"
+    # search-index-ok: the digest prints this count for a reader
     echo "- open now: $(gh issue list -R "$r" --state open --label bug --limit 500 --json number --jq length) bugs, $(gh issue list -R "$r" --state open --label debt --limit 500 --json number --jq length) debts"
 }
 
