@@ -26,6 +26,8 @@
 #      field of a field is read with no import, so rule 1 alone would let `sh.clo.tc` by.
 #   7. No function of the model's files takes a function: what a closure reads is where it was written. And none that a walk
 #      reaches asks the machine: its environment, a file, the time (MACHINE has the one that does, and why).
+#   8. No function that a walk reaches calls one of the replay (the files in REPLAY, tools/lc_model_source.py): there alone is an Ask
+#      handed on, so a call of a function there would be a way round the door that rule 2 admits.
 #
 # WHAT IT DOES NOT CATCH. It reads names and not types. A module of MODULES that comes to read something of the program by itself
 # (a global, a file) and hands it on as a number is not seen; nor is a question whose note says less than its answer. The lowered
@@ -164,6 +166,8 @@ walk = all_of.reached(source.WALK)
 # (What a question calls in the door is part of it.)
 for name in sorted(walk):
     f, t = all_of.fn[name]
+    for w in sorted(all_of.calls[name]):
+        if all_of.fn[w][0] in source.REPLAY: hits.append((*at(name), f"{name}, which a walk reaches, calls {w} of the replay ({all_of.fn[w][0]})"))
     if f == "lcm_ask.blz": continue
     for w in sorted(OUTSIDE - {"Ask_shapeOf", "Ask_cOf", "Ask_arenaRun", "Ask_longestRun"}):
         if re.search(r"\b" + w + r"\(|\bask\." + w[4:] + r"\(", t): hits.append((*at(name), f"{name}, which a walk reaches, asks {w}, which isn't noted"))
@@ -221,8 +225,13 @@ if [ "${1:-}" = "--self-test" ]; then
     }
     inside 'const cs: Vec<*AskC> = sh.ask.externs(sh.pa)' 'which a walk reaches, asks Ask_externs'
     inside 'if OS.getenv(sh.pa, "HOME").length > 0 return end' 'asks the machine (OS)'
+    # (A wrapper in the replay's own file, where an Ask may be handed on.)
+    printf '%s\n' 'fn LcmAgain_planted(sh: *LcmProg, comp: *Vec<i64>, e: *LcmAgain) -> bool' '    return LcmAgain_asksAgain(sh, comp, e, sh.ask, null)' 'end' >> "$tmp/lcm_again.blz"
+    scan "$tmp" >/dev/null || { echo "✗ lint_model_ask self-test: reported, and no walk calls it: LcmAgain_planted"; exit 1; }
+    inside 'if LcmAgain_planted(sh, comp, null) return end' 'which a walk reaches, calls LcmAgain_planted of the replay'
+    cp "$here/src/lcm_again.blz" "$tmp/lcm_again.blz"
     plant vir_clo.blz $'struct VirPlanted\n    n: i64\n    tc: *TypeChecker\nend' 'VirPlanted.tc leads the model to TypeChecker'
-    echo "✅ lint_model_ask self-test: each of 28 ways round the door is reported, and the tree is admitted"
+    echo "✅ lint_model_ask self-test: each of 29 ways round the door is reported, and the tree is admitted"
     exit 0
 fi
 

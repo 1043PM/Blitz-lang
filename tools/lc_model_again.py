@@ -336,6 +336,7 @@ def width():
     return max(1, int(subprocess.run([os.path.join(REPO, "tools/fanout.sh"), "jobs"], capture_output=True, text=True, errors="replace", check=True).stdout.split()[-1]))
 
 
+# EVIDENCE(src-lcm-ask): a fact that the note of a walk lacks or says wrong (`wide` and `word` are two) is a difference
 def main():
     args = sys.argv[1:]
     jobs = int(args[args.index("--jobs") + 1]) if "--jobs" in args else width()
