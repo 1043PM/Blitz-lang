@@ -347,12 +347,13 @@ entry to "Closed slugs" below in the same commit.
   train's image has no 32-bit C library until its gate installs one, so the units cannot be compared
   there by hand. Closing it: give the image the multilib package, let the two calls in the lint be
   asked like the others (drop the empty `BLZ_PCH_USED=` and `BLZ_PCH_UNITS=`), and record its rows.
-- `DEBT(hints-not-followed)` (`test/api_test_hints_followed.sh`): 358 refusals have their text read, and
-  each form that it orders is written there, compiled and run, with what it prints in the row. The other
-  texts of `src/` with something in backticks either give no advice, by a rule that keeps a text where it
-  is in doubt, or have a mark each in `NOT_FOLLOWED`, about a thousand: a text that is new or changed has
-  no mark there and asks for its row. The two tables of forms (`construct.blz`, `foreign_prior.blz`) and
-  the parser have a third of them. Closing it: a row for each, and the list goes.
+- `DEBT(hints-not-followed)` (`test/api_test_hints_followed.sh`): 376 refusals have their text read, and
+  each form that it orders is written there, compiled and run, with what it prints in the row. Of the
+  1,954 texts of `src/` with something in backticks, wherever they stand, 526 are read by a row, 7 are
+  followed by the two tests of what an import names, and 430 give no advice, by a rule that keeps a text
+  where it is in doubt. The other 991 have a mark each in `NOT_FOLLOWED`: a text that is new or changed
+  has no mark there and asks for its row. The two tables of forms (`construct.blz`, `foreign_prior.blz`)
+  and the parser have a third of them. Closing it: a row for each, and the list goes.
 - `DEBT(owner-marks-unjudged)` (`src/parser.blz`, `ASTAnnex`): `@owner`, `@owner(noclone)`,
   `@takes(p)`, `displace` and std/'s `__move_out` are parsed and recorded, and no check reads the
   record, so a program that marks a container `@owner` is not yet held to one holder. Closing it is

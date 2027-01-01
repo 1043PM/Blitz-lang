@@ -9,9 +9,9 @@
 # read as the compiler prints them, so one that comes to say something else fails here until its row says how to
 # follow it, and so does a row whose form the text no longer has.
 #
-# Every text of src/ with something in backticks is one of three. A row reads it. Or it gives no advice: no clause
-# of it begins with a word that can be an order, it speaks of no form, and what it quotes is names. Or it is
-# in NOT_FOLLOWED, by its mark, so a new text brings its row, and so does one that is changed. In doubt a text is
+# Every text of src/ with something in backticks is one of four, whatever the name that holds it. A row reads it.
+# Or it gives no advice: no clause of it begins with a word that can be an order, it speaks of no form, and what it
+# quotes is names. Or another test follows it (FOLLOWED_IN). Or it is in NOT_FOLLOWED, by its mark, so a new text brings its row, and so does one that is changed. In doubt a text is
 # there. The conversions of E_ARG_TYPE and E_INT_CONVERT are followed by api_test_advice_followed.sh, and are
 # there all the same. Advice in words alone, with nothing in backticks, is not looked at.
 #
@@ -32,7 +32,7 @@ COMPILER, REPO = sys.argv[1:3]
 NOT_FOLLOWED = {
     'cert_diff.blz': '155b01 18668f 64e5b9 7efa54 9ed897 d2df61',
     'cli_flags.blz': 'ebf501',
-    'codegen.blz': '496ea9 7cc91f 8a2ffe 9635c1 9635c1 97f1f1 a0f7bf a49843 e2ba0e',
+    'codegen.blz': '496ea9 7cc91f 8a2ffe 9635c1 9635c1 97f1f1 a0f7bf a49843 6c40de',
     'codegen_binop.blz': '2533af 3df721 7b6f2c 93a6ab c2d741',
     'codegen_compose.blz': '1e5a01',
     'codegen_extern_names.blz': '8d54bf',
@@ -42,7 +42,7 @@ NOT_FOLLOWED = {
     'codegen_order.blz': 'f2f785',
     'codegen_schemata.blz': 'f312be',
     'codegen_spawn.blz': '40d9a1 993116 9ee395',
-    'codegen_testblock.blz': 'f3ed14',
+    'codegen_testblock.blz': '0d0153',
     'codegen_types.blz': '2aa248',
     'construct.blz': '075de6 0b7337 0c6544 0cb52e 18a1e2 1c341f 1e1c2e 2384ed 260b80 26b10f 29ec8f 319840 319b74 388289 39cdeb 426123 47d467 490f8b '
         '4ded2c 4ec4be 51a23f 53b833 579111 5872e2 5c985d 60006e 63f473 66c2c7 66d7ec 6b40fc 6b85d8 6bb551 6c6c7c 6c9696 6e9166 71cd2c '
@@ -84,7 +84,7 @@ NOT_FOLLOWED = {
         '5bb050 5bb050 5e29d7 5eb2e4 61cdbb 62559b 6536fd 6859ac 6bb4c8 72d91c 7c0ce3 7c977a 7f3b22 80be8b 810c2d 8c9ca9 8e6b29 90472b '
         '917838 96de83 9862c3 9862c3 98f0a5 994d5e 994d5e 994d5e 994d5e 9a3be6 9c25bd 9d2a1f 9f66f6 a6beb1 acbcb1 af5b92 af5d98 afac9a '
         'b091a9 b56abd b6ede4 bbfb94 be52eb bea78c c0b5a6 c219d5 c3381b c40559 c4e873 c75f95 cbf792 d0337e d0ede8 d12edb da3226 da7703 '
-        'e0a45b e87bf2 ec642e ed8e2a f0220b f21c20 f23a22 f2a000 f2b615 f5f00b f6da10 fa2950 faa366 fb9a5a fb9d15 fbb38a fbe70b ffc260',
+        'e0a45b e87bf2 ec642e ed8e2a f0220b f21c20 f23a22 f2b615 f5f00b f6da10 fa2950 faa366 fb9a5a fbb38a fbe70b ffc260',
     'parser_decl.blz': '287889 378740 3b9ab2 43395d 47bd83 506866 6e9408 72cb79 72cb79 732cc9 74fa0a 74fa0a 8a027a 8f75bf 9c3cbd acb6a3 b90146 ca613a '
         'cc581b ce1dd8 d0c4fe dab586 e530ad eb68a5',
     'parser_depth.blz': '920dbf',
@@ -106,7 +106,7 @@ NOT_FOLLOWED = {
     'tc_closure_types.blz': '0e94fd 2766f0 46ac51 8069e7 de3981',
     'tc_cnames.blz': '07b00e 1fd0ca 4a5208 dc4020',
     'tc_compose.blz': '3744c9 770a6b',
-    'tc_const.blz': 'bb1122 c06712',
+    'tc_const.blz': 'c06712',
     'tc_copy.blz': '9e90bf',
     'tc_effects.blz': '09b8f8 2bfcc8 a97f09 bdad1a db360e',
     'tc_error_judge.blz': '33e4ef 3a9541 45bd5b 76896a 77633b 7fe48e 879759',
@@ -120,13 +120,13 @@ NOT_FOLLOWED = {
     'tc_hints.blz': 'b9d355 ba9e32 f1d259',
     'tc_immutability.blz': '487b39',
     'tc_imports.blz': '1998d7 1a0671 2460bd 78becb 9ea131',
-    'tc_intconv.blz': '0de63a 3a7d01 58d6cd 6c0e41 ac74c7 b11f4c c12551 c3c4e7 d26952 dc62d6 e2ec81 f577ee',
+    'tc_intconv.blz': '0de63a 3a7d01 6c0e41 ac74c7 b11f4c c3c4e7 d26952 e2ec81 f577ee',
     'tc_kind_reads.blz': '1f8db4 85972f 95dc23 e9ccd4',
     'tc_members.blz': '08c7e9 19f520 1c2162 2f82d7 470be0 5cb6be 69fccf 712e01 76b322 79406d 998593 ce44c3 d6e671 e778cf fecd79',
     'tc_must_read.blz': '365343 48f194 a53283',
     'tc_operators.blz': '0c6c7c b5c97c ec9b85',
     'tc_overflow.blz': '0de63a 170296 890666 8c119e b67d4c ebc15a fa620e fc771d',
-    'tc_pattern_names.blz': '1b2e0d 1d2662 22dcf2 f83c65',
+    'tc_pattern_names.blz': 'f83c65',
     'tc_protocols.blz': '1ff7c6 21ad65 250564 49428a 729e57 a29f9f a5cdd1 bf5d19 d23713 e076a8',
     'tc_result_fields.blz': '027704 192b4d 2aa491 4e43b8 647da9 7dcd59 81915a 8a666d cdee4a cf873e d38746 e0cae3 ef22a4',
     'tc_templates.blz': '1a09be 2a71c7 45c477 45c477 4f43f0 7bcadd',
@@ -147,6 +147,12 @@ NOT_FOLLOWED = {
         '90391b 94283e 961b9e 9be119 9bf58d 9cb141 9d9aa9 9e6ce4 ab0871 ac35aa ae0ac7 aeafb2 b67686 b69d4d b73a50 b7c004 bb7070 c4cb7f '
         'c5ff70 cf9653 d6f2f6 d7771a dbf041 dd94d3 df0276 e0f01f e4ce5e e61e97 e7e864 eba125 f0dcd8 f4882d f646df fabbc4',
     'verifier.blz': '02b0cd 25a2e1 2f981e 6f1509 95746b 9c4a2b 9c8bfa a8bc22',
+}
+# These texts need a project of several files, or a compiler with no library, and another test has those: it asks for the text by the
+# piece that stands here, and compiles what the text says to write.
+FOLLOWED_IN = {
+    'test/api_test_import_spelling.sh': ['For the one beside this file write `import "./', ' is a file of the package `', 'is a file of two projects here'],
+    'test/api_test_library_place.sh': ['is a module of the standard library', "is missing its `.blz` extension", 'E_PRELUDE_MISSING', 'neither the folder of this compiler, `'],
 }
 DECLS = '''enum PingError
     No
@@ -340,10 +346,26 @@ end
 fn main()''')
 TWO_DEEP = DECLS.replace('HERE', 'mut one: *i64 = &n\n    const two: **i64 = &one\n    mut of = get(1)\n    const res: *Result<i64> = &of\n    HERE')
 BUILDER = DECLS.replace('HERE', 'mut sb = StringBuilder.new(ambient, 8)\n    sb.append("abc")\n    HERE')
+TOLD = 'struct Told\n    r: Result<i64>\nend\n' + DECLS
 PAIRED = 'struct Two\n    a: i64\n    b: i64\nend\n' + DECLS
 SIGNS = DECLS.replace('fn main()', 'const SIX = 6\nfn main()\n    const wide: u64 = 6')
 EACH = 'v.iter().for_each(fn(w: i64)\n    HERE\n    end)'
 REST = 'case _ => println(2)'
+
+def lost(one, two, read='', of='r'):
+    """A Result @one that is written over with @two; @read stands between the two."""
+    first = 'mut r: Result<Told>' if one.startswith('Ok(Told') else 'mut r'
+    return f'{first} = {one}\n    ' + (read + '\n    ' if read else '') + f'r = {two}\n    println({of}.ok)'
+
+
+DEEP = 'Ok(Told { r: get(1) })', 'Ok(Told { r: get(2) })'
+
+
+def read_first(one, two, of, more=''):
+    """The ways to read the Result at @of, a 1, before it is written over; @more is what the program prints at its end."""
+    way = lambda read: lost(one, two, read, of) + f'  //> 1 | true{more}'
+    return {of + '?': way(f'println({of}?)'), of + ' ?? …': way(f'println({of} ?? 3)'), 'match': way(f'match {of}\n        case Ok(w) => println(w)\n        case Error(e) => println(e)\n    end'),
+            of + '.ok': lost(one, two, f'println({of}.ok)', of) + f'  //> true | true{more}'}
 
 
 def own(change, form):
@@ -395,6 +417,26 @@ ROWS = [
         's.toInt()': 'println(s.toInt() ?? 0)  //> 0', 'Result<i64>': TYPE, '?': (TO_RESULT, 'println(s.toInt()?)  //> 9'), '??': 'println(s.toInt() ?? 0)  //> 0', '-> Result<T>': TYPE}, IN_NUMBER),
     ('const w: f64 = s\n    println(w)', {
         's.toFloat()': 'println(s.toFloat() ?? 0.0)  //> 0', 'Result<f64>': TYPE, '?': (TO_RESULT, 'println(s.toFloat()?)  //> 9'), '??': 'println(s.toFloat() ?? 0.0)  //> 0', '-> Result<T>': TYPE}, IN_NUMBER),
+    ('println(1)', {'.blz': NAME, '.': NAME, '..': NAME, './near/others.blz': SAID, 'import "std/math.blz"': (('import "./near/others.blz"\n', 'import "std/math.blz"\n'), 'println(n.max(2))  //> 2'),
+        'import "helpers.blz"': (('import "./near/others.blz"\n', 'import "./near/other.blz"\n'), 'seen(1)  //> 1')}, 'import "./near/others.blz"\n' + DECLS),
+    # A range's end that runs, and a name alone in parentheses.
+    (arms('n', 'case (five()) ..= 9 => println(1)', REST), {'case _ if … >= five(…) =>': arms('n', 'case _ if n >= five() => println(1)', REST) + '  //> 2'}),
+    (arms('spot', 'case Spot { n: (c) } => println(1)', REST), {'(c)': SAID, 'n': NAME, 'n: c': arms('spot', 'case Spot { n: c } => println(c)') + '  //> 1',
+        'case … if x == c =>': arms('spot', 'case Spot { n: x } if x == c => println(x + 1)', REST) + '  //> 2'}),
+    # Two numbers of two signs, neither of them a constant.
+    ('println(n + wide)', {'n + wide': SAID, '-5 < 3': Only('what would be false'), '-5 + 3': Only('what would be false'),
+        'const k: i64 = checked(<the u64 operand>)?': 'const k: i64 = checked(wide)?\n    println(n + k)  //> 7', 'wrapping(...)': 'const k: i64 = wrapping(wide)\n    println(n + k)  //> 7'}, SIGNS),
+    # A Result that is written over before it is read, by where it stands and what it has in it.
+    (lost('get(1)', 'get(2)'), {'_ = r': lost('get(1)', 'get(2)', '_ = r') + '  //> true', **read_first('get(1)', 'get(2)', 'r')}),
+    (lost('get(1)', 'get(2)'), {'_ = r': lost('get(1)', 'get(2)', '_ = r') + '  //> true', **read_first('get(1)', 'get(2)', 'r'), '-> Result<T>': TYPE,
+        'r?': (TO_RESULT, lost('get(1)', 'get(2)', 'println(r?)') + '  //> 1 | true')}, IN_NUMBER),
+    (lost('ping(true)', 'ping(false)'), {'_ = r': lost('ping(true)', 'ping(false)', '_ = r') + '  //> false', 'r?': lost('ping(true)', 'ping(false)', 'r?') + '  //> false',
+        'match': lost('ping(true)', 'ping(false)', 'match r\n        case Ok => println(1)\n        case Error(e) => println(e)\n    end') + '  //> 1 | false',
+        'r.ok': lost('ping(true)', 'ping(false)', 'println(r.ok)') + '  //> true | false'}),
+    (lost('Told { r: get(1) }', 'Told { r: get(2) }', of='r.r'), {
+        '_ = r': lost('Told { r: get(1) }', 'Told { r: get(2) }', '_ = r', 'r.r') + '  //> true', **read_first('Told { r: get(1) }', 'Told { r: get(2) }', 'r.r')}, TOLD),
+    (lost(*DEEP), {'r': NAME, '_ = r': lost(*DEEP, '_ = r') + '  //> true',
+        'match': lost(*DEEP, 'match r\n        case Ok(t) => println(t.r ?? 3)\n        case Error(e) => println(e)\n    end') + '  //> 1 | true'}, TOLD),
     # A name that a pattern binds twice.
     ('match Two { a: 1, b: 2 }\n        case Two { a: x, b: x } => println(x)\n    end', {
         'b: <name>': 'match Two { a: 1, b: 2 }\n        case Two { a: x, b: y } => println(x + y)\n    end  //> 3', 'x': NAME}, PAIRED),
@@ -405,7 +447,7 @@ ROWS = [
         'case _ if x.eq(b) =>': 'const x = s.slice(ambient, 0, 1)\n    ' + arms('x', 'case _ if x.eq(b) => println(3)', REST) + '  //> 2', 'match': NAME, 'b': NAME, 's.slice(ambient, 0, 1)': SAID, '==': NAME}),
     (arms('Told { r: get(1) }', 'case Told { r: 3 } => println(3)', REST), {
         'case Ok(v) =>': arms('Told { r: get(1) }', 'case Told { r } =>\n            match r\n                case Ok(v) => println(v)\n                case Error(e) => println(e)\n            end') + '  //> 1',
-        'case Error(e) =>': PART, 'match': NAME, '3': NAME, '(Told { r: get(1) }).r': Only('the field, as the pattern reads it'), '==': NAME}, 'struct Told\n    r: Result<i64>\nend\n' + DECLS),
+        'case Error(e) =>': PART, 'match': NAME, '3': NAME, '(Told { r: get(1) }).r': Only('the field, as the pattern reads it'), '==': NAME}, TOLD),
     (arms('Held { at: p }', 'case Held { at: 3 } => println(3)', REST), {
         'null': arms('Held { at: p }', 'case Held { at: null } => println(3)', REST) + '  //> 2', 'match': NAME, '*(Held { at: p }).at': 'match *(Held { at: p }).at\n        case Spot { n } => println(n)\n    end  //> 1',
         '3': NAME, '(Held { at: p }).at': Only('the field, as the pattern reads it'), '==': NAME}, 'struct Held\n    at: *Spot\nend\n' + DECLS),
@@ -738,7 +780,7 @@ ROWS = [
         'CannotOpen': NAME, 'enum PingError': SAID, 'load': NAME, 'pub': NAME, '-> Result<i64, PingError>': TYPE, 'Error(PingError.CannotOpen, "cannot open")': ((
             ('Error("cannot open")', 'Error(PingError.CannotOpen, "cannot open")'), ('enum PingError\n', 'pub enum PingError\n    CannotOpen\n'), ('load() -> Result<i64>', 'load() -> Result<i64, PingError>')), 'println(load()?)  //> exit 1: Fatal error propagating to main: cannot open')},
      with_fn('pub fn load() -> Result<i64>', '    return Error("cannot open")', 'end')),
-    ('println(1)', {'.blz': NAME, 'std/arena': SAID, 'import "std/math.blz"': (('import "std/arena"\n', 'import "std/math.blz"\n'), 'println(n.max(2))  //> 2'), 'import "helpers.blz"': (('import "std/arena"\n', 'import "near/other.blz"\n'), 'seen(1)  //> 1'), 'Arena': (('import "std/arena"\n', ''), 'println(1)  //> 1')}, 'import "std/arena"\n' + DECLS),
+    ('println(1)', {'.blz': NAME, 'std/': Only('a folder'), 'std/arena': SAID, 'import "std/math.blz"': (('import "std/arena"\n', 'import "std/math.blz"\n'), 'println(n.max(2))  //> 2'), 'import "helpers.blz"': (('import "std/arena"\n', 'import "near/other.blz"\n'), 'seen(1)  //> 1'), 'Arena': (('import "std/arena"\n', ''), 'println(1)  //> 1')}, 'import "std/arena"\n' + DECLS),
     *[('println(1)', {
         '@extern': NAME, '__blitz_': NAME, '__BLZ_': NAME, '__clo_': NAME, 'pub': NAME, 'Result': NAME, 'ch.send(v)': ((binding + ' performs unsafe\nend\n', 'import "std/concurrency.blz"\n'), 'mut ch: Channel<i64> = Channel.new(ambient, 2)\n    _ = ch.send(3)\n    println(ch.recv(ambient)?)  //> 3'), 'File.openWrite(arena, path)': ((binding + ' performs unsafe\nend\n', 'allow fs path("near/*")\n'), 'mut f = File.openWrite(ambient, "near/written")?\n    f.close()?\n    println(File_exists(ambient, "near/written")?)  //> true'),
         'Arena': NAME, 'arena_alloc': NAME, 'string': NAME, 'String_from': NAME, 'BLZ_LEN': NAME}, binding + ' performs unsafe\nend\n' + DECLS)
@@ -1346,7 +1388,13 @@ def advises(text):
 
 
 said = '\n'.join(' '.join(one.split()) for one in read)
-asked, plain, left = 0, 0, {}
+asked, there, plain, left = 0, 0, 0, {}
+elsewhere = [piece for pieces in FOLLOWED_IN.values() for piece in pieces]
+for test, pieces in FOLLOWED_IN.items():
+    asks = open(f'{REPO}/{test}').read().replace('\\`', '`')
+    for piece in pieces:
+        if piece not in asks:
+            fail(f'{test} asks for no text with {piece!r}, so FOLLOWED_IN is wrong there')
 for path in sorted(glob.glob(REPO + '/src/*.blz')):
     name, doc = path.split('/')[-1], False
     # (std_decls.blz holds numbers in a code of their own, and a `_test` file is no part of the compiler.)
@@ -1364,6 +1412,8 @@ for path in sorted(glob.glob(REPO + '/src/*.blz')):
             longest = max(parts, key=len)
             if len(longest) >= 8 and longest in said and re.search('.{0,300}?'.join(map(re.escape, parts)), said):
                 asked += 1
+            elif any(piece in text.replace('\0', '') or piece in text for piece in elsewhere):
+                there += 1
             elif advises(text):
                 left.setdefault(name, []).append((mark(text), i + 1, text))
             else:
@@ -1381,6 +1431,6 @@ for name in sorted(set(left) | set(NOT_FOLLOWED)):
         fail(f'{gone}: no text of src/{name} without a row has this mark now. Delete it from NOT_FOLLOWED, in test/api_test_hints_followed.sh')
 if failed:
     sys.exit(1)
-print(f'ok: {len(ROWS)} refusals, {sum(map(len, followed.values()))} different forms that they name, and each compiles and prints what its row says; {offered} forms offered in {len(BODIES)} kinds of body, and each compiles there; of {asked + plain + sum(map(len, left.values()))} texts with something in backticks {asked} are read by a row, {plain} give no advice, and {sum(map(len, left.values()))} are followed by nothing')
+print(f'ok: {len(ROWS)} refusals, {sum(map(len, followed.values()))} different forms that they name, and each compiles and prints what its row says; {offered} forms offered in {len(BODIES)} kinds of body, and each compiles there; of {asked + there + plain + sum(map(len, left.values()))} texts with something in backticks {asked} are read by a row, {there} are followed by another test, {plain} give no advice, and {sum(map(len, left.values()))} are followed by nothing')
 ASK
 python3 ask.py "$BLITZC" "$REPO" || exit 1

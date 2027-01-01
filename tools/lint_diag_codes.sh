@@ -161,7 +161,11 @@ scan() {
     function classify(e, f, li, fs, depth, want,    name, j, L, k, v, st, one, rest) {
         if (depth > 24) return "uncoded"
         e = trim(e)
-        if (substr(e, 1, 2) == "f\"") e = substr(e, 2)
+        if (substr(e, 1, 2) == "f\"") {
+            e = substr(e, 2)
+            # What an f-string begins with is how its text begins.
+            if (match(e, /^"\{[a-z_][A-Za-z0-9_]*\}/)) return classify(substr(e, 3, RLENGTH - 3), f, li, fs, depth + 1, want)
+        }
         while (match(e, /^String\.concat\([A-Za-z_][A-Za-z0-9_.]*,[ \t\n]*/)) e = substr(e, RLENGTH + 1)
         if (substr(e, 1, 1) == "\"") {
             if (want == "code") return (e ~ /^"(E_[A-Z0-9_]+|[A-Z][0-9][0-9][0-9](-[A-Z]+)?)"/) ? "coded" : "uncoded"
@@ -606,6 +610,16 @@ fn led(a: *Arena, msg: string, more: string) -> string
     return more.concat(a, msg)
 end
 
+fn shown(a: *Arena, msg: string, n: string) -> string
+    mut m: string = said(a, n)
+    m = f"{m} and {msg}"
+    return m
+end
+
+fn shown_bad(a: *Arena, msg: string) -> string
+    return f"{msg} and more"
+end
+
 fn keep(b: *Buf, msg: string)
     b.msgs.push("E_KEPT: ".concat(b.arena, msg))
     b.olds.push(msg)
@@ -628,13 +642,15 @@ fn sites(p: *Parser, a: *Arena, b: *Buf, r: Row, o: OldRow)
     Parser_error(p, moved(a, b.msgs[0], "x"))
     Parser_error(p, moved_bad(a, b.olds[0], "x"))
     Parser_error(p, led(a, "E_LED: x", "in y: "))
+    Parser_error(p, shown(a, "two", "x"))
+    Parser_error(p, shown_bad(a, "two"))
     Parser_error(p, no_such_builder(a))
     Parser_error(p, p.current.lexeme)
     Parser_lexError(p, p.current.lexeme)
 end
 EOF
     got="$(scan "" "$tmp/built.blz" | awk -F'\t' '$1 == "uncoded" { print $4 }' | sed 's/(.*//' | tr '\n' ' ')"
-    want="half over perhaps n in_two_bad of_old_row moved_bad led no_such_builder p.current.lexeme "
+    want="half over perhaps n in_two_bad of_old_row moved_bad led shown_bad no_such_builder p.current.lexeme "
     if [ "$got" != "$want" ]; then
         echo "self-test: FAILED — of the built messages these were refused: '$got' (want '$want')"
         exit 1
