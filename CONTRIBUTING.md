@@ -157,8 +157,9 @@ request.<!-- INTENT --> Nobody merges or pushes to `master` by hand.<!-- INTENT 
 ## Licensing of contributions
 
 By opening a pull request you agree your contribution is licensed under
-`Apache-2.0 WITH LLVM-exception`, the same terms as the rest of the repo.<!-- CLAIM(contrib-license) --> That
-is Apache §5's default, stated here for convenience.<!-- CLAIM(contrib-s5) -->
+`Apache-2.0 WITH LLVM-exception` and the Blitz Exception for Generated Code that
+[LICENSE](LICENSE) adds, the same terms as the rest of the repo.<!-- CLAIM(contrib-license) --> Apache §5
+puts it under the License by default; the sentence above adds the two exceptions.<!-- CLAIM(contrib-s5) -->
 
 **There is no CLA and no DCO sign-off.**<!-- CLAIM(contrib-no-cla) --> The licence text already answers the
 inbound question, which is why `Apache-2.0` is used rather than a shorter licence
