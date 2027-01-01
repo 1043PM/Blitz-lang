@@ -3,7 +3,7 @@
 #
 # The same expressions, nested, of the numbers at the ends of every integer type and one past them, stand in
 # every place that a constant goes to: a const with no type, a slot of each type, the operand beside a value of each
-# type, a side of a comparison, an argument, a template's instance, a float's slot. Python's integers say
+# type, a side of a comparison, an argument, an f-string, a template's instance, a float's slot. Python's integers say
 # the value, and the place whether it is refused: a slot and a typed operand by their type, a place
 # with none where no i64 and no u64 holds it. Every refusal is the typechecker's, at the line, once. The compiler
 # worked a body's out in an i64: `x < 18446744073709551615 - 1`, of a u64, was a CodegenError, and
@@ -102,6 +102,8 @@ def places(i, text, v):
     yield 'body', f'operand {t}', f'const c_{i} = v_{NAMES[t, x]} {op} {text}', f'c_{i}', there and fits(v, t), there and compare(op, x, v)
     yield 'body', f'operand {t}', f'const d_{i} = {text} {bits} v_{NAMES[t, x]}', f'd_{i}', there and fits(v, t), there and exact(bits, v, x)
     yield 'body', 'argument', f'mut e_{i} = "."', text, there and held(v), v
+    yield 'body', 'text', f'mut g_{i} = "."', f'f"{{{text}}}"', there and held(v), v
+    yield 'body', 'text', f'mut p_{i} = "."', f'f"{{{text}:<1}}"', there and held(v), v
     yield 'body', f'instance {t}', f'const f_{i} = beside<{t}>(v_{NAMES[t, x]}, {text})', f'f_{i}', there and fits(v, t), there and x == v
     wide, w = expression(2)
     yield 'top', 'two', f'const H_{i} = {text} {op} {wide}', f'H_{i}', there and w is not None, there and w is not None and compare(op, v, w)
@@ -122,7 +124,7 @@ def program(part, told):
         if n in told:
             continue
         where, place, line, name = c[:4]
-        if place == 'argument':
+        if place in ('argument', 'text'):
             line, name = f'println({name})', None
         (top if where == 'top' else body).append((line, n))
     lines = HEAD + [f'const {n}: {t} = {"(-9223372036854775807 - 1)" if v == low("i64") else v}' for (t, v), n in NAMES.items()]

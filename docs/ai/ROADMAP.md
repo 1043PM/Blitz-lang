@@ -247,8 +247,11 @@ refused too: what is judged is the form.
   1844674407370955161. Declare the two as `i64`. The operation is refused also where its result was right.
 - **An expression of literals has one exact value**, in a body as at the top level (#2055), and its type is that of
   the place where it goes: `5 > -9223372036854775808` was false in a body. A program that compiled changes in these
-  ways. Beside a narrower value a shift of literals is of that type, as a number is: `c + (1 << 6)` on a `u8` of 200
-  stops, as `c + 64` does, where it was 264, and `c | (1 << 8)` is `E_CONST_RANGE`, as `c | 256` is.
+  ways. Beside a narrower value a shift of literals is of that type, as a lone literal is, under every
+  operator: `c + (1 << 6)` on a `u8` of 200 stops, as `c + 64` does, where it was 264, and `n - (1 << 3)` on a `u32`
+  of 3, which was -5; `const w: i64 = c + (1 << 6)` is `E_WIDENED_OP`; and one that the type does not hold is
+  `E_CONST_RANGE`, in `c | (1 << 8)`, `n < (1 << 40)` and `n & (1 << 31)` on an `i32` alike. For the wide result,
+  widen the value first (`const d: i64 = c`, then `d + (1 << 6)`).
   `v.iter().fold(1 + 2, fn(a, b) return a / 2 end)` into an `f64` is worked out in `f64`, as `fold(3, …)` is, and was
   in `i64`. So its `%`, which was 3 for `fold(10 + 1, …)`, is `T044`. And a template's instance whose type does not
   hold the constant beside it is refused, as `x < 18446744073709551615 - 1` on an `i64`. And a number that no integer
