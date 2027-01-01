@@ -68,10 +68,13 @@ REPO="$(cd "$(dirname "$0")/.." && pwd)"
 #   Diag_with_context(     a buffered template diagnostic replayed with its
 #                          context; the message was coded at the site that
 #                          first reported it, which this lint scans
+#   Parser_no_library(     builds "E_PRELUDE_MISSING: …", the one message that a
+#                          compile, an `@extern` header, `graph` and `mutate` give
+#                          where there is no library (src/parser.blz)
 #   p.current.lexeme       only as Parser_lexError's message: the text of an
 #                          Invalid token, coded where the lexer makes it — and
 #                          `Lexer_makeToken(…, TokenType.Invalid, …)` is scanned
-BUILDERS='ForeignPrior_ Parser_reservedWordMsg( Parser_expectedMsg( TraceMode_unknown( TC_trace_target_problem( Diag_with_context( p.current.lexeme'
+BUILDERS='ForeignPrior_ Parser_reservedWordMsg( Parser_expectedMsg( TraceMode_unknown( TC_trace_target_problem( Diag_with_context( Parser_no_library( p.current.lexeme'
 
 # scan <reported> <file.blz>... -> "<status>\t<file>:<line>\t<callee>\t<message expr>"
 # per site. Every file named is EVIDENCE — read for the locals, parameter call

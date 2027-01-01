@@ -28,7 +28,7 @@ TMP="$(mktemp -d "${TMPDIR:-/tmp}/blitz_self_answer_test.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 T="$TMP/up/tree"
 mkdir -p "$T/tools" "$T/src" "$TMP/answers"
-cp -R "$REPO/std" "$T/std"
+cp -R "$REPO/std" "$REPO/lib" "$T/"
 cp "$REPO/tools/self_emit.sh" "$REPO/tools/fanout.sh" "$REPO/tools/blzc.sh" "$REPO/tools/peak_run.c" "$T/tools/"
 cp "$BLITZC" "$TMP/cc"
 cat > "$T/src/main.blz" <<'B'

@@ -102,7 +102,8 @@ SIZE='pub fn Kit_size(s: string) -> i64
 end'
 BREAK_MSG='this is a break on the 0.9 line: move `Blitz_version()` to the next line, or restore the signature'
 
-mkdir -p "$FX/std" "$FX/src"
+# (The library is std/ and lib/: a tree without both is none.)
+mkdir -p "$FX/std" "$FX/src"; ln -s "$REPO/lib" "$FX/lib"
 set_version "0.9.0"
 kit "$SIZE"
 regen                                   # the first record starts frozen
@@ -237,7 +238,7 @@ fi
 # ── 8. the historical case: String_length retired on the 0.8 line (ab3594cb) ─
 # The repository's own std/, as it would have been recorded when 0.8 was
 # released — with `String_length` — and then as it is now.
-rm -rf "$FX" && mkdir -p "$FX/src" && cp -R "$REPO/std" "$FX/std" && rm -f "$FX/std/surface.txt"
+rm -rf "$FX" && mkdir -p "$FX/src" && ln -s "$REPO/lib" "$FX/lib" && cp -R "$REPO/std" "$FX/std" && rm -f "$FX/std/surface.txt"
 grep -q '^pub fn String_length(' "$FX/std/string.blz" && fail "8: std/string.blz declares String_length again — this case needs another retired name"
 set_version "0.8.0"
 printf '\npub fn String_length(s: string) -> i64\n    return s.length\nend\n' >> "$FX/std/string.blz"
@@ -276,7 +277,7 @@ command -v busybox >/dev/null 2>&1 && busybox awk 'BEGIN{}' >/dev/null 2>&1 \
 
 
 # ── 10. a re-spelling is not a break; a changed pointer type is ──────────────
-rm -rf "$FX" && mkdir -p "$FX/src" && cp -R "$REPO/std" "$FX/std" && rm -f "$FX/std/surface.txt"
+rm -rf "$FX" && mkdir -p "$FX/src" && ln -s "$REPO/lib" "$FX/lib" && cp -R "$REPO/std" "$FX/std" && rm -f "$FX/std/surface.txt"
 set_version "0.9.0"
 cat > "$FX/std/kit.blz" <<'KIT'
 // A module of the fixture's std/.
@@ -308,7 +309,7 @@ check_bad "10 (a pointer element became a value)" "changed: std/kit.blz fn Kit_f
     "now: (*Arena, Vec<KitNode>, HashMap<string, *KitNode>) -> **KitNode" "$BREAK_MSG"
 
 # ── 11. a closure type's signature, and a baseline recorded without one ─────
-rm -rf "$FX" && mkdir -p "$FX/std" "$FX/src"
+rm -rf "$FX" && mkdir -p "$FX/std" "$FX/src" && ln -s "$REPO/lib" "$FX/lib"
 set_version "0.9.0"
 count_kit() {  # $1 = the closure parameter's type
     cat > "$FX/std/kit.blz" <<KIT
@@ -370,7 +371,7 @@ if command -v git >/dev/null 2>&1; then
 fi
 
 # ── 12. a field more in a struct ─────────────────────────────────────────────
-rm -rf "$FX" && mkdir -p "$FX/std" "$FX/src"
+rm -rf "$FX" && mkdir -p "$FX/std" "$FX/src" && ln -s "$REPO/lib" "$FX/lib"
 set_version "0.9.0"
 box() {  # $1 = KitBox's fields, `;` between them; $2 = what else the module declares
     { printf '// A module of the fixture std/.\npub struct KitBox\n'; printf '%s\n' "$1" | tr ';' '\n'
@@ -429,7 +430,7 @@ cmp -s <(awk '/^\[baseline\]/,/^\[current\]/' "$FX/std/surface.txt") <(awk '/^\[
     || fail "12: the baseline was rewritten"
 
 # ── 13. kinds of errors ──────────────────────────────────────────────────────
-rm -rf "$FX" && mkdir -p "$FX/std" "$FX/src"
+rm -rf "$FX" && mkdir -p "$FX/std" "$FX/src" && ln -s "$REPO/lib" "$FX/lib"
 set_version "0.9.0"
 kinds() {  # $1 = KitError's members; $2 = Kit_open's return type; $3 = KitMode's members; $4 = LateError's
     { printf '// A module of the fixture std/.\npub enum KitError\n'; printf '    %s\n' $1
@@ -470,7 +471,7 @@ check_ok "13 (a kind of an enum that the set has whole)"
 if command -v git >/dev/null 2>&1; then
     # The repository's std/, and one of its private functions bound to C; which one is asked of the
     # compiler, so that the case doesn't end with a name.
-    rm -rf "$FX" && mkdir -p "$FX/src" && cp -R "$REPO/std" "$FX/std" && rm -f "$FX/std/surface.txt"
+    rm -rf "$FX" && mkdir -p "$FX/src" && ln -s "$REPO/lib" "$FX/lib" && cp -R "$REPO/std" "$FX/std" && rm -f "$FX/std/surface.txt"
     set_version "0.9.0"
     BOUND="$(sed -nE 's/^fn ([A-Za-z0-9_]+)\(.*/\1/p' "$FX/std/string.blz" | while read -r n; do
         printf 'fn %s(a: i64) -> i64 return a end\nfn main()\nend\n' "$n" > "$TMP/one.blz"

@@ -237,7 +237,7 @@ def run(blitzc, case, form=None, **more):
         if case in ABLATED: env["BLITZ_ABLATE"] = ABLATED[case]
         if case == OF_THE_COMPILER:      # (Copies: a link leads to this tree. `lc_unkept.blz` is what tells the compiler's.)
             env.update(BLITZ_HOME=tmp, BLITZ_UNKEPT_HANDLES="1")
-            shutil.copytree(os.path.join(REPO, "std"), os.path.join(tmp, "std"))
+            for d in ("std", "lib"): shutil.copytree(os.path.join(REPO, d), os.path.join(tmp, d))
             os.mkdir(os.path.join(tmp, "src"))
             shutil.copy(os.path.join(REPO, "src/lc_unkept.blz"), os.path.join(tmp, "src"))
             at = (shutil.copy(at[0], os.path.join(tmp, "src/main.blz")), tmp)

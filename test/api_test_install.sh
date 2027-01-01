@@ -177,13 +177,16 @@ OUT=$(blz home 2>&1) || fail "blz home failed" "$OUT"
 [ "$OUT" = "$S/clean/prefix/share/blitz/$V" ] || fail "blz home printed '$OUT', not the installed version's directory"
 [ -f "$OUT/docs/ai/CARD.md" ] || fail "the install has no docs/ai/CARD.md under blz home ($OUT)"
 
-# A std/ folder of the directory it is run from is read instead of the install's.
-# EVIDENCE(launcher-anywhere): with an empty std/ where it is run, the same program does not compile
+# A std/ folder of the directory it is run from is not read in place of the install's.
+# EVIDENCE(launcher-anywhere): outside the checkout, with an empty std/ where it is run and with one whose module is no module, the program prints what it did
 mkdir -p "$W/own/std"
 cp "$W/hello.blz" "$W/own/hello.blz"
 OUT=$(cd "$W/own" && env -i PATH="/usr/bin:/bin" HOME="$S/clean/home" TMPDIR="$W" "$BLZ" run hello.blz 2>&1) \
-    && fail "an empty std/ where blz is run was passed over" "$OUT"
-grep -q "std/error.blz" <<< "$OUT" || fail "the failure does not name the std file it looked for" "$OUT"
+    || fail "an empty std/ where blz is run was read in place of the install's" "$OUT"
+[ "$OUT" = "hello from blitz" ] || fail "with an empty std/ where blz is run the program printed something else" "$OUT"
+printf 'not a module\n' > "$W/own/std/string.blz"
+OUT=$(cd "$W/own" && env -i PATH="/usr/bin:/bin" HOME="$S/clean/home" TMPDIR="$W" "$BLZ" run hello.blz 2>&1) \
+    || fail "a std/string.blz where blz is run was read in place of the install's" "$OUT"
 
 # ── BLITZ_VERSION names a release that is not the latest ─────────────────────
 older="$GOOD/releases/download/v0.0.1"

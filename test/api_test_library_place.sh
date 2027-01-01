@@ -54,7 +54,8 @@ cp "$P/src/lib.blz" "$P/src/mine.blz" "$P/"; cp "$P/src/lib.blz" "$TMP/else/"
 for f in lib.blz src/lib.blz "$P/lib.blz"; do
     at "$P" "$REPO" "$BLITZC" run "$f" l.c
     says "import \"std/math.blz\" in $f, where the project has that file, is not refused" ".blz:1: E_IMPORT_TWO_FILES: \`std/math.blz\` is a module of the standard library"
-    grep -qF 'write `import "./std/math.blz"`' <<< "$OUT" || bad "the refusal in $f does not say how to name the project's file" "$OUT"
+    line=./std/math.blz; [ "$f" != src/lib.blz ] || line=../std/math.blz
+    grep -qF "write \`import \"$line\"\`" <<< "$OUT" || bad "the refusal in $f does not say how to name the project's file" "$OUT"
 done
 for f in mine.blz src/mine.blz; do
     at "$P" "$REPO" "$BLITZC" run "$f" m.c
@@ -63,6 +64,38 @@ done
 # Beside the file, from another folder.
 at "$TMP/else" "$REPO" "$BLITZC" run "$P/lib.blz" l.c
 says "the file beside the program is no second meaning from another folder" "E_IMPORT_TWO_FILES"
+# The line that the refusal gives reaches the file from any folder: it goes from the importing file's.
+mkdir -p "$P/src/deep"; cp "$P/src/lib.blz" "$P/src/deep/"
+at "$P" "$REPO" "$BLITZC" run src/deep/lib.blz l.c
+LINE=$(grep -oE 'write `import "[^"]*"' <<< "$OUT" | sed 's/.*"\(.*\)"/\1/')
+sed 's/sqrt()/sqrt())\n    println(mine()/' "$P/src/lib.blz" | sed "s#std/math.blz#$LINE#; /sqrt/d" > "$P/src/deep/lib.blz"
+for from in "$P src/deep/lib.blz" "$TMP $P/src/deep/lib.blz" "$P/src/deep lib.blz"; do
+    at "${from%% *}" "$REPO" "$BLITZC" run "${from#* }" l.c
+    takes "the line that the refusal in src/deep/lib.blz gives, \"$LINE\", does not reach the project's file from ${from%% *}"
+done
+# Every spelling of one importer has one answer: by its bare name, with a dot, whole, and by a link to a file elsewhere.
+ln -s ../else/lib.blz "$P/l.blz"; ln -s ../../else/lib.blz "$P/src/l.blz"; ln -s p "$TMP/linked"
+for f in l.blz ./l.blz "$P/l.blz" src/../l.blz src/l.blz ./src/l.blz "$P/src/l.blz" "$TMP/linked/lib.blz" "$TMP/linked/src/lib.blz"; do
+    at "$P" "$REPO" "$BLITZC" run "$f" l.c
+    says "$f, in a project with that file, is compiled with the library's" "E_IMPORT_TWO_FILES"
+done
+# Without its extension the path is refused for that, and the message says what the whole one means here.
+for line in std/math std.math; do
+    printf 'import "%s"\n\nfn main()\n    println(4.0.sqrt())\nend\n' "$line" > "$P/ext.blz"
+    at "$P" "$REPO" "$BLITZC" run ext.blz x.c
+    says "import \"$line\" does not say how to name the project's file" 'write `import "./std/math.blz"`'
+    [ "$line" != std/math ] || says "import \"$line\" is not refused for its extension" "E_IMPORT_EXT: import path 'std/math' is missing its \`.blz\` extension"
+done
+printf 'import "std/math"\n\nfn main()\n    println(4.0.sqrt())\nend\n' > "$TMP/else/ext.blz"
+at "$TMP/else" "$REPO" "$BLITZC" run ext.blz x.c
+says "import \"std/math\", where the library alone has it, lost its fix" "is missing its \`.blz\` extension — write \`import \"std/math.blz\"\`"
+# The folder std/ itself is no module, and neither is a file there that is no `.blz`.
+touch "$P/std/surface.txt"
+for line in std/ std/surface.txt; do
+    printf 'import "%s"\n\nfn main()\nend\n' "$line" > "$P/ext.blz"
+    at "$P" "$REPO" "$BLITZC" run ext.blz x.c
+    grep -q "module of the standard library" <<< "$OUT" && bad "import \"$line\" is answered as a module's"
+done
 # A path with `..` in it names no module: this one is the project's, though the library's tree has such a file too.
 UP="$TMP/up"; mkdir -p "$UP/std" "$TMP/uphome"; cp -r "$REPO/std" "$REPO/lib" "$TMP/uphome/"
 printf 'pub fn whose() -> i64\n    return 1\nend\n' > "$TMP/uphome/zed.blz"
@@ -140,7 +173,9 @@ package a.blz std/../std/zed.blz OWN OWN
 package a.blz std/own.blz OWN OWN
 package sub/a.blz std/zed.blz LIBRARY LIBRARY
 package sub/a.blz ../std/zed.blz OWN OWN
-package sub/a.blz ./std/zed.blz $NO $NO
+package sub/a.blz ./std/zed.blz LIBRARY LIBRARY
+package a.blz ./std/own.blz OWN OWN
+package sub/a.blz ./std/own.blz $NO $NO
 clone a.blz std/zed.blz LIBRARY LIBRARY
 clone a.blz ./std/zed.blz LIBRARY LIBRARY
 clone a.blz sub/../std/zed.blz LIBRARY LIBRARY
@@ -165,10 +200,41 @@ rm -f "$AT/m.c"; at "$AT" "$H" "$BLITZC" run main.blz m.c
 takes "a package that means the library's std/zed.blz is refused for the project's"
 grep -q 'it is the LIBRARY' "$AT/m.c" 2>/dev/null || bad "a package that means the library's std/zed.blz takes the project's"
 rm "$AT/std/zed.blz"
+# In a package without that file a path with a dot means the library's too, as it did up to 0.13.2; never the project's.
+AT="$G/package"; mv "$AT/.blitz/pkg/foo-1.0.0/std" "$AT/away"; mkdir -p "$AT/std"; cp "$G/project/std/zed.blz" "$AT/std/"
+for line in ./std/zed.blz std/../std/zed.blz std/./zed.blz std/zed.blz; do
+    printf 'import "%s"\n\npub fn ask() -> string\n    return who()\nend\n' "$line" > "$AT/.blitz/pkg/foo-1.0.0/a.blz"
+    printf 'import "foo/a.blz"\n\nfn main()\n    println(ask())\nend\n' > "$AT/main.blz"
+    rm -f "$AT/m.c"; at "$AT" "$H" "$BLITZC" run main.blz m.c
+    takes "a package's import \"$line\", which it has no file for, is refused"
+    grep -q 'it is the LIBRARY' "$AT/m.c" 2>/dev/null || bad "a package's import \"$line\" does not mean the library's"
+done
+rm "$AT/std/zed.blz"; mv "$AT/away" "$AT/.blitz/pkg/foo-1.0.0/std"
+# A package is one where `.blitz`, or its folder, is a link to a folder of another name.
+printf 'import "std/zed.blz"\n\npub fn ask() -> string\n    return who()\nend\n' > "$AT/.blitz/pkg/foo-1.0.0/a.blz"
+cp "$AT/.blitz/pkg/foo-1.0.0/a.blz" "$AT/.blitz/pkg/foo-1.0.0/sub/b.blz"
+printf 'import "foo/a.blz"\n\nfn main()\n    println(ask())\nend\n' > "$AT/main.blz"
+for way in .blitz .blitz/pkg .blitz/pkg/foo-1.0.0; do
+    mv "$AT/$way" "$G/kept"; ln -s "$G/kept" "$AT/$way"
+    for from in "$AT main.blz" "$AT ./main.blz" "$G/away $AT/main.blz"; do
+        rm -f "$AT/m.c"; at "${from%% *}" "$H" "$BLITZC" run "${from#* }" "$AT/m.c"
+        takes "a package's own std/zed.blz is refused where $way is a link, from ${from%% *}"
+        grep -q "it is the program.s OWN" "$AT/m.c" 2>/dev/null || bad "a package's own std/zed.blz is not the package's where $way is a link"
+    done
+    rm "$AT/$way"; mv "$G/kept" "$AT/$way"
+done
+# ... and a path that only goes through that folder is no package's.
+printf 'import "std/zed.blz"\n\nfn main()\n    println(who())\nend\n' > "$G/project/two.blz"; mkdir -p "$G/project/.blitz/pkg/x-1"
+for f in .blitz/pkg/../../two.blz .blitz/pkg/x-1/../../../two.blz; do
+    at "$G/project" "$H" "$BLITZC" run "$f" m.c
+    says "$f is taken for a package's file" "$TWO"
+done
+rm -r "$G/project/.blitz"
 # A copy of the module is the module however two files of one program write it: each declaration is there once.
-AT="$G/clone"
+# The last of them is found from the working directory, and not beside the file that writes it.
+AT="$G/clone"; mkdir -p "$AT/vendor/std"; cp "$AT/std/zed.blz" "$AT/vendor/std/"
 for one in std/zed.blz ./std/zed.blz ../clone/std/zed.blz; do
-    for two in std/zed.blz ../std/zed.blz ../sub/../std/zed.blz; do
+    for two in std/zed.blz ../std/zed.blz ../sub/../std/zed.blz vendor/std/zed.blz; do
         printf 'import "%s"\n\npub fn ask() -> string\n    return who()\nend\n' "$one" > "$AT/a.blz"
         printf 'import "%s"\n\npub fn also() -> string\n    return who()\nend\n' "$two" > "$AT/sub/b.blz"
         printf 'import "a.blz"\nimport "sub/b.blz"\n\nfn main()\n    println(ask())\n    println(also())\nend\n' > "$AT/main.blz"
@@ -239,6 +305,17 @@ says "a BLITZ_HOME that holds no std/ was answered with another library" "E_PREL
 at "$T" "$TMP/none" "$BLITZC" run "$P/a.blz" "$P/a.c"
 says "the working directory's std/ answered for a BLITZ_HOME that holds none" "E_PRELUDE_MISSING"
 
+# One half of the runtime is no library, wherever it is, and the message says which half is not there.
+mkdir "$TMP/half"; cp -r "$REPO/std" "$TMP/half/"
+at "$P" "$TMP/half" "$T/build/blitzc" run a.blz a.c
+says "a BLITZ_HOME that holds std/ alone was taken for the library" "BLITZ_HOME is \`$TMP/half\`, which holds no lib/preamble.h"
+at "$P" "$TMP/none" "$T/build/blitzc" run a.blz a.c
+says "the message does not name what a BLITZ_HOME lacks" "BLITZ_HOME is \`$TMP/none\`, which holds no std/"
+for how in "mutate a.blz" "graph dump a.blz" "cert a.blz" "verify a.blz"; do
+    at "$P" "$TMP/half" "$T/build/blitzc" $how
+    says "$how, with no library, is not refused for it" "E_PRELUDE_MISSING"
+done
+
 # ── lib/ is the same tree's ──────────────────────────────────────────────────
 mkdir "$P/lib"; printf '#error "the lib/ of the project"\n' > "$P/lib/preamble.h"
 printf 'fn one() -> i64\n    return 1\nend\n\nfn main()\n    println(one())\nend\n' > "$P/patch.blz"
@@ -248,6 +325,17 @@ H=$(python3 -c 'import json, sys; print([d["hash"] for d in json.loads(sys.argv[
 at "$P" - "$T/build/blitzc" graph patch patch.blz --op "replace fn:one expect=$H payload=new.txt"
 takes "graph patch compiled the C against the project's folder lib/"
 grep -q "return 2" "$P/patch.blz" || bad "the patch was not applied" "$OUT"
+
+# ── A project's clauses are its own, in a folder that it calls std/ too ──────
+for d in std other; do
+    mkdir -p "$TMP/m_$d/$d"
+    printf 'pub fn dbl(n: i64) -> i64\n    require n > 0\n    ensure result == n * 2\n    return n * 2\nend\n' > "$TMP/m_$d/$d/own.blz"
+    printf 'import "%s/own.blz"\n\nfn main()\n    println(dbl(2))\nend\n' "$d" > "$TMP/m_$d/a.blz"
+    at "$TMP/m_$d" "$REPO" "$BLITZC" mutate a.blz --fresh --json
+    python3 -c 'import json, sys; c = json.loads(sys.argv[1])["clauses"]; print(len(c)); print(json.dumps(c).replace("std/own.blz", "other/own.blz"))' "$OUT" > "$TMP/m_$d.txt" 2>&1
+done
+[ "$(head -1 "$TMP/m_other.txt")" = 2 ] || bad "mutate does not report the two clauses of a project's module" "$(cat "$TMP/m_other.txt")"
+cmp -s "$TMP/m_std.txt" "$TMP/m_other.txt" || bad "mutate leaves out the clauses of a project's std/own.blz"
 
 [ "$BAD" = 0 ] || { echo "$BAD wrong"; exit 1; }
 echo "PASS: the library is the compiler's own, from any working directory"

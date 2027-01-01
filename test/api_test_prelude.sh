@@ -72,6 +72,8 @@ printf '[package]\nname = "curline"\nversion = "0.1.0"\nblitz = "%s"\n' "$OWN" >
 HOME_DIR="$TMP/home"
 mkdir -p "$HOME_DIR/std"
 cp "$REPO"/std/*.blz "$HOME_DIR/std/"
+# (A library is both halves: std/ and lib/.)
+ln -s "$REPO/lib" "$HOME_DIR/lib"
 cat > "$HOME_DIR/std/fmtnoimport.blz" <<'EOF'
 pub fn Fmt_greet(arena: *Arena, name: string) -> string
     return f"hello {name}"

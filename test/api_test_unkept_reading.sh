@@ -91,7 +91,7 @@ out=$( (cd "$TMP/user" && BLITZ_HOME="$REPO" BLITZ_UNKEPT_HANDLES=1 "$BLITZC" ru
 
 # ── 3. A tree whose std/ the compile reads: the reading on, and said ───────
 mkdir -p "$TMP/tree/src"
-cp -R "$REPO/std" "$TMP/tree/std"
+cp -R "$REPO/std" "$REPO/lib" "$TMP/tree/"
 write_unsafe "$TMP/tree/src/main.blz"
 : > "$TMP/tree/src/lc_unkept.blz"
 out=$( (cd "$TMP/tree" && BLITZ_HOME="$TMP/tree" "$REPO/tools/blzc.sh" "$BLITZC" run src/main.blz "$TMP/tree/out.c") 2>&1 ); rc=$?
@@ -121,7 +121,7 @@ out=$( (cd "$TMP/tree" && BLITZ_HOME="$TMP/tree" "$REPO/tools/blzc.sh" "$BLITZC"
 
 # ── 4. A copy of the compiler's tree builds ─────────────────────────────────
 mkdir -p "$TMP/copy"
-cp -R "$REPO/src" "$REPO/std" "$TMP/copy/"
+cp -R "$REPO/src" "$REPO/std" "$REPO/lib" "$TMP/copy/"
 out=$( (cd "$TMP/copy" && BLITZ_HOME="$TMP/copy" "$REPO/tools/blzc.sh" "$BLITZC" run src/main.blz "$TMP/copy/out.c") 2>&1 ); rc=$?
 [ "$rc" -eq 0 ] && [ -s "$TMP/copy/out.c" ] || fail "a copy of the compiler's tree does not build through tools/blzc.sh" "$out"
 grep -q '^note: unkept-reading: ' <<< "$out" || fail "the compiler's self-compile is silent about the widened reading" "$out"

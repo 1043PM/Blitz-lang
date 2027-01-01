@@ -3,7 +3,7 @@
 set -euo pipefail
 BLITZC="$1"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-export BLITZ_HOME="$SCRIPT_DIR"
+export BLITZ_HOME="$SCRIPT_DIR/.."
 
 OUT=$(echo '{"mode": "full", "source": "test/test_performs.blz"}' | "$BLITZC" api 2>/dev/null)
 

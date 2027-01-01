@@ -99,8 +99,14 @@ right form. A wrong one is mended in this line, even where a program with it ran
   with the rights that only the library has. A program with a file that a module of the library is named
   like, `std/math.blz`, imports it as `./std/math.blz` (`E_IMPORT_TWO_FILES`), and a path with a
   `.` or `..` in it is never looked for under `$BLITZ_HOME`. In an installed package the file beside the
-  importing one is the package's own. A checkout's own `./blitz.sh` works on that checkout's `std/`,
+  importing one is the package's own, and `./std/x.blz` with no such file is the library's, as before. A
+  `BLITZ_HOME` counts only with both `std/` and `lib/`. A checkout's own `./blitz.sh` works on that checkout's `std/`,
   whatever `BLITZ_HOME` says, and so does each of its scripts (`tools/lint_own_tree.py`).
+- **What an import names doesn't depend on how its file is spelled** (#2278). A folder `foo` beside a program
+  stood in for the package `foo` that its `blitz.toml` declares and its lock pins, where the program was
+  compiled by a path (`src/main.blz`) and not by its bare name; and from a folder below, `main.blz` had no
+  project. A declared package comes before every folder now, and the project is looked for up to the top of
+  the tree. The program's own folder of that name is `import "./foo/x.blz"`.
 
 **`0.13.2` is the first version released from this repository.** Its language is that of `0.13.1`: a program means the
 same in both. `v0.13.1` is a tag with no release, because its check failed on GitHub's machine, in a test that took the

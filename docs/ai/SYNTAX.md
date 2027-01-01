@@ -3937,8 +3937,8 @@ implements exactly one line, the `0.MINOR` of its version (`blz --version`): a
 line is a promise about `std/`'s surface as well, and the next line is free to
 break the last one's. So a project whose manifest names any other line — the
 previous one included — is **`E_PRELUDE_LINE`**, naming the line this compiler
-implements; a compiler that cannot find its `std/` (a `$BLITZ_HOME` that holds
-none, or none in the tree it lies in) is **`E_PRELUDE_MISSING`**. Either
+implements; a compiler that cannot find its library (a `$BLITZ_HOME` without
+`std/` and `lib/`, or none in the tree it lies in) is **`E_PRELUDE_MISSING`**. Either
 is an environment error and is reported alone: the file's own text is not
 parsed against a prelude that did not load.
 
@@ -3983,18 +3983,20 @@ directory has no say in it, so a program is checked against the same library whe
 it is compiled, and a folder that a project calls `std` stands in for no part of it.
 Where the program has a file of that name too, beside the importing file or under the
 working directory that holds it, the line has two meanings and is
-**`E_IMPORT_TWO_FILES`**: `import "./std/X"` is the program's.
+**`E_IMPORT_TWO_FILES`**, which gives the line for the program's: `import "./std/X"`,
+or `"../std/X"` from a folder below.
 
 - **In an installed package** the file beside the importing one is the package's own, and the
   line is no error: a package can't be mended where it is installed, and means the same when the
-  library gains a module of that name. The file has no right of the library's.
+  library gains a module of that name. The file has no right of the library's. And `./std/X` with
+  no such file there is the library's module, as it was up to `0.13.2`.
 - **A copy is the module.** A file `std/X` with the same bytes as the library's is the library's,
   by whatever path it is written, so a program that reaches both has each declaration once.
 
 Any other path tries four roots in order, taking the first that exists on disk ([src/parser.blz](../../src/parser.blz), `Parser_import_resolution`):
 
-1. **Source-relative** — `<dir(importing-file)>/X`. Lets a project lay out helpers next to the importing module without depending on CWD. From `<project>/src/main.blz`, `import "helpers.blz"` resolves to `<project>/src/helpers.blz`.
-2. **Package root** — when `X`'s first segment names a package in `blitz.lock`, resolves to `.blitz/pkg/<name>-<locked-version>/<rest>`. A locked package name beats an incidental CWD directory of the same name (dependency-confusion guard). Fires only inside a project (a `blitz.toml` found by walking up from the importing file); emits `N003`–`N006` for a declared-but-uninstalled dep, a stale cache, an undeclared import, or a `..` sub-path escaping the package.
+1. **A declared package** — when the importing file's own `blitz.toml` names `X`'s first segment in `[deps]` or `[deps.paths]`, resolves to `.blitz/pkg/<name>-<locked-version>/<rest>`, or to the path given. No folder of that name stands in for it, beside the file or in the working directory (dependency-confusion guard); the project's own is `import "./X"`. `N003` where it isn't installed, `N004` for a stale cache, `N006` for a `..` that leaves the package. A project is a `blitz.toml` found by walking up from the importing file, to the top of the tree: which one it is doesn't depend on the working directory, nor on how the file is spelled (`main.blz`, `../p/main.blz`, whole, by a link).
+2. **Source-relative** — `<dir(importing-file)>/X`. Lets a project lay out helpers next to the importing module without depending on CWD. From `<project>/src/main.blz`, `import "helpers.blz"` resolves to `<project>/src/helpers.blz`. A name that `blitz.lock` alone has is a dependency's dependency: a folder of the file's own of that name is its own, and with none the import is `N005`.
 3. **CWD-relative** — `X` as written. Matches the Blitz repo's own self-imports (`import "src/lexer.blz"` from `src/parser.blz` resolves to `<repo>/src/lexer.blz` when invoked from the repo root).
 4. **`$BLITZ_HOME`-relative** — `<$BLITZ_HOME>/X` when the env var is set. Not for an `X` with a `.` or `..` in it: it is the program's, or `E_IMPORT_NOT_FOUND`, whose message gives `import "std/X"` where the library has that module.
 

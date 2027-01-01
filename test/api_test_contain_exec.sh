@@ -68,7 +68,7 @@ fail() { echo "FAIL: $*"; exit 1; }
 # The std/ the programs compile against: the tree's.
 H="$TMP/home"
 mkdir -p "$H"
-cp -r "$REPO/std" "$H/std"
+cp -r "$REPO/std" "$REPO/lib" "$H/"
 [ "$(grep -c '^@exec(program)' "$H/std/process.blz")" = 2 ] || fail "std/process.blz does not mark Command.new and Process_rawStart @exec(program)"
 
 # What the programs below say of the program they start: how it ended (its
