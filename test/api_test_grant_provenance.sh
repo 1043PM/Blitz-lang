@@ -142,7 +142,7 @@ end
 fn main()
 end
 EOF
-rejects pubwipe "pubwipe.blz:2: E_GRANT_UNMARKED: \`t\` is a parameter of the \`pub\` function 'wipe' and reaches the path parameter of 'File_remove' as it came in; a \`pub\` function's marks are its published surface, so they are written — mark \`t\` with @path(t)"
+rejects pubwipe "pubwipe.blz:2: E_GRANT_UNMARKED: \`t\` is a parameter of the \`pub\` function 'wipe' and reaches the path parameter of 'File_remove' as it came in; a \`pub\` function's marks are its published surface, so they are written — mark \`t\` with \`@path(t)\`"
 
 # A host is judged the same way.
 cat > "$DIR/host.blz" <<'EOF'
@@ -156,7 +156,7 @@ end
 fn main()
 end
 EOF
-rejects host "mark \`h\` with @host(h)"
+rejects host "mark \`h\` with \`@host(h)\`"
 
 # One parameter carries one grant kind: reaching a path and a host is refused.
 cat > "$DIR/conflict.blz" <<'EOF'

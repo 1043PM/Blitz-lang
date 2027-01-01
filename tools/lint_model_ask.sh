@@ -44,7 +44,7 @@ src = sys.argv[1]
 sys.path.insert(0, sys.argv[2])
 import lc_model_source as source
 MODULES = {"src/" + m + ".blz" for m in "vir vir_clo lc_model lcm_ask lcm_split lcm_values lcm_reach lcm_renew lcm_ways lcm_note lcm_again error_kinds scc lc_order lc_text parser ty diag_ablate".split()}
-SOME = {"src/arena_hint.blz": (r"\b(?:ArenaHint_\w+|ARENA_\w+)", {"ARENA_KILL_OP", "ArenaHint_from_caller"}), "src/tc_call.blz": (r"\b(?:TC_\w+|TypeChecker\w*)", {"TC_is_print_family"}),
+SOME = {"src/arena_hint.blz": (r"\b(?:ArenaHint_\w+|ARENA_\w+)", {"ARENA_KILL_OP"}), "src/tc_call.blz": (r"\b(?:TC_\w+|TypeChecker\w*)", {"TC_is_print_family"}),
         "src/lifetime_checker.blz": (r"\b(?:LifetimeChecker\w*|LC_\w+)", {"LC_expr_text", "LC_clone_text"})}
 FUNCTIONS = {"parser.blz": {"Parser_name_at": None}, "diag_ablate.blz": {"Switch_fault": "Lcm_new"}}      # By whom, where it is one.
 MAKERS = {"Ask_new": {"Vir_run"}, "Ask_anew": {"LcmAgain_group", "LcmAgain_asksAgain"}, "Ask_ofNotes": {"LcmAgain_group"}, "Ask_ofNobody": {"Ask_ofNotes", "LcmAgain_alone"}}

@@ -92,7 +92,22 @@ def second_step(text, made, t):
     return f'checked({made} ?? 0) ?? 0' if 'That i64 goes into the slot by `checked(n)`' in text else f'{made} ?? 0'
 
 
+def taken(a, t, m):
+    """The value of the Result `a`, and what the rest of the text says to do with it."""
+    held = next(kind for kind, (name, _) in VALUES.items() if name == a)[len('Result<'):-1]
+    value = f'({a} ?? {default(held)})'
+    rest = m.split('The value is then', 1)
+    if len(rest) == 1:
+        return [value]
+    if 'by `checked(n)`' in rest[1] and '.toInt()' not in rest[1]:
+        return [f'checked({value}) ?? 0']
+    # Where no conversion is told, the text only says that the two types differ.
+    forms = next((forms for sign, forms in ADVICE if sign in rest[1]), None)
+    return forms(value, t, rest[1]) if forms else []
+
+
 ADVICE = [
+    ('is a value OR an error', taken),
     ('Say which conversion you mean: `checked(', lambda a, t, m: [f'checked({a}) ?? 0', f'wrapping({a})']),
     ('an integer may be none of them.', lambda a, t, m: [f'checked({a}) ?? Kind.A']),
     ('`s.toInt()`', lambda a, t, m: [second_step(m, f'{a}.toInt()', t)]),

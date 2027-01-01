@@ -607,7 +607,7 @@ end
 BLZ
 OUT=$("$BLITZC" run top.blz out.c 2>&1) && fail "three \`pub\` functions with kinds and no set compile"
 for want in 'hint: Write `-> Result<i64, LowError>`.' \
-            'hint: `Hidden` is private, so this signature can'"'"'t name it: declare it `pub enum Hidden`' \
+            'hint: `Hidden` is private, so this signature can'"'"'t name what the Error is of: declare `pub enum Hidden` and write `-> Result<i64, Hidden.Deep>`' \
             'hint: Write `-> Result<i64, LowError>`, and at the top of the file `import "low/kinds.blz"`.'; do
     case "$OUT" in *"$want"*) ;; *) fail "no '$want' in: $OUT" ;; esac
 done

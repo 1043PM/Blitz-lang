@@ -119,6 +119,7 @@ UNSHOWN = {
     "event": "asked only while the graph behind `goes` and `unseen` is made, whose answers a walk notes whole",
     "reaches": "asked only by the pass over the program's ways (src/lcm_ways.blz), after the walks: no part of what one says",
     "called": "asked only by the pass over the program's ways (src/lcm_ways.blz), after the walks: no part of what one says",
+    "leaves": "asked only by the walk that writes a refused program's texts, which isn't replayed (src/lcm_again.blz)",
 }
 DROPS = {
     "apart": FIRST, "sum": FIRST, "text": FIRST,
