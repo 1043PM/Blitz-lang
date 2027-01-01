@@ -758,6 +758,11 @@ struct ASTAnnex
     // holds on; codegen emits the operation without those tests in the exact
     // and `checked` modes (CodeGen_emit_ovf_binop).
     ovf_decided: i64
+    // The exact value of an integer expression of literals, as decimal text: one whatever type it goes to. Written where its
+    // type is asked (TC_untyped_int_ty), read through ASTNode_const_value.
+    const_value: string
+    // On a shift of literals: its count is an integer that the compiler knows, which names a top-level const.
+    known_count: bool
     // On an OverflowForm: the integer type its value is converted to, fixed by
     // the TYPECHECKER from the slot the form flows into (TC_ovf_set_target) —
     // `u8` for `const b: Result<u8> = checked(n)` with an i64 `n`. Null when
@@ -816,6 +821,11 @@ struct ASTAnnex
     // by the typechecker, read by codegen through ASTNode_c_name; a message,
     // a stop and a trace name the binding by its lexeme.
     c_name: string
+    // On a pattern that names a value: the comparison its arm makes of it, `value
+    // == pattern`, judged as any `==` (TC_check_pattern_value). It is no part of
+    // the tree: the walk over the integer rules alone reads it, through
+    // ASTNode_tested.
+    tested: *ASTNode
 end
 
 @doc(
@@ -876,6 +886,12 @@ const MUT_SITE_RETURN: i64 = 4
 const MUT_SITE_REMOVE: i64 = 5
 const MUT_SITE_ENTRY: i64 = 6
 const MUT_SITE_ROOT: i64 = 7
+
+// The comparison that an arm makes of the pattern @node (ASTAnnex.tested); null for every other node.
+fn ASTNode_tested(node: *ASTNode) -> *ASTNode
+    if node == null or node.annex == null return null end
+    return node.annex.tested
+end
 
 // The node's annex, allocated on first write: every record at its default.
 // Has every value that the `match` @field(m) takes an arm (ASTAnnex.complete)?
@@ -1138,6 +1154,12 @@ fn ASTNode_ovf_decided(node: *ASTNode) -> i64
     return node.annex.ovf_decided
 end
 
+// The exact value of @field(node), an integer expression of literals whose type was asked (ASTAnnex.const_value), or "".
+fn ASTNode_const_value(node: *ASTNode) -> string
+    if node == null or node.annex == null return "" end
+    return node.annex.const_value
+end
+
 // The tokens of a closure in a clause, as written; "" on every other node.
 fn ASTNode_written(node: *ASTNode) -> string
     if node.annex == null return "" end
@@ -1352,10 +1374,13 @@ end
 fn ASTNode_literal_type_name(arg: *ASTNode) -> string
     if arg == null return "" end
     if arg.type == NodeType.UnaryOp and arg.lexeme.eq("-")
-        return ASTNode_literal_type_name(arg.right)
+        const of: string = ASTNode_literal_type_name(arg.right)
+        if of.eq("u64") return "i64" end
+        return of
     end
     if arg.type == NodeType.NumberLiteral
         if Lexer_lexemeIsFloat(arg.lexeme) return "f64" end
+        if Lexer_lexemeIsWide(arg.lexeme) return "u64" end
         return "i64"
     end
     if arg.type == NodeType.StringLiteral return "string" end
@@ -1878,6 +1903,13 @@ fn ASTNode_is_rest_arm(arm: *ASTNode) -> bool
     return arm != null and arm.scope.eq(REST_ARM)
 end
 
+// In a struct pattern's field, does @fv bind a name — is it a bare one, and no value's (`true`, `false`, `null`,
+// or a member the typechecker has written flat)?
+fn ASTNode_pattern_binds(fv: *ASTNode) -> bool
+    if fv == null or fv.type != NodeType.Identifier or ASTNode_member(fv).length > 0 return false end
+    return fv.lexeme.eq("true") == false and fv.lexeme.eq("false") == false and fv.lexeme.eq("null") == false
+end
+
 // Does the struct pattern @field(pat) take every value of its struct: is each
 // field it names bound, at every depth, and none compared?
 fn ASTNode_pattern_takes_all(pat: *ASTNode) -> bool
@@ -1885,7 +1917,7 @@ fn ASTNode_pattern_takes_all(pat: *ASTNode) -> bool
     for i in 0 .. pat.children.length
         const f: *ASTNode = pat.children[i]
         if f == null or f.type != NodeType.FieldInit or f.left == null return false end
-        if f.left.type != NodeType.Identifier and ASTNode_pattern_takes_all(f.left) == false return false end
+        if ASTNode_pattern_binds(f.left) == false and ASTNode_pattern_takes_all(f.left) == false return false end
     end
     return true
 end
@@ -1938,7 +1970,7 @@ fn AST_push_pattern_bindings(pat: *ASTNode, name: string, found: *Vec<*ASTNode>)
         if fld.type != NodeType.FieldInit or fld.left == null continue end
         if fld.left.type == NodeType.FunctionCall
             AST_push_pattern_bindings(fld.left, name, found)
-        elif fld.left.type == NodeType.Identifier and (name.length == 0 or fld.left.lexeme.eq(name))
+        elif ASTNode_pattern_binds(fld.left) and (name.length == 0 or fld.left.lexeme.eq(name))
             found.push(fld.left)
         end
     end
@@ -2049,7 +2081,7 @@ fn AST_scope_walk_pattern(pat: *ASTNode, target: *ASTNode, clo: *ASTNode, name: 
         const f: *ASTNode = pat.children[i]
         if f == null or f.type != NodeType.FieldInit
             if AST_scope_walk(f, target, clo, name, found) return true end
-        elif f.left != null and f.left.type != NodeType.Identifier and AST_scope_walk_pattern(f.left, target, clo, name, found)
+        elif ASTNode_pattern_binds(f.left) == false and AST_scope_walk_pattern(f.left, target, clo, name, found)
             return true
         end
     end
@@ -4852,12 +4884,17 @@ fn Parser_skipBlockBody(p: *Parser)
 end
 
 // Does a pattern that reads a place begin at p.current: a name, and a dot after it? A type's name begins with a
-// capital letter (E_TYPE_NAME), so `s.v` is the field that it is in an expression, and `Grade.High` a member.
+// capital letter (E_TYPE_NAME), so `s.v` is the field that it is in an expression, and `Grade.High` a member. A member
+// has none of its own, so `S.i.v` is a field, whatever `S` begins with.
 fn Parser_at_place(p: *Parser) -> bool
-    if Parser_check(p, TokenType.Identifier) == false or Parser_names_type(p.current.lexeme) return false end
+    if Parser_check(p, TokenType.Identifier) == false return false end
     mut lx: Lexer = p.lexer
     const t: Token = Lexer_nextToken(&lx)
-    return t.type == TokenType.Operator and t.lexeme.eq(".")
+    const dot: bool = t.type == TokenType.Operator and t.lexeme.eq(".")
+    if dot == false or Parser_names_type(p.current.lexeme) == false return dot end
+    if Lexer_nextToken(&lx).type != TokenType.Identifier return false end
+    const next: Token = Lexer_nextToken(&lx)
+    return next.type == TokenType.Operator and next.lexeme.eq(".")
 end
 
 // The pattern that begins with a place (Parser_at_place), read as the expression that it is.
@@ -4865,7 +4902,7 @@ fn Parser_parsePlace(p: *Parser) -> *ASTNode
     const v: *ASTNode = Parser_parsePrimary(p)
     if Parser_check_depth(p, v)
         const r: *ASTNode = AST_runs_in_pattern(v)
-        if r != null Parser_report_pattern_call(p, "", r) end
+        if r != null Parser_report_pattern_call(p, "", r, "==") end
     end
     return v
 end
@@ -5018,7 +5055,7 @@ fn Parser_parsePayloadBinding(p: *Parser, pattern: *ASTNode) -> *ASTNode
             Parser_advance(p)
         end
     end
-    const prior: string = ForeignPrior_message(p.arena, PriorSite.PayloadBinding, trigger)
+    const prior: string = ForeignPrior_always(ForeignPrior_message(p.arena, PriorSite.PayloadBinding, trigger))
     const bn: string = Parser_payloadBindName(p, pattern)
     mut here: string = " — here, write `".concat(p.arena, Parser_patternText(pattern)).concat(p.arena, "(").concat(p.arena, bn).concat(p.arena, ")`")
     if trigger.eq(",") and names.length > 1
@@ -5080,22 +5117,29 @@ fn AST_runs_in_pattern(v: *ASTNode) -> *ASTNode
     return AST_runs_in_pattern(v.right)
 end
 
-// E_PATTERN_CALL where the pattern @field(v) of the field @field(name) runs something. An arm's own pattern
-// has no @field(name), and is asked where it is a struct pattern in parentheses, or a call that would be read as one.
+// E_PATTERN_CALL where the pattern @field(v) of the field @field(name) runs something, or where an arm's own
+// pattern does, which has no @field(name).
 fn Parser_refuse_pattern_call(p: *Parser, name: string, v: *ASTNode)
-    if name.length == 0 and ASTNode_is_struct_pattern(v) == false return end
     if Parser_check_depth(p, v) == false return end
     const r: *ASTNode = AST_runs_in_pattern(v)
-    if r != null Parser_report_pattern_call(p, name, r) end
+    if r == null return end
+    // The end of a range is no value that the arm asks to be equal.
+    mut op: string = "=="
+    if v.type == NodeType.BinaryOp and v.lexeme.eq("..=")
+        op = "<="
+        if AST_runs_in_pattern(v.left) != null op = ">=" end
+    end
+    Parser_report_pattern_call(p, name, r, op)
 end
 
 // E_PATTERN_CALL for @field(r), which runs in the pattern of the field @field(name), or in an arm's own where that is "".
-fn Parser_report_pattern_call(p: *Parser, name: string, r: *ASTNode)
+// The arm asks @field(op) of the value and it.
+fn Parser_report_pattern_call(p: *Parser, name: string, r: *ASTNode, op: string)
     mut what: string = "…"
     if r.type == NodeType.FunctionCall what = r.lexeme.concat(p.arena, "(…)") end
     mut m: string = "E_PATTERN_CALL: a pattern holds values and names, and nothing that runs. "
     if name.length == 0
-        m = m.concat(p.arena, "Ask it in a guard: `case _ if … == ").concat(p.arena, what)
+        m = m.concat(p.arena, "Ask it in a guard: `case _ if … ").concat(p.arena, op).concat(p.arena, " ").concat(p.arena, what)
         Parser_errorLine(p, m.concat(p.arena, " =>`."), r.line)
         return
     end
@@ -5182,6 +5226,8 @@ fn Parser_parseMatchStmt(p: *Parser) -> *ASTNode
         // literals are stored, so codegen can dispatch on shape alone). Each
         // field-pattern is either a literal (compared) or an identifier (bound).
         mut pattern: *ASTNode = null
+        // In braces, whose fields are asked one by one: `Point {}` has the shape of a call.
+        mut braced: bool = false
         if Parser_at_place(p)
             pattern = Parser_parsePlace(p)
         elif Parser_check(p, TokenType.Identifier)
@@ -5212,8 +5258,14 @@ fn Parser_parseMatchStmt(p: *Parser) -> *ASTNode
                         Parser_expect(p, ":")
                         // Parse the field-pattern. Use Parser_parsePrimary so `|`
                         // (or-pattern) and `=>` are left for the outer match loop.
+                        const wrapped: bool = Parser_check(p, TokenType.Operator) and p.current.lexeme.eq("(")
                         fld_value = Parser_parsePrimary(p)
                         Parser_refuse_pattern_call(p, fld_name, fld_value)
+                        // The parentheses leave no node, and `(n + 1)` reads the `n` outside: which one is meant isn't there to see.
+                        if wrapped and ASTNode_pattern_binds(fld_value)
+                            const arena: *Arena = p.arena
+                            Parser_errorLine(p, f"E_SYNTAX: `({fld_value.lexeme})` in the field `{fld_name}` is a name alone, and a name there binds the field's value. Write `{fld_name}: {fld_value.lexeme}` to bind it; to compare with a value of that name, bind another and ask in the guard, `case … if x == {fld_value.lexeme} =>`", fld_line)
+                        end
                     end
                     mut fld_init: *ASTNode = ASTNode.new(p.arena, NodeType.FieldInit, fld_name, fld_line)
                     fld_init.left = fld_value
@@ -5223,12 +5275,12 @@ fn Parser_parseMatchStmt(p: *Parser) -> *ASTNode
                     end
                 end
                 pattern = struct_pat
+                braced = true
             else
                 pattern = Parser_patternName(p, ident_lex, ident_line)
             end
         else
             pattern = Parser_parsePrimary(p)
-            Parser_refuse_pattern_call(p, "", pattern)
         end
         // Range pattern `<lit> ..= <lit>`. Wrap as BinaryOp with lexeme "..="
         // so codegen recognizes the shape and lowers to (x >= A && x <= B).
@@ -5241,6 +5293,7 @@ fn Parser_parseMatchStmt(p: *Parser) -> *ASTNode
             range_node.right = hi
             pattern = range_node
         end
+        if braced == false Parser_refuse_pattern_call(p, "", pattern) end
         
         // Check for optional payload variable: case Pattern(payload_var) =>
         if Parser_check(p, TokenType.Operator) and p.current.lexeme.eq("(")
@@ -5275,7 +5328,6 @@ fn Parser_parseMatchStmt(p: *Parser) -> *ASTNode
                 alt = Parser_patternName(p, alt_lex, alt_line)
             else
                 alt = Parser_parsePrimary(p)
-                Parser_refuse_pattern_call(p, "", alt)
             end
             // Null: no expression began here, which Parser_parsePrimary has
             // reported. The or-pattern ends, and the head is abandoned below.
@@ -5298,6 +5350,7 @@ fn Parser_parseMatchStmt(p: *Parser) -> *ASTNode
                 alt_range.right = alt_hi
                 alt = alt_range
             end
+            Parser_refuse_pattern_call(p, "", alt)
             // Or-pattern alternative payload binding `| Variant(x)`, stored
             // in alt->left. The arm body sees ONE binding sourced from
             // whichever variant matched (codegen emits a tag-dispatched

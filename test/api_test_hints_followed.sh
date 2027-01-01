@@ -149,6 +149,7 @@ fn may_have(n: i64) -> Result<*i64>
     return Error(PingError.No, "no")
 end
 fn main()''')
+SIGNS = DECLS.replace('fn main()', 'const SIX = 6\nfn main()\n    const wide: u64 = 6')
 EACH = 'v.iter().for_each(fn(w: i64)\n    HERE\n    end)'
 REST = 'case _ => println(2)'
 OK, FAILED = 'case Ok(w) => println(w)', 'case Error(e) => println(e)'
@@ -156,6 +157,20 @@ OK, FAILED = 'case Ok(w) => println(w)', 'case Error(e) => println(e)'
 # A pair in place of a form is a change of the declarations, `old` to `new`, with the form. The third, where there
 # is one, is the program around the statement.
 ROWS = [
+    # A name that a pattern binds twice.
+    ('match Two { a: 1, b: 2 }\n        case Two { a: x, b: x } => println(x)\n    end', {'b: <name>': 'match Two { a: 1, b: 2 }\n        case Two { a: x, b: y } => println(x + y)\n    end', 'x': None}, 'struct Two\n    a: i64\n    b: i64\nend\n' + DECLS),
+    # A pattern of another type than what it is compared with (T044), by what that is.
+    (arms('true', 'case 3 => println(3)', REST), {'3': None, 'true': None, '==': None}),
+    (arms('s', 'case b => println(3)', REST), {'case _ if s.eq(b) =>': arms('s', 'case _ if s.eq(b) => println(3)', REST), 'b': None, 's': None, '==': None}),
+    (arms('s.slice(ambient, 0, 1)', 'case b => println(3)', REST), {'case _ if x.eq(b) =>': 'const y = s.slice(ambient, 0, 1)\n    ' + arms('y', 'case _ if y.eq(b) => println(3)', REST), 'match': None, 'b': None, 's.slice(ambient, 0, 1)': None, '==': None}),
+    (arms('Told { r: get(1) }', 'case Told { r: 3 } => println(3)', REST), {'case Ok(v) =>': arms('Told { r: get(1) }', 'case Told { r } =>\n            match r\n                case Ok(w) => println(w)\n                case Error(e) => println(e)\n            end'), 'case Error(e) =>': None, 'match': None, '3': None, '(Told { r: get(1) }).r': None, '==': None}, 'struct Told\n    r: Result<i64>\nend\n' + DECLS),
+    (arms('Held { at: p }', 'case Held { at: 3 } => println(3)', REST), {'null': arms('Held { at: p }', 'case Held { at: null } => println(3)', REST), 'match': None, '*(Held { at: p }).at': None, '3': None, '(Held { at: p }).at': None, '==': None}, 'struct Held\n    at: *Spot\nend\n' + DECLS),
+    ('const q: Kind = checked(1) ?? Kind.A', {'Kind.B': 'const q: Kind = Kind.B', '1': None}),
+    # Two constants, or a constant and a value, that meet in a type which doesn't hold one of them.
+    ('println(wide == SIX)', {'const SIX: u64 = 6': (('const SIX = 6', 'const SIX: u64 = 6'), 'println(wide == SIX)'),
+        'wide == SIX': None, '-5 < 3': None, '-5 + 3': None, 'SIX': None}, SIGNS),
+    ('println(BEFORE)', {'i64': (('const SIZE: u64', 'const SIZE: i64'), 'println(BEFORE)'),
+        'OFF >= SIZE': None, 'OFF': None}, DECLS.replace('fn main()', 'const OFF: i64 = -5\nconst SIZE: u64 = 10\nconst BEFORE: bool = OFF >= SIZE\nfn main()')),
     # A Result that nobody reads, or that is read as its value.
     ('const got: i64 = ping(false) ?? 0\n    println(got)', {
         'ping(false)?': 'ping(false)?', 'if const Error(e) = ping(false) … end': 'if const Error(e) = ping(false) println(e) end',

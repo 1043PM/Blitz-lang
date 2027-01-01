@@ -751,7 +751,7 @@ other. Full design + rationale:
 V08.
 
 ### Match — extended patterns
-Beyond union variants, `match` accepts five additional pattern shapes. All compose with each other and with the `case _` wildcard.
+Five more arm shapes. All compose with each other and with the `case _` wildcard.
 
 ```blitz
 union Shape
@@ -851,6 +851,8 @@ Exhaustiveness rules:
 - An unguarded `case _` matches everything, so it is the LAST arm: an arm after it can never run and is **`E_ARM_UNREACHABLE`**. A statement after a `match` whose every arm leaves the block can never run either, and is **`E_UNREACHABLE`** ([SYNTAX.md](SYNTAX.md) "A statement that can never run is refused"): no defensive `return` after it. Nor can one after a call of a function that never returns, `die("no")` or `serve()`, where that call is the whole statement: its cleanup is a `defer`, written before it. Where the call's value is used, `serve()?`, `_ = serve()` or `const n = area()`, its signature is believed, and what follows is accepted: a function that says `-> i64` or `-> Result<void>` promises that it can come back, whatever its body does today.
 
 Or-payload rules (A1b): bindings are all-or-nothing across `|` (if the primary binds, every alternative must bind), the name must be identical everywhere (the arm body sees ONE binding), and every alternative's payload type must equal the primary's — `case Mixed.Num(x) | Mixed.Tag(x)` with `i64` vs `string` payloads is a typecheck error ("the binding must have ONE type — refactor as separate case arms").
+
+**A pattern that names a value is the right operand of a `==`**, in an arm and in a struct pattern's field alike, and is asked what that operator asks: `case p` on `v` is refused where `v == p` is, by the same diagnostic. So `case L.A` on a `K` is **`T044`**, `case K.A` on a `*K` **`T055`** (write `match *p`), a `case 300` on a `u8` and a signed const on a `u64` are refused as beside `==`, and a struct, a union and a `Vec` have no pattern of their whole value. A text is the exception: a string literal, or a top-level const that holds one, is compared by its bytes; ask of any other in the guard, `case _ if s.eq(other) =>`. A pattern binds a name once. In a field, and in `Ok(…)`, a bare name binds, a top-level const's as well, so `case Point { x: MAX } =>` takes every value: the test is a guard, `case Point { x } if x == MAX =>`. A union's variant and a Result's `Ok` / `Error` open a value and are arms of their own: in a field they are **`E_PATTERN_CALL`**; bind the field and match it.
 
 **No rest `..`, no `@` binding, no string/f64 range patterns — by design, not gaps.** A struct pattern already ignores unlisted fields, so `case Point { x: 0 }` matches a 3-field `Point` without testing `y`/`z` — Blitz patterns are non-exhaustive by design, so `..` is never required (the Rust prior). To name the whole scrutinee, bind it before the match: `const p = get_point()` then `match p { case Point { x: 0 } => /* use p */ }` — clearer than `p @ Point {...}`. Both `..` and `@` would be a redundant second way (Golden Rule #6). **Range patterns stay integer-only** (`..=` on i64): Rust *removed* float patterns from the language (NaN/precision make float matching a footgun), and no mainstream language has string-range patterns — there is no AI prior to serve. The canonical form for both is a **guarded wildcard arm**, with `String_cmp` (lexicographic, memcmp semantics, `std/string.blz`) as the string ingredient:
 
@@ -1450,8 +1452,9 @@ build: `+ - *`, unary `-`, `/` and `%` (a zero divisor, `MIN / -1`), `<<` (a
 count of at least the width, a shifted-out bit, a negative count) and `>>` (a
 negative count). The stop prints `overflow: <expression> at <file>:<line>` on
 stderr and exits non-zero — a defect, not an `Error`, so no `+` is an invisible
-`?` (R63 D1/D2). A constant expression (`5 * 1000000000`) is folded at
-compile time and checked there (`E_CONST_RANGE`), never at runtime.
+`?` (R63 D1/D2). An expression of literals (`5 * 1000000000`) has one exact
+value, worked out at compile time, which has to fit where it goes
+(`E_CONST_RANGE`): the slot, or the other operand's type.
 
 Two expression forms say what an integer operation does instead when its exact
 result does not fit its type. They govern the operators and conversions **written
@@ -1513,12 +1516,31 @@ integer conversion is allowed only when it preserves every value — narrower to
 wider of one signedness, unsigned to a STRICTLY wider signed type (`u8` → `i64`).
 Anything else is **`E_INT_CONVERT`**, naming both fixes; a constant is judged by
 its value (`const b: u8 = 255` is fine, `300` is `E_CONST_RANGE`). An enum's value is
-an `i64` here, and the same forms convert it, `wrapping(k)`. Into an enum only `checked(n)`
-converts, an Error where no member has the value:
+an `i64` here, and the same forms convert it, `wrapping(k)`.
+The way into an enum is below:
 
 ```blitz,fails
 fn to_u8(n: i64) -> u8
     return n               // ❌ E_INT_CONVERT — write wrapping(n), or return Result<u8> via checked(n)
+end
+```
+
+**An enum's values are its members**, so a constant that is none goes into no slot of its type:
+`const k: Level = 7` and `-1` are `E_INT_CONVERT`, which names the members. A float is `T047`,
+as in an integer's slot. `checked(n)`
+asks a value that the run gives, and is an `Error(NumberError.OutOfRange)` where no member has it;
+there is no `wrapping` into an enum, whatever is in it. Write the member, `Level.High`, where a constant is one: line
+0.14 refuses the number (#2055), and an integer that nothing asked. The other way is free,
+`const i: i64 = Level.High`.
+
+```blitz
+enum Level
+    Low
+    High
+end
+
+fn level_of(n: i64) -> Result<Level>
+    return checked(n)      // "enum: n is no member of Level at <file>:<line>" where it is none
 end
 ```
 
@@ -1527,8 +1549,8 @@ signedness and meet in a type that cannot hold both (`u64` vs `i64` — where
 `-5 < 3` was false) is **`E_MIXED_SIGN`**; and `const p: u64 = a * b` on two
 `u32` — a `u32` multiplication widened only AFTER it overflowed — is
 **`E_WIDENED_OP`**: widen an operand first (`const wa: u64 = a`, then `wa * b`).
-A constant expression that overflows is `E_CONST_RANGE` everywhere, locals
-included.
+A constant whose value its place does not hold is `E_CONST_RANGE` everywhere, in a
+body as at the top level.
 
 A form with nothing to govern is an error, not a no-op the reader has to rule
 out: **`E_OVF_NOOP`** (no integer operator, chain's `sum()` or value-changing conversion inside —
@@ -4821,15 +4843,24 @@ unary `-`/`not`, arithmetic/bitwise/comparison operators, and references to
 other global consts (order-independent, cycles rejected with `E_CONST_CYCLE`).
 A const holds its value **at its type**, and a const that reads it reads that
 value: after `const H: f64 = 7`, `H / 2` is the f64 `3.5`, and an `f32` const
-read anywhere is its f32-rounded value. An unannotated const has the type of
+read anywhere is its f32-rounded value. Literals alone give an `i64`, or a `u64`
+where only that holds the value. An unannotated const has the type of
 its initializer, as a local `const` does (`const U = F` on an `f32` `F` is an
-`f32`).
+`f32`). An operation is performed in the type of its operands, whatever the
+slot: after `const N: u8 = 200`, `const M: i64 = N * 2` is `E_CONST_RANGE`.
+Declare `N` an `i64`, or let it have no annotation.
 
 ```blitz
 const ARENA_DEFAULT: i64 = 64 * 1024
 const MAX_RETRIES = 3                      // inferred, like local const
 const RETRY_BUDGET = MAX_RETRIES * 2       // const-ref + folding
 const DEFAULT_HOST: string = "localhost"
+const TOP_LEVEL = Level.High               // an enum's member is a constant: a Level
+
+enum Level
+    Low
+    High
+end
 ```
 
 Consts flow everywhere an expression does — and into three literal-only

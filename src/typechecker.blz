@@ -133,6 +133,14 @@ import "src/types_again.blz"
 import "src/binding_probe.blz"
 import "src/ty.blz"
 
+// What is refused, the line it is at, and the hint beside it, if there is one. What the folder of constants has to refuse
+// is kept in this form (TypeChecker_const_error).
+struct ConstRefusal
+    text: string
+    line: i64
+    hint: string
+end
+
 @doc(
     purpose: "Mutable state threaded through the whole semantic-analysis pass."
     why: "Holds the global type registries (structs/machines/enums/unions/generics), the current lexical scope chain, the effect/capability context of the function being visited, `ambient`-legality flags (@field(current_fn_is_allocs) @field(with_arena_depth)), the Program root for L007's cross-type field walk, and the L006 definite-assignment slate (@field(da_names) @field(da_assigned)). @field(errors) collects diagnostics in JSON mode; @field(has_error) gates the pipeline."
@@ -386,6 +394,13 @@ struct TypeChecker
     // declaration's walk moves on, so one table serves every declaration.
     d4_locals: HashMap<string, i64>
     d4_gen: i64
+    // An enum's member is a number of the constant that is folded: it is asked of an enum's slot (TC_no_member).
+    folds_members: bool
+    // What the folder of constants refused and nobody told yet (TypeChecker_const_error).
+    const_errors: Vec<ConstRefusal>
+    // The operator check is on the comparison an arm makes of its pattern
+    // (TC_check_pattern_value), which its message says.
+    in_pattern: bool
     d4_binds: ASTWalk
     // The walk of the passes that read each node of a body for the calls it makes.
     every: ASTWalk
@@ -670,6 +685,8 @@ fn TypeChecker_new(arena: *Arena, is_json_mode: bool) -> TypeChecker
         global_consts: GlobalConstRegistry.new(arena, 32),
         d4_locals: HashMap.new(arena, 256),
         d4_gen: 0,
+        folds_members: false,
+        const_errors: Vec.new(arena, 2),
         d4_binds: ASTWalk.new(arena, AST_kind_bit(NodeType.VariableDecl) | AST_kind_bit(NodeType.ForStmt) | AST_kind_bit(NodeType.FunctionDef) | AST_kind_bit(NodeType.FunctionLiteral)),
         every: ASTWalk.new(arena, AST_every_kind()),
         grant_graphs: Vec.new(arena, 2),
@@ -2486,8 +2503,10 @@ fn TypeChecker_check_expr(tc: *TypeChecker, node: *ASTNode)
                 TypeChecker_check_expr(tc, node.left)
                 tc.iter_head = prev_head
                 if head != null and Iter_link_role(node.lexeme) == ITER_L_COLLECT TC_report_collect(tc, node) end
-                if head != null TC_check_summed(tc, node) end
-                if head != null TC_check_counted(tc, node) end
+                if head != null
+                    TC_check_counted(tc, node)
+                    TC_check_summed(tc, node)
+                end
             end
         end
         for i in 0 .. node.children.length
@@ -3361,7 +3380,9 @@ fn TypeChecker_visit_VariableDecl(tc: *TypeChecker, node: *ASTNode)
         const slot_t: *Ty = TC_written_ty(tc, node.condition)
         TC_note_slot_ty(tc, node.right, slot_t)
         const init_t: *Ty = TC_canonical_value_type(tc, node.right)
-        if TC_value_slot_assignable(tc, slot_t, init_t) == false
+        // (A top-level const that failed to fold was told why there: E_CONST_TYPE.)
+        const told: bool = tc.current_fn_node == null and TC_const_has_failed(tc, var_name)
+        if told == false and TC_value_slot_assignable(tc, slot_t, init_t) == false
             TCHint_decl_type(tc, var_name, slot_t, init_t, node.line)
         end
     end
@@ -3525,6 +3546,11 @@ fn TC_reject_moved_place(tc: *TypeChecker, e: *ASTNode) -> bool
     return true
 end
 
+// What is assigned to no place (E_ASSIGN_TEMP) flows into no slot, so the value @field(v) isn't judged against one.
+fn TC_drop_slot(v: *ASTNode)
+    if v != null v.slot_ty = null end
+end
+
 @doc(
     purpose: "Check an assignment: reject writing to a constant / undeclared name, and satisfy L006 for a whole-variable write."
     why: "A whole-variable assignment (LHS is a bare Identifier) is what clears the L006 definite-assignment obligation — this is the write that makes a `mut x: T` readable. Field/index LHS falls through to expression-checking (no L006 mark: partial writes don't establish the whole binding)."
@@ -3560,7 +3586,10 @@ fn TypeChecker_visit_Assignment(tc: *TypeChecker, node: *ASTNode)
         // Written under the C name of the binding it names, as a read is.
         Symbol_resolve_binding(tc.arena, node.left, sym, tc.inst == null)
         if TC_reject_const_target(tc, node.left) return end
-        if TC_reject_temporary_write(tc, node) return end
+        if TC_reject_temporary_write(tc, node)
+            TC_drop_slot(node.right)
+            return
+        end
         sym.sole = false
         // A whole-variable assignment satisfies definite assignment (L006).
         TypeChecker_da_mark(tc, name)
@@ -3571,7 +3600,10 @@ fn TypeChecker_visit_Assignment(tc: *TypeChecker, node: *ASTNode)
         TC_unread_target(tc, node.left)
         // A target already reported — an undeclared owner, an unknown field, a
         // function read as a value — has no kind to describe on top of that.
-        if tc.reported == before and TC_reject_temporary_write(tc, node) return end
+        if tc.reported == before and TC_reject_temporary_write(tc, node)
+            TC_drop_slot(node.right)
+            return
+        end
     end
     // T054: the fifth position a value meets a declared type, and the one that
     // asked nothing. `x = 1.5` on an `x: i64` bound 1 in silence, and
@@ -3909,10 +3941,11 @@ fn TypeChecker_visit_LoopStmt(tc: *TypeChecker, node: *ASTNode)
 end
 
 // Recursively register struct-pattern bindings (Identifier-valued FieldInits)
-// into the arm scope, descending into nested struct patterns.
+// into the arm scope, descending into nested struct patterns
+// (ASTNode_is_struct_pattern).
 @doc(
     purpose: "Register the identifier bindings of a struct-destructuring match pattern into the arm scope, recursing into nested patterns."
-    why: "A struct pattern `Point { x, y }` binds `x`/`y` for the arm body; a nested pattern `Outer { inner: Point { x } }` must recurse to bind the inner field. A field given `_` binds nothing: two of them are not one name bound twice."
+    why: "A struct pattern `Point { x, y }` binds `x`/`y` for the arm body; a nested pattern `Outer { inner: Point { x } }` must recurse to bind the inner field. Distinguishes a nested struct pattern (FunctionCall carrying a braces-init marker) from a plain variant call so bindings resolve at every depth — mirrors ASTNode_is_struct_pattern."
 )
 fn TypeChecker_register_struct_pat_bindings(tc: *TypeChecker, pat: *ASTNode, line: i64, targs: Vec<*Ty>)
     for fi in 0 .. pat.children.length
@@ -3920,21 +3953,26 @@ fn TypeChecker_register_struct_pat_bindings(tc: *TypeChecker, pat: *ASTNode, lin
         if fld == null or fld.type != NodeType.FieldInit continue end
         mut fv: *ASTNode = fld.left
         if fv == null continue end
-        if fv.type == NodeType.FunctionCall
+        if ASTNode_is_struct_pattern(fv)
             if TC_type_name_resolves(tc, fv.lexeme) == false continue end
             // It matches the FIELD, so its arguments are the field's.
-            const inner_t: *Ty = TC_pattern_field_ty(tc, pat, fld.lexeme, targs)
-            TypeChecker_register_struct_pat_bindings(tc, fv, line, Ty_args_list(tc.arena, inner_t))
+            TypeChecker_register_struct_pat_bindings(tc, fv, line, Ty_args_list(tc.arena, TC_pattern_field_ty(tc, pat, fld.lexeme, targs)))
             continue
         end
-        // (`_` names nothing.)
-        if fv.type != NodeType.Identifier or fv.lexeme.eq("_") continue end
+        // (`_` takes any value and names none, in as many fields as it is written.)
+        if ASTNode_pattern_binds(fv) == false or fv.lexeme.eq("_") continue end
         TypeChecker_check_c_name(tc, fv.lexeme, "match binding", line)
         // A field binding has the type the struct declares for that field,
         // arguments included — `b` in `Holder { b }` is a `Box<i64>`, not a
         // bare `Box` whose fields still spell the template's `T`.
         const ft: *Ty = TC_pattern_field_ty(tc, pat, fld.lexeme, targs)
-        if TC_define_declared(tc, fv.lexeme, null, ft, line, "pattern", fv) TC_mark_field_must_read(tc, fv.lexeme, ft, fld.lexeme) end
+        if TC_define_declared(tc, fv.lexeme, null, ft, line, "pattern", fv)
+            TC_mark_field_must_read(tc, fv.lexeme, ft, fld.lexeme)
+        else
+            const m: string = "E_DUP_VAR: `".concat(tc.arena, fv.lexeme).concat(tc.arena, "` is bound twice in one pattern, and a name has one value.")
+            const hint: string = "Bind the second field under another name, `".concat(tc.arena, fld.lexeme).concat(tc.arena, ": <name>`. To ask that the two are equal, compare them in the guard.")
+            TypeChecker_error_with_fix(tc, m, line, TCHintAction_hint(), line, "", "", hint)
+        end
         if tc.inst == null
             fv.value_ty = ft
             TC_canon_ty(tc, "record.struct-pattern", ft, line)
@@ -4172,6 +4210,22 @@ fn TypeChecker_check_match_exhaustive(tc: *TypeChecker, node: *ASTNode, handled_
     return false
 end
 
+// E_RESULT_ARM: the pattern @field(pat) stands on a Result, whose arms are `Ok` and `Error`.
+fn TC_report_result_arm(tc: *TypeChecker, pat: *ASTNode, line: i64)
+    const arena: *Arena = tc.arena
+    mut text: string = ContractVerifier_expr_str(arena, pat)
+    if pat.type == NodeType.Identifier text = Parser_patternText(pat) end
+    mut hint: string = "Result match arms are `case Ok(<binding>) =>` and `case Error(<binding>) =>`."
+    if text.eq("Err")
+        hint = "Blitz spells it `Error`, not `Err`. Use `case Error(<binding>) =>`."
+    elif text.eq("Some")
+        hint = "A `Result` has no `Some` — for its success value write `case Ok(<binding>) =>`."
+    elif text.eq("None")
+        hint = "A `Result` has no `None` — for its failure write `case Error(<binding>) =>`."
+    end
+    TypeChecker_error_with_fix(tc, f"E_RESULT_ARM: Unknown variant '{text}' in match on Result. Valid arms: Ok, Error (plus optional `_`).", line, "", line, "", "", hint)
+end
+
 @doc(
     purpose: "Check ONE match-arm pattern (primary or or-alternative) against the scrutinee's resolved type."
     why: "Codegen dispatches a pattern's SHAPE unconditionally, never the scrutinee's: an identifier with an underscore that is not Ok/Error-on-Result or a global const is ALWAYS emitted as a `.tag` test, and a struct-destructure pattern is ALWAYS emitted as field access on the plain scrutinee — with no fallback if the guess is wrong. `case Shape.Circle(r) =>` on an `i64` scrutinee reached GCC as \"request for member 'tag' in something not a structure\": the front end asked only whether `Shape_Circle` resolved to ANY symbol, and it always does — every union variant in the file is pre-registered regardless of which scrutinee is being matched — never whether it is a variant of THIS scrutinee's own type."
@@ -4182,6 +4236,10 @@ end
 fn TypeChecker_check_match_pattern_type(tc: *TypeChecker, pattern_node: *ASTNode, scrutinee_expr: *ASTNode, scrutinee_type: *Ty, scrutinee_is_result: bool, line: i64)
     if pattern_node == null return end
     const pt: NodeType = pattern_node.type
+    if scrutinee_is_result and (pt != NodeType.Identifier or pattern_node.lexeme.eq("null") or pattern_node.lexeme.eq("true") or pattern_node.lexeme.eq("false"))
+        TC_report_result_arm(tc, pattern_node, line)
+        return
+    end
 
     if pt == NodeType.FunctionCall
         // Struct destructuring pattern — FunctionCall-shaped, lexeme = the
@@ -4192,21 +4250,18 @@ fn TypeChecker_check_match_pattern_type(tc: *TypeChecker, pattern_node: *ASTNode
             TC_report_unknown_type(tc, sname, line)
             return
         end
-        // A pattern names its struct without type arguments, so it tests every
-        // instance of it: `Crate { n: 0 }` matches a `Crate<i64>`. The pointer
-        // depth still has to agree.
-        mut against: *Ty = scrutinee_type
-        if against != null and against.args.length > 0 against = Ty_without_args(tc.arena, against) end
-        if scrutinee_type != null and TC_match_type_compatible(tc, against, TC_ty(tc, sname)) == false
-            mut what: string = "a match scrutinee tested by struct pattern '".concat(tc.arena, sname)
-            what = what.concat(tc.arena, " { ... }'")
-            TCHint_pattern_type(tc, what, TC_ty(tc, sname), scrutinee_type, scrutinee_expr, line)
-        end
+        TC_check_struct_pattern(tc, pattern_node, scrutinee_type, "a match scrutinee", scrutinee_expr, line)
         return
     end
 
     if pt == NodeType.BinaryOp and pattern_node.lexeme.eq("..=")
+        const before: i64 = tc.reported
         TC_check_fixed_slot(tc, scrutinee_expr, "i64", "a match scrutinee tested by a range pattern")
+        // Each bound is compared as well, so one that the value's type can't hold is said.
+        if tc.reported == before
+            TC_check_pattern_value(tc, pattern_node.left, scrutinee_expr, ">=")
+            TC_check_pattern_value(tc, pattern_node.right, scrutinee_expr, "<=")
+        end
         return
     end
 
@@ -4215,18 +4270,12 @@ fn TypeChecker_check_match_pattern_type(tc: *TypeChecker, pattern_node: *ASTNode
         return
     end
 
-    if pt == NodeType.NumberLiteral
-        mut req: string = "i64"
-        if Lexer_lexemeIsFloat(pattern_node.lexeme) req = "f64" end
-        TC_check_fixed_slot(tc, scrutinee_expr, req, "a match scrutinee tested by a numeric-literal pattern")
-        return
-    end
-
     // `if const -n = v`: any other expression is a value too.
     if pt != NodeType.Identifier
+        const before: i64 = tc.reported
         TypeChecker_check_expr(tc, pattern_node)
-        if TC_check_pattern_operands(tc, pattern_node, scrutinee_type, scrutinee_expr, "", line) return end
-        TC_check_pattern_value(tc, pattern_node, scrutinee_expr, scrutinee_type, line)
+        if tc.reported > before or TC_pattern_untyped(tc, pattern_node, line) return end
+        TC_check_arm_value(tc, pattern_node, scrutinee_expr, scrutinee_type, line)
         return
     end
     TC_result_member_pattern(tc, pattern_node, line)
@@ -4234,13 +4283,14 @@ fn TypeChecker_check_match_pattern_type(tc: *TypeChecker, pattern_node: *ASTNode
     if TC_check_pattern_member(tc, pattern_node, line) return end
     if TC_pattern_reads(tc, pattern_node)
         TypeChecker_check_expr(tc, pattern_node)
-        if scrutinee_is_result == false and TC_check_pattern_operands(tc, pattern_node, scrutinee_type, scrutinee_expr, "", line) return end
+        if scrutinee_is_result == false and TC_pattern_untyped(tc, pattern_node, line) return end
     end
     const p: string = pattern_node.lexeme
-    // `_` matches anything; `null` is a pointer-only concern handled by `?.`
-    // elsewhere and is not a pattern shape this file's grammar mints.
-    if p.eq("null") and scrutinee_type != null and scrutinee_type.ptrs == 0 TC_check_pattern_value(tc, pattern_node, scrutinee_expr, scrutinee_type, line) end
-    if p.eq("_") or p.eq("null") return end
+    if p.eq("_") return end
+    if p.eq("null")
+        TC_check_arm_value(tc, pattern_node, scrutinee_expr, scrutinee_type, line)
+        return
+    end
     if p.eq("true") or p.eq("false")
         TC_check_fixed_slot(tc, scrutinee_expr, "bool", "a match scrutinee tested by a boolean-literal pattern")
         return
@@ -4253,11 +4303,10 @@ fn TypeChecker_check_match_pattern_type(tc: *TypeChecker, pattern_node: *ASTNode
         end
         return
     end
-    // A Result scrutinee's own arm-shape error ("Valid arms: Ok, Error") is
-    // reported once, right below this function, on every OTHER identifier
-    // pattern — restating it here as a type mismatch would be a second,
-    // less specific diagnostic for the same mistake.
-    if scrutinee_is_result return end
+    if scrutinee_is_result
+        TC_report_result_arm(tc, pattern_node, line)
+        return
+    end
     const parent: string = UnionVariantRegistry_parent(tc.union_variants_reg, p)
     if parent.length == 0
         // Not a real union variant. Still legal as a plain identifier (a
@@ -4269,8 +4318,11 @@ fn TypeChecker_check_match_pattern_type(tc: *TypeChecker, pattern_node: *ASTNode
         // parsing), a typo used to reach GCC naming a C identifier the
         // author never wrote. An unresolved scrutinee stays silent, like
         // every other branch in this function.
-        TC_check_pattern_value(tc, pattern_node, scrutinee_expr, scrutinee_type, line)
-        if Scope_lookup(tc.current_scope, p) != null return end
+        if TC_check_opened_pattern(tc, pattern_node, scrutinee_expr, scrutinee_type, line) return end
+        if Scope_lookup(tc.current_scope, p) != null or TC_pattern_enum(tc, pattern_node).length > 0
+            TC_check_pattern_value(tc, pattern_node, scrutinee_expr, "==")
+            return
+        end
         mut us_idx: i64 = -1
         for k in 0 .. p.length
             if p[k] == CH_UNDERSCORE
@@ -4308,6 +4360,22 @@ fn TypeChecker_check_match_pattern_type(tc: *TypeChecker, pattern_node: *ASTNode
     end
 end
 
+// T055 where the struct pattern @field(pat) tests a value of another type, @field(value). A pattern names its
+// struct without type arguments, so it tests every instance of it: `Crate { n: 0 }`
+// matches a `Crate<i64>`. The pointer depth still has to agree.
+fn TC_check_struct_pattern(tc: *TypeChecker, pat: *ASTNode, value: *Ty, where: string, scrutinee: *ASTNode, line: i64)
+    if value == null return end
+    mut against: *Ty = value
+    if against.args.length > 0 against = Ty_without_args(tc.arena, against) end
+    if TC_match_type_compatible(tc, against, TC_ty(tc, pat.lexeme)) return end
+    const what: string = where.concat(tc.arena, " tested by struct pattern '").concat(tc.arena, pat.lexeme).concat(tc.arena, " { ... }'")
+    if scrutinee != null
+        TCHint_pattern_type(tc, what, TC_ty(tc, pat.lexeme), value, scrutinee, line)
+        return
+    end
+    TCHint_fixed_slot_type(tc, what, TC_ty(tc, pat.lexeme), value, line)
+end
+
 // The type of the pattern @field(pat) written `Type.Member`: the enum, or the machine's state type. Null for any other.
 fn TC_member_pattern_ty(tc: *TypeChecker, pat: *ASTNode) -> *Ty
     if ASTNode_member(pat).length == 0 return null end
@@ -4318,31 +4386,38 @@ end
 
 // T055 for the pattern @field(pat), a value, in a `match` on @field(scrutinee), a pointer or a struct. A pointer is compared with a
 // pointer: C compares its address with an enum's member, a constant or an expression, which no pointer is right
-// for. A struct is compared field by field, by a struct pattern, and a machine's value by its `state`.
-fn TC_check_pattern_value(tc: *TypeChecker, pat: *ASTNode, scrutinee: *ASTNode, t: *Ty, line: i64)
-    if t == null or (t.ptrs == 0 and TC_ty_is_struct(tc, t) == false) return end
+// for. True when it reported. A struct is compared field by field, by a struct pattern, and a machine's value by its `state`.
+fn TC_check_opened_pattern(tc: *TypeChecker, pat: *ASTNode, scrutinee: *ASTNode, t: *Ty, line: i64) -> bool
+    if t == null or (t.ptrs == 0 and TC_ty_is_struct(tc, t) == false) return false end
     mut text: string = Parser_patternText(pat)
     if pat.type != NodeType.Identifier text = ContractVerifier_expr_str(tc.arena, pat) end
     if t.ptrs == 0
         // (A name that nothing declares has its own message.)
-        if pat.type == NodeType.Identifier and TC_arm_names_nothing(tc, pat.lexeme) return end
+        if pat.type == NodeType.Identifier and TC_arm_names_nothing(tc, pat.lexeme) return false end
         if StringSet_contains(tc.machines, t.base)
             TCHint_pattern_of_machine(tc, text, t, scrutinee, line)
-            return
+            return true
         end
         const m: string = "T055: a match on the struct '".concat(tc.arena, TC_ty_display(tc, t)).concat(tc.arena, "' is tested by the pattern '").concat(tc.arena, text)
         const how: string = "Write `case ".concat(tc.arena, TC_ty_display(tc, Ty_without_args(tc.arena, t))).concat(tc.arena, " { field: value } =>`, or ask in a guard: `case _ if … =>`.")
         TypeChecker_error_with_fix(tc, m.concat(tc.arena, "', and a struct is compared field by field."), line, TCHintAction_hint(), line, "", "", how)
-        return
+        return true
     end
     mut got: *Ty = TC_member_pattern_ty(tc, pat)
     if got == null got = TC_resolve_expr_type(tc, pat) end
-    if got == null or got.ptrs > 0 or Ty_is_named(got, "ptr") or TC_ty_is_param(tc, got) return end
+    if got == null or got.ptrs > 0 or Ty_is_named(got, "ptr") or Ty_is_named(got, "null") or TC_ty_is_param(tc, got) return false end
     if TC_state_type_machine(tc, got.base).eq(t.base)
         TCHint_pattern_of_machine(tc, text, t, scrutinee, line)
-        return
+        return true
     end
     TCHint_pattern_type(tc, "a match scrutinee tested by the pattern '".concat(tc.arena, text).concat(tc.arena, "'"), got, t, scrutinee, line)
+    return true
+end
+
+// Judge the pattern @field(pat) of an arm, a value, against the value matched, @field(scrutinee) of type @field(t).
+fn TC_check_arm_value(tc: *TypeChecker, pat: *ASTNode, scrutinee: *ASTNode, t: *Ty, line: i64)
+    if TC_check_opened_pattern(tc, pat, scrutinee, t, line) return end
+    TC_check_pattern_value(tc, pat, scrutinee, "==")
 end
 
 // Is @field(pat) an arm of a Result, `Ok` or `Error`?
@@ -4552,24 +4627,9 @@ fn TypeChecker_visit_MatchStmt(tc: *TypeChecker, node: *ASTNode)
                     end
 
                     if is_ident and pattern_str.eq("true") == false and pattern_str.eq("false") == false and pattern_str.eq("null") == false
-                        if scrutinee_is_result
-                            // Result<T> scrutinee: only Ok / Error are valid arms.
-                            if pattern_str.eq("Ok") == false and pattern_str.eq("Error") == false
-                                mut rhint: string = "Result match arms are `case Ok(<binding>) =>` and `case Error(<binding>) =>`."
-                                if pattern_str.eq("Err")
-                                    rhint = "Blitz spells it `Error`, not `Err`. Use `case Error(<binding>) =>`."
-                                elif pattern_str.eq("Some")
-                                    rhint = "A `Result` has no `Some` — for its success value write `case Ok(<binding>) =>`."
-                                elif pattern_str.eq("None")
-                                    rhint = "A `Result` has no `None` — for its failure write `case Error(<binding>) =>`."
-                                end
-                                TypeChecker_error_with_fix(tc, String.concat(tc.arena, "E_RESULT_ARM: Unknown variant '".concat(tc.arena, pattern_str), "' in match on Result. Valid arms: Ok, Error (plus optional `_`)."), case_node.line, "", case_node.line, "", "", rhint)
-                            end
-                        else
-                            if TC_arm_names_nothing(tc, pattern_str)
-                                TCHint_match_unknown_pattern(tc, pattern_str, scrutinee_union, TC_match_state_machine(tc, node.condition), case_node.line)
-                                arm_unknown = true
-                            end
+                        if scrutinee_is_result == false and TC_arm_names_nothing(tc, pattern_str)
+                            TCHint_match_unknown_pattern(tc, pattern_str, scrutinee_union, TC_match_state_machine(tc, node.condition), case_node.line)
+                            arm_unknown = true
                         end
                     end
                 end
@@ -4600,7 +4660,7 @@ fn TypeChecker_visit_MatchStmt(tc: *TypeChecker, node: *ASTNode)
             end
             
             // What a field is compared with is read before the arm binds anything.
-            if is_struct_pat TC_check_pattern_fields(tc, pattern_node, case_node.line, Ty_args_list(tc.arena, TC_canonical_value_type(tc, node.condition))) end
+            if is_struct_pat TC_check_pattern_fields(tc, pattern_node, node.condition, case_node.line, Ty_args_list(tc.arena, TC_canonical_value_type(tc, node.condition))) end
 
             const binds_before: i64 = tc.error_binds.length
             TypeChecker_enter_scope(tc)

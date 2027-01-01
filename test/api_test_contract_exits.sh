@@ -415,6 +415,20 @@ fn by_field_binding(p: P) -> i64
     end
 end
 
+struct Lamp
+    lit: bool
+    n: i64
+end
+
+// false at l = { lit: false, n: 0 }: `true` in a field is a test, and no name for what is there
+fn by_lit_off(l: Lamp) -> i64
+    ensure result == 1
+    match l
+        case Lamp { lit: true } => return 1
+        case Lamp { n } => return n
+    end
+end
+
 fn by_guard(x: i64) -> i64
     ensure result >= 0
     match x
