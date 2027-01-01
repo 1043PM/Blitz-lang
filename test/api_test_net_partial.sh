@@ -6,6 +6,7 @@
 # Receives the compiler binary as $1 (same harness contract as api_test_*.sh).
 set -uo pipefail
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+export BLITZ_HOME="$REPO"
 BLITZC="$(realpath "${1:-$REPO/build/blitzc}")"
 [ "$(uname -s)" = Linux ] || { . "$REPO/tools/unchecked.sh"; blz_not_here "api_test_net_partial.sh" "Linux, whose calls it preloads, and this is $(uname -s)"; }
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/blitz_net_partial.XXXXXX")"

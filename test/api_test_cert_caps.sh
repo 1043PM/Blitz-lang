@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Phase 33 positive test: certificate contains correct capabilities section
 set -euo pipefail
+BLITZ_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"; export BLITZ_HOME
 BLITZC="$1"
 
 OUT=$(echo '{"mode": "full", "source": "test/test_cap_path.blz"}' | "$BLITZC" api 2>/dev/null)

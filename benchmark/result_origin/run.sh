@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# own tree: it compares two trees, and each compile names its own.
 # R79 (#227, R70 D3) — what an origin site on Error costs.
 #
 # Compares two checkouts of the compiler: BASE (master) and VAR (the branch

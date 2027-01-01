@@ -72,6 +72,7 @@
 # Usage: tools/shipped_blz.sh [blitzc]   (BLZ_CWARN set, as `blz check` sets it)
 set -uo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
+export BLITZ_HOME="$REPO"
 cd "$REPO" || exit 2
 . tools/cflags.sh
 . tools/pch.sh

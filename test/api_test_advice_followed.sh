@@ -110,6 +110,7 @@ ADVICE = [
     ('is a value OR an error', taken),
     ('Say which conversion you mean: `checked(', lambda a, t, m: [f'checked({a}) ?? 0', f'wrapping({a})']),
     ('an integer may be none of them.', lambda a, t, m: [f'checked({a}) ?? Kind.A']),
+    ('whose values are its members. None is', None),
     ('`s.toInt()`', lambda a, t, m: [second_step(m, f'{a}.toInt()', t)]),
     ('`s.toFloat()`', lambda a, t, m: [f'{a}.toFloat() ?? 0.0']),
     ('`f"{n}"`', lambda a, t, m: ['f"{' + a + '}"']),

@@ -46,6 +46,7 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+os.environ["BLITZ_HOME"] = REPO  # The library of this tree, whatever the caller's shell says.
 
 PRE = """import "std/math.blz"
 import "std/os.blz"

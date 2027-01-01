@@ -30,7 +30,7 @@ bin/blz link      # symlink `blz` onto your PATH (~/.local/bin)
 ```
 
 `blz` follows its own symlink to find its `std/`, so it also runs outside the
-checkout; a `std/` folder in the directory you run it from is read instead.<!-- CLAIM(launcher-anywhere) --> The engine is one bash script (`blitz.sh`) shared across
+checkout, and a `std/` folder in the directory you run it from is not read in its place.<!-- CLAIM(launcher-anywhere) --> The engine is one bash script (`blitz.sh`) shared across
 Linux, macOS, and Windows — on Windows run it under Git-Bash / MSYS2 / WSL, or
 use the `bin/blz.cmd` shim from cmd.exe and PowerShell.<!-- CLAIM(one-engine) -->
 

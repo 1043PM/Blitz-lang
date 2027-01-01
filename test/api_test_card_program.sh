@@ -10,6 +10,7 @@
 set -euo pipefail
 BLITZC=$(realpath "$1")
 REPO=$(cd "$(dirname "$0")/.." && pwd)
+export BLITZ_HOME="$REPO"
 DIR=$(mktemp -d "${TMPDIR:-/tmp}/blitz_card.XXXXXX")
 trap 'rm -rf "${DIR:?}"' EXIT
 awk '/^```blitz$/ { n++; on = 1; next } on && /^```$/ { on = 0 } on { print } END { if (n != 1) exit 1 }' \

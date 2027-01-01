@@ -50,6 +50,7 @@
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+export BLITZ_HOME="$SCRIPT_DIR"
 cd "$SCRIPT_DIR" || exit 2
 . "$SCRIPT_DIR/tools/cflags.sh"
 . "$SCRIPT_DIR/tools/pch.sh"

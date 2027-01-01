@@ -23,6 +23,7 @@
 set -euo pipefail
 BLITZC="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+export BLITZ_HOME="$REPO"
 T=$(mktemp -d "${TMPDIR:-/tmp}/blitz_tmpl_edges.XXXXXX")
 trap 'rm -rf "$T"' EXIT
 fail() { echo "FAIL: $1"; [ $# -gt 1 ] && echo "$2"; exit 1; }

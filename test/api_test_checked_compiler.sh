@@ -19,6 +19,7 @@
 # EVIDENCE(src-self-hosted): the compiler compiles its own source, to the C the release compiler emits
 set -uo pipefail
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+export BLITZ_HOME="$REPO"
 BLITZC="$(realpath "${1:-$REPO/build/blitzc}")"
 . "$REPO/tools/cflags.sh"
 # The compiler `blz run` and `blz test` build with (blitz.sh exports it).

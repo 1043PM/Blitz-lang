@@ -26,6 +26,7 @@
 set -uo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
+export BLITZ_HOME="$REPO"
 cd "$REPO" || exit 1
 . "$REPO/tools/cflags.sh"
 . "$REPO/tools/unchecked.sh"

@@ -19,16 +19,18 @@ def code(line):
 
 class Source:
     def __init__(self, src):
-        self.fn, self.text = {}, {}
+        # fn: the model's functions. outer: those of each other file that names the model's program, which no walk calls and which may fill it.
+        self.fn, self.outer, self.text, self.held = {}, {}, {}, {}
         files = [f for f in sorted(glob.glob(os.path.join(src, "*.blz"))) if not f.endswith("_test.blz")]
         self.files = files
         for path in files:
             name = os.path.basename(path)
             lines = [code(l) for l in open(path, encoding="utf-8").read().split("\n")]
             self.text[name] = "\n".join(lines)
-            if not (name.startswith(("lcm_", "lc_")) or name == "main.blz"): continue
+            into = self.fn if name.startswith(("lcm_", "lc_")) or name == "main.blz" else self.outer
+            if into is self.outer and not re.search(r"\bLcmProg\b", self.text[name]): continue
             for m in re.finditer(r"^(?:pub )?(?:generic )?fn (\w+)[^\n]*\n.*?^end$", self.text[name], re.M | re.S):
-                self.fn[m[1]] = (name, m[0])
+                into[m[1]] = (name, m[0])
         methods = collections.defaultdict(set)
         for n in self.fn:
             if "_" in n: methods[n.split("_", 1)[1]].add(n)
@@ -60,13 +62,20 @@ class Source:
             if m: return re.findall(r"^    (\w+): ", m[1], re.M)
         sys.exit(f"lc_model_source: no struct {struct}")
 
+    def holders(self, struct):
+        """The names of the fields that hold a `struct`, in any struct of src/."""
+        if struct not in self.held: self.held[struct] = sorted({w for t in self.text.values() for w in re.findall(r"^    (\w+): \*?" + struct + r"$", t, re.M)})
+        return self.held[struct]
+
     def uses(self, name, struct):
         """(the fields of a `struct` that function `name` reads, {those it writes: with what})"""
-        t = self.fn[name][1]
+        t = (self.fn.get(name) or self.outer[name])[1]
         vs = "|".join(set(re.findall(r"\b(\w+): \*?" + struct + r"\b", t)) or {"-"})
         reads, writes = set(), collections.defaultdict(list)
-        at = r"(?<![\w.])(?:" + vs + r")" + (r"|\.sh" if struct == "LcmProg" else "")
-        for m in re.finditer(r"(&?)(?:\w+(?=\.sh\.))?(?:" + at + r")\.(\w+)\b(?!\()", t):
+        # (By a field that holds one too: `f.sh`, `env.model`.)
+        held = "|".join(self.holders(struct)) or "-"
+        at = r"(?<![\w.])(?:" + vs + r")" + (r"|\.(?:" + held + ")" if struct == "LcmProg" else "")
+        for m in re.finditer(r"(&?)(?:\w+(?=\.(?:" + held + r")\.))?(?:" + at + r")\.(\w+)\b(?!\()", t):
             f, k = m[2], m.end()
             while t[k:k + 1] == "[":
                 deep = 0

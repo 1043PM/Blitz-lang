@@ -15,6 +15,7 @@
 #   function of an imported file) — so a kind left out of either side fails,
 #   and each kind is also asserted present, so the matrix cannot pass empty.
 set -euo pipefail
+BLITZ_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"; export BLITZ_HOME
 
 BLITZC="$1"
 export BLITZC

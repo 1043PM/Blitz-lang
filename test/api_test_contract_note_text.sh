@@ -21,6 +21,7 @@
 # n): its E_CONTRACT_VACUOUS report names the clause the same way, and `blz
 # verify` fails on it, which is the command this fixture is run under.
 set -uo pipefail
+BLITZ_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"; export BLITZ_HOME
 BLITZC="${1:?usage: api_test_contract_note_text.sh <blitzc>}"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT

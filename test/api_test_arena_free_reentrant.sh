@@ -17,6 +17,7 @@
 # EVIDENCE(memint-reentrant): a free inside a free returns
 set -uo pipefail
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+export BLITZ_HOME="$REPO"
 BLITZC="$(realpath "${1:-$REPO/build/blitzc}")"
 . "$REPO/tools/cflags.sh"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/blitz_free_reentrant.XXXXXX")"

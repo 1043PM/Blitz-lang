@@ -92,6 +92,7 @@
 #
 # POSIX awk only (test/api_test_std_surface.sh runs it under mawk and busybox).
 set -uo pipefail
+BLITZ_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"; export BLITZ_HOME
 export LC_ALL=C
 
 MODE=write

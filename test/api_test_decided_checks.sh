@@ -24,6 +24,7 @@
 # not be folded are read from stdin.
 set -uo pipefail
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+export BLITZ_HOME="$REPO"
 . "$REPO/tools/cflags.sh"
 BLITZC="${1:-$REPO/build/blitzc}"
 TMP="$(mktemp -d)"

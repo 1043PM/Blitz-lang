@@ -6,6 +6,7 @@
 # `for` fix on round 2 — exercising the full loop: parallel fan-out → one
 # --partial merge → rejected-with-proof → feedback prompt → retry → applied.
 set -euo pipefail
+BLITZ_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"; export BLITZ_HOME
 
 BLITZC=$(realpath "$1")
 ROOT=$(pwd)

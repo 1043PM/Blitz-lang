@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# own tree: the one compile names the measured tree, the working directory.
 #
 # HEAD's own compiler, for a workflow that MEASURES a tree rather than judging
 # it: build/output.c is the C that HEAD's compiler emits for its own source (a

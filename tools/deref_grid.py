@@ -28,6 +28,7 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+os.environ["BLITZ_HOME"] = REPO  # The library of this tree, whatever the caller's shell says.
 CODE = re.compile(r"\b((?:E_[A-Z_]+|[TLVCNR]\d{3}|E\d{3})(?:-[A-Z])?): ")
 
 PRE = """struct S

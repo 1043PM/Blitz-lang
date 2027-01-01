@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# own tree: the caller says which, since a caller may compile another tree with it; where nobody does, this one (below).
 # tools/blzc.sh [--c-only] <blitzc> <args...> — run the compiler binary <blitzc> with
 # <args...>, under the reading of `unkept(...)` the file it is handed needs.
 #
@@ -17,10 +18,11 @@
 # WHAT A FILE OF THE COMPILER'S SOURCE IS. The compiler's own rule
 # (LcUnkept_compiler_source in src/lc_unkept.blz), asked here the same way: a
 # `.blz` argument directly in `<R>/src/`, beside `<R>/src/lc_unkept.blz`,
-# where `<R>/std` is the std/ this compile reads its prelude from — `./std` if
-# the working directory has one, else `$BLITZ_HOME/std` (Parser_std_dir). A
-# user project compiled from its own directory reads `$BLITZ_HOME/std`, so its
-# `src/` is never that tree's, whatever files sit beside it. The compiler
+# where `<R>/std` is the std/ this compile reads its prelude from,
+# `$BLITZ_HOME/std` (Parser_std_dir). Where the variable is unset it is the tree
+# that this script belongs to: a compiler that lies elsewhere would find no
+# library, or another one. A user project's `src/` is never that tree's, whatever
+# files sit beside it. The compiler
 # refuses the variable (E_UNKEPT_READING) for any program this test would not
 # pass, so a test wider than the compiler's fails loudly, never silently.
 #
@@ -48,6 +50,7 @@ set -uo pipefail
 if [ "${1:-}" = --c-only ]; then export BLITZ_ABLATE=quiet,L015,L018,L021; shift; fi
 [ $# -ge 1 ] || { echo "usage: tools/blzc.sh [--c-only] <blitzc> <args...>" >&2; exit 2; }
 bin=$1; shift
+[ -n "${BLITZ_HOME:-}" ] || { BLITZ_HOME=$(cd "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P) || exit 2; export BLITZ_HOME; }
 
 # Is <path> a file of the compiler's source: <R>/src/<file>.blz, beside
 # <R>/src/lc_unkept.blz, with <R>/std the std/ the compile reads?
@@ -57,10 +60,7 @@ compiler_source() {
     [ -f "$p" ] || return 1
     d=$(cd "$(dirname -- "$p")" 2>/dev/null && pwd -P) || return 1
     [ "$(basename -- "$d")" = "src" ] && [ -f "$d/lc_unkept.blz" ] || return 1
-    if [ -d std ]; then std=$(cd std && pwd -P) || return 1
-    elif [ -n "${BLITZ_HOME:-}" ] && [ -d "$BLITZ_HOME/std" ]; then std=$(cd "$BLITZ_HOME/std" && pwd -P) || return 1
-    else return 1
-    fi
+    std=$(cd "$BLITZ_HOME/std" 2>/dev/null && pwd -P) || return 1
     [ "$(dirname -- "$d")" = "$(dirname -- "$std")" ]
 }
 

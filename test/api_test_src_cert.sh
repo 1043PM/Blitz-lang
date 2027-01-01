@@ -36,7 +36,7 @@ fail() { echo "FAIL: $1"; [ $# -gt 1 ] && printf '%s\n' "$2"; exit 1; }
 # The fixture trees are not the repository: a base ref only where a case names one.
 export BLITZ_CERT_BASE=""
 export GIT_AUTHOR_NAME=t GIT_AUTHOR_EMAIL=t@t GIT_COMMITTER_NAME=t GIT_COMMITTER_EMAIL=t@t
-# A fixture compiles against the repository's std/ (the prelude), never its own.
+# (The tool reads the library of the tree that it certifies: a fixture's is a link to this one.)
 export BLITZ_HOME="$REPO"
 
 FX="$TMP/fx"
@@ -75,7 +75,7 @@ check_bad() {
     done
 }
 
-mkdir -p "$FX/src"
+mkdir -p "$FX/src"; ln -s "$REPO/std" "$REPO/lib" "$FX/"
 write_main "$CLAUSES"
 
 # ── 1. regenerate, and the fresh tree passes ─────────────────────────────────

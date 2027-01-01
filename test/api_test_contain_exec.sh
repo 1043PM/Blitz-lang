@@ -54,6 +54,7 @@
 # compiler reads the prelude from the working directory.
 set -uo pipefail
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+export BLITZ_HOME="$REPO"
 . "$REPO/tools/cflags.sh"
 BLITZC="${1:-$REPO/build/blitzc}"
 [ -f "$REPO/build/blitzc.exe" ] && BLITZC="$REPO/build/blitzc.exe"
@@ -67,7 +68,7 @@ fail() { echo "FAIL: $*"; exit 1; }
 # The std/ the programs compile against: the tree's.
 H="$TMP/home"
 mkdir -p "$H"
-cp -r "$REPO/std" "$H/std"
+cp -r "$REPO/std" "$REPO/lib" "$H/"
 [ "$(grep -c '^@exec(program)' "$H/std/process.blz")" = 2 ] || fail "std/process.blz does not mark Command.new and Process_rawStart @exec(program)"
 
 # What the programs below say of the program they start: how it ended (its

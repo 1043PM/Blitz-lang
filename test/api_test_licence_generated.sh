@@ -12,6 +12,7 @@
 set -euo pipefail
 BLITZC=$(realpath "$1")
 REPO=$(cd "$(dirname "$0")/.." && pwd)
+export BLITZ_HOME="$REPO"
 DIR=$(mktemp -d "${TMPDIR:-/tmp}/blitz_licence_generated.XXXXXX")
 trap 'rm -rf "${DIR:?}"' EXIT
 fail() { echo "FAIL: $1"; exit 1; }

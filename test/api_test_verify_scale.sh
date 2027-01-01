@@ -18,6 +18,7 @@
 # below the quadratic one — wide enough that a slow or loaded machine does not
 # flake, narrow enough that a return to scanning cannot pass.
 set -euo pipefail
+BLITZ_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"; export BLITZ_HOME
 BLITZC="$1"
 
 MACHINES=4

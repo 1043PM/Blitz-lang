@@ -16,6 +16,7 @@
 #
 # Each case below compiled before (and the two run-time ones deleted the file).
 set -euo pipefail
+BLITZ_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"; export BLITZ_HOME
 BLITZC="$1"
 ROOT="$(pwd)"
 DIR=$(mktemp -d "${TMPDIR:-/tmp}/blitz_grant_provenance.XXXXXX")

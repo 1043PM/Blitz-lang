@@ -8,6 +8,7 @@
 # RESULT), sending the author to write a binding that fails the same way.
 set -uo pipefail
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+export BLITZ_HOME="$REPO"
 BLITZC="${1:-$REPO/build/blitzc}"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT

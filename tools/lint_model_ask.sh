@@ -11,9 +11,9 @@
 #      called there. Of three modules, the names in SOME. And of two that MODULES has for their types, the functions in FUNCTIONS
 #      alone: the parser's read what a pass wrote on a node (`AST_may_hold`), and the switches' ask the environment.
 #   2. A field of `Ask` is read by src/lcm_ask.blz alone: `ask` is followed by a question, `.name(`, in each file of src/ that
-#      imports the door or the model. (One that imports neither has no such value.) In the model's files no field is called as
-#      the ones that lead on from an Ask are (`.tc`, `.decls`, `.before`), whatever it is a field of; no struct but LcmProg
-#      holds an Ask; and what makes one is called by the functions in MAKERS alone.
+#      imports the door or the model. (One that imports neither has no such value.) It is handed on by src/lcm_again.blz alone, to
+#      the functions in HANDED, which take one by its type. In the model's files no field is called as the ones that lead on from
+#      an Ask are (`.tc`, `.decls`, `.before`), whatever it is a field of; no struct but LcmProg holds an Ask; and what makes one is called by the functions in MAKERS alone.
 #   3. Of a syntax node the model's files read the fields in NODE and no other: its marks (`ASTNode_*`, `.annex`) and what another
 #      pass wrote on it (`.ovf_proven`, `.memo`, `.value_type`) are of the program. Each local there has its type written, so a
 #      node is seen to be one by its name.
@@ -26,11 +26,13 @@
 #      field of a field is read with no import, so rule 1 alone would let `sh.clo.tc` by.
 #   7. No function of the model's files takes a function: what a closure reads is where it was written. And none that a walk
 #      reaches asks the machine: its environment, a file, the time (MACHINE has the one that does, and why).
+#   8. No function that a walk reaches calls one of the replay (the files in REPLAY, tools/lc_model_source.py): there alone is an Ask
+#      handed on, so a call of a function there would be a way round the door that rule 2 admits.
 #
 # WHAT IT DOES NOT CATCH. It reads names and not types. A module of MODULES that comes to read something of the program by itself
 # (a global, a file) and hands it on as a number is not seen; nor is a question whose note says less than its answer. The lowered
-# form of another body, and a callee's summary, are the model's own: the replay of a walk with empty tables is what tells
-# whether those are noted, and tools/lc_model_fields.py which fields it has to be handed.
+# form of another body, a callee's summary, and a flag that a pass wrote in a field of the model (`wide`, `word`) are the model's own:
+# the replay of a walk with empty tables is what tells whether those are noted, and tools/lc_model_fields.py which fields it has to be handed.
 #
 # Usage:
 #   tools/lint_model_ask.sh [src-dir]
@@ -48,11 +50,12 @@ SOME = {"src/arena_hint.blz": (r"\b(?:ArenaHint_\w+|ARENA_\w+)", {"ARENA_KILL_OP
         "src/lifetime_checker.blz": (r"\b(?:LifetimeChecker\w*|LC_\w+)", {"LC_expr_text", "LC_clone_text"})}
 FUNCTIONS = {"parser.blz": {"Parser_name_at": None}, "diag_ablate.blz": {"Switch_fault": "Lcm_new"}}      # By whom, where it is one.
 MAKERS = {"Ask_new": {"Vir_run"}, "Ask_anew": {"LcmAgain_group", "LcmAgain_asksAgain"}, "Ask_ofNotes": {"LcmAgain_group"}, "Ask_ofNobody": {"Ask_ofNotes", "LcmAgain_alone"}}
+HANDED = {"LcmAgain_asksAgain": "lcm_again.blz"}     # What the program's own door noted is asked again: by the replay, in this file alone.
 NODE = set("type line lexeme children condition left right body alt_body is_pub".split())
 MACHINE = {("Lcm_groupWalk", "Time")}      # How long a walk took, which it prints and nothing reads.
 OUTSIDE = {"Ask_new", "Ask_set", "Ask_setNever", "Ask_nowNever", "Ask_bodyIsNew", "Ask_nowReadsC", "Ask_bodiesReadC", "Ask_stdBodyIs",
            "Ask_shapeOf", "Ask_cOf", "Ask_arenaRun", "Ask_longestRun", "Ask_externs", "Ask_released", "Ask_fileText", "Ask_anew", "Ask_ofNotes", "Ask_isStdFile",
-           "Ask_ofNobody", "Ask_bodyIs", "Ask_bodyNamed", "Ask_asked", "Ask_putBack", "Ask_again"}
+           "Ask_ofNobody", "Ask_bodyIs", "Ask_bodyNamed", "Ask_asked", "Ask_putBack", "Ask_hasNoted", "Ask_again"}
 hits = []
 all_of = source.Source(src)
 def code(path):
@@ -96,7 +99,7 @@ for f in files:
     if not any(l in ('import "src/lc_model.blz"', 'import "src/lcm_ask.blz"') for l in lines): continue
     own = set(re.findall(r"\b(\w+): \*?Ask\b", "\n".join(lines)))
     for i, l in enumerate(lines, 1):
-        for m in re.finditer(r"\.ask\b(?!\.\w+\()(?! = \w+$)", l): hits.append((f, i, "a field of Ask is read, or Ask handed on, outside src/lcm_ask.blz"))
+        for m in re.finditer(r"\.ask\b(?!\.\w+\()(?! = \w+$)", re.sub(r"\b(?:" + "|".join([h for h, of in HANDED.items() if of == os.path.basename(f)] or ["-"]) + r")\((?:[\w.]+, )*\w+\.ask(?=[,)])", "", l)): hits.append((f, i, "a field of Ask is read, or Ask handed on, outside src/lcm_ask.blz"))
         for v in own - {"ask"}:
             if re.search(r"\b" + v + r"\.\w+\b(?!\()", l) and re.search(r"\b" + v + r": \*?Ask\b", "\n".join(lines[max(0, i - 60):i])): hits.append((f, i, f"a field of Ask is read through `{v}` outside src/lcm_ask.blz"))
         if re.search(r"(?<!\.)\bask\.\w+\b(?!\()", l): hits.append((f, i, "a field of Ask is read outside src/lcm_ask.blz"))
@@ -163,6 +166,8 @@ walk = all_of.reached(source.WALK)
 # (What a question calls in the door is part of it.)
 for name in sorted(walk):
     f, t = all_of.fn[name]
+    for w in sorted(all_of.calls[name]):
+        if all_of.fn[w][0] in source.REPLAY: hits.append((*at(name), f"{name}, which a walk reaches, calls {w} of the replay ({all_of.fn[w][0]})"))
     if f == "lcm_ask.blz": continue
     for w in sorted(OUTSIDE - {"Ask_shapeOf", "Ask_cOf", "Ask_arenaRun", "Ask_longestRun"}):
         if re.search(r"\b" + w + r"\(|\bask\." + w[4:] + r"\(", t): hits.append((*at(name), f"{name}, which a walk reaches, asks {w}, which isn't noted"))
@@ -198,6 +203,8 @@ if [ "${1:-}" = "--self-test" ]; then
     plant lcm_ways.blz '    if o.sh.ask.flags[0] return true end' 'a field of Ask'
     plant lc_told.blz '    const t: bool = m.ask.never[0]' 'a field of Ask'
     plant lc_model.blz '    const q: *Ask = sh.ask' 'Ask handed on'
+    plant lc_model.blz '    LcmPlanted_asks(sh, sh.ask)' 'Ask handed on'
+    plant lc_model.blz $'fn Lcm_planted(sh: *LcmProg, comp: *Vec<i64>, e: *LcmAgain) -> bool\n    return LcmAgain_asksAgain(sh, comp, e, sh.ask, null)\nend' 'Ask handed on'
     plant lcm_ask.blz $'fn Ask_planted(q: *Ask, k: i64) -> bool\n    return q.never[k]\nend' 'Ask_planted reads'
     plant lcm_ask.blz $'fn Ask_planted(q: *Ask, w: string) -> *ASTNode\n    return null\nend' 'Ask_planted answers with'
     plant lcm_ask.blz $'struct AskPlanted\n    def: *ASTNode\nend\n\nfn Ask_planted(q: *Ask) -> *AskPlanted\n    return null\nend' 'AskPlanted'
@@ -218,8 +225,13 @@ if [ "${1:-}" = "--self-test" ]; then
     }
     inside 'const cs: Vec<*AskC> = sh.ask.externs(sh.pa)' 'which a walk reaches, asks Ask_externs'
     inside 'if OS.getenv(sh.pa, "HOME").length > 0 return end' 'asks the machine (OS)'
+    # (A wrapper in the replay's own file, where an Ask may be handed on.)
+    printf '%s\n' 'fn LcmAgain_planted(sh: *LcmProg, comp: *Vec<i64>, e: *LcmAgain) -> bool' '    return LcmAgain_asksAgain(sh, comp, e, sh.ask, null)' 'end' >> "$tmp/lcm_again.blz"
+    scan "$tmp" >/dev/null || { echo "✗ lint_model_ask self-test: reported, and no walk calls it: LcmAgain_planted"; exit 1; }
+    inside 'if LcmAgain_planted(sh, comp, null) return end' 'which a walk reaches, calls LcmAgain_planted of the replay'
+    cp "$here/src/lcm_again.blz" "$tmp/lcm_again.blz"
     plant vir_clo.blz $'struct VirPlanted\n    n: i64\n    tc: *TypeChecker\nend' 'VirPlanted.tc leads the model to TypeChecker'
-    echo "✅ lint_model_ask self-test: each of 26 ways round the door is reported, and the tree is admitted"
+    echo "✅ lint_model_ask self-test: each of 29 ways round the door is reported, and the tree is admitted"
     exit 0
 fi
 

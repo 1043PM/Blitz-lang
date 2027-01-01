@@ -192,7 +192,7 @@ grep -q "All tests passed" <<< "$said" || fail "a whole suite does not say so" "
 # 7. The widened reading of `unkept(...)`, which only the compiler's own source is checked under:
 # a tree whose src/main.blz is a small program is that, as the compiler reads it.
 : > "$T/src/lc_unkept.blz"; cp good.blz "$T/src/main.blz"
-wide() { (cd "$T" && unset BLITZ_HOME && BLITZ_UNKEPT_HANDLES=1 "$BLITZC" "$@") 2> err; }
+wide() { (cd "$T" && BLITZ_HOME="$T" BLITZ_UNKEPT_HANDLES=1 "$BLITZC" "$@") 2> err; }
 V="$(wide verify src/main.blz --json)" || fail "the widened reading is refused" "$V$(cat err)"
 jq -e '(.certificate.guarantees | any(contains("listed under not_checked"))) and (.certificate.not_checked | any(contains("BLITZ_UNKEPT_HANDLES")))' <<< "$V" > /dev/null \
     || fail "\`verify --json\` points at a line of not_checked that is not there" "$(jq -c '.certificate | {guarantees, not_checked}' <<< "$V")"

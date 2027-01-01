@@ -9,6 +9,7 @@
 # EXPECT-DIAGNOSTIC tests cannot see either: they assert a text is present, not
 # that it is alone.
 set -euo pipefail
+BLITZ_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"; export BLITZ_HOME
 BLITZC="$1"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT

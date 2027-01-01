@@ -340,6 +340,8 @@ end
 fn main()''')
 TWO_DEEP = DECLS.replace('HERE', 'mut one: *i64 = &n\n    const two: **i64 = &one\n    mut of = get(1)\n    const res: *Result<i64> = &of\n    HERE')
 BUILDER = DECLS.replace('HERE', 'mut sb = StringBuilder.new(ambient, 8)\n    sb.append("abc")\n    HERE')
+PAIRED = 'struct Two\n    a: i64\n    b: i64\nend\n' + DECLS
+SIGNS = DECLS.replace('fn main()', 'const SIX = 6\nfn main()\n    const wide: u64 = 6')
 EACH = 'v.iter().for_each(fn(w: i64)\n    HERE\n    end)'
 REST = 'case _ => println(2)'
 
@@ -393,6 +395,26 @@ ROWS = [
         's.toInt()': 'println(s.toInt() ?? 0)  //> 0', 'Result<i64>': TYPE, '?': (TO_RESULT, 'println(s.toInt()?)  //> 9'), '??': 'println(s.toInt() ?? 0)  //> 0', '-> Result<T>': TYPE}, IN_NUMBER),
     ('const w: f64 = s\n    println(w)', {
         's.toFloat()': 'println(s.toFloat() ?? 0.0)  //> 0', 'Result<f64>': TYPE, '?': (TO_RESULT, 'println(s.toFloat()?)  //> 9'), '??': 'println(s.toFloat() ?? 0.0)  //> 0', '-> Result<T>': TYPE}, IN_NUMBER),
+    # A name that a pattern binds twice.
+    ('match Two { a: 1, b: 2 }\n        case Two { a: x, b: x } => println(x)\n    end', {
+        'b: <name>': 'match Two { a: 1, b: 2 }\n        case Two { a: x, b: y } => println(x + y)\n    end  //> 3', 'x': NAME}, PAIRED),
+    # A pattern of another type than what it is compared with (T044), by what that is.
+    (arms('true', 'case 3 => println(3)', REST), {'3': NAME, 'true': NAME, '==': NAME}),
+    (arms('s', 'case b => println(3)', REST), {'case _ if s.eq(b) =>': arms('s', 'case _ if s.eq(b) => println(3)', REST) + '  //> 2', 'b': NAME, 's': NAME, '==': NAME}),
+    (arms('s.slice(ambient, 0, 1)', 'case b => println(3)', REST), {
+        'case _ if x.eq(b) =>': 'const x = s.slice(ambient, 0, 1)\n    ' + arms('x', 'case _ if x.eq(b) => println(3)', REST) + '  //> 2', 'match': NAME, 'b': NAME, 's.slice(ambient, 0, 1)': SAID, '==': NAME}),
+    (arms('Told { r: get(1) }', 'case Told { r: 3 } => println(3)', REST), {
+        'case Ok(v) =>': arms('Told { r: get(1) }', 'case Told { r } =>\n            match r\n                case Ok(v) => println(v)\n                case Error(e) => println(e)\n            end') + '  //> 1',
+        'case Error(e) =>': PART, 'match': NAME, '3': NAME, '(Told { r: get(1) }).r': Only('the field, as the pattern reads it'), '==': NAME}, 'struct Told\n    r: Result<i64>\nend\n' + DECLS),
+    (arms('Held { at: p }', 'case Held { at: 3 } => println(3)', REST), {
+        'null': arms('Held { at: p }', 'case Held { at: null } => println(3)', REST) + '  //> 2', 'match': NAME, '*(Held { at: p }).at': 'match *(Held { at: p }).at\n        case Spot { n } => println(n)\n    end  //> 1',
+        '3': NAME, '(Held { at: p }).at': Only('the field, as the pattern reads it'), '==': NAME}, 'struct Held\n    at: *Spot\nend\n' + DECLS),
+    ('const q: Kind = checked(1) ?? Kind.A', {'Kind.B': 'const q: Kind = Kind.B\n    println(q == Kind.B)  //> true', '1': NAME}),
+    # Two constants, or a constant and a value, that meet in a type which doesn't hold one of them.
+    ('println(wide == SIX)', {'const SIX: u64 = 6': (('const SIX = 6', 'const SIX: u64 = 6'), 'println(wide == SIX)  //> true'),
+        'wide == SIX': SAID, '-5 < 3': Only('what would be false'), '-5 + 3': Only('what would be false'), 'SIX': NAME}, SIGNS),
+    ('println(BEFORE)', {'i64': (('const SIZE: u64', 'const SIZE: i64'), 'println(BEFORE)  //> false'),
+        'OFF >= SIZE': Only('what the program writes, in the const above'), 'OFF': NAME}, DECLS.replace('fn main()', 'const OFF: i64 = -5\nconst SIZE: u64 = 10\nconst BEFORE: bool = OFF >= SIZE\nfn main()')),
     # A Result that nobody reads, or that is read as its value.
     ('const got: i64 = ping(false) ?? 0\n    println(got)', {
         'ping(false)?': 'ping(false)?  //> exit 1: Fatal error propagating to main: no', 'if const Error(e) = ping(false) … end': 'if const Error(e) = ping(false) println(e) end  //> no',

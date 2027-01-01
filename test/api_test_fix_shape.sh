@@ -4,6 +4,7 @@
 # consume directly from `blitzc api --json`. If this shape silently breaks, the
 # whole agent-facing repair loop degrades with no other test noticing.
 set -euo pipefail
+BLITZ_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"; export BLITZ_HOME
 BLITZC="$1"
 
 OUT=$(echo '{"mode": "full", "source": "test/api_inputs/pipeline_stress.blz"}' | "$BLITZC" api 2>/dev/null)

@@ -5,6 +5,7 @@
 # reported with the system's reason, in both output modes, not as the former.
 set -uo pipefail
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+export BLITZ_HOME="$REPO"
 BLITZC="${1:-$REPO/build/blitzc}"
 [ -f "$REPO/build/blitzc.exe" ] && BLITZC="$REPO/build/blitzc.exe"
 TMP="$(mktemp -d)"

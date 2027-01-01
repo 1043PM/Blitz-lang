@@ -85,7 +85,7 @@ a manifest rather than a source line:<!-- CLAIM(ros-headers) -->
 | `// MODE: compile\|run\|verify` | the command word (default `compile`); `run` is the only mode that asks for an entry point, `verify` takes no output file | `// MODE: run` → `E_NO_MAIN` <!-- CLAIM(ros-mode-word) --> |
 | `// MODE: build` | the Blitz compiler takes the file, and the C compiler reports the code, of the C it is compiled to; any other C error fails the counterexample | `// MODE: build` → `E_EXTERN_MACRO` <!-- CLAIM(ros-mode-build) --> |
 | `// FLAGS: <flags>` | extra command-line flags, between the mode and the file | `// FLAGS: --target=wasm32-wasip1` → `E_TARGET_EFFECT` <!-- CLAIM(ros-flags) --> |
-| `// ENV: NAME=value -NAME` | the compile's environment; `-NAME` unsets the variable | `// ENV: -BLITZ_HOME` → `E_PRELUDE_MISSING` <!-- CLAIM(ros-env) --> |
+| `// ENV: NAME=value -NAME` | the compile's environment; `-NAME` unsets the variable | `// ENV: BLITZ_HOME=.` → `E_PRELUDE_MISSING` <!-- CLAIM(ros-env) --> |
 | `// FIXTURE: <dir>` or `-` | compile in a private scratch directory seeded from `rejects/fixtures/<dir>/` (a `blitz.toml`, a `blitz.lock`, …); `-` is an empty one | `// FIXTURE: stale_cache` → `N004` <!-- CLAIM(ros-fixture-header) --> |
 
 A fixture directory is the whole of the project the counterexample sees: nothing

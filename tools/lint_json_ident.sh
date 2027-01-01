@@ -22,6 +22,7 @@
 # is exactly one command wide instead of twenty print-sites wide.
 set -uo pipefail
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+export BLITZ_HOME="$REPO"
 cd "$REPO" || exit 1
 BLITZC="$REPO/build/blitzc"
 [ -f "$REPO/build/blitzc.exe" ] && BLITZC="$REPO/build/blitzc.exe"

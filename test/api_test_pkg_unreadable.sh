@@ -369,7 +369,8 @@ expect "compile, blitz.lock empty" 1 "N001: " "$BLITZC" uses.blz out.c
 printf 'import "std/math.blz"\nfn main()\n    const x: f64 = 4.0\n    println(x.sqrt())\nend\n' > no_package.blz
 expect "compile of no package, blitz.lock empty" 0 "" "$BLITZC" no_package.blz out.c
 printf '[greeter]\nversion = "1.0.0"\n' > blitz.lock
-expect "compile of no package, blitz.lock cut" 1 "N001: " "$BLITZC" no_package.blz out.c
+expect "compile, blitz.lock cut" 1 "N001: " "$BLITZC" uses.blz out.c
+expect "compile of no package, blitz.lock cut" 0 "" "$BLITZC" no_package.blz out.c
 cp lock.good blitz.lock
 
 # ── `remove` of the only dependency: nothing is left that the lock could pin ──

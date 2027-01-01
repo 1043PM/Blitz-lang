@@ -24,7 +24,7 @@
 set -euo pipefail
 BLITZC="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
 ROOT="$(pwd)"
-export BLITZ_HOME="${BLITZ_HOME:-$ROOT}"
+export BLITZ_HOME="$ROOT"
 DIR=$(mktemp -d "${TMPDIR:-/tmp}/blitz_grant_repair.XXXXXX")
 trap 'rm -rf "$DIR"' EXIT
 . "$ROOT/tools/cflags.sh"

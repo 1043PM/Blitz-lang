@@ -81,8 +81,8 @@ The compiler's own source writes `unkept(...)` on four frees, its author's word 
 kept of the arena is used afterwards. No program may (`E_UNKEPT`); the compiler's source may while the
 lifetime model refuses those four written plain (`DEBT(unkept-handles-self-compile)`). A file of the compiler's source is a `.blz`
 directly in `<R>/src/`, beside `<R>/src/lc_unkept.blz`, where `<R>/std` is the `std/` the compile
-reads its prelude from — `./std` when the working directory has one, else `$BLITZ_HOME/std`: so
-compile it from the tree's own root, or with `BLITZ_HOME` set to the tree. `tools/blzc.sh
+reads its prelude from — `$BLITZ_HOME/std`, or that of the tree the compiler lies in: so compile it
+with `BLITZ_HOME` set to the tree, as `tools/blzc.sh` does where the variable is unset. `tools/blzc.sh
 <blitzc> <args...>` is the one place that asks for the reading: it sets `BLITZ_UNKEPT_HANDLES=1`
 for that one command when one of the arguments is such a file. The compiler decides the same
 question itself and refuses the variable for any other program (`E_UNKEPT_READING`), so setting

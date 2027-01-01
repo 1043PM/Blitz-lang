@@ -29,6 +29,7 @@
 # laid out around the module, which an in-process harness never sees.
 set -uo pipefail
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+export BLITZ_HOME="$REPO"
 . "$REPO/tools/cflags.sh"
 BLITZC="$REPO/build/blitzc"
 [ -f "$REPO/build/blitzc.exe" ] && BLITZC="$REPO/build/blitzc.exe"
@@ -99,12 +100,12 @@ pub fn zz_head(arena: *Arena, a: string) -> string
     return a.slice(arena, 0, 1).concat(arena, "!")
 end
 EOF
-( cd "$TMP/home" && "$BLITZC" std/zz_probe.blz "$TMP/zz.c" ) > "$TMP/zz.err" 2>&1 \
+( cd "$TMP/home" && BLITZ_HOME="$TMP/home" "$BLITZC" std/zz_probe.blz "$TMP/zz.c" ) > "$TMP/zz.err" 2>&1 \
     && fail "a std/ module calling String_slice without importing std/string.blz compiled"
 grep -q "E_NOT_IMPORTED.*String_slice" "$TMP/zz.err" \
     || { cat "$TMP/zz.err"; fail "expected E_NOT_IMPORTED naming String_slice"; }
 sed -i '1i import "std/string.blz"' "$TMP/home/std/zz_probe.blz"
-( cd "$TMP/home" && BLITZ_SYMBOL_PROBE=1 "$BLITZC" std/zz_probe.blz "$TMP/zz.c" ) > "$TMP/zz.err" 2>&1 \
+( cd "$TMP/home" && BLITZ_HOME="$TMP/home" BLITZ_SYMBOL_PROBE=1 "$BLITZC" std/zz_probe.blz "$TMP/zz.c" ) > "$TMP/zz.err" 2>&1 \
     || { cat "$TMP/zz.err"; fail "the std/ module with its import did not compile"; }
 grep -q '^SYMPROBE	' "$TMP/zz.err" && { cat "$TMP/zz.err"; fail "the imported module emits an unowned name"; }
 gcc $BLZ_CSEM -c -I "$TMP/home/lib" "$TMP/zz.c" -o "$TMP/zz.o" -w 2> "$TMP/gcc.err" \

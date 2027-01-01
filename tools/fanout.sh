@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# own tree: it is sourced, and its one compile names the tree that it lies in.
 #
 # HOW WIDE A FAN-OUT MAY RUN — one bound for every tool that runs compilers,
 # gcc or the programs they build several at a time.
