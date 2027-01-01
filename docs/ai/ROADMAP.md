@@ -244,8 +244,16 @@ refused too: what is judged is the form.
   `wrapping(N + 100)` and `checked(N + 100)`, which were refused, are what they are on a local.
 - **Two constants meet in a type that holds both** (`E_MIXED_SIGN`, or `E_CONST_RANGE` for a number without a
   type; #2055): with `OFF: i64 = -5` and `LEN: u64 = 10`, `const HIT: bool = OFF >= LEN` was true, and `OFF / LEN`
-  1844674407370955161. Declare the two as `i64`. The operation is refused also where its result was right. So are
-  two numbers in a body: `-14 <= 9223372036854775808` was false.
+  1844674407370955161. Declare the two as `i64`. The operation is refused also where its result was right.
+- **An expression of literals has one exact value**, in a body as at the top level (#2055), and its type is that of
+  the place where it goes: `5 > -9223372036854775808` was false in a body. A program that compiled changes in these
+  ways. Beside a narrower value a shift of literals is of that type, as a number is: `c + (1 << 6)` on a `u8` of 200
+  stops, as `c + 64` does, where it was 264, and `c | (1 << 8)` is `E_CONST_RANGE`, as `c | 256` is.
+  `v.iter().fold(1 + 2, fn(a, b) return a / 2 end)` into an `f64` is worked out in `f64`, as `fold(3, …)` is, and was
+  in `i64`. So its `%`, which was 3 for `fold(10 + 1, …)`, is `T044`. And a template's instance whose type does not
+  hold the constant beside it is refused, as `x < 18446744073709551615 - 1` on an `i64`. And a number that no integer
+  type holds is refused wherever no float takes it: `println(18446744073709551616)` printed 0. So is
+  `max(18446744073709551615 - 1, 3)`, whose `T` is the `i64` of the 3, and which was 3: write `max<u64>(…)`.
 - **A pattern is judged as the right operand of a `==`** (`T044`, `E_CONST_RANGE`, `E_MIXED_SIGN`,
   #2056): another enum's member is refused, in an arm and in a struct pattern's field.
   What `==` takes compiles: `case 3` on a `u64` or an `f64`, which was refused.

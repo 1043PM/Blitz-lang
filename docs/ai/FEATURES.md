@@ -330,11 +330,11 @@ conversion is allowed only when it preserves every value (narrower → wider of
 one signedness; unsigned → strictly wider signed); anything else is
 `E_INT_CONVERT`, naming `checked(n)` / `wrapping(n)`. Into an enum `checked(n)` is a
 Result that asks its members, and there is no `wrapping`. A compile-time constant is
-judged by its value (`E_CONST_RANGE` when it does not fit, and a constant
-expression that overflows is `E_CONST_RANGE` everywhere, locals included). An
+judged by its value (`E_CONST_RANGE` when it does not fit), which is exact for an
+expression of literals, in a body and at the top level alike. An
 operator whose integer operands meet in a type that cannot hold both — a `u64`
-against an `i64` — is `E_MIXED_SIGN`; an untyped literal adapts to the typed
-side and must fit it. `const p: u64 = a * b` on two `u32` widens a result that
+against an `i64` — is `E_MIXED_SIGN`; a literal, or an expression of them, adapts to
+the typed side and must fit it. `const p: u64 = a * b` on two `u32` widens a result that
 already overflowed at 32 bits: `E_WIDENED_OP`. Applied at every slot a value
 meets a declared type, `Ok(...)` payloads and `test ... cases [...]` rows
 included, by one walk over the types step 1 records (`src/tc_intconv.blz`).

@@ -1450,8 +1450,9 @@ build: `+ - *`, unary `-`, `/` and `%` (a zero divisor, `MIN / -1`), `<<` (a
 count of at least the width, a shifted-out bit, a negative count) and `>>` (a
 negative count). The stop prints `overflow: <expression> at <file>:<line>` on
 stderr and exits non-zero — a defect, not an `Error`, so no `+` is an invisible
-`?` (R63 D1/D2). A constant expression (`5 * 1000000000`) is folded at
-compile time and checked there (`E_CONST_RANGE`), never at runtime.
+`?` (R63 D1/D2). An expression of literals (`5 * 1000000000`) has one exact
+value, worked out at compile time, which has to fit where it goes
+(`E_CONST_RANGE`): the slot, or the other operand's type.
 
 Two expression forms say what an integer operation does instead when its exact
 result does not fit its type. They govern the operators and conversions **written
@@ -1546,8 +1547,8 @@ signedness and meet in a type that cannot hold both (`u64` vs `i64` — where
 `-5 < 3` was false) is **`E_MIXED_SIGN`**; and `const p: u64 = a * b` on two
 `u32` — a `u32` multiplication widened only AFTER it overflowed — is
 **`E_WIDENED_OP`**: widen an operand first (`const wa: u64 = a`, then `wa * b`).
-A constant expression that overflows is `E_CONST_RANGE` everywhere, locals
-included.
+A constant whose value its place does not hold is `E_CONST_RANGE` everywhere, in a
+body as at the top level.
 
 A form with nothing to govern is an error, not a no-op the reader has to rule
 out: **`E_OVF_NOOP`** (no integer operator, chain's `sum()` or value-changing conversion inside —
@@ -4840,7 +4841,8 @@ unary `-`/`not`, arithmetic/bitwise/comparison operators, and references to
 other global consts (order-independent, cycles rejected with `E_CONST_CYCLE`).
 A const holds its value **at its type**, and a const that reads it reads that
 value: after `const H: f64 = 7`, `H / 2` is the f64 `3.5`, and an `f32` const
-read anywhere is its f32-rounded value. An unannotated const has the type of
+read anywhere is its f32-rounded value. Literals alone give an `i64`, or a `u64`
+where only that holds the value. An unannotated const has the type of
 its initializer, as a local `const` does (`const U = F` on an `f32` `F` is an
 `f32`). An operation is performed in the type of its operands, whatever the
 slot: after `const N: u8 = 200`, `const M: i64 = N * 2` is `E_CONST_RANGE`.

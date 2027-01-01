@@ -43,8 +43,10 @@ def divide(a, b):
 
 def exact(op, a, b):
     """The result, or None where there is none."""
-    if op in ('/', '%') and b == 0 or op in ('<<', '>>') and not 0 <= b < 64:
+    if op in ('/', '%') and b == 0 or op in ('<<', '>>') and b < 0:
         return None
+    if op in ('<<', '>>') and b > 512:
+        return (None if a else 0) if op == '<<' else a >> 512
     return {'+': lambda: a + b, '-': lambda: a - b, '*': lambda: a * b, '/': lambda: divide(a, b), '%': lambda: a - b * divide(a, b), '&': lambda: a & b,
             '|': lambda: a | b, '^': lambda: a ^ b, '<<': lambda: a << b, '>>': lambda: a >> b, '<': lambda: a < b, '<=': lambda: a <= b, '>': lambda: a > b,
             'neg': lambda: -a, '>=': lambda: a >= b, '==': lambda: a == b, '!=': lambda: a != b}[op]()
@@ -54,22 +56,18 @@ OPS = ('+', '-', '*', '/', '%', '&', '|', '^', '<<', '>>') + ORDER
 
 
 def due(op, ta, a, tb, b, declared):
-    """'exact', 'refused', or 'either' where two untyped numbers have no type that holds both."""
+    """'exact' or 'refused'."""
     r = exact(op, a, b)
     if op == 'neg':
         within = declared or ta
         return 'exact' if fits(r, within) and fits(r, ta) else 'refused'
     if r is None:
         return 'refused'
-    if ta is None and tb is None:
-        if min(a, b) < 0 and max(a, b) > high('i64'):
-            return 'either'
-        # (Two numbers of an i64 are computed there, and what leaves it on the way is refused.)
-        if declared == 'u64' and fits(a, 'i64') and fits(b, 'i64') and not isinstance(r, bool) and not fits(r, 'i64'):
-            return 'either'
-        return 'exact' if isinstance(r, bool) or fits(r, declared or 'i64') and (r >= 0 or op != '-' or a < 0 or fits(b, 'i64')) else 'either' if fits(r, declared or 'i64') else 'refused'
+    # (Of two untyped numbers the value is exact, and only where it goes is asked: the declared type, or an i64 or a u64.)
+    if ta is None and (tb is None or op in ('<<', '>>')):
+        return 'exact' if isinstance(r, bool) or any(fits(r, t) for t in ([declared] if declared else ['i64', 'u64'])) else 'refused'
     if op in ('<<', '>>'):
-        within = ta or 'i64'
+        within = ta
         if b >= WIDTH[within]:
             return 'refused'
     else:
@@ -130,7 +128,7 @@ for at in range(0, len(cases), 3000):
         value = str(r).lower() if isinstance(r, bool) else str(r)
         got = 'refused' if i in told else 'exact' if printed[i] == value else 'wrong'
         seen[got] += 1
-        if got == 'wrong' or want != 'either' and got != want or len(told.get(i, [])) > 1:
+        if got == 'wrong' or got != want or len(told.get(i, [])) > 1:
             bad.append(f'`{line(i, c)}` is {printed.get(i) or told[i]}, and its value is {value} ({want})')
 if bad or seen['exact'] < 5000 or seen['refused'] < 3000:
     sys.exit(f'FAIL: {len(bad)} constants of {len(cases)}, {dict(seen)}:\n    ' + '\n    '.join(bad[:20]))

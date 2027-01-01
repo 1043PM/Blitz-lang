@@ -444,8 +444,11 @@ and one walk judges the pair.
 255` and `const b: u8 = BYTE_MAX` (a `const BYTE_MAX: i64 = 255`) are legal
 because 255 fits, and `const b: u8 = 300` is **`E_CONST_RANGE`**. A constant
 expression that overflows is `E_CONST_RANGE` wherever it is — a local
-`const x: i64 = 9223372036854775807 + 1` included. An untyped constant expression is evaluated exactly and only its
-result has to fit (the rule Go uses for constants). An operation on a const
+`const x: i64 = 9223372036854775807 + 1` included. An expression of literals has one exact value, in a body as at the
+top level, and only that value has to fit where it goes (the rule Go uses for constants): `(1 << 63) - 1` is an `i64`.
+Its type is that of the place: the slot, or the other operand, so `x < 18446744073709551615 - 1` is a comparison of two
+`u64` on a `u64`, and `x + (1 << 3)` an addition of two `u8` on a `u8`. Where no place gives one, it is an `i64`, or a
+`u64` where only that holds it. A value is worked out in up to 512 bits. An operation on a const
 that has a type is performed in it: after `const N: u8 = 200`, `N * 2` is
 `E_CONST_RANGE`, into an `i64` too. Two that have types are computed in the wider
 one, the unsigned one where they are as wide, and one that it doesn't hold, as -5
@@ -732,36 +735,36 @@ const SMALL: u8   = 300                  // E_CONST_RANGE — max magnitude 255
 const NEG: u32    = 0 - 5                // unsigned holds no negative values
 ```
 
-An unannotated `const` defaults to `i64`, so `const X = 0xFFFFFFFFFFFFFFFF`
-needs an explicit `: u64`.
+An unannotated `const` is an `i64`, or a `u64` where only that holds its value:
+`const X = 0xFFFFFFFFFFFFFFFF` is a `u64`, as it is in a body.
 
-Const-expression **arithmetic** folds as 64-bit patterns under the declared
-type's signedness, so the whole range is reachable and overflow is a diagnostic
-rather than a wrapped value:
+The **arithmetic** of literals is exact, whatever a step on the way gives, and the
+value is judged once, in the declared type:
 
 ```blitz
 const HIGH_BIT: u64  = 1 << 63                       // 9223372036854775808
 const TOP_BYTE: u64  = 0xFF << 56
 const LOW: u64       = 0xFFFFFFFFFFFFFFFF & 0xFF     // 255
 const LOGICAL: u64   = 0xFFFFFFFFFFFFFFFF >> 32      // logical shift
-const ARITH: i64     = (0 - 16) >> 2                 // -4, sign preserved
+const ARITH: i64     = (0 - 16) >> 2                 // -4, rounds down
+const TOP: i64       = (1 << 63) - 1                 // 9223372036854775807
 ```
 
-Overflow is a diagnostic, not a wrapped value:
+A value that the type does not hold is a diagnostic, not a wrapped value:
 
 ```blitz,fails
 const XOVER: i64 = 9223372036854775807 + 1   // E_CONST_RANGE
 const BNEG: u32  = 0 - 5                     // unsigned holds no negatives
-const SWIDE: u64 = 1 << 64                   // shift must be < 64
+const SWIDE: u64 = 1 << 64                   // E_CONST_RANGE: 2^64 is not a u64
 const SSIGN: i64 = 1 << 63                   // E_CONST_RANGE: 2^63 is not an i64
 const QMIN: i64  = (0 - 9223372036854775807 - 1) / (0 - 1)   // E_CONST_RANGE
 ```
 
-`& | ^` produce the same bits either way; `+ - *` and `<<` overflow by the
-declared type's range (a `<<` that shifts a set bit out — in a signed const the
-sign bit included — is an overflow, `1 << 63` is fine as a `u64` and not as an
-`i64`); `/`, `%`, `>>` and the ordering comparisons follow the declared type —
-so `>>` is arithmetic on a signed const and logical on an unsigned one.
+`/` and `%` round towards 0, `>>` rounds down, and `& | ^` are those of the two's
+complement, as they are at every width. So no answer depends on a sign that a
+literal does not have: `-1 < 18446744073709551615` is true. An operation with a
+typed const in it is performed in that type, where a count has to be under its
+width.
 
 ### Runtime integer arithmetic — the default, and the two forms that change it
 
@@ -863,7 +866,7 @@ parentheses*:
 An operation has **the type of its operands**, and is checked or reduced at
 that width — `a + b` on two `u8` is a `u8` addition, checked in 8 bits, never in
 C's promoted `int`. An untyped literal adapts to the typed side (`x + 1` on a
-`u8` is a `u8` addition).
+`u8` is a `u8` addition), and so does an expression of literals (`x + (1 << 3)`).
 
 **Why a shift by the width is `0` under `wrapping`, not a masked count.**
 `wrapping` is defined in one sentence — *the exact result, reduced modulo

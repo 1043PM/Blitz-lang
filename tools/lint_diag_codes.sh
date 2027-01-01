@@ -10,7 +10,8 @@
 # sweep; this makes the sweep a gate, so the count cannot climb back.
 #
 # WHAT. Every call in src/*.blz to a function that reports a diagnostic with a
-# message argument — TypeChecker_error[_with_fix], CodeGen_error, Parser_error,
+# message argument — TypeChecker_error[_with_fix], TypeChecker_const_error[_with_hint]
+# (kept, and told by TypeChecker_const_tell as it is), CodeGen_error, Parser_error,
 # Parser_errorAt, Parser_errorLine, Parser_report, Parser_lexError, and the
 # lexer's `Lexer_makeToken(…, TokenType.Invalid, <msg>)` — must pass a message
 # that starts with its code: `"E_…: `, or a short code such as `L013:` /
@@ -65,13 +66,17 @@ REPO="$(cd "$(dirname "$0")/.." && pwd)"
 #                          the one message a `trace <mode> <target>` declaration
 #                          and a `--trace=<mode>:<target>` flag share
 #                          (src/tc_trace.blz); "" when the target is fine
+#   TC_operator_message(   builds "T044: …"; a written operator's report and the
+#                          folder's of constants share it (src/tc_operators.blz)
+#   TC_enum_const_refusal( builds "E_INT_CONVERT: …", shared by a constant in a
+#                          body and a top-level one (src/tc_intconv.blz)
 #   Diag_with_context(     a buffered template diagnostic replayed with its
 #                          context; the message was coded at the site that
 #                          first reported it, which this lint scans
 #   p.current.lexeme       only as Parser_lexError's message: the text of an
 #                          Invalid token, coded where the lexer makes it — and
 #                          `Lexer_makeToken(…, TokenType.Invalid, …)` is scanned
-BUILDERS='ForeignPrior_ Parser_reservedWordMsg( Parser_expectedMsg( TraceMode_unknown( TC_trace_target_problem( Diag_with_context( p.current.lexeme'
+BUILDERS='ForeignPrior_ Parser_reservedWordMsg( Parser_expectedMsg( TraceMode_unknown( TC_trace_target_problem( TC_operator_message( TC_enum_const_refusal( Diag_with_context( p.current.lexeme'
 
 # scan <reported> <file.blz>... -> "<status>\t<file>:<line>\t<callee>\t<message expr>"
 # per site. Every file named is EVIDENCE — read for the locals, parameter call
@@ -237,9 +242,9 @@ scan() {
             if (nr > 0 && !(NAMEF[f] in REPORTED)) continue
             C = CODE[f, i]
             fn = FNOF[f, i]
-            if (fn ~ /^(TypeChecker_error|TypeChecker_error_with_fix|CodeGen_error|Parser_error|Parser_errorAt|Parser_errorLine|Parser_report|Parser_lexError|Lexer_makeToken)$/) continue
+            if (fn ~ /^(TypeChecker_error|TypeChecker_error_with_fix|TypeChecker_const_error|TypeChecker_const_error_with_hint|TypeChecker_const_tell|CodeGen_error|Parser_error|Parser_errorAt|Parser_errorLine|Parser_report|Parser_lexError|Lexer_makeToken)$/) continue
             pos = 1
-            while (match(substr(C, pos), /(TypeChecker_error_with_fix|TypeChecker_error|CodeGen_error|Parser_errorLine|Parser_errorAt|Parser_error|Parser_report|Parser_lexError|Lexer_makeToken)\(/)) {
+            while (match(substr(C, pos), /(TypeChecker_error_with_fix|TypeChecker_error|TypeChecker_const_error_with_hint|TypeChecker_const_error|CodeGen_error|Parser_errorLine|Parser_errorAt|Parser_error|Parser_report|Parser_lexError|Lexer_makeToken)\(/)) {
                 k = pos + RSTART - 1
                 callee = substr(C, k, RLENGTH - 1)
                 pos = k + RLENGTH
