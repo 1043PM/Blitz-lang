@@ -482,20 +482,20 @@ exec gcc "$@"
 C
 chmod +x fake/slow
 program c_int 'n: i32' i32 'println(bound(7) != 0)'
-mkdir tmp
+mkdir scratch
 "$REPO/blitz.sh" run wrong_number.blz > a.out 2>&1 & first=$!
 rc=0; out=$(run) || rc=$?; builds "beside another build" main
 wait "$first" && fail "a wrong number beside another build was built" "$(cat a.out)"
 grep -q E_EXTERN_SIGNATURE__bound__n__i64 a.out || fail "a wrong number beside another build" "$(cat a.out)"
 for by in TERM HUP; do
     rm -f asked
-    ASKED="$WORK/asked" TMPDIR="$WORK/tmp" BLITZ_CC="$WORK/fake/slow" "$REPO/blitz.sh" run main.blz > a.out 2>&1 & first=$!
+    ASKED="$WORK/asked" TMPDIR="$WORK/scratch" BLITZ_CC="$WORK/fake/slow" "$REPO/blitz.sh" run main.blz > a.out 2>&1 & first=$!
     for _ in $(seq 200); do [ ! -s asked ] || break; sleep 0.05; done
     [ -s asked ] || fail "the question of a build was not seen" "$(cat a.out)"
     kill -$by "$first"
     rc=0; { wait "$first"; } 2> /dev/null || rc=$?
     [ $rc -gt 128 ] && ! grep -q true a.out || fail "a build that was sent $by went on: $rc" "$(cat a.out)"
     ! kill -0 "$(cat asked)" 2> /dev/null || fail "a build that was sent $by left its question running"
-    [ -z "$(ls -A tmp)" ] || fail "a build that was sent $by left a file" "$(ls -A tmp)"
+    [ -z "$(ls -A scratch)" ] || fail "a build that was sent $by left a file" "$(ls -A scratch)"
 done
 echo "PASS: a number that C would convert and could change is refused at the binding, and every other binding builds"
