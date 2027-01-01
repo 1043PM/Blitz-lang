@@ -118,9 +118,9 @@ def open_kinds(decls, faults):
 
 
 def helpers(repo):
-    """The suffixes of the functions that every type may have, from the table the compiler asks for them (TC_helper_trait)."""
+    """The suffixes of the functions that every type may have, from the table the compiler asks for them (TC_helper_arity)."""
     with open(os.path.join(repo, "src/tc_generated.blz"), encoding="utf-8") as f:
-        body = re.search(r"(?ms)^fn TC_helper_trait\(.*?^end$", f.read())
+        body = re.search(r"(?ms)^fn TC_helper_arity\(.*?^end$", f.read())
     return re.findall(r'"(_\w+)"', body[0]) if body else []
 
 
@@ -309,7 +309,7 @@ def edges(repo, decls, faults):
                 lowers.setdefault(w, []).extend(named[n])
     suffixes = helpers(repo)
     if not suffixes:
-        faults.append("tools/std_known.py: src/tc_generated.blz has no TC_helper_trait to read a type's helpers from")
+        faults.append("tools/std_known.py: src/tc_generated.blz has no TC_helper_arity to read a type's helpers from")
     released = {}
     for d in decls:
         marks, types = releases(d[4])

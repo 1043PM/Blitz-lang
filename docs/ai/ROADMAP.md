@@ -225,6 +225,20 @@ refused too: what is judged is the form.
   is its letter, and a `u64` above the greatest `i64` was negative and is itself. The compile says nothing
   of it, so look where a program compares or parses such a text.
 
+**What the patch after `0.13.2` mends.** As in `0.13.1`, some of these programs ran right, and what is judged is the form.
+
+- **A name denotes in a module what it denotes in the root** (#2135, #2173). A `pub` name that begins as a
+  private one of its module was `E_PRIVATE` for whoever imports it. A local or a parameter with the name
+  of an import's function or constant was the import's, in silence. A composition's participant, the name
+  of a `with arena`, and an import's type in a pattern or in a set of errors were refused.
+- **So two declarations clash in a module where they clash in the root.** A `pub` type and a private declaration
+  with a name that the type has or makes were both taken there: `@derive(Equal) pub struct Doc` with
+  `const Doc_equal`, `pub machine Doc` with a state `On` and `fn Doc_On`. They are `E_DUP_GENERATED`,
+  `E_DUP_MEMBER`, `E_STANDIN_SIG`, `E_DUP_FN` and `E_DUP_TYPE` now: give the private one another name.
+- **A private name of the root, used in a module, is `E_PRIVATE` and nothing else.** It was `E_NOT_IMPORTED`
+  too, which advised an import of the root that doesn't help. `Shape.Circel`, beside the root's private
+  `fn Shape_Circel`, was accepted in silence, and is `E_UNKNOWN_MEMBER`.
+
 What is wrong is mended in this line's patches (`09_github.md`, "The language line"). Line 0.14 is
 opened by the first right form that is retired, or the first mend that has to change a frozen entry of
 `std/`. Three wait for it, since each asks another form of programs that are right: one release of each

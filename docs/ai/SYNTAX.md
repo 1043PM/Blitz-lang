@@ -4092,17 +4092,53 @@ to the one every module sees. So two modules may each add a private `Vec_total`
 and each calls its own; a module that declares none gets `E_PRIVATE`. A
 template's body resolves in the template's own module, whichever module
 instantiates it. A name whose C symbol is bound outside the program keeps it:
-`main`, and a function the runtime implements. A `pub` name is never qualified: it is API, and two modules exporting
-one `pub` name are `E_DUP_FN`.
+`main`, and a function the runtime implements. A `pub` name is never qualified,
+whatever private name it begins with (`pub fn Load_at` beside a private `Load`):
+it is API, and two modules exporting one `pub` name are `E_DUP_FN`.
+
+**What a name denotes.** In every module, the root or another, a name that a scope
+binds — a parameter, a local, a `for` variable, a payload, a composition's
+participant, `result` in an `ensure` — is that binding for as long as it holds. Any
+other name is the first of these that has it, of a kind that its place takes (a type
+where a type stands, a value where one is read or called):
+
+1. **a declaration of its own module**, `pub` or private. One in a file of the module
+   that this file doesn't import is `E_NOT_IMPORTED`, whatever else has the name;
+2. **what a type of its module has without a declaration**: an event, a method of an
+   `implement` block, a function that a deriver makes, the allocator;
+3. **a `pub` declaration that the file imports**, or what its type has. The prelude's
+   files are like any other import. Two files with a `pub` name of one kind are
+   `E_DUP_FN` / `E_DUP_TYPE`.
+
+`v.m()` and `T.m()` are the function `T_m`, by the same three steps, and a constant or
+a type of that name is passed over: `Path.join(…)`
+beside a private `struct Path` is the imported `Path_join`, unless a `pub` type `Path`
+of another module has it. A private declaration of another module, the root's too, is
+never among the answers: a name that only such a one has is `E_PRIVATE`.
 
 Nothing a reader sees names the C spelling: diagnostics, the program's own text
 (`@derive(Show)`, a contract stop, a machine's refusal, a trace), `blz graph`,
 `blz verify --json`, `blz doc` and `blz mutate` name the declaration as written.
 Where a tool must tell two modules' privates apart by name alone — the effect
 rows of `blz cert` — it writes `<module>/<name>` (`net/http/helper`). Within one
-module the namespace is still one: a name declared twice there is `E_DUP_FN` /
-`E_DUP_VAR` / `E_DUP_TYPE` as before, and whether a declaration is accepted
-never depends on which module it is in (`fn socket` is `T046` in every one).
+module the names are one space, `pub` and private alike: a name declared twice
+there is `E_DUP_FN` / `E_DUP_VAR` / `E_DUP_TYPE`, one that a type has already is
+`E_DUP_MEMBER` or `E_DUP_GENERATED`, and a function that stands in for a type's
+helper has the helper's signature (`E_STANDIN_SIG`). Which two may stand together
+doesn't depend on the module, with these exceptions:
+
+- A private `Doc_toString`, `Doc_equal`, `Doc_hash`, `Doc_destroy` or `Doc_close` of a
+  `pub struct Doc` is the type's helper in the root. In any other module it is a
+  function like another, and what needs the helper, an f-string or an owed cleanup,
+  is refused (`E_SHOW_REQUIRED`, `E_STANDIN_MISSING`): make it `pub`.
+- A name that the C output has already — `main` (for anything but the entry point),
+  one of the runtime's (`File`, `StringBuilder`), an instance's (`Vec_i64`) — is
+  refused in the root, whose names are C names as they are written. A private
+  declaration of any other module can have it, for its C name is its own.
+- A call `Doc_alloc(x)` beside both a `struct Doc` and a `generic fn Doc_alloc<T>` is
+  the template's in a module where one of the two is `pub` and the other isn't. In
+  the root, and where both are alike, a call that could be the allocator's is
+  refused too: write `Doc_alloc<i64>(x)`, which is the template's everywhere.
 
 ### Diagnostics
 
