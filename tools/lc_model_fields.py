@@ -8,7 +8,8 @@ something outside reads, which the replay (src/lcm_again.blz) compares with noth
 would say so. The replay itself shows neither: it runs the programs it is given, and hands on what it was written to hand on.
 
 HOW. The functions that a walk reaches are found by the names in each function's text, a method by every function of that name. Then
-of each field of LcmProg:
+of each field of LcmProg (read or written by a function of the model, or by one of any other file of src/ that names an LcmProg: the
+lowering makes the model's program, and fills some of it):
 
   handed   read inside, written outside: the note has to have it (it is written by a function of NOTE), or it has a row in NOT_HANDED;
   left     written inside, read outside: a function of COMPARES has to read it, or it has a row in NOT_COMPARED.
@@ -48,6 +49,9 @@ NOT_HANDED = {
     "walk_tick": "which walks are made again, by when each was: the replay's begin at nothing",
     "last_work": "how much the program's last readings may still go by: where that ended them nothing is kept (LcmProg.last_over)",
     "last_from": "how much the program's last readings may still go by: where that ended them nothing is kept (LcmProg.last_over)",
+    "why": "a walk made to say why keeps nothing (LcmAgain_asked)",
+    "telling": "set with `why` alone, and a walk made to say why keeps nothing (LcmAgain_asked)",
+    "loud": "what is printed, and how long a reason's text is: no verdict goes by it",
     "path_down": "of a planted fault, with which nothing is kept (LcmAgain_asked)",
     "ty_down": "of a planted fault, with which nothing is kept (LcmAgain_asked)",
     "btys": "the table of types: another walk leaves more of them, and a type is said by its text",
@@ -148,6 +152,7 @@ def others(s, inside):
             yield n, line.strip()
 
 
+# EVIDENCE(src-lcm-ask): a field of the model that a pass fills and a walk reads is in the note of the walk
 def judge(src, s=None):
     s = s or Source(src)
     bad = []
@@ -155,8 +160,8 @@ def judge(src, s=None):
         if n not in s.fn: sys.exit(f"lc_model_fields: no function {n}")
     inside = s.reached(WALK)
     if len(inside) < 500: sys.exit(f"lc_model_fields: a walk reaches {len(inside)} functions: the scan reads the source wrong")
-    out = [n for n in s.fn if n not in inside and s.fn[n][0] not in REPLAY and n != "Lcm_new"]
-    use = {n: s.uses(n, "LcmProg") for n in s.fn}
+    out = [n for n in s.fn if n not in inside and s.fn[n][0] not in REPLAY and n != "Lcm_new"] + list(s.outer)
+    use = {n: s.uses(n, "LcmProg") for n in [*s.fn, *s.outer]}
     of = s.fields("LcmProg")
     given = lambda names: {f for n in names for f, ws in use[n][1].items() if any(not NOTHING.match(w) for w in ws)}
     noted = given(NOTE)
@@ -213,6 +218,8 @@ def self_test(src):
     model, walk, run = "lc_model.blz", "fn Lcm_groupWalk(sh: *LcmProg, comp: *Vec<i64>)\n", "fn Lcm_number_cleanups(sh: *LcmProg)\n"
     planted([(model, "struct LcmProg\n", "struct LcmProg\n    planted: bool\n"), (model, walk, walk + "    if sh.planted return end\n"),
              (model, run, run + "    sh.planted = true\n")], "LcmProg.planted is read by a walk")
+    planted([(model, "struct LcmProg\n", "struct LcmProg\n    planted: bool\n"), (model, walk, walk + "    if sh.planted return end\n"),
+             ("vir_lower.blz", "        env.model.of_text = of_text\n", "        env.model.of_text = of_text\n        env.model.planted = tc.instances != null\n")], "written outside of it (Vir_run)")
     planted([(model, walk, walk + "    if sh.has_run return end\n")], "LcmProg.has_run is read by a walk")
     planted([(model, "struct LcmProg\n", "struct LcmProg\n    planted: Vec<i64>\n"), (model, walk, walk + "    sh.planted.push(comp[0])\n"),
              (model, run, run + "    if sh.planted.length > 0 return end\n")], "LcmProg.planted is written by a walk")
@@ -228,7 +235,7 @@ def self_test(src):
     planted([("lcm_again.blz", "    d = LcmAgain_digestNums(d, &b.s_flags)\n", "")], "VirBody.s_flags is in the note of a form")
     NOT_HANDED["work"] = "planted"
     planted([], "`work` has a row in NOT_HANDED, and needs none")
-    print("✅ lc_model_fields self-test: a field handed, one left, one of a summary, one of a body, the statements of another body, one that no walk reads, two tables left filled, a column that a form's digest lacks and a row too many are each reported, alone")
+    print("✅ lc_model_fields self-test: a field handed, one that the lowering fills, one left, one of a summary, one of a body, the statements of another body, one that no walk reads, two tables left filled, a column that a form's digest lacks and a row too many are each reported, alone")
 
 
 def main():
