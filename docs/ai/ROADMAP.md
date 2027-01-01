@@ -280,10 +280,12 @@ entry to "Closed slugs" below in the same commit.
 - `DEBT(hints-not-followed)` (`test/api_test_hints_followed.sh`): 81 refusals have their text read,
   and each form that it names written and compiled. The test looks at the texts of `src/` with a
   form in backticks that stand on a line which names a hint or a fix, in a function named for one,
-  or as the hint that a call of codegen's passes: 270, of which 210 have no such row, so one of them
-  may name what the compiler refuses. It doesn't look at every advice: about 1,960 other texts have
-  something in backticks, and at least 330 of those say what to write. Closing it: every text with a
-  form in backticks has a row, or gives no advice, and the count goes.
+  or in the hint that a call hands over: 288, of which 227 have no such row, so one of them may
+  name what the compiler refuses. 50 of the typechecker's calls hand over a hint by a name that
+  doesn't say it is one (codegen's hand over none), and what those hold is not looked at. Nor is
+  every advice: about 1,960 other texts have something in backticks, and at least 330 of those say
+  what to write. Closing it: every text with a form in backticks has a row, or gives no advice, and
+  both counts go.
 - `DEBT(owner-marks-unjudged)` (`src/parser.blz`, `ASTAnnex`): `@owner`, `@owner(noclone)`,
   `@takes(p)`, `displace` and std/'s `__move_out` are parsed and recorded, and no check reads the
   record, so a program that marks a container `@owner` is not yet held to one holder. Closing it is

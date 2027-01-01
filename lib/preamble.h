@@ -1072,6 +1072,20 @@ __BLZ_FN void __blitz_test_at(const char* name, int row) {
 // here because the arena an event is about names the task that made it.
 __BLZ_STATE __thread int64_t __blitz_task_self __BLZ_INIT(0);
 
+// How many bytes the UTF-8 character at p has, or 0 where no whole one begins:
+// what std/json.blz's JSON_utf8_length says. The NUL that ends a text continues
+// nothing, so nothing past it is read.
+__BLZ_FN int __blitz_json_char_len(const unsigned char* p) {
+    const unsigned char c = p[0];
+    if (c < 0x80) return 1;
+    const int n = c >= 0xC2 && c <= 0xDF ? 2 : c >= 0xE0 && c <= 0xEF ? 3 : c >= 0xF0 && c <= 0xF4 ? 4 : 0;
+    if (n == 0 || p[1] < (c == 0xE0 ? 0xA0 : c == 0xF0 ? 0x90 : 0x80) || p[1] > (c == 0xED ? 0x9F : c == 0xF4 ? 0x8F : 0xBF)) return 0;
+    for (int i = 2; i < n; i++) {
+        if (p[i] < 0x80 || p[i] > 0xBF) return 0;
+    }
+    return n;
+}
+
 // ── The trace writer ────────────────────────────────────────────────────────
 // Every trace record a traced program writes goes through __blitz_trace_record,
 // and it obeys one rule (R76 P7): NO TRACE WRITE WHILE THE THREAD HOLDS
@@ -1212,8 +1226,8 @@ __BLZ_FN void __blitz_trace_putf(FILE* direct, const char* fmt, va_list ap) {
     __blitz_trace_pend_len += (size_t)n;
 }
 // A JSON string token for text that exists only at run time (RFC 8259 §7:
-// the quote, the backslash and every control character are escaped; the
-// bytes are UTF-8 and pass as they are).
+// the quote, the backslash and every control character are escaped; a byte
+// that is no part of a UTF-8 character goes out as U+FFFD).
 __BLZ_FN void __blitz_trace_put_json(FILE* direct, const char* s) {
     char esc[8];
     __blitz_trace_put(direct, "\"", 1);
@@ -1228,7 +1242,8 @@ __BLZ_FN void __blitz_trace_put_json(FILE* direct, const char* s) {
             case '\t': e = "\\t";  n = 2; break;
             default:
                 if (*p < 0x20) { n = (size_t)snprintf(esc, sizeof esc, "\\u%04x", (unsigned)*p); e = esc; }
-                else { e = (const char*)p; n = 1; }
+                else if ((n = (size_t)__blitz_json_char_len(p)) == 0) { e = "\\ufffd"; n = 6; }
+                else { e = (const char*)p; p += n - 1; }
         }
         __blitz_trace_put(direct, e, n);
     }
@@ -5600,7 +5615,12 @@ __BLZ_FN size_t __blitz_contain_json_str(char* out, const char* s) {
     for (const unsigned char* p = (const unsigned char*)s; *p != '\0'; p++) {
         if (*p == '"' || *p == '\\') { out[k++] = '\\'; out[k++] = (char)*p; }
         else if (*p < 0x20) k += (size_t)sprintf(out + k, "\\u%04x", *p);
-        else out[k++] = (char)*p;
+        else {
+            const int n = __blitz_json_char_len(p);
+            if (n == 0) k += (size_t)sprintf(out + k, "\\ufffd");
+            for (int i = 0; i < n; i++) out[k++] = (char)p[i];
+            if (n > 1) p += n - 1;
+        }
     }
     return k;
 }

@@ -25,6 +25,11 @@
 # good emission with it. A fresh path serves both: the old file survives a
 # failure, and a partial write from a compiler that died mid-emission never
 # replaces it either.
+#
+# blz_emit_lost <why> says that the compiler wrote nothing. A script that answers
+# in JSON defines its own after it reads this file, as blitz.sh does.
+blz_emit_lost() { echo "$1" >&2; }
+
 blz_emit() {
     local out="$1"; shift
     local tmp="$out.emit.${BASHPID:-$$}"
@@ -37,7 +42,7 @@ blz_emit() {
     fi
     if [ ! -s "$tmp" ]; then
         rm -f "$tmp"
-        echo "blitz: the compiler exited 0 but wrote no C — refusing to use $out" >&2
+        blz_emit_lost "blitz: the compiler exited 0 but wrote no C — refusing to use $out"
         return 1
     fi
     mv -f "$tmp" "$out"

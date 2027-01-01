@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # `JSON_printEscaped` (src/json_emit.blz, #2008) must escape every RFC 8259 §7
-# control byte (0x00..0x1f) and leave 0x7f (DEL) as-is, matching
-# `JSON_appendEscaped` in std/json.blz.
+# control byte (0x00..0x1f) and leave 0x7f (DEL) as-is. It hands its text to
+# `JSON_appendEscaped` in std/json.blz; the bytes from 0x80 up are asked by
+# api_test_json_any_bytes.sh.
 #
 #   1. Every byte 0x01..0x1f passed in a CLI flag to `blitzc run ... --json`
 #      produces valid JSON with no raw byte < 0x20 and decodes back to chr(b).
@@ -69,8 +70,8 @@ PY
 
 # 3. Direct JSON_printEscaped probe covering 0x00..0x1f (including NUL) and 0x7f.
 # JSON_printEscaped is private to module `src`, so slice its exact definition
-# (and JSON_hex_digit_str) out of src/json_emit.blz into $TMP/je.blz.
-sed -n '/^fn JSON_hex_digit_str/,/^end$/p; /^fn JSON_printEscaped/,/^end$/p' "$REPO/src/json_emit.blz" > "$TMP/je.blz"
+# out of src/json_emit.blz into $TMP/je.blz.
+{ echo 'import "std/json.blz"'; sed -n '/^fn JSON_printEscaped/,/^end$/p' "$REPO/src/json_emit.blz"; } > "$TMP/je.blz"
 grep -q '^fn JSON_printEscaped' "$TMP/je.blz" || fail "could not extract JSON_printEscaped from src/json_emit.blz"
 cat > "$TMP/probe.blz" <<'EOF'
 import "je.blz"
