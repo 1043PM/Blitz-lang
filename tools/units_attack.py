@@ -1164,10 +1164,12 @@ exec {clang} "$@"
 WAITER = """#!/bin/sh
 """ + POSES + """case " $* " in *' -include-pch '*) ;; *) exec clang "$@" ;; esac
 for o; do :; done
+own=$(readlink /proc/$$/fd/0); open=
+for f in /proc/$$/fd/*; do case ${{f##*/}} in 0|1|2) ;; *) [ ! -p $f ] || [ "$(readlink $f)" = "$own" ] || open="$open ${{f##*/}}" ;; esac; done
+case " $* " in *' -fsyntax-only '*) echo "asks - 0$open" >> {0}/noted; exec clang "$@" ;; esac
 n=1; for p in $(cat {0}/pids 2> /dev/null); do
     s=$(sed 's/.*) //; s/ .*//' /proc/$p/stat 2> /dev/null); case "$s" in ''|Z|X) ;; *) n=$((n + 1)) ;; esac; done
 echo $$ >> {0}/pids
-open=; for f in /proc/$$/fd/*; do case ${{f##*/}} in 0|1|2) ;; *) [ ! -p $f ] || open="$open ${{f##*/}}" ;; esac; done
 echo "start ${{o##*/}} $n$open" >> {0}/noted
 case $o in */ahead*) if [ -f {0}/do ]; then . {0}/do; fi ;; esac
 clang "$@"; r=$?
@@ -1226,7 +1228,8 @@ exit $r
             wrong(f"{name}: {len(early)} waited and {len(ends)} made an object, not {by}")
         if any(int(line[2]) > most for line in starts):
             wrong(f"{name}: more than {most} ran at once")
-        if any(len(line) > 3 for line in starts):
+        # (What is asked of the bindings makes no object, and is not counted: tools/run/units.blz.)
+        if any(len(line) > 3 for line in lines if line[0] in ("start", "asks")):
             wrong(f"{name}: a C compiler was handed a pipe that is not its own")
         if quiet and got[2]:
             wrong(f"{name}: it said {got[2][-300:]!r}")
