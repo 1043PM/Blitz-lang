@@ -208,8 +208,8 @@ run_json "$DIR/cg_bad.blz"
 assert_failure_shape "codegen" "codegen" "E_MAP_KEY"
 echo "$OUT" | jq -e '.errors[0].message | contains("float HashMap keys")' > /dev/null \
     || fail "codegen: the diagnostic must be INSIDE the document, not printed beside it" "$OUT"
-echo "$OUT" | jq -e '.errors[0].fix.explanation | contains("hint:")' > /dev/null \
-    || fail "codegen: the hint must ride in the fix object, not stdout" "$OUT"
+echo "$OUT" | jq -e '(.errors[0].fix.explanation | contains("use an integer, string, or @derive(Equal, Hash) struct key.")) and (.errors[0].fix.explanation | contains("hint:") | not)' > /dev/null \
+    || fail "codegen: the bare hint must ride in the fix object without a leading hint: label" "$OUT"
 # Raised inside std/hashmap.blz's generic body, it is reported at the program's
 # line that instantiated `HashMap<f64, i64>` (5), naming the std/ line in the
 # message — never at std's line, which its author cannot change.

@@ -2338,6 +2338,10 @@ reports, never what it reads: a parameter's call sites and a variant's
 constructions are followed through all of `src/`, so a file's verdicts are the
 whole-tree run's.
 
+**A hint is passed as its bare sentence.** The one function that reports it writes
+`  hint: ` before it in prose, and `--json` carries the sentence alone in
+`fix.explanation`. `tools/lint_codegen_hints.sh` holds codegen's callers to that.
+
 **Codes referenced in comments but not emitted as literal strings:**
 
 - `E004` — literal `host` not permitted (documented; no code emission found)
