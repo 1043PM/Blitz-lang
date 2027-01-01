@@ -636,11 +636,18 @@ broken compiler invariant rather than a mistake in the program.
 | `verify` | state-machine, arena-lifetime and contract violations, merged into one array | `V00*` / `L00*` / `E_CONTRACT_VACUOUS` |
 | `spec` | a pinned specification item that changed | `E_SPEC_LOCK` |
 | `codegen` | hard emission errors (e.g. an f-string with no ambient arena) | the diagnostic's own (`E_FSTRING_ARENA`, `E_MAP_KEY`, …); `CG01` when the C could not be written |
-| `gcc` | C backend failure — adds `raw` with the untouched compiler output | `B001` (the message is GCC's, which carries no Blitz code); `E_EXTERN_SIGNATURE` where the C compiler answers a question that Blitz put to it |
+| `gcc` | C backend failure — adds `raw` with the untouched compiler output | `B001` (the message is GCC's, which carries no Blitz code); `E_EXTERN_SIGNATURE` and `E_EXTERN_UNJUDGED` where it is about what the C compiler answered, or did not, when Blitz asked it about a binding |
 
 Every failing stage exits **non-zero**. `gcc`-phase errors are located in the `.blz`
 source (not the generated C) because codegen emits `#line` directives; the backend log is
 captured and projected by `blitzc gcc-report <log>`, which the launcher invokes.
+
+A program that calls an `@extern` binding is compiled twice at once: as it is, and as the question whether C would change
+a number between the binding and the header's prototype (IDIOMS.md, "Calling a C library"). `blitzc extern-question
+<file.c>` prints that question, a C text of its own, and `blitzc extern-answers <file.c> <status>` reads what its compile
+said and prints what the author is told; `blz_extern_ask` in [tools/cflags.sh](../../tools/cflags.sh) joins the two. The
+question is asked without the `-w` that a build has, so a `BLITZ_CC` that adds a `-w` of its own is `E_EXTERN_UNJUDGED`:
+nothing was answered.
 
 A `codegen` error raised inside a **std/ generic body** — because of the type arguments
 the program gave it, such as `E_MAP_KEY` for a `HashMap<NoDerives, i64>` whose key derives
@@ -963,8 +970,8 @@ Under `--json` the error is one document, whichever side of the bad argument
 
 **The same holds for every command**, not only the compiling ones: `graph dump`,
 `graph patch`, `graph surface`, `graph query`, `cert`, `cert diff`, `spec`,
-`mutate`, `fleet`, `version`, and the driver-internal `gcc-report` and `pkg`
-verbs. Each reads its command line against one table — `Cli_flag_row` in
+`mutate`, `fleet`, `version`, and the driver-internal `gcc-report`,
+`extern-question`, `extern-answers` and `pkg` verbs. Each reads its command line against one table — `Cli_flag_row` in
 [`src/cli_flags.blz`](../../src/cli_flags.blz), a `<command>`/`<flag>` row per
 flag — so an argument beginning with `-` that is no flag of that command is
 `E_UNKNOWN_FLAG` listing the flags it does take (or saying it takes none), a

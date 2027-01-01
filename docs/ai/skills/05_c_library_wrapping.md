@@ -32,9 +32,10 @@ fn main() performs unsafe
 end
 ```
 
-- **The declaration is the binding:** every call is checked against this Blitz signature.<!-- CLAIM(cwrap-signature-checked) --> The C
-  compiler checks its numbers against the header's prototype: one that C could change, as the compiler's
-  `-Wconversion` says it, is `E_EXTERN_SIGNATURE`, at the declaration's line.<!-- CLAIM(cwrap-number-refused) --> An `int` answered as an `i64` is
+- **The declaration is the binding:** every call is checked against this Blitz signature.<!-- CLAIM(cwrap-signature-checked) --> For a
+  binding that the program calls, the C compiler checks its numbers against the prototype of the header's function: one that C
+  could change is `E_EXTERN_SIGNATURE`, at the declaration's line.<!-- CLAIM(cwrap-number-refused) --> Bound to a
+  macro that stands for itself, not for a function, a wrong number still builds.<!-- CLAIM(cwrap-macro-not-asked) --> An `int` answered as an `i64` is
   accepted.<!-- CLAIM(cwrap-wider-answer) --> Write the header's own types.<!-- INTENT --> There is no list to register
   the name in and nothing to edit under `lib/` or in `blitz.sh`.<!-- CLAIM(cwrap-no-registry) -->
 - **`header:` is required** (`E_EXTERN_ATTR` without it).<!-- CLAIM(cwrap-header-required) --> `"<zlib.h>"` is the toolchain's; a quoted

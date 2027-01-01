@@ -67,61 +67,90 @@ blz_extern_libs() {
 }
 export -f blz_extern_libs
 
-# blz_cc_program <pch> <cc> <file.c> <out> <flags...>: compile and link a program's
-# C under `-w`, by <pch> where there is one (blz_pch_compile in tools/pch.sh), with
-# the libraries it needs; <flags> are the rest of the line, $BLZ_CSEM among them.
-# The C of a program that calls C functions asks by a `#pragma GCC diagnostic error`
-# whether C would convert a number of theirs in silence (E_EXTERN_SIGNATURE,
-# src/codegen_extern_numbers.blz), and `-w` takes that error with the warning it
-# was. So such C is compiled without it, and what the compiler says is shown only if
-# it fails: then `-w` says what else is wrong, with the question left out
-# (`__BLZ_UNASKED`). Where nothing is, the question refuses the program, or if it is
-# not among the errors nothing does (a header may ask for one that `-w` takes). The
-# link is a command of its own there, since what a linker warns of is always shown
-# (GNU ld says a part of it on stdout, which is the program's). No flag does this in
-# one compile: clang's `-Wno-everything` leaves the question, and takes the error of
-# a wrong pointer too. EXPORTED, as above.
-blz_cc_program() {
-    local pch="$1" cc="$2" src="$3" out="$4" said rc=0; shift 4
-    local line=("$cc" "$@") libs object
-    read -ra libs <<< "-lm $(blz_extern_libs "$src")"
-    [ -z "$pch" ] || line=(blz_pch_compile "$pch" "${line[@]}")
-    if grep -q 'E_EXTERN_SIGNATURE__' "$src"; then
-        object="${src##*/}"
-        object="$(dirname -- "$out")/${object%%.*}-$BASHPID.o"
-        if said=$("${line[@]}" -c "$src" -o "$object" 2>&1); then
-            "$cc" "$@" "$object" -o "$out" "${libs[@]}" >&2 || rc=$?   # cflags: not Blitz-emitted C (its object; <flags> has them)
-            rm -f -- "$object"
-            return $rc
-        fi
-        rm -f -- "$object"
-        line+=(-D__BLZ_UNASKED)
-    fi
-    "${line[@]}" "$src" -o "$out" "${libs[@]}" -w || rc=$?
-    if [ $rc = 0 ] && [[ "${said:-}" == *"E_EXTERN_SIGNATURE__"* ]]; then
-        # Each error of the question's, without the line under it and the place in that line, which are the C's.
-        sed -nE '/error: .*E_EXTERN_SIGNATURE__/ s/^(.*:[0-9]+):[0-9]+: error: /\1: error: /p' <<< "$said" >&2
-        sed -n 's|^// blitz-asks: ||p' "$src" >&2
-        rm -f -- "$out"
-        rc=1
-    fi
-    return $rc
+# blz_extern_ask <pch> <cc> <file.c> <flags...>: whether the C compiler takes the numbers of
+# the program's `@extern` bindings as they are declared (src/extern_ask.blz); <pch> and <flags>
+# are those that the program is compiled with. It prints what the author is told, and fails for
+# anything but a yes to each question: a compile that didn't answer is no yes. Nothing to ask
+# is one.
+#
+# The question is a text of its own, so the program is compiled as if there were none. Its
+# compile has no `-w`, under which it is not answered, and makes no file. What it prints is
+# judged by the names and the flags in it, and not by a word: so the flags are printed, in no
+# colour and unbroken, and no error ends it before the last answer. clang's own limit of 20 has
+# no spelling that gcc takes too, and a compiler may have any name (BLITZ_CC), so it is told by
+# clang's variable, which gcc doesn't read. A precompiled header that the compiler won't take
+# is no reason to have no answer: it is asked again without. EXPORTED, as above, with the path
+# of the judge.
+case "${BASH_SOURCE[0]}" in
+    /*) BLZ_JUDGE="${BASH_SOURCE[0]%/*}/../build/blitzc" ;;
+    */*) BLZ_JUDGE="$PWD/${BASH_SOURCE[0]%/*}/../build/blitzc" ;;
+    *) BLZ_JUDGE="$PWD/../build/blitzc" ;;
+esac
+export BLZ_JUDGE
+export BLZ_CASKS="-fsyntax-only -fno-diagnostics-color -fdiagnostics-show-option -fmessage-length=0 -fmax-errors=0 -Wno-fatal-errors"
+blz_extern_ask() {
+    local pch="$1" cc="$2" src="$3" f said told="" rc judged by asked flags=(); shift 3
+    grep -q '^//? ' "$src" || return 0
+    for f in "$@"; do [ "$f" = -w ] || flags+=("$f"); done
+    while :; do
+        exec {asked}< <(
+            export CCC_OVERRIDE_OPTIONS="${CCC_OVERRIDE_OPTIONS:-#} +-ferror-limit=0 +-Qunused-arguments"
+            # shellcheck disable=SC2086
+            exec "$cc" $pch "${flags[@]}" $BLZ_CASKS -x c - < <("$BLZ_JUDGE" extern-question "$src") 2>&1   # cflags: not Blitz-emitted C (a question; <flags> has them)
+        )
+        by=$!
+        [ -z "${BLZ_ASKS_BESIDE:-}" ] || echo "asked $by"
+        said=$(cat <&"$asked")
+        exec {asked}<&-
+        wait "$by" && rc=0 || rc=$?
+        told=$("$BLZ_JUDGE" extern-answers "$src" "$rc" <<< "$said") && judged=0 || judged=$?
+        [ $judged != 0 ] || return 0
+        if [ -z "$pch" ] || [[ "$told" == *"E_EXTERN_SIGNATURE__"* ]]; then break; fi
+        pch=""
+    done
+    printf '%s\n' "${told:-error: E_EXTERN_UNJUDGED: $BLZ_JUDGE did not judge what the C compiler said of the bindings, so the program is not built: it ended with $judged}"
+    return 1
 }
-export -f blz_cc_program
+export -f blz_extern_ask
 
-# blz_cc_told <cc> <arguments...>: a compile whose warnings are a report's (`--json`), so
-# the question of blz_cc_program is in it. One that the question refuses is asked again
-# without it: what is wrong besides is told once, and first. EXPORTED, as above.
-blz_cc_told() {
-    local said rest rc=0
-    said=$("$@" 2>&1) || rc=$?
-    if [ $rc != 0 ] && [[ "$said" == *"E_EXTERN_SIGNATURE__"* ]]; then
-        rest=$("$@" -D__BLZ_UNASKED -fsyntax-only 2>&1) || said="$rest"
-    fi
-    [ -z "$said" ] || printf '%s\n' "$said" >&2
-    return $rc
+# blz_extern_asks <the same>: start that question beside the program's compile, and
+# blz_extern_answered <status of that compile>: wait for the answer, say it on stderr, and fail
+# for anything but a yes. A program that C doesn't take has its own errors, and of the question
+# only a no is said beside them. blz_extern_stopped: end it, for a build that was stopped; when
+# this returns it runs no more. Nothing of it is on the disk. BLZ_ASKING is where the answer
+# comes from, while there is one to wait for: a line `asked <process>` for each compile, and then
+# what is told, or `yes`. EXPORTED, as above.
+blz_extern_asks() {
+    BLZ_ASKING=""
+    grep -q '^//? ' "$3" || return 0
+    exec {BLZ_ASKING}< <(BLZ_ASKS_BESIDE=1 blz_extern_ask "$@" 2>&1 && echo yes)
 }
-export -f blz_cc_told
+blz_extern_answered() {
+    local told
+    [ -n "${BLZ_ASKING:-}" ] || return 0
+    told=$(cat <&"$BLZ_ASKING")
+    exec {BLZ_ASKING}<&-
+    BLZ_ASKING=""
+    while [[ "$told" == "asked "*$'\n'* ]]; do told=${told#*$'\n'}; done
+    [ "$told" != yes ] || return 0
+    [ "$1" = 0 ] || [[ "$told" == *"E_EXTERN_SIGNATURE__"* ]] || return 1
+    case "$told" in
+        "" | "asked "*) told="error: E_EXTERN_UNJUDGED: the question about the bindings was ended before it had an answer, so the program is not built. Build again" ;;
+    esac
+    printf '%s\n' "$told" >&2
+    return 1
+}
+blz_extern_stopped() {
+    local what by
+    [ -n "${BLZ_ASKING:-}" ] || return 0
+    while read -r what by; do
+        # (One that more is said after is over, and its number may be another's.)
+        if [[ "$what" = asked && "$by" =~ ^[1-9][0-9]+$ ]] && ! read -t 0 -u "$BLZ_ASKING"; then kill "$by" 2> /dev/null || true; fi
+    done <&"$BLZ_ASKING"
+    exec {BLZ_ASKING}<&-
+    BLZ_ASKING=""
+}
+export -f blz_extern_asks blz_extern_answered blz_extern_stopped
 
 # blz_lto_flags <cc>: the flags that make ONE compile+link of a whole emitted
 # unit use every core, or nothing when <cc> cannot (an older clang reads

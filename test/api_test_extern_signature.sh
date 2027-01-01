@@ -7,11 +7,17 @@
 #   2. what C has under a typedef, wider than declared, or as an enum, a bool or a byte is taken;
 #   3. beside a right number, a pointer, a struct and a text ask nothing;
 #   4. a name of its own, and the C function's own name, a command too;
-#   5. a macro has no prototype: it is as it was;
+#   5. a macro with no function behind it has no prototype: it is as it was;
 #   6. a program built from units is asked too, and is built from them; so is one that `graph patch` makes;
 #   7. with the question, the C compiler refuses what it refused without: a wrong pointer, by each
 #      compiler and from units. A header's warnings are not shown, and refuse nothing;
-#   8. a binding that the program never calls is not asked, as its C is not compiled.
+#   8. a binding that the program never calls is not asked, as its C is not compiled;
+#   9. a function that the header has as a macro too is asked, and each build answers the same;
+#  10. a byte crosses to any of C's three types of one, and a C enum's member that the type can't hold is found;
+#  11. a question without an answer is E_EXTERN_UNJUDGED, and the program isn't built;
+#  12. no setting that a header leaves behind is an answer or takes one away, in any language (13);
+#  14. a header that ends the question and not the program stops each way that compiles C;
+#  15. two builds at once have each its own answer, and a stopped one leaves nothing.
 set -euo pipefail
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 BLITZC="${1:-$REPO/build/blitzc}"
@@ -113,6 +119,13 @@ out=$(run --json) && fail "--json: built" "$out"
 grep -q '"code":"E_EXTERN_SIGNATURE"' <<< "$out" && grep -q "Write the prototype's type" <<< "$out" && grep -q '"line":2' <<< "$out" \
     || fail "--json: the code, the line and what mends it" "$out"
 [ "$(grep -o '"severity":"error"' <<< "$out" | wc -l)" = 1 ] || fail "--json: one wrong number is one finding" "$out"
+# gcc has a warning of its own for `abs`, an error under `--json`: the binding's is the first.
+program abs 'n: f64' i64 'println(bound(-7.9))'
+sed -i 's/"own.h"/"<stdlib.h>"/' main.blz
+for by in driver shell; do
+    out=$(BLITZ_RUN=$by run --json) && fail "--json, $by: abs(f64) was built" "$out"
+    [ "$(grep -o '"code":"[A-Z_0-9]*"' <<< "$out" | head -n 1)" = '"code":"E_EXTERN_SIGNATURE"' ] || fail "--json, $by: the call is blamed before the binding" "$out"
+done
 
 # 2. <C function> <declared parameter> <declared answer> <argument> <prints>
 ccs=(); for cc in gcc clang; do ! command -v "$cc" > /dev/null || ccs+=("$cc"); done
@@ -178,6 +191,7 @@ sed -i 's/n: i32, more/n: i64, more/' main.blz
 out=$(run) && fail "a variadic function's named number was built" "$out"
 
 # 5
+# EVIDENCE(cwrap-macro-not-asked): a macro with no function behind it, and a wrong number for it, builds
 program C_MACRO 'n: f64' i64 'println(bound(-7.9))'
 out=$(run) && [ "$out" = -7 ] || fail "a macro under another name is not as it was" "$out"
 printf '@extern(header: "own.h")\nfn c_macro(n: f64) -> i64 performs unsafe\nend\nstruct Pair\n    a: i32\n    b: i32\nend\nfn main() performs unsafe\n    println(c_macro(-7.9))\nend\n' > main.blz
@@ -188,7 +202,7 @@ program c_int 'n: i64' i32 'println(bound(7))'
 from_units() { BLITZ_UNITS=1 BLITZ_UNITS_LOG="$WORK/log" BLITZ_UNIT_CACHE="$WORK/cache" run; }
 out=$(from_units) && fail "BLITZ_UNITS=1: built" "$out"
 grep -qE "^main\.blz:2:.*E_EXTERN_SIGNATURE__bound__n__i64" <<< "$out" || fail "BLITZ_UNITS=1: another finding" "$out"
-if command -v clang > /dev/null; then grep -q "the unit of the C headers does not compile" log || fail "the bindings' unit was taken" "$(cat log)"; fi
+if command -v clang > /dev/null; then grep -q "the C compiler does not say yes to a binding" log || fail "the bindings' unit was taken" "$(cat log)"; fi
 sed -i 's/n: i64/n: i32/' main.blz; : > log
 out=$(from_units) && [ "$out" = 7 ] || fail "BLITZ_UNITS=1: a right binding was refused" "$out"
 if command -v clang > /dev/null; then grep -q "^[0-9]* units, compiled: " log || fail "a program with a binding was not cut into units" "$(cat log)"; fi
@@ -234,7 +248,11 @@ T
 program c_int 'n: i32' i32 'println(bound(7))'
 printf '@extern(header: "own.h", symbol: "c_int")\nfn first(n: f64) -> i32 performs unsafe\nend\n@extern(header: "own.h", symbol: "c_missing")\nfn second(n: i32) -> i32 performs unsafe\nend\nfn main() performs unsafe\n    println(first(1.5) + second(1))\nend\n' > main.blz
 out=$(run --json) && fail "--json: a function that isn't there was built" "$out"
-[ "$(grep -o '"severity":"error"' <<< "$out" | wc -l)" = 1 ] && grep -q c_missing <<< "$out" || fail "--json: what is wrong besides is told once, before the numbers" "$out"
+[ "$(grep -o '"severity":"error"' <<< "$out" | wc -l)" = 2 ] && grep -q c_missing <<< "$out" && grep -q E_EXTERN_SIGNATURE__first__n__f64 <<< "$out" || fail "--json: what is wrong besides, and the number, are told once each" "$out"
+program c_int 'n: i32' i32 'println(bound(7))'
+printf '@extern(header: "own.h")\nfn c_missing(n: i32) -> i32 performs unsafe\nend\nfn main()\n    println(1)\nend\n' > main.blz
+out=$(run) && fail "a binding under a name that the header doesn't have was built" "$out"
+grep -q '^main\.blz:2:.*c_missing' <<< "$out" || fail "what C says of a binding isn't at its line" "$out"
 program c_int 'n: i32' i32 'println(bound(7))'
 cp own.h kept.h
 printf 'static inline int c_len(double *p) { return (int)__builtin_strlen(p); }
@@ -250,4 +268,208 @@ cp kept.h own.h
 # 8
 program c_missing 'n: i32' i32 'println(4)'
 for cc in "${ccs[@]}"; do out=$(BLITZ_CC=$cc run) && [ "$out" = 4 ] || fail "$cc: a binding that nothing calls, of a function that isn't there, was refused" "$out"; done
+# 9. What the header has as a macro too is asked of the function: the same answer from each build.
+printf '@extern(header: "<ctype.h>", symbol: "%s")\nfn bound(n: %s) -> i32 performs unsafe\nend\nfn main() performs unsafe\n    println(bound(%s) != 0)\nend\n' toupper i32 97 > main.blz
+cp main.blz right.blz
+# each_build <words>: main.blz by each way of building, whose outcome and output are $rc and $out
+each_build() {
+    local how
+    for how in "${ccs[@]}" release json units; do
+        rc=0
+        case $how in
+            release) out=$(run --release) || rc=$? ;;
+            json) out=$(run --json) || rc=$? ;;
+            units) out=$(BLITZ_UNITS=1 BLITZ_UNIT_CACHE="$WORK/cache" run) || rc=$? ;;
+            *) out=$(BLITZ_CC=$how run) || rc=$? ;;
+        esac
+        "$@" "$how"
+    done
+}
+refused() { [ $rc != 0 ] && grep -q "$1" <<< "$out" || fail "$3: $2: not $1" "$out"; }
+builds() { [ $rc = 0 ] && grep -q true <<< "$out" || fail "$2: $1: refused" "$out"; }
+each_build builds "toupper(i32)"
+for row in toupper:i64:97 isalpha:f64:65.9 abs:f64:1.5; do
+    IFS=: read -r symbol takes arg <<< "$row"
+    sed "s/toupper/$symbol/; s/n: i32/n: $takes/; s/bound(97)/bound($arg)/; s/<ctype.h>/<$([ $symbol = abs ] && echo stdlib || echo ctype).h>/" right.blz > main.blz
+    each_build refused "E_EXTERN_SIGNATURE__bound__n__$takes" "$symbol($takes)"
+done
+
+# 10. A byte crosses to any of C's three types of one; a member that a C enum has and the type hasn't is found.
+cat >> own.h <<'C'
+typedef enum { Small, Big = 300 } sized;
+typedef enum { Few, Most = 0x80000000 } counted;
+typedef enum { Zero, Far = 0x100000000 } far;
+static inline sized c_sized(int n) { return n ? Big : Small; }
+static inline counted c_counted(int n) { return n ? Most : Few; }
+static inline far c_far(int n) { return n ? Far : Zero; }
+static inline side c_under(int n) { return n ? Under : Even; }
+static inline int is_a(char c) { return c == 'a'; }
+static inline int is_a_signed(signed char c) { return c == 'a'; }
+static inline int is_a_byte(unsigned char c) { return c == 'a'; }
+static inline int is_a_short(unsigned short c) { return c == 'a'; }
+static inline int is_a_uint(unsigned c) { return c == 'a'; }
+C
+while read -r symbol takes answers arg verdict; do
+    program "$symbol" "n: $takes" "$answers" "println(bound($arg) != 0)"
+    for cc in "${ccs[@]}"; do
+        rc=0; out=$(BLITZ_CC=$cc run) || rc=$?
+        if [ "$verdict" = taken ]; then builds "$symbol($takes) -> $answers" "$cc"; else refused "^main\.blz:2: error: .*E_EXTERN_SIGNATURE__bound__" "$symbol($takes) -> $answers" "$cc"; fi
+    done
+done <<'T'
+is_a char i32 97 taken
+is_a_signed char i32 97 taken
+is_a_byte char i32 97 taken
+is_a_short char i32 97 refused
+is_a_uint char i32 97 refused
+c_sized i32 i32 1 taken
+c_sized i32 u8 1 refused
+c_sized i32 i8 1 refused
+c_sized i32 i16 1 refused
+c_sized i32 i64 1 taken
+c_counted i32 u32 1 taken
+c_counted i32 i32 1 refused
+c_far i32 i64 1 taken
+c_far i32 i32 1 refused
+c_far i32 u32 1 refused
+c_under i32 i32 1 taken
+c_under i32 u32 1 refused
+c_under i32 u64 1 refused
+T
+cp kept.h own.h
+
+# 11. A question that has no answer isn't a yes: the program isn't built, and what is told says why.
+# (The question is the one compile with `-fsyntax-only`; <how> is what happens to it.)
+# `--release` and `--json` compile with the gcc of the PATH, whatever BLITZ_CC says.
+mkdir -p fake path
+cat > fake/cc <<'C'
+#!/usr/bin/env bash
+q=""; for a in "$@"; do [ "$a" != -fsyntax-only ] || q=1; done
+if [ -n "$q" ]; then
+    case "$FAKE" in
+        killed) echo "gcc: fatal error: Killed signal terminated program cc1" >&2; exit 1 ;;
+        disk) echo "cc1: error: No space left on device" >&2; exit 1 ;;
+        part) "$REAL" "$@" 2>&1 | head -n 1 >&2; exit 1 ;;
+        silent) exit 0 ;;
+        signal) kill -KILL $$ ;;
+        quiet) exec "$REAL" "$@" -w ;;
+    esac
+fi
+[ "$FAKE" != quiet ] || exec "$REAL" "$@" -w
+exec "$REAL" "$@"
+C
+chmod +x fake/cc
+cp fake/cc fake/clang-by-another-name
+cp fake/cc path/gcc
+program c_int 'n: i32' i32 'println(bound(7) != 0)'
+for real in "${ccs[@]}"; do
+    export REAL; REAL=$(command -v "$real"); unjudged=0
+    while IFS='|' read -r how says; do
+        for args in "" --release --json; do
+            [ -z "$args" ] || [ "$real" = gcc ] || continue
+            rc=0; out=$(FAKE=$how BLITZ_CC="$WORK/fake/cc" PATH="$WORK/path:$PATH" run $args) || rc=$?
+            refused E_EXTERN_UNJUDGED "$how $args" "$real"
+            grep -qF -- "$says" <<< "$out" || fail "$real: $how $args doesn't say '$says'" "$out"
+            if [ "$args" = --json ]; then
+                grep -q '"code":"E_EXTERN_UNJUDGED"' <<< "$out" || fail "$real: $how: no code in --json" "$out"
+            else
+                grep -qE '^main\.blz:2: error: ' <<< "$out" || fail "$real: $how $args: not at the declaration" "$out"
+            fi
+            unjudged=$((unjudged + 1))
+        done
+    done <<'T'
+killed|Killed signal
+disk|No space left
+part|Look at what it said
+silent|`-w`
+signal|signal 9
+quiet|Take the `-w` out of BLITZ_CC
+T
+    [ $unjudged = "$([ "$real" = gcc ] && echo 18 || echo 6)" ] || fail "$real: questions with no answer: $unjudged"
+    # A compiler by any name is asked as it is.
+    for name in cc clang-by-another-name; do
+        out=$(FAKE= BLITZ_CC="$WORK/fake/$name" run) && [ "$out" = true ] || fail "$real under the name $name: refused" "$out"
+    done
+done
+sed 's/n: i32/n: i64/' main.blz > wrong_number.blz
+rc=0; out=$(FAKE= BLITZ_CC="$WORK/fake/cc" "$REPO/blitz.sh" run wrong_number.blz 2>&1) || rc=$?
+refused E_EXTERN_SIGNATURE__bound__n__i64 "a wrong number" "a compiler by another name"
+
+# 12. No setting that a header leaves behind is an answer, or takes one away.
+settings=0
+while IFS='|' read -r name text; do
+    { cat kept.h; printf "$text"; } > own.h
+    for cc in "${ccs[@]}"; do
+        program c_int 'n: i32' i32 'println(bound(7) != 0)'
+        rc=0; out=$(BLITZ_CC=$cc run) || rc=$?; builds "a right number under '$name'" "$cc"
+        program c_int 'n: f64' i32 'println(bound(7.5) != 0)'
+        rc=0; out=$(BLITZ_CC=$cc run) || rc=$?; refused E_EXTERN_SIGNATURE__bound__n__f64 "a wrong number under '$name'" "$cc"
+        settings=$((settings + 1))
+    done
+done << 'T'
+25 errors|#pragma GCC diagnostic error "-Wunused-variable"\n#define IDLE(k) static inline int idle_##k(void) { int unused; return 1; }\nIDLE(1) IDLE(2) IDLE(3) IDLE(4) IDLE(5) IDLE(6) IDLE(7) IDLE(8) IDLE(9) IDLE(10) IDLE(11) IDLE(12) IDLE(13)\nIDLE(14) IDLE(15) IDLE(16) IDLE(17) IDLE(18) IDLE(19) IDLE(20) IDLE(21) IDLE(22) IDLE(23) IDLE(24) IDLE(25)\n
+every warning|#ifdef __clang__\n#pragma clang diagnostic error "-Weverything"\n#endif\n
+fatal|#ifdef __clang__\n#pragma clang diagnostic fatal "-Wunused-variable"\n#pragma clang diagnostic fatal "-Wconversion"\n#endif\nstatic inline int idle(void) { int unused; return 1; }\n
+stops at one|#pragma GCC diagnostic error "-Wfatal-errors"\n#pragma GCC diagnostic error "-Wextra"\n
+other languages|#pragma GCC diagnostic error "-Wc++-compat"\n#pragma GCC diagnostic error "-Wabsolute-value"\n#pragma GCC diagnostic error "-Wpedantic"\n
+all|#pragma GCC diagnostic error "-Wall"\n#pragma GCC diagnostic error "-Wextra"\n#pragma GCC diagnostic error "-Wshadow"\n
+conversion|#pragma GCC diagnostic error "-Wconversion"\n#pragma GCC diagnostic error "-Wsign-conversion"\n
+off|#pragma GCC diagnostic ignored "-Wconversion"\n#pragma GCC diagnostic ignored "-Wsign-conversion"\n
+C words|#define int int\n#define sizeof(x) 4\n#define enum enum\n#define switch if\n#define typedef typedef\n
+T
+[ $settings = $((9 * ${#ccs[@]})) ] || fail "settings of a header: $settings"
+cp kept.h own.h
+
+# 13. What is read is names and flags: a message in another language is told as one is in English.
+program c_int 'n: f64' i32 'println(bound(7.5))'
+"$BLITZC" main.blz main.c || fail "the C of a program with a wrong number"
+told=$(printf '%s\n' '<question>:1:1: Warnung: __blitz_asked_g_widths__bound [-Wconversion]' 'main.blz:2:29: 警告: conversion, d’ «E_EXTERN_SIGNATURE__bound__n__f64» {double} vers «int» [-Werror=float-conversion]' \
+    | "$BLITZC" extern-answers main.c 1) && fail "a message in another language is a yes" "$told"
+[ "$(head -n 1 <<< "$told")" = "main.blz:2: error: conversion, d’ «E_EXTERN_SIGNATURE__bound__n__f64» {double} vers «int»" ] || fail "a message in another language" "$told"
+# A line under a flag that isn't asked about answers nothing, and neither does one that names nothing of ours.
+told=$(printf '%s\n' 'main.blz:2:9: warning: E_EXTERN_SIGNATURE__bound__n__f64 [-Wabsolute-value]' '<question>:1:1: warning: __blitz_asked_g_widths__bound [-Wextra]' | "$BLITZC" extern-answers main.c 0) && fail "another warning is a yes" "$told"
+grep -q E_EXTERN_UNJUDGED <<< "$told" || fail "another warning is an answer" "$told"
+"$BLITZC" extern-question main.c > question.c && [ -s question.c ] || fail "the C of the question"
+printf 'fn main()\n    println(1)\nend\n' > none.blz; "$BLITZC" none.blz none.c
+[ -z "$("$BLITZC" extern-question none.c)" ] && "$BLITZC" extern-answers none.c 1 < /dev/null || fail "a program that binds nothing is asked"
+
+# 14. A header may end the question and not the program: each way that compiles C stops, `graph patch` too.
+{ cat kept.h; echo '#define __builtin_choose_expr(...) 0'; } > own.h
+program c_int 'n: i32' i32 'println(bound(7) != 0)'
+each_build refused E_EXTERN_UNJUDGED "a header that ends the question"
+if command -v clang > /dev/null; then
+    BLITZ_UNITS=1 BLITZ_UNITS_LOG="$WORK/log" BLITZ_UNIT_CACHE="$WORK/cache" run > /dev/null || true
+    grep -q "one unit: the C compiler does not say yes to a binding" log || fail "a program from units with no answer" "$(cat log)"
+fi
+cp main.blz app.blz; cp main.blz before.blz
+printf '@extern(header: "own.h", symbol: "c_uint")\nfn bound(n: u32) -> u32 performs unsafe\nend\n' > other.blz
+h=$("$BLITZC" graph dump app.blz | python3 -c 'import json, sys; print([d["hash"] for d in json.load(sys.stdin)["decls"] if d["id"] == "fn:bound"][0])')
+out=$("$BLITZC" graph patch app.blz --op "replace fn:bound expect=$h payload=other.blz" 2>&1) && fail "graph patch took a binding with no answer" "$out"
+grep -q E_EXTERN_UNJUDGED <<< "$out" && cmp -s app.blz before.blz || fail "graph patch: another finding, or the file changed" "$out"
+cp kept.h own.h
+
+# 15. Two builds at once have each its own answer; and a build that is stopped leaves no question running, and no file.
+cat > fake/slow <<'C'
+#!/usr/bin/env bash
+q=""; for a in "$@"; do [ "$a" != -fsyntax-only ] || q=1; done
+if [ -n "$q" ]; then echo $$ > "$ASKED.new" && mv "$ASKED.new" "$ASKED" && sleep 2; fi
+exec gcc "$@"
+C
+chmod +x fake/slow
+program c_int 'n: i32' i32 'println(bound(7) != 0)'
+mkdir tmp
+"$REPO/blitz.sh" run wrong_number.blz > a.out 2>&1 & first=$!
+rc=0; out=$(run) || rc=$?; builds "beside another build" main
+wait "$first" && fail "a wrong number beside another build was built" "$(cat a.out)"
+grep -q E_EXTERN_SIGNATURE__bound__n__i64 a.out || fail "a wrong number beside another build" "$(cat a.out)"
+for by in TERM HUP; do
+    rm -f asked
+    ASKED="$WORK/asked" TMPDIR="$WORK/tmp" BLITZ_CC="$WORK/fake/slow" "$REPO/blitz.sh" run main.blz > a.out 2>&1 & first=$!
+    for _ in $(seq 200); do [ ! -s asked ] || break; sleep 0.05; done
+    [ -s asked ] || fail "the question of a build was not seen" "$(cat a.out)"
+    kill -$by "$first"
+    rc=0; { wait "$first"; } 2> /dev/null || rc=$?
+    [ $rc -gt 128 ] && ! grep -q true a.out || fail "a build that was sent $by went on: $rc" "$(cat a.out)"
+    ! kill -0 "$(cat asked)" 2> /dev/null || fail "a build that was sent $by left its question running"
+    [ -z "$(ls -A tmp)" ] || fail "a build that was sent $by left a file" "$(ls -A tmp)"
+done
 echo "PASS: a number that C would convert and could change is refused at the binding, and every other binding builds"

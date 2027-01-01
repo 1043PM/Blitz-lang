@@ -115,6 +115,8 @@ ship_one() {
         # terminal state, and was excluded from this gate on the false ground
         # that lib/ holds "fragments".
         { printf '  ✗ %s (gcc)\n' "$name"; head -n 5 "$EX_WORK/$name.err" | sed 's/^/      /'; } > "$EX_WORK/$name.fail"
+    elif ! BLZ_JUDGE="$BLITZC" blz_extern_ask "$pch" gcc "$c" $BLZ_CSEM $BLZ_CSIZE -I lib -O0 > "$EX_WORK/$name.err" 2>&1; then
+        { printf '  ✗ %s (a binding of a C function)\n' "$name"; head -n 5 "$EX_WORK/$name.err" | sed 's/^/      /'; } > "$EX_WORK/$name.fail"
     else
         : > "$EX_WORK/$name.ok"
     fi

@@ -97,12 +97,12 @@ expect_refused() {  # expect_refused <code> <needle> <blitzc args...>
 B=cli_args_b.blz
 for cmd in "graph query $B grant main" "graph query $B callers main" "graph dump $B" "graph patch $B" \
            "graph surface $B" "cert $B" "cert diff a.json b.json" "spec status $B" "mutate $B" \
-           "fleet m.json" "version" "--version" "gcc-report" "api" "doc $B"; do
+           "fleet m.json" "version" "--version" "gcc-report" "extern-question" "extern-answers" "api" "doc $B"; do
     # shellcheck disable=SC2086
     expect_refused E_UNKNOWN_FLAG "'--bogus' is not a" $cmd --bogus
 done
 for cmd in "graph query $B grant main" "graph dump $B" "graph patch $B" "cert diff a.json b.json" \
-           "spec status $B" "mutate $B" "fleet m.json" "version" "gcc-report g.log" "pkg sha256 $B"; do
+           "spec status $B" "mutate $B" "fleet m.json" "version" "gcc-report g.log" "extern-question g.c" "extern-answers g.c 0" "pkg sha256 $B"; do
     # shellcheck disable=SC2086
     expect_refused E_EXTRA_ARG "unexpected argument 'extra'" $cmd extra
 done

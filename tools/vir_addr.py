@@ -1069,11 +1069,10 @@ class Refused(Exception):
 
 
 def refused(said):
-    """Does each error of the C compiler's `said` answer a check of codegen's, which carries a code (an
-    assertion's text, E_EXTERN_MACRO, or a type's name, E_EXTERN_SIGNATURE)? Such a program is refused, as one that the Blitz
-    compiler refuses is."""
+    """Is each error of the C compiler's `said` an assertion of codegen's, which carries a code
+    (E_EXTERN_MACRO)? Such a program is refused, as one that the Blitz compiler refuses is."""
     errors = [l for l in said.split("\n") if re.search(r"(^|[: ])error:", l)]
-    return bool(errors) and all(re.search(r'error: (static assertion failed: "[EL]_?[A-Z0-9_]+: |.*\bE_EXTERN_SIGNATURE__)', l) for l in errors)
+    return bool(errors) and all(re.search(r'error: static assertion failed: "[EL]_?[A-Z0-9_]+: ', l) for l in errors)
 
 
 HEADERS = {}     # a unit's text up to the runtime's header -> (its precompiled copy, the runtime's functions)
