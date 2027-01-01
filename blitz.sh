@@ -1473,6 +1473,9 @@ if $IS_LINT_DOCS; then
     # tools/changed_here.py: what a quick check's samples take beside what they
     # draw, the programs that the branch changed (#1732).
     lint_step lint_quiet "$SCRIPT_DIR/tools/changed_here.py" --self-test
+    # tools/units_attack.py --mutants plants each weakness in a driver by the text of
+    # a line, for hours at night. A line that was edited is found here, without a build.
+    lint_step lint_quiet "$SCRIPT_DIR/tools/units_attack.py" --self-test
     # tools/closing_issues.py: an issue this branch's commits close is closed for
     # every check of the branch, so no manifest row may still wait on it (#1256).
     # The commits are the ones that would land: those not on the ref the tree is

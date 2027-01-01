@@ -6,6 +6,7 @@ usage: tools/units_attack.py --quick       the gate's form (test/api_test_units.
                                            and with a build that starts from an empty cache
        tools/units_attack.py --mutants [words]   plant each weakness in a copy of the driver; the quick
                                            form must fail on every one
+       tools/units_attack.py --self-test   whether the drivers still have the text of every weakness: no build
 
 A small program (four files, a generic, a map, a C header that includes another) is built with
 BLITZ_UNITS=1 through a copy of blitz.sh, with one cache that lives through every step. Between
@@ -1655,7 +1656,7 @@ MUTANTS = {
     "a program that is not there is linked": (' && [ -s "$file" ]\n', "\n"),
     "an earlier program is taken for this one": ('rm -f -- "$file" || return 1', ":"),
     "a unit that the manifest does not name is taken": ('[ "$seen" -eq "$1" ]', "true"),
-    "a job that is gone stops the cleanup": ('kill "${left[@]}"; wait; } 2> /dev/null || true', 'kill "${left[@]}"; wait; } 2> /dev/null'),
+    "a job that is gone stops the cleanup": ('wait "${left[@]}"; }; } 2> /dev/null || true', 'wait "${left[@]}"; }; } 2> /dev/null'),
     "a command goes on after the build was stopped": ('do trap "blz_units_stopped $sig" "$sig"; done', 'do trap - "$sig"; done'),
     "a compile goes on after it": ("blz_units_clang_job() { blz_units_become ", "blz_units_clang_job() { blz_units_run "),
     "the runtime is not compiled ahead": ('    [ -n "$U_NEW" ] || return 0\n', "    return 0\n"),
@@ -1769,15 +1770,55 @@ def asked(only, names):
     return [only] if only in names else [n for n in names if only in n]
 
 
-def run_mutants(only):
-    assert set(MUTANTS) - set(RUN_MUTANTS) == set(RUN_CANNOT), set(MUTANTS) - set(RUN_MUTANTS)
-    # Before the first is built, so that a line that is gone is not found half an hour later.
-    for what, (file, changes, *_) in RUN_MUTANTS.items():
-        text = Bench.read(f"{REPO}/tools/run/{file}").decode()
-        for old, new in changes:
-            if old not in text:
-                raise SystemExit(f"units_attack: tools/run/{file} has no {old!r} ({what})")
+# One comparison of all the keys and one of all the objects, which a weakness of a single one takes out too.
+TOGETHER = "if [ ${#sizes[@]} -eq $((2 * i)) ] && ["
+
+
+def unplanted(read=None):
+    """What keeps a weakness of either driver from being planted, a line for each: its text is not in the driver, or
+    stands twice in units.sh, where it is one line's, or a driver has a weakness that the other neither has nor explains."""
+    read = read or (lambda path: Bench.read(f"{REPO}/{path}").decode())
+    changes = [(what, "tools/units.sh", [pair], True) for what, pair in MUTANTS.items()]
+    changes.append(("one of all the keys or objects", "tools/units.sh", [(TOGETHER, "if false && [")], True))
+    for what, (file, pairs, *more) in RUN_MUTANTS.items():
+        changes.append((what, f"tools/run/{file}", pairs, False))
+        changes += [(what, path, [(old, new)], False) for path, old, new in (more[1] if len(more) > 1 else ())]
+    wrong = []
+    for what, path, pairs, once in changes:
+        text = read(path)
+        for old, new in pairs:
+            n = text.count(old)
+            if n == 0 or (once and n > 1):
+                wrong.append(f"{path} has {n} of {old!r} ({what})")
+            elif old == new:
+                wrong.append(f"{path} is as it was with {old!r} changed ({what})")
             text = text.replace(old, new, 1)
+    wrong += [f"build/blz_run has no line for it, and RUN_CANNOT doesn't say why ({what})" for what in sorted(set(MUTANTS) - set(RUN_MUTANTS) - set(RUN_CANNOT))]
+    wrong += [f"RUN_CANNOT says why there is none, and there is one, or none in units.sh ({what})" for what in sorted(set(RUN_CANNOT) - (set(MUTANTS) - set(RUN_MUTANTS)))]
+    return wrong
+
+
+def self_test():
+    """The drivers have the text of every weakness, and where they lack some, each is named."""
+    wrong = unplanted()
+    gone = {"tools/units.sh": [MUTANTS[what][0] for what in ("a link is not followed", "what was used last goes first")],
+            "tools/run/units.blz": [RUN_MUTANTS["one waits for a program that is one unit"][1][0][0]], "lib/preamble.h": [RUN_MUTANTS["a pipe is handed on to other programs"][3][0][1]]}
+
+    def without(path):
+        text = Bench.read(f"{REPO}/{path}").decode()
+        for old in gone.get(path, ()):
+            text = text.replace(old, "")
+        return text
+    said = unplanted(without)
+    wrong += [f"{old!r} is taken out of {path}, and that is not said" for path, olds in gone.items() for old in olds if not any(line.startswith(f"{path} has 0 of {old!r}") for line in said)]
+    for line in wrong:
+        print(f"units_attack: {line}")
+    if not wrong:
+        print(f"units_attack: the drivers have the text of each of their {len(MUTANTS)} and {len(RUN_MUTANTS)} weaknesses")
+    return bool(wrong)
+
+
+def run_mutants(only):
     lived = []
     for what in asked(only, RUN_MUTANTS):
         planted = RUN_MUTANTS[what]
@@ -1793,22 +1834,19 @@ def run_mutants(only):
 
 
 def mutants(only=""):
+    # Before the first is built, so that a line that is gone is not found half an hour later, and all of them at once.
+    if wrong := unplanted():
+        raise SystemExit("\n".join(f"units_attack: {line}" for line in wrong))
     if RUN:
         return run_mutants(only)
     with open(f"{REPO}/tools/units.sh", encoding="utf-8") as f:
         driver = f.read()
-    # Taken together, one comparison of all the keys and one of all the objects.
-    whole = "if [ ${#sizes[@]} -eq $((2 * i)) ] && ["
-    for old, _ in MUTANTS.values():
-        if driver.count(old) != 1:
-            raise SystemExit(f"units_attack: the driver has {driver.count(old)} of {old!r}")
     lived = []
     for what in asked(only, MUTANTS):
         old, new = MUTANTS[what]
         text = driver
         if "$s.key" in old or "$s.o" in old:
-            assert text.count(whole) == 1, whole
-            text = text.replace(whole, "if false && [")
+            text = text.replace(TOGETHER, "if false && [")
         b = Bench(True, text.replace(old, new))
         steps = planted_run(b)
         print(f"{'caught' if b.bad else 'LIVED '} {what} ({steps})", flush=True)
@@ -1825,6 +1863,8 @@ def main(argv):
     if argv[:1] == ["--blz-run"]:
         RUN["BLITZ_RUN"] = "driver"
         argv = argv[1:]
+    if argv[:1] == ["--self-test"]:
+        return self_test()
     if argv[:1] == ["--mutants"]:
         return mutants(*argv[1:2])
     b = Bench(argv[:1] == ["--quick"])
