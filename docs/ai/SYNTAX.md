@@ -2348,7 +2348,26 @@ a binding that is never read consumes nothing. The rule is the binding's own:
 a `const`/`mut` declaration (a destructured field included) or a `match` arm's
 binding whose type is a Result — `Result<void>` like any `Result<T>` — and whose
 name is never read as a value in its scope. Assigning to it is a write, not a
-read. The count is flow-insensitive: one read anywhere in scope satisfies it.
+read.
+
+Each write is asked too: a Result that a call gave and that no path reads before its name is
+written again, or ends, is `E_UNUSED_RESULT` at the write, with the line that drops it. A call
+that was handed something with a Result in it is not asked, for what it gives can be a copy
+(IDIOMS "`Result<T>` consumption").
+
+```blitz,fails
+fn save(n: i64) -> Result<void>
+    if n > 2 return Error(NumberError.OutOfRange, "too many") end
+    return Ok()
+end
+
+fn main() -> i64
+    mut r = save(5)                  // ❌ E_UNUSED_RESULT: line 8 writes over it
+    r = save(1)
+    if r.ok return 0 end
+    return 1
+end
+```
 
 ```blitz,fails
 fn divide(a: i64, b: i64) -> Result<i64>
