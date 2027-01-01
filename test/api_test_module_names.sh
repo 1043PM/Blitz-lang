@@ -420,21 +420,49 @@ for what, (files, prints) in WITH_TEMPLATE.items():
     if got != ("accepted", prints + (0,)):
         BAD.append(f"{what}: {got}, not {prints}:\n{said}")
 
-# A function that the type has is a declaration of its name, and so is a template: whichever is `pub`, and
-# first in the text, the two don't stand in one module, nor in the root.
+# A template beside a function that the type has, whichever of the two is `pub` and first in the text. A call by
+# the template's name is the template's, and the map asks the type's. One with a dot that fits the type's is refused.
 HAS = {
-    "a method": ("protocol Sized\n    fn it(self: *Self) -> i64\nend\n{t}struct Doc\n    n: i64\nend\nimplement Sized for Doc\n    fn it(self: *Doc) -> i64\n        return 300\n    end\nend\n", "it", "a.it()", "E_DUP_FN"),
-    "a derived function": ("@derive(Equal)\n{t}struct Doc\n    n: i64\nend\n", "equal", "a.equal(&a)", "E_DUP_GENERATED"),
-    "an event": ("{t}machine Doc\n    state On\n    state Off terminal\n    on stop: On -> Off\nend\n", "stop", None, "E_DUP_GENERATED"),
+    "a method": ("protocol Sized\n    fn it(self: *Self) -> i64\nend\n{t}struct Doc\n    n: i64\nend\nimplement Sized for Doc\n    fn it(self: *Doc) -> i64\n        return 300\n    end\nend\n", "it"),
+    "a derived function": ("@derive(Equal, Hash)\n{t}struct Doc\n    n: i64\nend\n", "hash"),
 }
-for what, (decl, rest, use, code) in HAS.items():
-    for t, o in itertools.product(("", "pub "), repeat=2):
-        twice = o + f"generic fn Doc_{rest}<T>(x: T) -> i64\n    return 50\nend\n"
+MAP = """    mut m: HashMap<Doc, i64> = HashMap.new(ambient, 8)
+    m.insert(Doc { n: 1 }, 10)
+    m.insert(Doc { n: 2 }, 11)
+    mut s: HashSet<Doc> = HashSet.new(ambient, 8)
+    s.insert(Doc { n: 1 })
+    println(f"{m.length} {m.get(Doc { n: 2 }) ?? 0} {s.contains(Doc { n: 1 })} {s.contains(Doc { n: 2 })}")
+"""
+for what, (decl, rest) in HAS.items():
+    for t, o, par in itertools.product(("", "pub "), ("", "pub "), ("T", "*T")):
+        twice = o + f"generic fn Doc_{rest}<T>(x: {par}) -> i64\n    return 50\nend\n"
         for text in (decl.format(t=t) + twice, twice + decl.format(t=t)):
-            for files in module(text, "    mut a = Doc { n: 3 }\n" + f"    println({use})\n" if use else "    println(1)\n"):
+            # (Of a template and a method one order is told of, #2162.)
+            if rest == "it" and text.startswith(twice):
+                continue
+            typed = f"    println(Doc_{rest}<i64>(7))\n" if par == "T" else f"    mut w: i64 = 7\n    println(Doc_{rest}<i64>(&w))\n    mut a = Doc {{ n: 3 }}\n    println(Doc_{rest}(&a))\n"
+            maps = MAP if rest == "hash" else ""
+            for where, files in zip(("a module", "the root"), module(('import "std/hashset.blz"\n' if maps else '') + text, maps + typed)):
                 got, said = program(files)
-                if got != ("refused", (code,)):
-                    BAD.append(f"{what} of a {t}type and a {o}template of its name: {got}, not {code}:\n{said}")
+                if got != ("accepted", (("2", "11", "true", "false") if maps else ()) + ("50",) * (1 if par == "T" else 2) + (0,)):
+                    BAD.append(f"{what} of a {t}type and a {o}template of its name on a {par}, in {where}: {got}:\n{said}")
+            for use in (f"a.{rest}()",) + ((f"Doc.{rest}(&a)",) if par == "*T" else ()):
+                for where, files in zip(("a module", "the root"), module(text, f"    mut a = Doc {{ n: 3 }}\n    println({use})\n")):
+                    got, said = program(files)
+                    if got != ("refused", ("E_TARG_CTX",)):
+                        BAD.append(f"`{use}` beside {what} of a {t}type and a {o}template of its name on a {par}, in {where}: {got}:\n{said}")
+
+# An instance is named from its declaration, whatever type of the module has the name that the template's begins with.
+FAR_BX = "pub generic struct Bx<T>\n    n: T\nend\npub generic fn Bx_mk<T>(x: T) -> T\n    return x\nend\npub generic fn Bx_of<T>(b: *Bx<T>) -> T\n    return b.n\nend\npub fn far_bx() -> Bx<i64>\n    return Bx<i64> { n: 6 }\nend\n"
+for own, lit in (("struct Bx\n    k: i64\nend\n", "Bx { k: 3 }"), ("generic struct Bx<T>\n    k: T\nend\n", "Bx<i64> { k: 3 }")):
+    uses = f"    const d = {lit}\n    println(Bx_mk<i64>(3))\n    println(Bx.mk(4))\n    const f = far_bx()\n    println(Bx_of<i64>(&f))\n    println(f.of())\n    println(d.k)\n"
+    got, said = program(module(own, uses, imported=FAR_BX)[0])
+    if got != ("accepted", ("3", "4", "6", "6", "3", 0)):
+        BAD.append(f"a private `{own.split(chr(10))[0]}` and an import's templates on its own `Bx<T>`: {got}:\n{said}")
+for name, head, put, out in (("Vec", "", "v.push(4)", "v[0]"), ("Deque", 'import "std/deque.blz"\n', "v.pushBack(4)", "v.length")):
+    got, said = program(module(f"{head}generic struct {name}<T>\n    k: T\nend\n", f"    const d = {name}<i64> {{ k: 3 }}\n    mut v = {name}_new<i64>(ambient, 2)\n    {put}\n    println({out})\n    println(d.k)\n")[0])
+    if got != ("accepted", ("4" if name == "Vec" else "1", "3", 0)):
+        BAD.append(f"a private `generic struct {name}<T>` and `{name}_new<i64>(…)` of std/: {got}:\n{said}")
 
 # ── 8. A dot of a private type, for a function that another module declares ──
 # (its text, a member of its own and what that prints)

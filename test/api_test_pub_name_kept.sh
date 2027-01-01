@@ -239,11 +239,11 @@ for own in MEMBER:
                 "d1/m.blz": imports + "pub fn go() -> i64\n" + calls + "    return 1\nend\n",
                 "main.blz": 'import "d1/m.blz"\nimport "x/m.blz"\nimport "y/m.blz"\nfn main()\n    x()\n    y()\n    println(go())\nend\n'}
         for where, files in places.items():
-            if own == "method of an implement" and other in ("struct", "enum", "union"):
-                continue  # (A type is told of by the C compiler, as in the root.)
+            if own == "method of an implement" and other not in ("fn", "const", "generic struct", "protocol"):
+                continue  # (A type is told of by the C compiler, and a generic function in one order only, as in the root.)
             c, said = compiled(files)
             codes = set(re.findall(r"Error at [^\n]*?:\d+: (\w+)", said))
-            if other in ("generic struct", "protocol") or own == "allocator" and other.startswith("generic fn"):
+            if other in ("generic struct", "protocol") or other.startswith("generic fn"):
                 # (It has no symbol of its name, and stands beside the type's in the root too.)
                 if codes:
                     BAD.append(f"the {own} of a type and a {other} of its name, {where}: they are two things, and it says:\n{said}")

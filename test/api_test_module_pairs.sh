@@ -121,7 +121,7 @@ def refused(ty, m, k):
     if (ty, m) in OWED:
         return k != "stand-in"
     if made(ty, m) and m != "alloc":
-        return k != "generic struct" and not (ty == "struct implement" and k in TY)
+        return k not in TPL | {"generic struct"} and not (ty == "struct implement" and k in TY)
     if ty in STRUCT and m in ("alloc", "equal", "hash", "toString", "clone") and k in FN:
         return k != "stand-in"
     return made(ty, m) and k in TY | {"const"}
@@ -141,8 +141,11 @@ def who(ty, m, k, form, args, first=""):
     if form == "dot" and first == "declaration" and has and k not in FN | TPL:
         # (A constant or a type is no function of the other module's type.)
         return "T"
+    if k in TPL and has and first == "" and m != "alloc" and args == "t":
+        # In one module a call that fits the type's function is never the template's in silence.
+        return "-"
     if k in TPL and has:
-        # A template beside the allocator that the type has, or a function of a type of another module: it answers the calls that fit it alone.
+        # A template beside a function that the type has: it answers the calls that fit it alone.
         return "T-" if first == "type" else "O-"
     if first == "type" and has:
         return "T" if args == "t" else "-"
@@ -162,7 +165,7 @@ def expected(rooted, where, ty, m, k, tp, op):
     if where == "the type far":
         # (A stand-in for the cleanup that the other module's type is owed.)
         return owed and not (op and k == "stand-in") or tp and op and clash, "declaration", bool(tp)
-    return owed or tp and op and clash, "type", bool(op)
+    return owed or tp and op and (clash or ty == "struct implement" and k in TPL), "type", bool(op)
 
 
 def answers(rooted, where, pair, form):
@@ -181,13 +184,13 @@ def answers(rooted, where, pair, form):
 
 # What the compiler does wrong in the root as well, and is no question of a name's: the
 # generated C doesn't compile, or the compiler stops. A generic function that has the
-# name of the allocator or of a function that the type may have (#2159, #2160), or whose name ends as a
+# name of a function the type has, or may have (#2159, #2160), or whose name ends as a
 # deriver's or the allocator, and is taken to return what those do; one whose name begins as another
 # module's private generic struct (#2158); a generic type's name that is called; and a type
 # here beside an imported function of its name.
 def known(where, ty, m, k, form):
     if form == "refused":
-        return ty == "generic struct" and m == "alloc" and k in FN | TPL or where == "the other far" and m == "" and k in FN
+        return ty == "struct derive" and k in TPL or ty == "generic struct" and m == "alloc" and k in FN | TPL or where == "the other far" and m == "" and k in FN
     return k in TPL and (ty in STRUCT or made(ty, m) or m in ("toString", "alloc", "equal") or ty == "generic struct" and where == "the type far") or ty == "generic struct" and m == "alloc" and k in FN or k == "generic struct"
 
 
@@ -418,7 +421,7 @@ for rooted, where in WHERE:
             at = (where, ty, m, k) + ((tp, op) if where != "beside it" else ())
             if rooted:
                 ROOT[at] = letters
-            # (But for a template beside the allocator: the root refuses more of its calls.)
+            # (But for a template beside a function that the type has: the root refuses more of its calls.)
             for form, was in ROOT.get(at, {}).items() if not rooted and not (k in TPL and made(ty, m)) else ():
                 if letters[form] != was and was not in ("gcc", "stops"):
                     say(f"`{form}` is {letters[form]} ({p.said[form]}), and {was} in the root")
