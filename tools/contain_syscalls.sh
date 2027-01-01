@@ -41,6 +41,7 @@
 set -uo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
+export BLITZ_HOME="$REPO"
 cd "$REPO" || exit 2
 . tools/cflags.sh
 . tools/pch.sh   # the runtime's header, parsed once per run, in its scratch

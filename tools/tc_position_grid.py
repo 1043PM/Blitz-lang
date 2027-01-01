@@ -450,9 +450,10 @@ pos("defer_body", "`defer` body",
     body="{SETUP}\ndefer {V}", fixed=("statement", "nothing()", {"void"}), control_local=True)
 pos("fstring_hole", "f-string hole",
     body="{SETUP}\nconst s: string = f\"<{{{V}}}>\"", fixed=("showable", "iv", {"i64", "f64", "string", "E2", "u64"}))
+# (`case 1` is the `== 1` that an untyped number stands in: of a u64 and an f64 too.)
 pos("match_scrutinee", "match scrutinee against integer patterns",
     body="{SETUP}\nmatch {V}\n    case 1 => println(1)\n    case _ => println(2)\nend",
-    fixed=("i64", "iv", {"i64", "E2"}))
+    fixed=("number", "iv", {"i64", "u64", "f64", "E2"}))
 pos("op_arith", "operator: `+` operand",
     body="{SETUP}\nconst x: i64 = g() + {V}", fixed=("number", "iv", {"i64", "E2"}))
 pos("op_order", "operator: `<` operand",

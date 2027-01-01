@@ -28,6 +28,7 @@
 #      the running program's output (@derive(Show), a contract stop, a machine's
 #      refusal), `cert`, `verify --json`, `graph query`, `doc`, `mutate --list`.
 set -euo pipefail
+BLITZ_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"; export BLITZ_HOME
 
 BLITZC="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
 REPO="$(pwd)"

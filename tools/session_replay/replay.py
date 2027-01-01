@@ -18,6 +18,7 @@ benchmark/def_quality.sh. It is an estimate; the ratios are what the criteria
 are written against, and those are stable under it.
 """
 
+# own tree: it reads recorded commands, and runs none.
 import argparse
 import collections
 import glob

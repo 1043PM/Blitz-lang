@@ -6,6 +6,7 @@
 # this compiler does not implement, so FINDING it is visible: E_PRELUDE_LINE.
 # Receives the compiler binary as $1 (same harness contract as api_test_*.sh).
 set -euo pipefail
+BLITZ_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"; export BLITZ_HOME
 
 BLITZC=$(realpath "$1")
 ROOT=$(mktemp -d "${TMPDIR:-/tmp}/blitz_probe_depth.XXXXXX")

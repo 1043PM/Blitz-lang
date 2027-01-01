@@ -122,6 +122,7 @@ WALL_NIGHTS = 2
 INPUT_FROM = {"k_nucleotide": "fasta", "k_nucleotide_par": "fasta"}
 
 REPO = Path(__file__).resolve().parents[2]
+os.environ["BLITZ_HOME"] = str(REPO)
 
 
 HELPER_C = r"""

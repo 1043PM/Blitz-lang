@@ -18,6 +18,7 @@
 # EVIDENCE(src-std-again): the compile starts over where a part would answer otherwise
 set -uo pipefail
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+export BLITZ_HOME="$REPO"
 BLITZC="${1:?usage: api_test_std_decls.sh <blitzc> [tests]}"
 case "$BLITZC" in /*) ;; *) BLITZC="$PWD/$BLITZC" ;; esac
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/blitz_std_decls.XXXXXX")"

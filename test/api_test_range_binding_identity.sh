@@ -15,6 +15,7 @@
 # does not reach it — its element access still stops where it always did.
 set -uo pipefail
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+export BLITZ_HOME="$REPO"
 . "$REPO/tools/cflags.sh"
 BLITZC="${1:-$REPO/build/blitzc}"
 [ -f "$REPO/build/blitzc.exe" ] && BLITZC="$REPO/build/blitzc.exe"

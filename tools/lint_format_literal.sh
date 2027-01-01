@@ -49,6 +49,7 @@
 set -uo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
+export BLITZ_HOME="$REPO"
 cd "$REPO" || exit 2
 
 command -v python3 > /dev/null || { echo "✗ lint_format_literal: python3 is required" >&2; exit 2; }

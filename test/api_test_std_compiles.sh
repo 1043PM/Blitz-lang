@@ -20,6 +20,7 @@
 # EVIDENCE(arch-std): every function of std/ is compiled and each file of it is accepted by itself
 set -uo pipefail
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+export BLITZ_HOME="$REPO"
 BLITZC="$(realpath "${1:-$REPO/build/blitzc}")"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/blitz_std_compiles.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT

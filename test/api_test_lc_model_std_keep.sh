@@ -16,6 +16,7 @@
 set -uo pipefail
 BLITZC="${1:-./build/blitzc}"
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
+export BLITZ_HOME="$REPO"
 case "$BLITZC" in /*) ;; *) BLITZC="$(pwd)/$BLITZC" ;; esac
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/blitz_lc_std_keep.XXXXXX")"
 trap 'rm -rf "$WORK"' EXIT

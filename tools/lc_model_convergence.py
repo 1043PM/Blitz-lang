@@ -1097,7 +1097,7 @@ def pair_report(whole, trees, never):
 # The yardstick: the census and the programs of this seed at these sizes, named by what their text hashes to. The
 # numbers of two runs are of the same programs only when both print this.
 CENSUS = 50000                      # the most programs of pairs
-YARD_SEED, SIZES, YARD = 0, (2000, 1500, 1000), "7f5e9e6113d75da3"
+YARD_SEED, SIZES, YARD = 0, (2000, 1500, 1000), "ba7dd4dc5ffcf6b4"
 # What the model is asked before it replaces the checker (issue #902): it accepts none of this many unsafe programs of a
 # fresh seed in a round of fixes, and once none of the second number; both are of programs distinct up to names.
 ROUND, SWAP = 10000, 100000

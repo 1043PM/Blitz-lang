@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Phase 33 negative test: capability/effect violations produce errors, NOT certificates
 set -euo pipefail
+BLITZ_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"; export BLITZ_HOME
 BLITZC="$1"
 
 # api_inputs/cap_path.blz: writes to disallowed path — must fail with no certificate

@@ -751,7 +751,7 @@ other. Full design + rationale:
 V08.
 
 ### Match — extended patterns
-Beyond union variants, `match` accepts five additional pattern shapes. All compose with each other and with the `case _` wildcard.
+Five more arm shapes. All compose with each other and with the `case _` wildcard.
 
 ```blitz
 union Shape
@@ -851,6 +851,8 @@ Exhaustiveness rules:
 - An unguarded `case _` matches everything, so it is the LAST arm: an arm after it can never run and is **`E_ARM_UNREACHABLE`**. A statement after a `match` whose every arm leaves the block can never run either, and is **`E_UNREACHABLE`** ([SYNTAX.md](SYNTAX.md) "A statement that can never run is refused"): no defensive `return` after it. Nor can one after a call of a function that never returns, `die("no")` or `serve()`, where that call is the whole statement: its cleanup is a `defer`, written before it. Where the call's value is used, `serve()?`, `_ = serve()` or `const n = area()`, its signature is believed, and what follows is accepted: a function that says `-> i64` or `-> Result<void>` promises that it can come back, whatever its body does today.
 
 Or-payload rules (A1b): bindings are all-or-nothing across `|` (if the primary binds, every alternative must bind), the name must be identical everywhere (the arm body sees ONE binding), and every alternative's payload type must equal the primary's — `case Mixed.Num(x) | Mixed.Tag(x)` with `i64` vs `string` payloads is a typecheck error ("the binding must have ONE type — refactor as separate case arms").
+
+**A pattern that names a value is the right operand of a `==`**, in an arm and in a struct pattern's field alike, and is asked what that operator asks: `case p` on `v` is refused where `v == p` is, by the same diagnostic. So `case L.A` on a `K` is **`T044`**, `case K.A` on a `*K` **`T055`** (write `match *p`), a `case 300` on a `u8` and a signed const on a `u64` are refused as beside `==`, and a struct, a union and a `Vec` have no pattern of their whole value. A text is the exception: a string literal, or a top-level const that holds one, is compared by its bytes; ask of any other in the guard, `case _ if s.eq(other) =>`. A pattern binds a name once. In a field, and in `Ok(…)`, a bare name binds, a top-level const's as well, so `case Point { x: MAX } =>` takes every value: the test is a guard, `case Point { x } if x == MAX =>`. A union's variant and a Result's `Ok` / `Error` open a value and are arms of their own: in a field they are **`E_PATTERN_CALL`**; bind the field and match it.
 
 **No rest `..`, no `@` binding, no string/f64 range patterns — by design, not gaps.** A struct pattern already ignores unlisted fields, so `case Point { x: 0 }` matches a 3-field `Point` without testing `y`/`z` — Blitz patterns are non-exhaustive by design, so `..` is never required (the Rust prior). To name the whole scrutinee, bind it before the match: `const p = get_point()` then `match p { case Point { x: 0 } => /* use p */ }` — clearer than `p @ Point {...}`. Both `..` and `@` would be a redundant second way (Golden Rule #6). **Range patterns stay integer-only** (`..=` on i64): Rust *removed* float patterns from the language (NaN/precision make float matching a footgun), and no mainstream language has string-range patterns — there is no AI prior to serve. The canonical form for both is a **guarded wildcard arm**, with `String_cmp` (lexicographic, memcmp semantics, `std/string.blz`) as the string ingredient:
 
@@ -1339,6 +1341,8 @@ Dropping a `Result<T>` reports nothing, and a later `.value` read on the discard
 
 **Must-use means consumed — a bound Result nothing reads is `E_UNUSED_RESULT` too.** A binding that is never read consumes nothing: the Error is dropped as silently as the bare call, behind a name. The rule is read off the binding — its type is a Result (`Result<void>` included) and its name is never read in its scope — never off the initializer's spelling, so a call, a `checked(e)`, a field, a declaration assigned later (`mut r: Result<i64>` … `r = f()` — a write is not a read), a destructured field and a `match` arm's binding are one rule. Any use of the name as a value reads it: `r.ok`, `r?`, `r ?? d`, `match r`, passing it, storing it, returning it. A parameter is not a binding of the body (the caller consumed the Result by passing it). An arm that names no payload, `case Kept.Bad(_)`, drops it in the open, as `_ = e` does.
 
+**A Result is read before its name is written again, or ends.** In `mut r = save(5)` … `r = save(1)` … `r?` the name is read, and the failure of `save(5)` isn't. So each write is asked by itself: where no path from it reads the name, a part of it or what holds it before the next write, the end of its block or a `return`, the write is `E_UNUSED_RESULT`, and the message names the line that drops it. A loop's turn is followed by the next one. Read it first, or write `_ = r` between the two. Asked is a Result that a call or `checked(e)` gave, also where `?`, `??`, a field, a literal or a destructure hands it on (`mut r = nest(5)?`, `mut { r, n } = made(5)`), and whether or not the function can fail: `_ = r` says that you know. Not asked: a starting value that no work gave (`Ok(0)`, `Error(…)`); a copy of a name, a field or an element (`mut cur = v[0]` before a loop, `p?.part`), whose source still has the value; what a call gives that was handed a value with a Result in it or behind it, or a closure, for it can be a copy too (`v.at(0)?` of a `Vec<Result<T>>`, `x.clone(a)`); a write that is read on one path only; and one whose every path leaves with a failure (`?`, `return Error(…)`), since the caller hears of that. A name in a `defer`, a closure or a `spawn`, or whose address is taken, by `&` or for a method (`s.me()` with `me(self: *T)`), is read; and an `ensure` reads its parameter where the function returns.
+
 **A statement is asked by its type, not by its kind.** `2 |> shut()` drops what `shut(2)` drops, and so do a closure's call `f(2)`, `nest(1)?` where `nest` returns a `Result<Result<T>>`, and an `Error(…)` whose `return` was forgotten: each is `E_UNUSED_RESULT`. Consume a pipeline whole, `(2 |> shut())?` — `2 |> shut()?` puts the `?` on a `shut()` with no argument, which is refused. A closure's `Result<void>` is always must-use, since no declaration says what its Error can be. In a generic body the question is asked of each instance.
 
 **A value that holds a Result is asked as the Result is.** `v.map(save)` is a `Vec<Result<void>>`, and as a statement it drops every Error of `save`. So a statement may not drop a value with a Result in it, at any depth: an element of a `Vec`, a `Deque`, a `Pool` or a `HashMap`, a field of a struct (a generic's too), the payload of a union. Nor may a binding of one go unread, and a write is no read, of a part either: `s.r = get(3)`. A pointer to such a value is an alias, and may be dropped. The line is at what a statement is handed: `jobs.removeAt(0)` gives the element back, so it is read or dropped with `_ =`, while `clear` and `truncate` give nothing back and drop by their name. `map` is for the values it gives; to run a function for its effect, write the loop, where its Error has a reader:
@@ -1448,8 +1452,9 @@ build: `+ - *`, unary `-`, `/` and `%` (a zero divisor, `MIN / -1`), `<<` (a
 count of at least the width, a shifted-out bit, a negative count) and `>>` (a
 negative count). The stop prints `overflow: <expression> at <file>:<line>` on
 stderr and exits non-zero — a defect, not an `Error`, so no `+` is an invisible
-`?` (R63 D1/D2). A constant expression (`5 * 1000000000`) is folded at
-compile time and checked there (`E_CONST_RANGE`), never at runtime.
+`?` (R63 D1/D2). An expression of literals (`5 * 1000000000`) has one exact
+value, worked out at compile time, which has to fit where it goes
+(`E_CONST_RANGE`): the slot, or the other operand's type.
 
 Two expression forms say what an integer operation does instead when its exact
 result does not fit its type. They govern the operators and conversions **written
@@ -1511,12 +1516,31 @@ integer conversion is allowed only when it preserves every value — narrower to
 wider of one signedness, unsigned to a STRICTLY wider signed type (`u8` → `i64`).
 Anything else is **`E_INT_CONVERT`**, naming both fixes; a constant is judged by
 its value (`const b: u8 = 255` is fine, `300` is `E_CONST_RANGE`). An enum's value is
-an `i64` here, and the same forms convert it, `wrapping(k)`. Into an enum only `checked(n)`
-converts, an Error where no member has the value:
+an `i64` here, and the same forms convert it, `wrapping(k)`.
+The way into an enum is below:
 
 ```blitz,fails
 fn to_u8(n: i64) -> u8
     return n               // ❌ E_INT_CONVERT — write wrapping(n), or return Result<u8> via checked(n)
+end
+```
+
+**An enum's values are its members**, so a constant that is none goes into no slot of its type:
+`const k: Level = 7` and `-1` are `E_INT_CONVERT`, which names the members. A float is `T047`,
+as in an integer's slot. `checked(n)`
+asks a value that the run gives, and is an `Error(NumberError.OutOfRange)` where no member has it;
+there is no `wrapping` into an enum, whatever is in it. Write the member, `Level.High`, where a constant is one: line
+0.14 refuses the number (#2055), and an integer that nothing asked. The other way is free,
+`const i: i64 = Level.High`.
+
+```blitz
+enum Level
+    Low
+    High
+end
+
+fn level_of(n: i64) -> Result<Level>
+    return checked(n)      // "enum: n is no member of Level at <file>:<line>" where it is none
 end
 ```
 
@@ -1525,8 +1549,8 @@ signedness and meet in a type that cannot hold both (`u64` vs `i64` — where
 `-5 < 3` was false) is **`E_MIXED_SIGN`**; and `const p: u64 = a * b` on two
 `u32` — a `u32` multiplication widened only AFTER it overflowed — is
 **`E_WIDENED_OP`**: widen an operand first (`const wa: u64 = a`, then `wa * b`).
-A constant expression that overflows is `E_CONST_RANGE` everywhere, locals
-included.
+A constant whose value its place does not hold is `E_CONST_RANGE` everywhere, in a
+body as at the top level.
 
 A form with nothing to govern is an error, not a no-op the reader has to rule
 out: **`E_OVF_NOOP`** (no integer operator, chain's `sum()` or value-changing conversion inside —
@@ -3229,14 +3253,14 @@ end
 
 Common AI mistake: writing `import "std/channel.blz"` — the actual file is `std/concurrency.blz` (`Channel<T>` lives there; `spawn` is the language's and needs no import).
 
-**Import path resolution.** `import "X"` looks up `X` against four roots in order, taking the first that exists:
+**Import path resolution.** `import "std/X"` is the library's module wherever the library has one of that name. The library is the compiler's (`$BLITZ_HOME/std`, or the `std/` of the tree that the compiler lies in), from any working directory: a project's folder `std` stands in for no part of it. Any other `X` is looked up against four roots in order, taking the first that exists:
 
-1. **Source-relative** — `<dir(importing-file)>/X`. The conventional behavior for most modern languages; lets a project layout its own files relative to the importing module without depending on the user's CWD. Stdlib-style `import "std/io.blz"` from `<project>/src/main.blz` would try `<project>/src/std/io.blz` first (typically missing, falls through to the next root).
-2. **Package root** — when `X`'s first segment matches a package name in `blitz.lock`, resolves to `.blitz/pkg/<name>-<locked-version>/<rest>`. A locked package name beats an incidental CWD directory of the same name (dependency-confusion guard). Fires only inside a project (a `blitz.toml` found by walking up from the importing file); emits `N003`/`N004`/`N005`/`N006` for a declared-but-uninstalled dep, a stale cache, a phantom (undeclared) import, or a `..` sub-path escaping the package.
-3. **CWD-relative** — `X` as written. Matches the Blitz repo's own self-imports (`import "src/lexer.blz"` from `src/parser.blz` resolves to `<repo>/src/lexer.blz` when invoked from the repo root).
-4. **`$BLITZ_HOME`-relative** — `<$BLITZ_HOME>/X` when the env var is set. Lets stdlib imports work from any user project without `cd`-ing into the Blitz checkout.
+1. **Source-relative** — `<dir(importing-file)>/X`. The conventional behavior for most modern languages; lets a project layout its own files relative to the importing module without depending on the user's CWD. Where a package that the project's `blitz.toml` declares has another file of that name, the line is **`E_IMPORT_TWO_FILES`**: write `import "./X"` for the one beside the file, or give that folder another name for the package's. In an installed package, which nobody can mend, the folder answers.
+2. **Package root** — when `X`'s first segment names a package, resolves to `.blitz/pkg/<name>-<locked-version>/<rest>`, or to the path of a `[deps.paths]` entry. A package goes before a folder of its name in the working directory (dependency-confusion guard). Up to `0.13.2` that folder went first where the manifest lies above the working directory: where the two are different files and `0.13.2` read the folder's, the line is `E_IMPORT_TWO_FILES` too, and gives the path of that file (`import "../foo/a.blz"`). Fires only inside a project: a `blitz.toml` found by walking up from the importing file, to the top of the tree, whatever the working directory and however the file is spelled (`main.blz`, `../p/main.blz`, whole, through a link to one of its folders). A link to the file itself lies where the link is: one outside the project has no project, and finds no package of it. `N003` for a declared package that isn't installed, `N004` for a stale cache, `N005` for a name that the lock alone has, `N006` for a `..` that leaves the package.
+3. **CWD-relative** — `X` as written. Matches the Blitz repo's own self-imports (`import "src/lexer.blz"` from `src/parser.blz` resolves to `<repo>/src/lexer.blz` when invoked from the repo root). This root alone goes by where the compiler runs: a file that neither the importing file's folder nor a package has is another one from another folder.
+4. **`$BLITZ_HOME`-relative** — `<$BLITZ_HOME>/X` when the env var is set, unless `X` has a `.` or `..` in it (`./std/math.blz` is a file of the project's or `E_IMPORT_NOT_FOUND`).
 
-Practical consequence: a user project can put helpers next to `main.blz` and import them with bare names (`import "helpers.blz"`) regardless of where the compiler was invoked from. Imports also dedupe on the **canonical** path, so two different syntactic forms pointing at the same file (`import "std/math.blz"` from CWD vs. `import "../std/math.blz"` from a sub-module) collapse to one parse — the PARSE is shared, never the scope. The prelude resolves only in the std/ directory (`std/` in the working directory, else `$BLITZ_HOME/std`; `blz` sets `BLITZ_HOME`), so a compiler that finds neither is **`E_PRELUDE_MISSING`**, and a project whose manifest names a language line this compiler does not implement is **`E_PRELUDE_LINE`**.
+Practical consequence: a user project can put helpers next to `main.blz` and import them with bare names (`import "helpers.blz"`) regardless of where the compiler was invoked from. Imports also dedupe on the **canonical** path, so two different syntactic forms pointing at the same file (`import "src/a.blz"` from CWD vs. `import "../src/a.blz"` from a sub-module) collapse to one parse — the PARSE is shared, never the scope. A program with a file that a module of the library is named like, `std/math.blz`, writes `import "./std/math.blz"` for its own (`"../std/math.blz"` from a folder below): the line without the dot has two meanings there, and is **`E_IMPORT_TWO_FILES`**, unless the two files are the same to the byte: a copy is the module, by whatever path. In an installed package the file beside the importing one is the package's own, and `./std/X` with no such file is the library's, as up to `0.13.2`. A compiler that finds no library is **`E_PRELUDE_MISSING`**, and a project whose manifest names a language line this compiler does not implement is **`E_PRELUDE_LINE`**.
 
 ### Visibility — `pub`, and a module is a DIRECTORY
 
@@ -4819,15 +4843,24 @@ unary `-`/`not`, arithmetic/bitwise/comparison operators, and references to
 other global consts (order-independent, cycles rejected with `E_CONST_CYCLE`).
 A const holds its value **at its type**, and a const that reads it reads that
 value: after `const H: f64 = 7`, `H / 2` is the f64 `3.5`, and an `f32` const
-read anywhere is its f32-rounded value. An unannotated const has the type of
+read anywhere is its f32-rounded value. Literals alone give an `i64`, or a `u64`
+where only that holds the value. An unannotated const has the type of
 its initializer, as a local `const` does (`const U = F` on an `f32` `F` is an
-`f32`).
+`f32`). An operation is performed in the type of its operands, whatever the
+slot: after `const N: u8 = 200`, `const M: i64 = N * 2` is `E_CONST_RANGE`.
+Declare `N` an `i64`, or let it have no annotation.
 
 ```blitz
 const ARENA_DEFAULT: i64 = 64 * 1024
 const MAX_RETRIES = 3                      // inferred, like local const
 const RETRY_BUDGET = MAX_RETRIES * 2       // const-ref + folding
 const DEFAULT_HOST: string = "localhost"
+const TOP_LEVEL = Level.High               // an enum's member is a constant: a Level
+
+enum Level
+    Low
+    High
+end
 ```
 
 Consts flow everywhere an expression does — and into three literal-only

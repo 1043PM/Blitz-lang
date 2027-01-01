@@ -5,6 +5,7 @@
 # Receives the compiler binary as $1 (same harness contract as api_test_*.sh), and doesn't use it.
 set -euo pipefail
 REPO=$(cd "$(dirname "$0")/.." && pwd)
+export BLITZ_HOME="$REPO"
 S=$(mktemp -d "${TMPDIR:-/tmp}/blitz_old_name.XXXXXX")
 trap 'rm -rf "$S"' EXIT
 OLD=$(sed -n 's/^BLZ_OLD_NAME=//p' "$REPO/blitz.sh")

@@ -67,6 +67,7 @@
 set -u
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
+export BLITZ_HOME="$REPO"
 cd "$REPO" || exit 1
 # A run's scratch belongs to that run. One fixed directory, cleared at the start
 # of every run, let two concurrent runs (two checkouts, two agents) delete each

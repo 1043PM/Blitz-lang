@@ -13,6 +13,7 @@
 #   on a line inside `fn main()`. Each command and each failure stage is
 #   asserted on its own, with the JSON commands read as JSON.
 set -euo pipefail
+BLITZ_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"; export BLITZ_HOME
 
 BLITZC="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
 export BLITZC
@@ -29,9 +30,9 @@ end
 EOF
 cd "$DIR/nostd"
 set +e
-Q=$(env -u BLITZ_HOME "$BLITZC" graph query h.blz effects main); QRC=$?
-SF=$(env -u BLITZ_HOME "$BLITZC" graph surface h.blz 2>&1); SRC=$?
-RUN=$(env -u BLITZ_HOME "$BLITZC" run h.blz h.c 2>&1); RRC=$?
+Q=$(BLITZ_HOME="$PWD" "$BLITZC" graph query h.blz effects main); QRC=$?
+SF=$(BLITZ_HOME="$PWD" "$BLITZC" graph surface h.blz 2>&1); SRC=$?
+RUN=$(BLITZ_HOME="$PWD" "$BLITZC" run h.blz h.c 2>&1); RRC=$?
 set -e
 [ $QRC -ne 0 ] || fail "graph query exited 0 without a prelude" "$Q"
 [ $SRC -ne 0 ] || fail "graph surface exited 0 without a prelude" "$SF"

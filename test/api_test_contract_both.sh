@@ -14,6 +14,7 @@
 # build is one of the emitted C.
 set -uo pipefail
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+export BLITZ_HOME="$REPO"
 . "$REPO/tools/cflags.sh"     # BLZ_CSEM: flags every compile of emitted C carries
 BLITZC="${1:-$REPO/build/blitzc}"
 # Some generated clauses can never hold or never fail (`a == a - 1`): a warning in

@@ -328,12 +328,13 @@ interactions in `test/test_interactions.blz`.
 **Integer conversions and mixed operands (R63 D4).** An implicit integer
 conversion is allowed only when it preserves every value (narrower → wider of
 one signedness; unsigned → strictly wider signed); anything else is
-`E_INT_CONVERT`, naming `checked(n)` / `wrapping(n)`. A compile-time constant is
-judged by its value (`E_CONST_RANGE` when it does not fit, and a constant
-expression that overflows is `E_CONST_RANGE` everywhere, locals included). An
+`E_INT_CONVERT`, naming `checked(n)` / `wrapping(n)`. Into an enum `checked(n)` is a
+Result that asks its members, and there is no `wrapping`. A compile-time constant is
+judged by its value (`E_CONST_RANGE` when it does not fit), which is exact for an
+expression of literals, in a body and at the top level alike. An
 operator whose integer operands meet in a type that cannot hold both — a `u64`
-against an `i64` — is `E_MIXED_SIGN`; an untyped literal adapts to the typed
-side and must fit it. `const p: u64 = a * b` on two `u32` widens a result that
+against an `i64` — is `E_MIXED_SIGN`; a literal, or an expression of them, adapts to
+the typed side and must fit it. `const p: u64 = a * b` on two `u32` widens a result that
 already overflowed at 32 bits: `E_WIDENED_OP`. Applied at every slot a value
 meets a declared type, `Ok(...)` payloads and `test ... cases [...]` rows
 included, by one walk over the types step 1 records (`src/tc_intconv.blz`).
@@ -414,21 +415,26 @@ its AST into the current program. A shared `parsed_files` set, keyed on the
 no separate cycle-error pass — while every `import` still leaves an edge in the
 importing file's own declaration stream, which is what its scope is read from.
 
-**Path resolution.** `import "X"` tries four roots in order, first hit wins:
+**Path resolution.** `import "std/X"` is the library's module of that name
+(`Parser_std_import`; [SYNTAX.md §16](SYNTAX.md) has its rules for a program with a file of that
+name). Any other `import "X"` tries four roots in order, first hit wins:
 
 1. **Source-relative** — `<dir(importing-file)>/X`. Default for project-local
-   helpers; no CWD dependency.
-2. **Package root** — when `X`'s first segment matches a package name
-   in `blitz.lock`, resolves to `.blitz/pkg/<name>-<locked-version>/<rest>`. A
-   locked package name beats an incidental CWD directory of the same name
-   (dependency-confusion guard).
+   helpers; no CWD dependency. `E_IMPORT_TWO_FILES` where a declared package has
+   another file of that name (`Parser_other_file`), except in an installed package.
+   The same for a CWD directory that went before the package up to `0.13.2`.
+2. **Package root** — when `X`'s first segment names a package, resolves to
+   `.blitz/pkg/<name>-<locked-version>/<rest>`, or to the path of a path
+   dependency. It goes before a CWD directory of the same name
+   (dependency-confusion guard). `N005` for a name that the lock alone has.
 3. **CWD-relative** — `X` as written. Matches the Blitz repo's own self-imports
    when invoked from the repo root.
-4. **`$BLITZ_HOME`-relative** — `<$BLITZ_HOME>/X` when the env var is set. Lets
-   stdlib imports work from any user project without `cd`-ing into the Blitz
-   checkout.
+   The one root that goes by where the compiler runs.
+4. **`$BLITZ_HOME`-relative** — `<$BLITZ_HOME>/X` when the env var is set and `X`
+   has no `.` or `..` in it.
 
-Roots 1/3/4 are `Parser_resolve_import_path`; the package root is
+`Parser_import_resolution` is the one place that decides, and a copy of a module of the
+library is the library's file by any root (`Parser_module_itself`). The package root is
 `Pkg_resolve_import` ([src/pkg.blz](../../src/pkg.blz)), which walks up from the
 importing file to the nearest `blitz.toml` (CWD-free project-root discovery) and
 emits `N003`/`N004`/`N005`/`N006` for a declared-but-uninstalled dep, a stale
@@ -1749,7 +1755,7 @@ Module-scoped immutable constants folded at compile time.
 - **Syntax**: `const NAME: Type = <expr>` or `const NAME = <expr>` (type inferred).
   Reuses the same `const` keyword and `Parser_parseVarDecl` path; the typechecker
   distinguishes top-level placement by position as a direct `Program` child.
-- **Const-expression subset**: literals (i64/f64/bool/string), unary `-`/`not`,
+- **Const-expression subset**: literals (i64/f64/bool/string), members of an enum, unary `-`/`not`,
   binary arithmetic/bitwise/comparison operators, references to other global consts.
   Function calls are rejected with `E_CONST_NOT_COMPTIME`.
 - **Order-independent**: like `fn` declarations; evaluated in a post-`extract_globals`
@@ -2255,8 +2261,8 @@ compiler or runtime — verified via grep.
 | `E_MAIN_ENTRY` | `src/parser_func.blz` (`Parser_mainContext`), `src/tc_hints.blz` (`TCHint_main_call`) | `main` declared with parameters or with `allocs` (it is already an `allocs` context), or called — plainly or as a `spawn` target |
 | `E_PRIVATE` | `src/tc_hints.blz` (`TCHint_private`) | A declaration private to its module (its DIRECTORY) is named from outside it — as a call in any spelling, or as a type in a parameter, return, or local annotation |
 | `E_PRIV_LEAK` | `src/tc_hints.blz` (`TCHint_priv_leak`) | A `pub` declaration exposes a private one (parameter/return type, `pub` struct field, union payload, generic argument, container element type, closure phantom signature, or contract predicate) |
-| `E_INT_CONVERT` | `src/tc_intconv.blz` (`TC_d4_conversion`) | An implicit integer conversion that can change the value (a narrowing or a sign change) — write `checked(n)` or `wrapping(n)`; an integer into a machine's state (`TC_d4_state_slot`), which no form makes one |
-| `E_MIXED_SIGN` | `src/tc_intconv.blz` (`TC_d4_mixed_sign`) | An arithmetic/bitwise/comparison operator whose integer operands meet in a type that cannot hold both (`u64` vs `i64`) |
+| `E_INT_CONVERT` | `src/tc_intconv.blz` (`TC_d4_conversion`) | An implicit integer conversion that can change the value (a narrowing or a sign change) — write `checked(n)` or `wrapping(n)`; or, in an enum's slot, a constant that no member has (`TC_no_member`) or an integer that an `i64` doesn't hold (`TC_d4_enum_slot`) — write a member, or `checked(n)`; or an integer into a machine's state (`TC_d4_state_slot`), which no form makes one |
+| `E_MIXED_SIGN` | `src/tc_intconv.blz` (`TC_d4_mixed_sign`), `src/tc_const.blz` (`TypeChecker_const_operands_meet`) | An arithmetic/bitwise/comparison operator whose integer operands meet in a type that cannot hold both (`u64` vs `i64`); of two top-level consts, one whose value that type doesn't hold |
 | `E_WIDENED_OP` | `src/tc_intconv.blz` (`TC_d4_widened_op`) | A `+ - * <<` / unary `-` result implicitly widened after being computed at the narrower operands' width |
 | `E_RAW_SUBSCRIPT` | `src/tc_bounds.blz` (`TC_report_raw_subscript`) | A raw pointer subscript — `p[i]` on a `*T`, or a container's raw buffer `v.data[i]` — written outside `raw(...)` |
 | `E_RAW_NOOP` | `src/tc_bounds.blz` (`TC_check_raw_form`), `src/parser_expr.blz` (`raw(raw(...))`) | `raw(...)` with no raw pointer subscript written inside it (`raw(v[i])` on a Vec, a callee's subscript) |
@@ -2276,7 +2282,7 @@ compiler or runtime — verified via grep.
 | `E_KEYWORD_CALL` | `src/parser.blz` (`Parser_keywordCall`), `src/construct.blz` (`Construct_headed_by`) | A keyword that begins a construct written in a call's shape — `alloc(arena, T { … })`, `alloc()`, `require(c, "msg")`, `arena.alloc<T>()` — reported as that construct, with its forms |
 | `E_BLOCK_HEADER` | `src/parser.blz` (`Parser_endStatement`) | A statement line followed by an indented body and an `end` at its own column — written as a block header, which Blitz does not read it as; the header takes its body and `end` with it |
 | `E_ARENA_BLOCK` | `src/foreign_prior.blz` (Statement rows) | A block-scoped arena from another language — `region r`, `using r = …`, `arena r` — answered with `mut r = Arena.new(N)` + `defer r.destroy()`, or `with arena(N) as r` |
-| `E_PATTERN_CALL` | `src/parser.blz` (`Parser_report_pattern_call`), `src/tc_pattern_names.blz` | A pattern holds something that runs — a call, an f-string, `?`, `v[i]`: bind the field and ask in the arm's guard. Or a field of a struct pattern is given a union's variant, which is an arm of its own |
+| `E_PATTERN_CALL` | `src/parser.blz` (`Parser_report_pattern_call`), `src/tc_pattern_names.blz` | A pattern, an arm's or a field's, holds something that runs — a call, an f-string, `?`, `v[i]`: bind the field and ask in the arm's guard. Or a field of a struct pattern is given a union's variant, which is an arm of its own |
 | `E_RANGE_PATTERN` | `src/foreign_prior.blz` (the `PriorSite.ArmArrow` rows) | A match pattern followed by a range operator Blitz's patterns do not have (`...`, an exclusive `..`, `to`): the one range pattern is `..=`, inclusive at both ends |
 | `E_FSTRING_SPEC` | `src/typechecker.blz` (`TC_check_fstring_spec`) | An f-string field's numeric spec on a value it cannot format: `:x`/`:b`/`:o`/`:0N` take an integer (any width, `char`, an enum), `:.Nf` any number — a float under an integer spec, a string, a bool, a pointer or an aggregate is rejected; a pad spec (`:>N`) renders any value its text |
 | `E_OPTIONAL_CALL` | `src/typechecker.blz` (`TC_report_optional_call`; the parser marks the call, `src/parser_expr.blz`) | A method called through `?.` — `?.` reads a field. The fix follows the receiver's type: a `Result` call (`f()?.m()`) gets `(f()?).m()`, a value a plain `.`, a pointer `if u != null` |
@@ -2336,6 +2342,10 @@ files (`tools/lint_diag_codes.sh src/parser.blz`) narrow which sites it
 reports, never what it reads: a parameter's call sites and a variant's
 constructions are followed through all of `src/`, so a file's verdicts are the
 whole-tree run's.
+
+**A hint is passed as its bare sentence.** The one function that reports it writes
+`  hint: ` before it in prose, and `--json` carries the sentence alone in
+`fix.explanation`. `tools/lint_codegen_hints.sh` holds codegen's callers to that.
 
 **Codes referenced in comments but not emitted as literal strings:**
 

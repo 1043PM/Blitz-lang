@@ -1541,7 +1541,7 @@ version of this doc described) — compare against `JSON_type(node)` (`Int` and 
 | `JSON.newObject(arena: *Arena)` | `*JSONNode` | Create an empty object (capacity grows with content) |
 | `JSON.push(arena: *Arena, arr: *JSONNode, val: *JSONNode)` | — | Push to an array |
 | `JSON.set(arena: *Arena, obj: *JSONNode, key: string, val: *JSONNode)` | — | Set an object field |
-| `JSON.stringify(arena: *Arena, node: *JSONNode)` | `string` | Serialize to a JSON string |
+| `JSON.stringify(arena: *Arena, node: *JSONNode)` | `string` | Serialize to a JSON string. It is UTF-8 whatever the texts hold: a byte that is no part of a character is written `\ufffd` |
 | `node.clone(arena: *Arena)` | `JSONNode` | A copy of the node and of all under it, sharing no memory with it. L015 still refuses it once the source's arena is freed: `JSON.parse` the text of `JSON.stringify` in the other arena |
 
 ```blitz

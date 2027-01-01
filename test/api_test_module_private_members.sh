@@ -16,6 +16,7 @@
 # declares none is E_PRIVATE; the root's own private member and a module's each
 # answer for their own calls.
 set -euo pipefail
+BLITZ_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"; export BLITZ_HOME
 BLITZC="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
 REPO="$(pwd)"
 # shellcheck source=tools/cflags.sh

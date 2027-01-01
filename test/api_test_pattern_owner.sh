@@ -21,6 +21,7 @@ set -euo pipefail
 
 BLITZC="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
 REPO="$(pwd)"
+export BLITZ_HOME="$REPO"
 # The flags that define what emitted C means (BLZ_CSEM), as every build passes them.
 # shellcheck source=tools/cflags.sh
 . "$REPO/tools/cflags.sh"

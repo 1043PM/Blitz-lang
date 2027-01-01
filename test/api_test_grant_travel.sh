@@ -10,6 +10,7 @@
 # and the file it belongs to (§3.4) — the call never reaches the kernel. Every
 # one of them deleted its file under the compiler before grants travelled.
 set -euo pipefail
+BLITZ_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"; export BLITZ_HOME
 BLITZC="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
 ROOT="$(pwd)"
 DIR=$(mktemp -d "${TMPDIR:-/tmp}/blitz_grant_travel.XXXXXX")

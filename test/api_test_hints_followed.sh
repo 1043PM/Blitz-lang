@@ -9,9 +9,11 @@
 # the text no longer has.
 #
 # Of the texts of src/ with something in backticks, those are counted that stand on a line which names a hint or
-# a fix, or in a function named for one, but for a text that begins with its code; those that no row brings are
-# NOT_FOLLOWED, neither more nor fewer. Advice that is written anywhere else is not looked at, and neither is
-# one in words alone. The conversions of E_ARG_TYPE and E_INT_CONVERT are api_test_advice_followed.sh's.
+# a fix, in a function named for one, or in the hint that a call hands over, but for a text that begins with its
+# code; those that no row brings are NOT_FOLLOWED, neither more nor fewer. A hint that is handed over by another
+# name is not read: codegen hands over none, and the typechecker NOT_READ. Advice that is written anywhere else is
+# not looked at, and neither is one in words alone, nor what an f-string puts between its braces.
+# The conversions of E_ARG_TYPE and E_INT_CONVERT are api_test_advice_followed.sh's.
 #
 # Receives the compiler binary as $1 (same harness contract as api_test_*.sh).
 set -uo pipefail
@@ -26,7 +28,9 @@ import glob, re, subprocess, sys
 
 COMPILER, REPO = sys.argv[1:3]
 # DEBT(hints-not-followed): so many of the texts that are looked at have no row, and what they say to write is asked by nothing.
-NOT_FOLLOWED = 210
+NOT_FOLLOWED = 227
+# DEBT(hints-not-followed): so many hints of the typechecker's are handed over by a name that doesn't say it is one; what it holds is not looked at.
+NOT_READ = 50
 DECLS = '''enum PingError
     No
 end
@@ -145,6 +149,7 @@ fn may_have(n: i64) -> Result<*i64>
     return Error(PingError.No, "no")
 end
 fn main()''')
+SIGNS = DECLS.replace('fn main()', 'const SIX = 6\nfn main()\n    const wide: u64 = 6')
 EACH = 'v.iter().for_each(fn(w: i64)\n    HERE\n    end)'
 REST = 'case _ => println(2)'
 OK, FAILED = 'case Ok(w) => println(w)', 'case Error(e) => println(e)'
@@ -152,6 +157,20 @@ OK, FAILED = 'case Ok(w) => println(w)', 'case Error(e) => println(e)'
 # A pair in place of a form is a change of the declarations, `old` to `new`, with the form. The third, where there
 # is one, is the program around the statement.
 ROWS = [
+    # A name that a pattern binds twice.
+    ('match Two { a: 1, b: 2 }\n        case Two { a: x, b: x } => println(x)\n    end', {'b: <name>': 'match Two { a: 1, b: 2 }\n        case Two { a: x, b: y } => println(x + y)\n    end', 'x': None}, 'struct Two\n    a: i64\n    b: i64\nend\n' + DECLS),
+    # A pattern of another type than what it is compared with (T044), by what that is.
+    (arms('true', 'case 3 => println(3)', REST), {'3': None, 'true': None, '==': None}),
+    (arms('s', 'case b => println(3)', REST), {'case _ if s.eq(b) =>': arms('s', 'case _ if s.eq(b) => println(3)', REST), 'b': None, 's': None, '==': None}),
+    (arms('s.slice(ambient, 0, 1)', 'case b => println(3)', REST), {'case _ if x.eq(b) =>': 'const y = s.slice(ambient, 0, 1)\n    ' + arms('y', 'case _ if y.eq(b) => println(3)', REST), 'match': None, 'b': None, 's.slice(ambient, 0, 1)': None, '==': None}),
+    (arms('Told { r: get(1) }', 'case Told { r: 3 } => println(3)', REST), {'case Ok(v) =>': arms('Told { r: get(1) }', 'case Told { r } =>\n            match r\n                case Ok(w) => println(w)\n                case Error(e) => println(e)\n            end'), 'case Error(e) =>': None, 'match': None, '3': None, '(Told { r: get(1) }).r': None, '==': None}, 'struct Told\n    r: Result<i64>\nend\n' + DECLS),
+    (arms('Held { at: p }', 'case Held { at: 3 } => println(3)', REST), {'null': arms('Held { at: p }', 'case Held { at: null } => println(3)', REST), 'match': None, '*(Held { at: p }).at': None, '3': None, '(Held { at: p }).at': None, '==': None}, 'struct Held\n    at: *Spot\nend\n' + DECLS),
+    ('const q: Kind = checked(1) ?? Kind.A', {'Kind.B': 'const q: Kind = Kind.B', '1': None}),
+    # Two constants, or a constant and a value, that meet in a type which doesn't hold one of them.
+    ('println(wide == SIX)', {'const SIX: u64 = 6': (('const SIX = 6', 'const SIX: u64 = 6'), 'println(wide == SIX)'),
+        'wide == SIX': None, '-5 < 3': None, '-5 + 3': None, 'SIX': None}, SIGNS),
+    ('println(BEFORE)', {'i64': (('const SIZE: u64', 'const SIZE: i64'), 'println(BEFORE)'),
+        'OFF >= SIZE': None, 'OFF': None}, DECLS.replace('fn main()', 'const OFF: i64 = -5\nconst SIZE: u64 = 10\nconst BEFORE: bool = OFF >= SIZE\nfn main()')),
     # A Result that nobody reads, or that is read as its value.
     ('const got: i64 = ping(false) ?? 0\n    println(got)', {
         'ping(false)?': 'ping(false)?', 'if const Error(e) = ping(false) … end': 'if const Error(e) = ping(false) println(e) end',
@@ -326,22 +345,57 @@ for decls, forms in followed.items():
         fail(f'{len(forms)} forms compile one by one and not together, so one disturbs another: give it a program of its own (the third part of a row)')
 
 # The hints of src/ that have something in backticks, each by its longest text between two values: what a line
-# puts in a hint, and every text of a function that is named for the fix or the hint it writes.
-hints = []
+# puts in a hint, every text of a function that is named for the fix or the hint it writes, and the hint that a
+# call hands over, its last argument, on however many lines: nothing there has to say that it is one.
+TAKES_A_HINT = re.compile(r'\b(?:CodeGen_(?:error(?:_as_is)?|tell)|\w+_with_fix)\(')
+NAMED = re.compile(r'\bexpl\b|hint|Hint')
+TEXT = re.compile(r'"((?:[^"\\]|\\.)*)"')
+
+
+def handed_over(text, start):
+    """Where the last argument of the call whose `(` ends at @start begins and ends."""
+    depth, first = 0, start
+    for token in re.compile(r'"(?:[^"\\]|\\.)*"|//[^\n]*|[(,)]').finditer(text, start):
+        if token[0] == ')' and depth == 0:
+            return first, token.start()
+        depth += (token[0] == '(') - (token[0] == ')')
+        if token[0] == ',' and depth == 0:
+            first = token.end()
+    sys.exit('FAIL: a call that is never closed: ' + text[start - 40:start])
+
+
+hints, unread = [], []
 for path in sorted(glob.glob(REPO + '/src/*.blz')):
-    inside = ''
-    for i, line in enumerate(open(path).read().split('\n')):
+    source, inside, at, read_at = open(path).read(), '', 0, {}
+    for line in source.split('\n'):
         code = line.strip()
+        begin, at = at, at + len(line) + 1
         if re.match(r'(pub )?(generic )?fn ', line):
             inside = line.split('(')[0]
-        if code.startswith(('//', 'purpose:', 'why:')) or not re.search(r'\bexpl\b|hint|Hint|_with_fix', code + re.sub('_fix', '_with_fix', inside)):
             continue
-        for text in re.findall(r'"((?:[^"\\]|\\.)*)"', code):
-            if '`' in text and not re.match(r'[A-Z]\w*: ', text):
-                plain = text.replace('\\"', '"').replace('\\\\', '\\')
-                part = max(re.split(r'\{[^{}]*\}|\\n', plain), key=len).strip()
-                if len(part) >= 12:
-                    hints.append((f'{path.split("/")[-1]}:{i + 1}', part))
+        if code.startswith(('//', 'purpose:', 'why:')):
+            continue
+        if NAMED.search(code) or re.search('_with_fix', code + re.sub('_fix', '_with_fix', inside)) or NAMED.search(inside):
+            read_at.update((begin + text.start(), text[1]) for text in TEXT.finditer(line))
+        for call in TAKES_A_HINT.finditer(line):
+            first, end = handed_over(source, begin + call.end())
+            read_at.update((first + text.start(), text[1]) for text in TEXT.finditer(source[first:end]))
+            # What is in it beside its texts is written elsewhere, and is read there where its name says what it is.
+            beside = re.sub(r'\b\w+\.arena\b|\barena\b|\.concat\b', '', TEXT.sub(' ', re.sub(r'\bf(?=")', '', source[first:end])))
+            if any(not NAMED.search(name) for name in re.findall(r'[A-Za-z_][\w.\[\]]*', beside)):
+                unread.append(f'{path.split("/")[-1]}:{source.count(chr(10), 0, first) + 1}')
+    for start, text in sorted(read_at.items()):
+        if '`' in text and not re.match(r'[A-Z]\w*: ', text):
+            plain = text.replace('\\"', '"').replace('\\\\', '\\')
+            part = max(re.split(r'\{[^{}]*\}|\\n', plain), key=len).strip()
+            if len(part) >= 12:
+                hints.append((f'{path.split("/")[-1]}:{source.count(chr(10), 0, start) + 1}', part))
+ours = [where for where in unread if where.startswith('codegen')]
+if ours:
+    fail('the hint that is handed over here is not written here, so this test does not read it: hold it in a local named for a hint (`hint`). ' + ' '.join(ours))
+if len(unread) != NOT_READ and not ours:
+    fail(f'{len(unread)} hints of src/ are handed over by a name that does not say it is one, and {NOT_READ} were: call the new one `hint`, or write {len(unread)} '
+         'as NOT_READ in test/api_test_hints_followed.sh, and in docs/ai/ROADMAP.md at DEBT(hints-not-followed), where they are fewer. All of them:\n    ' + ' '.join(unread))
 whole = ' '.join(' '.join(said.split()) for said in read)
 left = [where for where, part in hints if ' '.join(part.split()) not in whole]
 if len(left) < NOT_FOLLOWED:

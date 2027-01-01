@@ -1,4 +1,5 @@
 #!/bin/sh
+# own tree: it asks the compiler that it installed for its version, and compiles nothing.
 # Install Blitz (blitz-lang) from a GitHub release:
 #
 #     curl -fsSL https://raw.githubusercontent.com/1043PM/Blitz-lang/master/install.sh | sh

@@ -7,6 +7,7 @@
 # File_open) at a hardcoded argument index, and `host(...)` was parsed and then
 # checked by nothing. Each case below compiled with no diagnostic before.
 set -euo pipefail
+BLITZ_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"; export BLITZ_HOME
 BLITZC="$1"
 DIR=$(mktemp -d "${TMPDIR:-/tmp}/blitz_cap_grants.XXXXXX")
 trap 'rm -rf "$DIR"' EXIT

@@ -18,6 +18,7 @@
 # Receives the compiler binary as $1 (same harness contract as api_test_*.sh).
 # Runs from the repo root, so `std/...` imports resolve CWD-relative.
 set -euo pipefail
+BLITZ_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"; export BLITZ_HOME
 
 BLITZC="$1"
 DIR=$(mktemp -d "${TMPDIR:-/tmp}/blitz_graph_pre.XXXXXX")

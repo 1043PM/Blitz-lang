@@ -6,6 +6,7 @@
 # (declared-not-installed), N004 (stale cache), N005 (phantom dependency),
 # and zero-behavior-change for manifest-less projects.
 set -euo pipefail
+BLITZ_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"; export BLITZ_HOME
 
 # Absolutize: the harness may pass a repo-relative binary path, and this
 # test cd's into fixture directories.

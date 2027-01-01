@@ -40,6 +40,7 @@
 
 set -u
 SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+export BLITZ_HOME="$SCRIPT_DIR"
 BLITZC=${BLITZC:-$SCRIPT_DIR/build/blitzc}
 if [ ! -x "$BLITZC" ]; then
     if [ "${BLITZ_LINT_NEEDS_COMPILER:-}" = 1 ]; then

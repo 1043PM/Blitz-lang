@@ -1486,10 +1486,9 @@ end
 // file's package context) and the OUTERMOST one (the project root, which
 // owns blitz.lock and .blitz/pkg/). "" as a directory means CWD.
 //
-// The walk runs to the filesystem root, and the path bounds it: Pkg_dirname
-// returns a strictly shorter prefix of a path until it reaches "" or "/", which
-// it returns unchanged, so the walk takes at most one step per byte of
-// @field(start_dir). It used to stop after 64 directories, so a file 65 or more
+// The walk runs to the filesystem root (Pkg_parent), through the working
+// directory of a relative @field(start_dir) and above it, and the path bounds
+// it: one step per byte at most. It used to stop after 64 directories, so a file 65 or more
 // levels below its manifest was outside every project — no language line, no
 // package imports, no private-name qualification — and nothing said so.
 struct PkgProbe
@@ -1499,6 +1498,11 @@ struct PkgProbe
 end
 
 fn Pkg_probe_roots(arena: *Arena, start_dir: string) -> PkgProbe
+    return Pkg_probe_up(arena, start_dir, true)
+end
+
+// The walk of the folders of @field(start_dir)'s text; with @field(above), also of those above the working directory.
+fn Pkg_probe_up(arena: *Arena, start_dir: string, above: bool) -> PkgProbe
     mut probe: PkgProbe = PkgProbe { has_nearest: false, nearest_dir: "", root_dir: "" }
     mut dir: string = start_dir
     loop
@@ -1513,12 +1517,62 @@ fn Pkg_probe_roots(arena: *Arena, start_dir: string) -> PkgProbe
             end
             probe.root_dir = dir
         end
-        if dir.length == 0 break end
-        const parent: string = Pkg_dirname(arena, dir)
+        if dir.length == 0 and above == false break end
+        const parent: string = Pkg_parent(arena, dir)
         if parent.eq(dir) break end
         dir = parent
     end
     return probe
+end
+
+// The folder that holds the folder @dir: "" is the working directory, and the one that holds it is written whole.
+// The top of the tree is its own.
+fn Pkg_parent(arena: *Arena, dir: string) -> string
+    if dir.length > 0 return Pkg_dirname(arena, dir) end
+    return Pkg_dirname(arena, Path_canonical(arena, ".") ?? "")
+end
+
+@doc(
+    purpose: "The project that the file at @field(file) is in: the walk of Pkg_probe_roots from the folder it is written in, else, where that has no manifest, from the folder that a link in that path leads to."
+    why: "The one place that says which project a file is in, so the working directory and the way the file is spelled have no say in what its imports name. The written path comes first: a package's folder in `.blitz/pkg/` may be a link to a folder outside the project, whose lock is the one that counts."
+)
+@path(file)
+fn Pkg_project_of(arena: *Arena, file: string) -> PkgProbe
+    const folder: string = Pkg_folder_of(arena, file)
+    const probe: PkgProbe = Pkg_probe_roots(arena, folder)
+    if probe.has_nearest or folder.length == 0 return probe end
+    mut whole: string = folder
+    if folder.startsWith("/") == false whole = Pkg_path_join(arena, Path_canonical(arena, ".") ?? "", folder) end
+    if const Ok(real) = Path_canonical(arena, folder)
+        if real.eq(whole) == false return Pkg_probe_roots(arena, real) end
+    end
+    return probe
+end
+
+// The folder of the file at @file with no `..` in it, for the walk up asks each folder that its text goes through:
+// `sub/../main.blz` isn't in `sub`, nor is `../other/main.blz` in the working directory. A link keeps its name.
+@path(file)
+fn Pkg_folder_of(arena: *Arena, file: string) -> string
+    const dir: string = Pkg_dirname(arena, file)
+    if Pkg_path_has_dotdot(arena, dir) == false return dir end
+    const parts: Vec<string> = dir.split(arena, "/")
+    mut at: string = ""
+    if dir.startsWith("/") at = "/" end
+    for i in 0 .. parts.length
+        if parts[i].length == 0 or parts[i].eq(".") continue end
+        if parts[i].eq("..") == false
+            at = Pkg_path_join(arena, at, parts[i])
+            continue
+        end
+        // Past a link, `..` is the folder that holds what it leads to.
+        const up: string = Pkg_parent(arena, at)
+        const real: string = Path_canonical(arena, Pkg_path_join(arena, at, "..")) ?? up
+        mut named: string = up
+        if named.length == 0 named = "." end
+        at = up
+        if real.eq(Path_canonical(arena, named) ?? up) == false at = real end
+    end
+    return at
 end
 
 union PkgImportOutcome
@@ -1545,14 +1599,32 @@ end
     why: "No manifest anywhere above the importer means NotPkg for every import — a project without blitz.toml gets byte-identical resolution to pre-package Blitz. Definitive misconfigurations return Bad with an actionable message (N003 run-install, N004 stale-cache, N005 phantom) instead of falling through to a generic file-not-found. @field(raw_path)"
 )
 fn Pkg_resolve_import(arena: *Arena, importer_path: string, raw_path: string) -> PkgImportOutcome
+    return Pkg_resolve_in(arena, PkgWalk.Whole, importer_path, raw_path)
+end
+
+// How the project of a file is found: by Pkg_project_of, or as up to 0.13.2, by the folders that the file's path is
+// written with, `..` and all, and none above the working directory.
+enum PkgWalk
+    Whole
+    Written
+end
+
+// Pkg_resolve_import, by the walk @field(walk).
+@path(importer_path)
+fn Pkg_resolve_in(arena: *Arena, walk: PkgWalk, importer_path: string, raw_path: string) -> PkgImportOutcome
     // Package-shaped = "name/rest..." with a first segment.
     const slash: i64 = raw_path.indexOf("/")
     if slash <= 0 return PkgImportOutcome.NotPkg end
     const head: string = raw_path.slice(arena, 0, slash)
     const rest: string = raw_path.slice(arena, slash + 1, raw_path.length)
-    if rest.length == 0 return PkgImportOutcome.NotPkg end
+    if rest.length == 0 or head.eq(".") or head.eq("..") return PkgImportOutcome.NotPkg end
 
-    const probe: PkgProbe = Pkg_probe_roots(arena, Pkg_dirname(arena, importer_path))
+    mut probe: PkgProbe = PkgProbe { has_nearest: false, nearest_dir: "", root_dir: "" }
+    if walk == PkgWalk.Whole
+        probe = Pkg_project_of(arena, importer_path)
+    else
+        probe = Pkg_probe_up(arena, Pkg_dirname(arena, importer_path), false)
+    end
     if not probe.has_nearest return PkgImportOutcome.NotPkg end
 
     // The importing file's own package context.
