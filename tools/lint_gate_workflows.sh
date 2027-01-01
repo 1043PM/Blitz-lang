@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# own tree: it runs the gate over trees that it makes, with a stand-in for the compiler.
 #
 # EVERY WORKFLOW THAT JUDGES A TREE JUDGES IT WITH THE GATE'S OWN STEPS —
 # and every workflow that builds a compiler builds it with one script, and

@@ -21,6 +21,7 @@
 # position it walks but does not count as a use shows up as a noisy `ok`.
 set -uo pipefail
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+export BLITZ_HOME="$REPO"
 BLITZC="${1:-$REPO/build/blitzc}"
 [ -f "$REPO/build/blitzc.exe" ] && [ ! -f "$BLITZC" ] && BLITZC="$REPO/build/blitzc.exe"
 W="$(mktemp -d)"

@@ -73,6 +73,7 @@ USAGE
   tools/l015_carry_fuzz.py --size 6,14           longer bodies (default 3,9)
   tools/l015_carry_fuzz.py --keep DIR            keep every failing program there, with its core
 """
+# own tree: every compile is l015_grid.py's, which names it.
 import argparse
 import concurrent.futures
 import os

@@ -4,6 +4,7 @@
 # loose copy that a registry has beside it. So a mirror cannot change a project that
 # has a lock, and only blitz.toml changes the lock (#2205).
 set -euo pipefail
+BLITZ_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"; export BLITZ_HOME
 
 BLITZC="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
 ENGINE="$(pwd)/blitz.sh"

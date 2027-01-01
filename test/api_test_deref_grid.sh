@@ -10,6 +10,7 @@
 set -euo pipefail
 BLITZC="$1"
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+export BLITZ_HOME="$REPO"
 cd "$REPO"
 
 python3 tools/deref_grid.py "$BLITZC"

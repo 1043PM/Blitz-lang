@@ -14,6 +14,7 @@
 # EVIDENCE(readme-contract-stop-report): a contract stop exits non-zero with the condition, its values, the call and the chain
 set -uo pipefail
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+export BLITZ_HOME="$REPO"
 . "$REPO/tools/cflags.sh"     # BLZ_CSEM: flags every compile of emitted C carries
 BLITZC="${1:-$REPO/build/blitzc}"
 [ -f "$REPO/build/blitzc.exe" ] && BLITZC="$REPO/build/blitzc.exe"

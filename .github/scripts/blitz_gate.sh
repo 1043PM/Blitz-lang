@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# own tree: each compile names its own, the stage of a round or this one.
 #
 # THE merge gate: bootstrap the compiler from a verified seed, then `blz check`.
 #

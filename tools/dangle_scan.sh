@@ -50,6 +50,7 @@
 set -euo pipefail
 
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+export BLITZ_HOME="$REPO"
 cd "$REPO"
 # shellcheck disable=SC1091
 . tools/cflags.sh

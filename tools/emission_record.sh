@@ -87,6 +87,7 @@ set -uo pipefail
 export LC_ALL=C
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
+export BLITZ_HOME="$REPO"
 SELF="$REPO/tools/$(basename "$0")"
 RECORD="$REPO/tools/emission_record.tsv"
 BLITZC="${BLITZC:-$REPO/build/blitzc}"

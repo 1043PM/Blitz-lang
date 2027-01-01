@@ -35,6 +35,7 @@
 # EVIDENCE(readme-verify-lists): an obligation a caller can break is listed C002 at its call
 # EVIDENCE(readme-contracts-verify-tells): each obligation is printed as proven or as a runtime check
 set -uo pipefail
+BLITZ_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"; export BLITZ_HOME
 BLITZC="${1:?usage: api_test_contract_call_sites.sh <blitzc>}"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT

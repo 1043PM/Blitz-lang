@@ -15,6 +15,7 @@
 set -euo pipefail
 BLITZC="$1"
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+export BLITZ_HOME="$REPO"
 cd "$REPO"
 
 python3 tools/release_once_grid.py --self-test

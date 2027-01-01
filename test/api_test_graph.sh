@@ -5,6 +5,7 @@
 # Runs from the repo root, so `std/...` imports and the `lib/` GCC include
 # resolve CWD-relative.
 set -euo pipefail
+BLITZ_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"; export BLITZ_HOME
 
 BLITZC="$1"
 . tools/cflags.sh             # BLZ_CSEM: flags every compile of emitted C carries (CWD = repo root)
@@ -266,7 +267,7 @@ cp -r "$REPO_ROOT/src" "$TREE/src"
 cp -r "$REPO_ROOT/std" "$TREE/std"
 ln -s "$REPO_ROOT/lib" "$TREE/lib"
 BLITZC_ABS=$(realpath "$BLITZC")
-cd "$TREE"
+cd "$TREE"; export BLITZ_HOME="$TREE"
 BLZC_SH="$REPO_ROOT/tools/blzc.sh"
 FRAG="src/codegen_typeresolve.blz"
 FFN="CodeGen_expr_is_result"
@@ -300,7 +301,7 @@ N=$(echo "$OUT" | grep -o '"id":"g_sem_' | wc -l)
 grep -q '"code":"E_UNKNOWN_FN"' <<< "$OUT"     || fail "fragment patch diagnostic not coded E_UNKNOWN_FN: $OUT"
 
 # Back at the checkout: the private copy took the lock, the real file did not.
-cd "$REPO_ROOT"
+cd "$REPO_ROOT"; export BLITZ_HOME="$REPO_ROOT"
 [ ! -f "$FRAG.tmp~" ] || fail "a lock was left beside the checkout's own $FRAG"
 
 # Terminal invariant: no code path above may leave the lock behind.

@@ -14,6 +14,7 @@
 set -euo pipefail
 BLITZC=$(realpath "$1")
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+export BLITZ_HOME="$REPO"
 . "$REPO/tools/cflags.sh"
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/blitz_extern_link.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT

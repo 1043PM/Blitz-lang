@@ -1,4 +1,5 @@
 # shellcheck shell=bash
+# own tree: it is sourced, and its one compile is given an environment of its own (_blz_self_env).
 # Sourced, never executed: the C that a compiler emits for this checkout's own
 # source, asked once in a rebuild however many ask it.
 #

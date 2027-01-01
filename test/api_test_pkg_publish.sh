@@ -3,6 +3,7 @@
 # tarball against the signed transparency log; name-takeover, tamper, and
 # [deps.paths] publishes are refused.
 set -euo pipefail
+BLITZ_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"; export BLITZ_HOME
 
 BLITZC="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
 REPO="$(pwd)"

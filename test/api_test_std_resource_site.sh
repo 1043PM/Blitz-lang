@@ -13,7 +13,7 @@ WORK=$(mktemp -d "${TMPDIR:-/tmp}/blitz_std_resource.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
 fail() { echo "FAIL: $1"; if [ $# -gt 1 ]; then echo "$2"; fi; exit 1; }
 
-cp -r "$REPO/std" "$WORK/std"
+cp -r "$REPO/std" "$REPO/lib" "$WORK/"
 cat > "$WORK/std/hub.blz" <<'B'
 pub resource Stops
     n: i64

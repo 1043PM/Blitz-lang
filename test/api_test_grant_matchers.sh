@@ -12,6 +12,7 @@
 # leaf refuses as an Error naming the grant or lets through — and both must give
 # the row's pinned answer.
 set -euo pipefail
+BLITZ_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"; export BLITZ_HOME
 BLITZC="$1"
 ROOT="$(pwd)"
 DIR=$(mktemp -d "${TMPDIR:-/tmp}/blitz_grant_matchers.XXXXXX")

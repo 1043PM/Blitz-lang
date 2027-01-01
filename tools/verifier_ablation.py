@@ -91,6 +91,7 @@ import time
 from collections import defaultdict
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+os.environ["BLITZ_HOME"] = REPO
 CONTROL_CODE = "__ablation_control__"
 
 

@@ -26,6 +26,7 @@
 # `test` block never sees (a runtime guard is emitted either way). The last
 # check runs a false row and requires its postcondition to stop the program.
 set -uo pipefail
+BLITZ_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"; export BLITZ_HOME
 BLITZC="${1:?usage: api_test_contract_struct_locals.sh <blitzc>}"
 case "$BLITZC" in /*) ;; *) BLITZC="$PWD/$BLITZC" ;; esac
 REPO="$(pwd)"

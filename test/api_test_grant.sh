@@ -31,6 +31,7 @@
 #      through helpers and across files; a computed value admits every one.
 # Receives the compiler binary as $1; runs from the repo root.
 set -euo pipefail
+BLITZ_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"; export BLITZ_HOME
 
 BLITZC="$1"
 DIR=$(mktemp -d "${TMPDIR:-/tmp}/blitz_grant_test.XXXXXX")
