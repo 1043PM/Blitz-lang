@@ -155,12 +155,12 @@ BLZ="$S/clean/prefix/bin/blz"
 [ "$(readlink "$BLZ")" = "$S/clean/prefix/share/blitz/$V/bin/blz" ] \
     || fail "$BLZ points at $(readlink "$BLZ"), not the installed version" "$OUT"
 
-# With no BLITZ_PREFIX it goes to ~/.local, and nowhere else in the home folder.
+# With no BLITZ_PREFIX it goes to ~/.local, and the home folder gets no more but the cache of the program it runs.
 NO_PREFIX=1 install plain "$GOOD" "$S/linux"
 [ "$RC" -eq 0 ] || fail "an install with no BLITZ_PREFIX failed" "$OUT"
 [ "$(readlink "$S/plain/home/.local/bin/blz")" = "$S/plain/home/.local/share/blitz/$V/bin/blz" ] \
     || fail "with no BLITZ_PREFIX blz is not in ~/.local/bin" "$OUT"
-[ "$(ls -A "$S/plain/home")" = .local ] || fail "an install with no BLITZ_PREFIX left more than ~/.local" "$(ls -A "$S/plain/home")"
+[ "$(ls -A "$S/plain/home" | grep -vx .cache)" = .local ] || fail "an install with no BLITZ_PREFIX left more than ~/.local" "$(ls -A "$S/plain/home")"
 
 # The installed blz, from a directory that is no checkout, with nothing of this
 # one in its environment: the prelude, std/ and lib/ must all come from the install.

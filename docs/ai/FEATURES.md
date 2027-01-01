@@ -418,15 +418,16 @@ importing file's own declaration stream, which is what its scope is read from.
 (`Parser_std_import`; [SYNTAX.md §16](SYNTAX.md) has its rules for a program with a file of that
 name). Any other `import "X"` tries four roots in order, first hit wins:
 
-1. **A declared package** — when the importing file's `blitz.toml` names `X`'s
-   first segment, resolves to `.blitz/pkg/<name>-<locked-version>/<rest>`, or to
-   the path of a path dependency. No folder of the same name stands in for it
-   (dependency-confusion guard).
-2. **Source-relative** — `<dir(importing-file)>/X`. Default for project-local
-   helpers; no CWD dependency. A name that the lock alone has is `N005` where no
-   such file is there.
+1. **Source-relative** — `<dir(importing-file)>/X`. Default for project-local
+   helpers; no CWD dependency. `E_IMPORT_TWO_FILES` where a declared package has
+   another file of that name (`Parser_package_too`), except in an installed package.
+2. **Package root** — when `X`'s first segment names a package, resolves to
+   `.blitz/pkg/<name>-<locked-version>/<rest>`, or to the path of a path
+   dependency. It goes before a CWD directory of the same name
+   (dependency-confusion guard). `N005` for a name that the lock alone has.
 3. **CWD-relative** — `X` as written. Matches the Blitz repo's own self-imports
    when invoked from the repo root.
+   The one root that goes by where the compiler runs.
 4. **`$BLITZ_HOME`-relative** — `<$BLITZ_HOME>/X` when the env var is set and `X`
    has no `.` or `..` in it.
 

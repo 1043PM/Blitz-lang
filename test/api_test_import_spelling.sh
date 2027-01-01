@@ -100,11 +100,15 @@ rm "$P/src/foo/a.blz"; mv "$TMP/a.kept" "$P/src/foo/a.blz"
 apart; manifest app 'foo = "1.0.0"' > "$P/blitz.toml"; locked foo bar > "$P/blitz.lock"
 AT="$P/.blitz/pkg/foo-1.0.0"; manifest foo 'bar = "1.0.0"' > "$AT/blitz.toml"
 bar() { printf 'pub fn whose_bar() -> i64\n    return 1\nend\n\npub fn from_%s() -> i64\n    return 1\nend\n' "$2" > "$1"; }
+# (The file that imports it is reached through a `..`: where the folder is a link, its project is still the one that
+# installed it, and not the one that the link leads to.)
+mkdir -p "$AT/in"; printf 'import "in/x.blz"\n\npub fn from_package() -> i64\n    return x()\nend\n' > "$AT/a.blz"
+printf 'import "../y.blz"\n\npub fn x() -> i64\n    return y()\nend\n' > "$AT/in/x.blz"
 mkdir -p "$P/.blitz/pkg/bar-1.0.0" "$AT/bar"; bar "$P/.blitz/pkg/bar-1.0.0/b.blz" dependency; bar "$AT/bar/b.blz" own
 for round in folder link; do
     for has in both own dependency; do
         whose=own; [ "$has" != dependency ] || whose=dependency
-        printf 'import "bar/b.blz"\n\npub fn from_package() -> i64\n    return from_%s()\nend\n' "$whose" > "$AT/a.blz"
+        printf 'import "bar/b.blz"\n\npub fn y() -> i64\n    return from_%s()\nend\n' "$whose" > "$AT/y.blz"
         [ "$has" != own ] || mv "$P/.blitz/pkg/bar-1.0.0/b.blz" "$TMP/b.kept"
         [ "$has" != dependency ] || mv "$AT/bar/b.blz" "$TMP/b.kept"
         every "in an installed package (a $round) $has has the file" package
