@@ -614,6 +614,12 @@ entry points can never drift:
 >   carries the version. `tool` is never null.
 > - **Compact** — one line, no space after any `:` or `,`. The examples in this file are
 >   wrapped and spaced so they can be read; they are not byte-exact.
+> - **Escaped** — a path, a word of the command line or a name may hold any byte, as a value and as a
+>   key: the quote, the backslash and every control character in it are escaped, and a byte that is no
+>   part of a UTF-8 character is written `\ufffd`. So the document is always UTF-8 and always parses,
+>   and a file name that isn't UTF-8 can't be read back from it exactly.
+> - **A failure to write is a document too** — where `--json` is asked for and the output can't be
+>   opened or written, `error` says why, as it does for an input that can't be read.
 > - **Match by parsing, not by grepping literal text**: `jq -e '.errors[0].code ==
 >   "T044"'` holds across formatting, `grep '"code": "T044"'` does not.
 >
@@ -673,7 +679,8 @@ blz run app.blz --trace=all --trace-file=trace.jsonl # every record to a file, e
 | `all` | every mode above |
 
 Every line is one JSON object, and every string in it is a JSON string that
-decodes to the text it names: `require s.eq("x")` traces as
+decodes to the text it names (but for a byte that is in no UTF-8 character, which
+is written `\ufffd`): `require s.eq("x")` traces as
 `"expr":"s.eq(\"x\")"`, and a spawn in a file named `a"b.blz` has
 `"at":"a\"b.blz:12"`.
 

@@ -170,17 +170,30 @@ fi
 # guessing it or hardcoding a second copy would be worse than saying so.
 #
 # The message can hold a word of the command line, which can hold any byte, so it
-# is escaped as std/json.blz's JSON_appendEscaped does it.
+# is escaped as std/json.blz's JSON_appendEscaped does it: one that is no part
+# of a UTF-8 character goes out as \ufffd.
 blz_json_text() {
-    local text="$1" slash='\' code byte short
+    local LC_ALL=C text="$1" slash='\' code byte short rest whole tail=$'[\x80-\xbf]'
     text=${text//"$slash"/"$slash$slash"}
     text=${text//'"'/"$slash"'"'}
-    case "$text" in *[[:cntrl:]]*) ;; *) printf '%s' "$text"; return ;; esac
-    for code in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31; do
-        printf -v byte "\\$(printf '%03o' "$code")"
-        case "$code" in 8) short=b ;; 9) short=t ;; 10) short=n ;; 12) short=f ;; 13) short=r ;; *) printf -v short 'u%04x' "$code" ;; esac
-        text=${text//"$byte"/"$slash$short"}
-    done
+    case "$text" in
+        *[[:cntrl:]]*)
+            for code in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31; do
+                printf -v byte "\\$(printf '%03o' "$code")"
+                case "$code" in 8) short=b ;; 9) short=t ;; 10) short=n ;; 12) short=f ;; 13) short=r ;; *) printf -v short 'u%04x' "$code" ;; esac
+                text=${text//"$byte"/"$slash$short"}
+            done ;;
+    esac
+    case "$text" in
+        *[$'\x80'-$'\xff']*)
+            # As many whole characters as there are, and then one byte that is in none.
+            whole=$'^([\x01-\x7f]|[\xc2-\xdf]'$tail$'|\xe0[\xa0-\xbf]'$tail$'|[\xe1-\xec\xee\xef]'$tail$tail
+            whole+=$'|\xed[\x80-\x9f]'$tail$'|\xf0[\x90-\xbf]'$tail$tail$'|[\xf1-\xf3]'$tail$tail$tail$'|\xf4[\x80-\x8f]'$tail$tail')+'
+            rest=$text text=""
+            while [ -n "$rest" ]; do
+                if [[ "$rest" =~ $whole ]]; then text+=${BASH_REMATCH[0]}; rest=${rest:${#BASH_REMATCH[0]}}; else text+="${slash}ufffd"; rest=${rest:1}; fi
+            done ;;
+    esac
     printf '%s' "$text"
 }
 blz_json_error() {
@@ -195,6 +208,22 @@ blz_json_error() {
         [ -n "$v" ] && ver="\"$v\""
     fi
     printf '{"tool":"blitz","version":%s,"success":false,"error":"%s"}\n' "$ver" "$(blz_json_text "$msg")"
+}
+# The one way this script ends a command that takes --json without a result of
+# its own: a refusal and a failure of the machine alike.
+# Asked of the whole command line, so that it holds before the arguments are read.
+BLZ_JSON_ASKED=false
+for arg in "$@"; do [ "$arg" != --json ] || BLZ_JSON_ASKED=true; done
+blz_emit_lost() {
+    if ${BLZ_JSON_ASKED:-false}; then
+        blz_json_error "$1"
+    else
+        echo "$1" >&2
+    fi
+}
+blz_usage_fail() {
+    blz_emit_lost "$1"
+    exit 1
 }
 
 # ── The toolchain a --target builds and runs with ──
@@ -405,7 +434,7 @@ blz_switch_refusal() {
 case "${BLITZ_RUN:-}" in
     ""|driver) BLZ_DRIVER=""; [[ "$OSTYPE" != linux* ]] || [ "${BLITZ_CCACHE:-0}" = 1 ] || BLZ_DRIVER=1 ;;
     shell) BLZ_DRIVER="" ;;
-    *) echo "E_ENV_SWITCH: BLITZ_RUN=$BLITZ_RUN: it is \`driver\` (build/blz_run, on Linux) or \`shell\` (blitz.sh). Unset the variable." >&2; exit 1 ;;
+    *) blz_usage_fail "E_ENV_SWITCH: BLITZ_RUN=$BLITZ_RUN: it is \`driver\` (build/blz_run, on Linux) or \`shell\` (blitz.sh). Unset the variable." ;;
 esac
 export BLZ_DRIVER
 blz_by_driver() {
@@ -422,8 +451,7 @@ blz_need_driver() {
     local how="install the release again"
     [ ! -x "$BUILD_DIR/blz_run" ] || return 0
     [ ! -d "$SCRIPT_DIR/src" ] || how="\`$SCRIPT_DIR/tools/run/make.sh\` builds it, and so does \`blz rebuild\`"
-    echo "blitz: $BUILD_DIR/blz_run is missing: $how" >&2
-    exit 1
+    blz_usage_fail "blitz: $BUILD_DIR/blz_run is missing: $how"
 }
 # The runtime of a tree that is not built yet: nothing is wrong there, and `blz rebuild` makes both.
 if [ "${1:-}" = "units-runtime" ] && [ ! -x "$BUILD_DIR/blz_run" ] && [ ! -x "$BUILD_DIR/blitzc" ]; then exit 0; fi
@@ -1022,14 +1050,6 @@ fi
 # file), have no compile to hand a flag to; a file-taking command takes one
 # file (`testgen` two). Anything left over is the same mistake the compiler
 # reports for its own command line, under the same code.
-blz_usage_fail() {
-    if $HAS_JSON; then
-        blz_json_error "$1"
-    else
-        echo "$1" >&2
-    fi
-    exit 1
-}
 if [ -n "$TEST_TIMEOUT_ARG" ]; then
     if $IS_TEST; then
         TEST_TIMEOUT="${TEST_TIMEOUT_ARG#--timeout=}"
@@ -1368,6 +1388,8 @@ if $IS_LINT_DOCS; then
     # diagnostic the compiler prints starts with its code:
     # tools/lint_diag_codes.sh follows each reporting call's message (through
     # locals, parameters and union payloads) and fails on one that does not.
+    # tools/lint_codegen_hints.sh holds a hint that codegen reports to its bare
+    # sentence: CodeGen_tell writes the `hint:` label, in prose alone.
     # tools/lint_src_headers.sh keeps a src/ file's header from carrying a
     # second, unchecked copy of its import list, and its Defines summary from
     # naming a function the file no longer declares. tools/lint_llms_txt.sh
@@ -1395,7 +1417,7 @@ if $IS_LINT_DOCS; then
     # declares `allocs`, the form IDIOMS.md calls canonical.
     # lint_gate_workflows.sh first: it is the longest of all these steps, and the last
     # one to end is what the phase waits for.
-    for gate in lint_gate_workflows.sh lint_construct_forms.sh lint_diag_codes.sh diag_codes.py lint_src_headers.sh lint_pub_doc.sh lint_research_boundary.sh lint_compiler_name.sh lint_llms_txt.sh lint_blz_help.sh escape_ledger.py lint_program_text.py lint_arena_passed.py; do
+    for gate in lint_gate_workflows.sh lint_construct_forms.sh lint_diag_codes.sh lint_codegen_hints.sh diag_codes.py lint_src_headers.sh lint_pub_doc.sh lint_research_boundary.sh lint_compiler_name.sh lint_llms_txt.sh lint_blz_help.sh escape_ledger.py lint_program_text.py lint_arena_passed.py; do
         if [ ! -x "$SCRIPT_DIR/tools/$gate" ]; then
             echo -e "\033[31m✗ tools/$gate is missing or not executable\033[0m"
             FOUND=1
@@ -3523,11 +3545,13 @@ fi
 
 if $IS_VERIFY; then
     if [ -z "$INPUT_FILE" ]; then
+        ! $HAS_JSON || blz_usage_fail "No input file provided"
         echo -e "\033[31mUsage: blz verify <file.blz> [--json]\033[0m"
         exit 1
     fi
     BLITZC="$BUILD_DIR/blitzc"
     [ -f "$BUILD_DIR/blitzc.exe" ] && BLITZC="$BUILD_DIR/blitzc.exe"
+    [ -f "$BLITZC" ] || blz_usage_fail "blitzc not found in build/"
 
     VERIFY_ARGS=("verify" "$INPUT_FILE")
     $HAS_JSON && VERIFY_ARGS+=("--json")
@@ -3539,11 +3563,13 @@ fi
 
 if $IS_TESTGEN; then
     if [ -z "$INPUT_FILE" ]; then
+        ! $HAS_JSON || blz_usage_fail "No input file provided"
         echo -e "\033[31mUsage: blz testgen <file.blz> [output.blz] [--json]\033[0m"
         exit 1
     fi
     BLITZC="$BUILD_DIR/blitzc"
     [ -f "$BUILD_DIR/blitzc.exe" ] && BLITZC="$BUILD_DIR/blitzc.exe"
+    [ -f "$BLITZC" ] || blz_usage_fail "blitzc not found in build/"
 
     TESTGEN_ARGS=("testgen" "$INPUT_FILE")
     [ -n "$OUTPUT_FILE" ] && TESTGEN_ARGS+=("$OUTPUT_FILE")
@@ -3556,11 +3582,14 @@ fi
 
 if $IS_DOC; then
     if [ -z "$INPUT_FILE" ]; then
+        ! $HAS_JSON || blz_usage_fail "No input file provided"
         echo -e "\033[31mUsage: blz doc <file.blz>\033[0m"
         exit 1
     fi
     BLITZC="$BUILD_DIR/blitzc"
     [ -f "$BUILD_DIR/blitzc.exe" ] && BLITZC="$BUILD_DIR/blitzc.exe"
+    [ -f "$BLITZC" ] || blz_usage_fail "blitzc not found in build/"
+    ! $HAS_JSON || EXTRA_FLAGS+=("--json")
     "$SCRIPT_DIR/tools/blzc.sh" "$BLITZC" doc "$INPUT_FILE" ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}
     exit $?
 fi
@@ -3619,7 +3648,7 @@ blz_cc() {                      # blz_cc <src.c> <out-bin>
 # read by the binary, and only the launcher starts a run from nothing.
 blz_trace_file_begin() {
     [ -n "$TRACE_FILE" ] || return 0
-    : > "$TRACE_FILE" || exit 1
+    : > "$TRACE_FILE" || blz_usage_fail "E_TRACE_FILE: the trace file '$TRACE_FILE' cannot be emptied"
 }
 
 # blz_golden_of <file.blz>: print the golden that pins <file>'s stdout, or
@@ -4113,7 +4142,7 @@ if $IS_TEST; then
         UNITS_SAID="$RESULTS_DIR/units"; mkdir "$UNITS_SAID"
     fi
     export UNITS_SAID
-    export -f run_one_native run_one_test blz_cc blz_emit blz_golden_of blz_golden_is
+    export -f run_one_native run_one_test blz_cc blz_emit blz_emit_lost blz_golden_of blz_golden_is
     # (All of tools/stop_chain.sh: a worker with a part of it named no call of any stop.)
     export -f $(compgen -A function blz_chain_) $(compgen -A function blz_stop_chain)
     # (All that a build from units is asked by: a worker that missed one of them built each test as one unit.)
@@ -4701,7 +4730,7 @@ C_FILE="$BUILD_DIR/user_output.c"
 C_WORK="$BUILD_DIR/user_output.$$.c"
 BIN_NAME="$(basename "${INPUT_FILE%.blz}")"
 [ -n "$TARGET" ] && BIN_NAME="$BIN_NAME.wasm"
-mkdir -p "$PROGRAMS_DIR"
+mkdir -p "$PROGRAMS_DIR" || blz_usage_fail "the folder $PROGRAMS_DIR cannot be made"
 BIN_FILE="$PROGRAMS_DIR/$BIN_NAME"
 BIN_WORK="$PROGRAMS_DIR/.$BIN_NAME.$$"
 # The binary THIS run executes and names its stop's chain from: a second name
@@ -4805,7 +4834,7 @@ WASM_PREOPENS=""
 [ -n "$TARGET" ] && WASM_PREOPENS=$(grep -E '^// blitz-preopen: ' "$C_WORK" || true)
 # The C is installed whether or not gcc accepted it — it is what a failed
 # build is inspected through.
-mv -f "$C_WORK" "$C_FILE"
+mv -f "$C_WORK" "$C_FILE" || blz_usage_fail "$C_FILE cannot be written"
 if [ $GCC_RC -ne 0 ]; then
     if $HAS_JSON; then
         "$BLITZC" gcc-report "$GCC_LOG"
@@ -4820,9 +4849,9 @@ fi
 # binary and a wasm module alike: a concurrent run of a program of the same
 # name replaces $BIN_FILE, and a module started from it ran the other program.
 if $IS_RUN; then
-    ln -f "$BIN_WORK" "$BIN_RUN" 2>/dev/null || cp -f "$BIN_WORK" "$BIN_RUN"
+    ln -f "$BIN_WORK" "$BIN_RUN" 2>/dev/null || cp -f "$BIN_WORK" "$BIN_RUN" || blz_usage_fail "$BIN_RUN cannot be written"
 fi
-mv -f "$BIN_WORK" "$BIN_FILE"
+mv -f "$BIN_WORK" "$BIN_FILE" || blz_usage_fail "$BIN_FILE cannot be written"
 
 # Execute or report success
 # EVIDENCE(perf-run): `run` executes the program it built
@@ -4830,12 +4859,11 @@ if $IS_RUN; then
     if [ -n "$TARGET" ]; then
         # The module is handed its grant and nothing else (blz_wasm_preopens).
         blz_trace_file_begin
-        WASM_SIDE=$(mktemp -d "${TMPDIR:-/tmp}/blitz_wasm.XXXXXX") || exit 1
+        WASM_SIDE=$(mktemp -d "${TMPDIR:-/tmp}/blitz_wasm.XXXXXX") || blz_usage_fail "no folder can be made in ${TMPDIR:-/tmp}"
         BLZ_SCRATCH+=("$WASM_SIDE")
         if ! blz_wasm_preopens "$WASM_PREOPENS" "$WASM_SIDE"; then
             rm -rf "$WASM_SIDE"
-            [ -n "$WASM_REFUSE" ] && blz_usage_fail "$WASM_REFUSE"
-            exit 1
+            blz_usage_fail "${WASM_REFUSE:-the directories of the grant cannot be handed to the module}"
         fi
         RUN_RC=0
         blz_let_interrupts
