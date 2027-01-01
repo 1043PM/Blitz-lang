@@ -105,6 +105,15 @@
 #       is read by nobody until then: one apostrophe inside `${said:+…}` in the dangle
 #       scan's report would have had a failed scan file nothing. A step on Windows
 #       names its shell, or it is read as bash.
+#   W16 nothing under .github/ reads GitHub's search index for issues: `gh issue list`
+#       with --label, --search, --milestone or --app, or with an argument that cannot be
+#       read, `gh search issues`, `search/issues`.
+#       The index has left an open issue out for hours, and a script that took "not
+#       listed" for "there is none" would have opened it again: it reads the issues with
+#       .github/scripts/issues.sh. A command that only prints for a reader says so where
+#       it is, in a comment above it: `# search-index-ok: <reason>`.
+#   W17 the helper, and what acts on its answer, do: .github/scripts/issues_test.sh runs
+#       them against a stand-in gh whose index is empty.
 #
 # Usage:
 #   tools/lint_gate_workflows.sh [repo-root]
@@ -242,6 +251,83 @@ image_gh() {
     said=$(python3 "$asks_gh" --check "$root/.github/runner/image_gh.txt" "$root" 2>&1) || rc=1
     [ "$rc" -eq 0 ] || sed 's/^/  W9 /' <<<"$said"
     return "$rc"
+}
+
+# index_reads <root> — W16: prints one line per read of the search index for issues under
+# <root>/.github that does not say why it may; exit 1 on any. A command is its line and the
+# ones it is continued on, and ends at the first `;`, `|`, `&` or unopened `)` outside quotes.
+# It is judged by its words with the options and their values left out, wherever they stand.
+# A word with a `$` in it that is no option's value cannot be read, and counts as a filter.
+index_reads() {
+    local root="$1" f said bad=0 n=0
+    while IFS= read -r f; do
+        n=$((n + 1))
+        said=$(awk -v name="${f#"$root"/}" '
+            # One word of the command is whole: an option, the value of the one before it, or one
+            # of the words that are left (`left`, the first two of which name the command).
+            function take(w, unread) {
+                if (w ~ /\[@\]|\$@/) filter = 1
+                if (value) { value = 0; return }
+                if (w ~ /^-/) {
+                    if (w ~ /^(--(label|search|milestone|app)(=|$)|-w*[lSm])/) filter = 1
+                    value = w ~ /^(--[^=]+|-.)$/ && w !~ /^(-w|-h|--web|--help)$/
+                } else if (w ~ /^[0-9]*[<>]/) value = w ~ /^[0-9]*[<>]+$/
+                else {
+                    if (w ~ /search\/issues/) endpoint = 1
+                    if (unread && left[2] != "") filter = 1
+                    left[++words] = w
+                }
+            }
+            # Does the command that `gh` starts, with `s` after it, read the index?
+            function reads(s,    i, c, q, w, has, unread, depth) {
+                split("", left); words = 0; value = 0; filter = 0; endpoint = 0
+                q = ""; w = ""; has = 0; unread = 0; depth = 0
+                for (i = 1; i <= length(s); i++) {
+                    c = substr(s, i, 1)
+                    if (c == "\\" && q != "\047") { w = w substr(s, ++i, 1); has = 1; continue }
+                    if (q != "") {
+                        if (c == q) q = ""
+                        else { w = w c; if (c == "$" && q != "\047") unread = 1 }
+                        continue
+                    }
+                    if (c == "\"" || c == "\047" || c == "`") { q = c; has = 1; if (c == "`") unread = 1; continue }
+                    if (c == "(") depth++
+                    else if (c == ")") { if (depth-- == 0) break }
+                    else if (depth == 0 && c ~ /[;|&]/) break
+                    else if (depth == 0 && c == "#" && !has) break
+                    else if (depth == 0 && c ~ /[[:space:]]/) {
+                        if (has) take(w, unread)
+                        w = ""; has = 0; unread = 0; continue
+                    }
+                    if (c == "$") unread = 1
+                    w = w c; has = 1
+                }
+                # A quote that does not close is the end of a message the command is named in.
+                if (has && q == "") take(w, unread)
+                if (left[1] == "issue" && (left[2] == "list" || left[2] == "ls")) return filter
+                return (left[1] == "search" && left[2] == "issues") || (left[1] == "api" && endpoint)
+            }
+            function judge(s,    rest, hit) {
+                hit = s ~ /["\047]issue["\047],[[:space:]]*["\047]list["\047]/
+                rest = s
+                while (!hit && match(rest, /(^|[^[:alnum:]_.\/-])gh[[:space:]]+/)) {
+                    rest = substr(rest, RSTART + RLENGTH); hit = reads(rest)
+                }
+                if (hit && !ok && s !~ /#[[:space:]]*search-index-ok:[[:space:]]*[^[:space:]]/)
+                    print "  " name ":" at ": W16 reads GitHub\047s search index, which has left an open issue out for hours — read the issues with .github/scripts/issues.sh (`find`, or `list`); a command that only prints for a reader says why above it, `# search-index-ok: <reason>`"
+            }
+            /^[[:space:]]*#/ && cont == "" { if ($0 ~ /#[[:space:]]*search-index-ok:[[:space:]]*[^[:space:]]/) ok = 1; next }
+            {
+                if (cont == "") at = FNR
+                line = $0
+                if (sub(/\\[[:space:]]*$/, "", line)) { cont = cont line " "; next }
+                judge(cont line); cont = ""; ok = 0
+            }
+            END { if (cont != "") judge(cont) }' "$f")
+        [ -z "$said" ] || { printf '%s\n' "$said"; bad=1; }
+    done < <(find "$root/.github" -type f \( -name '*.yml' -o -name '*.yaml' -o -name '*.sh' -o -name '*.py' \) | sort)
+    [ "$n" -gt 0 ] || { echo "  W16 no workflow or script under .github — the rule would hold nothing"; return 1; }
+    return $bad
 }
 
 # toy_repo <dir> <root> — a repository a compiler can be "built" from in no time: <root>'s own
@@ -638,7 +724,56 @@ echo "gh issue list --quoted"; command -v gh >/dev/null'
     expect_gh pass "W9: a Python tool the job only self-tests" '' 'gh api x; python3 tools/asks.py --self-test'
     rm -f "$t/repo/.github/runner/image_gh.txt"
     expect_gh fail "W9: no record" 'does not exist' 'gh api x'
-    # The cases of W8, W11 and of W12's scripts are most of this self-test, and share nothing: four at a
+    # W16: a filtered listing of issues, in the shapes a script gives one.
+    mkdir -p "$t/index/.github/scripts"
+    expect_index() { # expect_index <pass|fail> <label> <the script's text>
+        local said got
+        printf '%s\n' "$3" > "$t/index/.github/scripts/w.sh"
+        if said=$(index_reads "$t/index"); then got=pass; else got=fail; fi
+        if [ "$got" != "$1" ] || { [ "$1" = fail ] && ! grep -qF '.github/scripts/issues.sh' <<<"$said"; }; then
+            echo "  self-test: '$2' should $1, did $got: $said"; fails=1
+        fi
+    }
+    expect_index fail "W16: by label" 'n=$(gh issue list --label bug --state open --json number)'
+    expect_index fail "W16: by words, on a continued line" 'n=$(gh issue list -R "$r" --state open \
+      --search "in:title x" --json number)'
+    expect_index fail "W16: the short flag, after a value and a substitution" 'gh issue list -R "$(repo)" -q ".[0] | .n" -l bug'
+    expect_index fail "W16: the other spelling" 'gh -R o/r issue ls --label=bug'
+    expect_index fail "W16: flags in a variable" 'gh issue list "${args[@]}"'
+    expect_index fail "W16: an option between the command's words" 'gh issue -R o/r list --label bug'
+    expect_index fail "W16: the repository before the command" 'gh --repo o/r issue list --label bug'
+    expect_index fail "W16: an option with its value attached" 'gh -Ro/r issue list --label bug'
+    expect_index fail "W16: an argument that is an unquoted variable" 'gh issue list $F'
+    expect_index pass "W16: a variable or a word as the value of its own flag, and a redirection" 'n=$(gh issue list -R "$r" --limit "$n" --json number --state $s -q ".[0] | $x" >> "$t/all" 2>/dev/null)
+gh --repo "$GITHUB_REPOSITORY" issue list --limit $n --json number
+gh issue view "$n" --json labels'
+    expect_index fail "W16: inside a message" 'echo "open: $(gh issue list --label bug --json number --jq length) bugs"'
+    expect_index fail "W16: the search command" 'gh search issues --repo o/r x'
+    expect_index fail "W16: the search endpoint" 'gh api "search/issues?q=x"'
+    expect_index fail "W16: a Python script" 'run(["gh", "issue", "list", "--label", "bug"])'
+    expect_index fail "W16: a reason that is empty" '# search-index-ok:
+gh issue list --label bug'
+    expect_index fail "W16: a reason of another command" '# search-index-ok: printed
+gh issue list --label bug
+gh issue list --label debt'
+    expect_index pass "W16: with its reason" '# search-index-ok: printed for a reader
+# and nothing acts on it
+gh issue list --label bug \
+  --json number'
+    expect_index pass "W16: no filter, the helper, a comment, what follows the command" 'gh issue list --state open --limit 5 | grep -l x
+.github/scripts/issues.sh find bug "a --search b"
+# gh issue list --label bug
+gh pr list --label merge-ready'
+    # W17's own: the test fails where a script reads the index again, or takes a failed read for none.
+    expect_issues() { # expect_issues <label> <the script> <sed edit>
+        mkdir -p "$t/w17/.github"; cp -r "$here/.github/scripts" "$here/.github/workflows" "$t/w17/.github/"
+        sed -i "$3" "$t/w17/.github/$2"
+        if cmp -s "$t/w17/.github/$2" "$here/.github/$2"; then echo "  self-test: 'W17: $1' changed nothing"; fails=1; fi
+        "$t/w17/.github/scripts/issues_test.sh" > "$t/w17/said" 2>&1 \
+            && { echo "  self-test: 'W17: $1' should fail, did pass"; fails=1; }
+        return 0
+    }
+    # The cases of W8, W11, W17 and of W12's scripts are most of this self-test, and share nothing: four at a
     # time, each in a folder of its own. One that ends without its answer is a failure.
     local asides=0 d
     aside() { # aside <an expect_ function and what it is given>
@@ -755,11 +890,15 @@ echo "gh issue list --quoted"; command -v gh >/dev/null'
     aside expect_way fail "a 75 of the work's own reads as given away" scripts/gives_way.sh 's/-eq 75 . || exit "$rc"$/-eq 750 ] || exit "$rc"/'
     aside expect_way fail "what the work started goes on" scripts/whole_tree.py 's/^    if ctypes.*/    if False:/'
     aside expect_way fail "a night given away without end" scripts/gives_way.sh 's/^NIGHTS=3$/NIGHTS=30/'
+    aside expect_issues "debt_sync reads the index again" scripts/debt_sync.sh 's/^issues=.*/issues=$(gh issue list --repo "$repo" --label debt --state all)/'
+    aside expect_issues "a failed read is none" scripts/issues.sh 's/|| { echo "issues.sh: the issues of .*; return 1; }$/|| true/'
+    aside expect_issues "one page is all" scripts/issues.sh 's/then add else/then .[0] else/'
+    aside expect_issues "a workflow asks for words its title lacks" workflows/nightly-units.yml 's/find bug "nightly units"/find bug "nightly unit"/'
     wait
     for ((; asides > 0; asides--)); do
         d="$t/aside.$asides"
         [ "$(cat "$d/fails" 2>/dev/null)" = 0 ] && [ ! -s "$d/said" ] && continue
-        cat "$d/said"; [ -s "$d/said" ] || echo "  self-test: case $asides of W8, W11 and W12 ended without its answer"; fails=1
+        cat "$d/said"; [ -s "$d/said" ] || echo "  self-test: case $asides of W8, W11, W12 and W17 ended without its answer"; fails=1
     done
     expect_way pass "as committed" workflows/nightly-bench.yml ''
     expect_way fail "the step that measures renamed" workflows/nightly-bench.yml 's/name: Measure$/name: Measure master/'
@@ -969,6 +1108,9 @@ w7=$(image_record "$root" "$derive") || st=1
 [ -z "$w7" ] || out=${out:+$out$'\n'}$w7
 w9=$(image_gh "$root") || st=1
 [ -z "$w9" ] || out=${out:+$out$'\n'}$w9
+w16=$(index_reads "$root") || st=1
+[ -z "$w16" ] || out=${out:+$out$'\n'}$w16
+w17=$("$root/.github/scripts/issues_test.sh" 2>&1) || { st=1; out=${out:+$out$'\n'}$(sed 's/^/  W17 /' <<<"$w17"); }
 w10=$(apt_lists "$root") || st=1
 [ -z "$w10" ] || out=${out:+$out$'\n'}$w10
 w8=$(pinned_run "$root") || st=1
@@ -985,7 +1127,7 @@ w15=$(steps_parse "$root") || st=1
 w13=$(gate_limits "$root") || st=1
 [ -z "$w13" ] || out=${out:+$out$'\n'}$w13
 if [ $st -eq 0 ]; then
-    echo "✓ every workflow that runs \`blz check\` runs it through blitz_gate.sh on the blitz-gate-setup machine; every compiler a workflow builds, through a script; every scheduled run that stops, reported; every Linux job on the BLITZ_RUNS_ON switch, and every program those jobs run held by the checked runner image; every gh command they give, known to its gh; every package a runner-image RUN installs, from lists it refreshed itself; every script the merge train pins, at work outside the checkout; and the train itself lands, blames and halves as it should on a toy repository; and a nightly run that gives way to it does so three nights at the most; and every job that runs the gate, given the time one takes; and every exit that a step reads, reached; and every step, one that bash can read"
+    echo "✓ every workflow that runs \`blz check\` runs it through blitz_gate.sh on the blitz-gate-setup machine; every compiler a workflow builds, through a script; every scheduled run that stops, reported; every Linux job on the BLITZ_RUNS_ON switch, and every program those jobs run held by the checked runner image; every gh command they give, known to its gh; every package a runner-image RUN installs, from lists it refreshed itself; every script the merge train pins, at work outside the checkout; and the train itself lands, blames and halves as it should on a toy repository; and a nightly run that gives way to it does so three nights at the most; and every job that runs the gate, given the time one takes; and every exit that a step reads, reached; and every step, one that bash can read; and no issue read from the search index, but to print it, and the helper finding what it leaves out"
 else
     echo -e "\033[31m✗ the workflows break a rule of tools/lint_gate_workflows.sh:\033[0m"
     printf '%s\n' "$out"
