@@ -78,9 +78,10 @@ export -f blz_extern_libs
 # judged by the names and the flags in it, and not by a word: so the flags are printed, in no
 # colour and unbroken, and no error ends it before the last answer. clang's own limit of 20 has
 # no spelling that gcc takes too, and a compiler may have any name (BLITZ_CC), so it is told by
-# clang's variable, which gcc doesn't read. A precompiled header that the compiler won't take
-# is no reason to have no answer: it is asked again without. EXPORTED, as above, with the path
-# of the judge.
+# clang's variable, which gcc doesn't read. So it is that the source is not drawn under each report:
+# nobody reads it, and it was most of what the question took. A precompiled header that the compiler
+# won't take is no reason to have no answer: it is asked again without. EXPORTED, as above, with the
+# path of the judge.
 case "${BASH_SOURCE[0]}" in
     /*) BLZ_JUDGE="${BASH_SOURCE[0]%/*}/../build/blitzc" ;;
     */*) BLZ_JUDGE="$PWD/${BASH_SOURCE[0]%/*}/../build/blitzc" ;;
@@ -94,7 +95,7 @@ blz_extern_ask() {
     for f in "$@"; do [ "$f" = -w ] || flags+=("$f"); done
     while :; do
         exec {asked}< <(
-            export CCC_OVERRIDE_OPTIONS="${CCC_OVERRIDE_OPTIONS:-#} +-ferror-limit=0 +-Qunused-arguments"
+            export CCC_OVERRIDE_OPTIONS="${CCC_OVERRIDE_OPTIONS:-#} +-ferror-limit=0 +-fno-caret-diagnostics +-Qunused-arguments"
             # shellcheck disable=SC2086
             exec "$cc" $pch "${flags[@]}" $BLZ_CASKS -x c - < <("$BLZ_JUDGE" extern-question "$src") 2>&1   # cflags: not Blitz-emitted C (a question; <flags> has them)
         )
