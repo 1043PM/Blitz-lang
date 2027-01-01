@@ -5554,19 +5554,21 @@ end
   the value the C compiler refuses the declaration, at its line, and names both types. An answer declared wider than C's, an
   `int` as `i64`, is the same number and is accepted. Convert in Blitz, at the call: `checked(v.length)?` where a `u64` is
   asked.
-  - A C enum is an `i32`, or a Blitz enum with the same members; `u32` where a member is above 2147483647. A Blitz `char` is
-    one byte, and crosses to C's `char`, `signed char` and `unsigned char`.
+  - A parameter that is a C enum is a Blitz enum with the same members, or the integer that the C compiler makes of it: a
+    `u32`, and an `i32` where a member is negative. An answer that is one is an `i32` too, where its members fit.
+  - C's `_Bool` takes a `bool` and nothing else, since any number but 0 arrives as 1. A Blitz `char` is one byte, and crosses
+    to C's `char`, `signed char` and `unsigned char`.
   - For `--target=wasm32-wasip1`, C's `long` and `size_t` have 32 bits. A parameter `u32` and an answer `u64` build for both
     targets where C has a `size_t`.
   - Blitz has no `long double`: a function that takes or answers one (`sqrtl`) is bound through a small C function with a
     `double`, in a header of your program's own.
   - Not checked: a macro with no function behind it, and a C function without a prototype; what a variadic function takes in
-    its `...`; a number for C's `_Bool`, where any but 0 arrives as 1, so declare a `bool`; and for a parameter
-    that is a C enum, a float, and with gcc a 64-bit integer.
+    its `...`; and what a macro does that has the function's name, one that hands a `long` on as an `int`: the function is
+    asked. So `<tgmath.h>`'s `sqrt` takes an `f64`, and not an `f32`, which is `sqrtf`.
   - It is the C compiler's answer, so `blz run`, `blz test`, a build and `graph patch` have it, for each binding that the
     program calls. `blz verify` and `blz cert`, which compile no C, don't.
-- **No answer is no yes: `E_EXTERN_UNJUDGED`.** Where the C compiler was stopped before it could say, or was told to say
-  nothing, the program isn't built, and the message has what it said. Build again; if it stays, look at `BLITZ_CC` (one that
+- **No answer is no yes: `E_EXTERN_UNJUDGED`.** Where the C compiler was stopped before it could say, was told to say
+  nothing, or can't compile the question (a macro of the function's name that adds an argument), the program isn't built, and the message has what it said. Build again; if it stays, look at `BLITZ_CC` (one that
   adds `-w` answers nothing) and at the header.
 - **`header:` is required.** `"<stdlib.h>"` is the toolchain's; a quoted
   `"wrap.h"` is the program's own, found next to the file that declares the

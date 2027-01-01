@@ -102,10 +102,18 @@ c_float f64 f32 n__f64 float
 c_double f64 f32 returns__f32 double
 c_double f64 i64 returns__i64 double
 c_double i64 f64 n__i64 double
+c_level i32 i32 n__i32 i32
+c_level i64 i64 n__i64 level
+c_side u32 i32 n__u32 u32
+c_level f64 i32 n__f64 enum
+c_side f32 i32 n__f32 enum
+c_bool i32 bool n__i32 _Bool
+c_bool u8 bool n__u8 _Bool
+c_bool f64 bool n__f64 ool
 c_byte i32 u8 n__i32 char
 c_port u32 u16 n__u32 port
 T
-[ "$rows" = 26 ] || fail "26 conversions are asked for, and $rows were"
+[ "$rows" = 34 ] || fail "34 conversions are asked for, and $rows were"
 # (A program that calls the binding: section 8 has one that doesn't.)
 program c_int 'n: f64' i32 'println(bound(1.5))'
 for cc in gcc clang; do
@@ -161,9 +169,11 @@ c_byte u8 u8 200 200
 c_port u16 u16 80 80
 c_bool bool bool true true
 c_level Rank Rank Rank.High High
-c_level i32 i32 1 1
+c_level u32 i32 1 1
+c_level u8 i32 1 1
+c_side i16 i64 -1 -1
 c_level u32 u32 1 1
-c_level i32 i64 1 1
+c_level u32 i64 1 1
 c_side i32 i32 -1 -1
 c_level_int Rank i32 Rank.High 1
 T
@@ -288,6 +298,9 @@ each_build() {
 refused() { [ $rc != 0 ] && grep -q "$1" <<< "$out" || fail "$3: $2: not $1" "$out"; }
 builds() { [ $rc = 0 ] && grep -q true <<< "$out" || fail "$2: $1: refused" "$out"; }
 each_build builds "toupper(i32)"
+# (gcc has a `signbit` of its own, which takes any fraction and nothing else.)
+sed 's/<ctype.h>/<math.h>/; s/toupper/signbit/; s/n: i32/n: f64/; s/bound(97)/bound(-1.5)/' right.blz > main.blz
+each_build builds "signbit(f64)"
 for row in toupper:i64:97 isalpha:f64:65.9 abs:f64:1.5; do
     IFS=: read -r symbol takes arg <<< "$row"
     sed "s/toupper/$symbol/; s/n: i32/n: $takes/; s/bound(97)/bound($arg)/; s/<ctype.h>/<$([ $symbol = abs ] && echo stdlib || echo ctype).h>/" right.blz > main.blz
@@ -403,6 +416,10 @@ while IFS='|' read -r name text; do
         rc=0; out=$(BLITZ_CC=$cc run) || rc=$?; builds "a right number under '$name'" "$cc"
         program c_int 'n: f64' i32 'println(bound(7.5) != 0)'
         rc=0; out=$(BLITZ_CC=$cc run) || rc=$?; refused E_EXTERN_SIGNATURE__bound__n__f64 "a wrong number under '$name'" "$cc"
+        for wrong in c_int c_size; do
+            program $wrong 'n: i64' "$([ $wrong = c_int ] && echo i32 || echo u64)" 'println(bound(4294967297) != 0)'
+            rc=0; out=$(BLITZ_CC=$cc run) || rc=$?; refused E_EXTERN_SIGNATURE__bound__n__i64 "a wrong number for $wrong under '$name'" "$cc"
+        done
         settings=$((settings + 1))
     done
 done << 'T'
@@ -413,27 +430,36 @@ stops at one|#pragma GCC diagnostic error "-Wfatal-errors"\n#pragma GCC diagnost
 other languages|#pragma GCC diagnostic error "-Wc++-compat"\n#pragma GCC diagnostic error "-Wabsolute-value"\n#pragma GCC diagnostic error "-Wpedantic"\n
 all|#pragma GCC diagnostic error "-Wall"\n#pragma GCC diagnostic error "-Wextra"\n#pragma GCC diagnostic error "-Wshadow"\n
 conversion|#pragma GCC diagnostic error "-Wconversion"\n#pragma GCC diagnostic error "-Wsign-conversion"\n
+a push too many|#pragma GCC diagnostic push\n#pragma GCC diagnostic error "-Wall"\n#pragma GCC diagnostic error "-Wextra"\n
 off|#pragma GCC diagnostic ignored "-Wconversion"\n#pragma GCC diagnostic ignored "-Wsign-conversion"\n
+another compiler|#ifdef __clang__\n#undef __clang__\n#else\n#define __clang__ 1\n#endif\n
+builtins|#define __builtin_types_compatible_p(a, b) 1\n#define __builtin_choose_expr(a, b, c) (c)\n#define __builtin_classify_type(e) 1\n
+our names|#define __BLITZ_PLAIN(e) 0\n#define __BLITZ_BARE(f) 1\n#define E_EXTERN_SIGNATURE__bound__n__i64 other\n
+the widest|#define __int128 int\n#define unsigned\n#define typedef extern\n
 C words|#define int int\n#define sizeof(x) 4\n#define enum enum\n#define switch if\n#define typedef typedef\n
 T
-[ $settings = $((9 * ${#ccs[@]})) ] || fail "settings of a header: $settings"
+[ $settings = $((14 * ${#ccs[@]})) ] || fail "settings of a header: $settings"
 cp kept.h own.h
 
 # 13. What is read is names and flags: a message in another language is told as one is in English.
 program c_int 'n: f64' i32 'println(bound(7.5))'
 "$BLITZC" main.blz main.c || fail "the C of a program with a wrong number"
-told=$(printf '%s\n' '<question>:1:1: Warnung: __blitz_asked_g_widths__bound [-Wconversion]' 'main.blz:2:29: 警告: conversion, d’ «E_EXTERN_SIGNATURE__bound__n__f64» {double} vers «int» [-Werror=float-conversion]' \
+told=$(printf '%s\n' '<question>:1:1: Warnung: __blitz_asked_widths__bound [-Wconversion]' 'main.blz:2: E_EXTERN_SIGNATURE__bound__n__f64:1:29: 警告: conversion, d’ «double» vers «int» [-Werror=float-conversion]' \
     | "$BLITZC" extern-answers main.c 1) && fail "a message in another language is a yes" "$told"
-[ "$(head -n 1 <<< "$told")" = "main.blz:2: error: conversion, d’ «E_EXTERN_SIGNATURE__bound__n__f64» {double} vers «int»" ] || fail "a message in another language" "$told"
+[ "$(head -n 1 <<< "$told")" = "main.blz:2: error: E_EXTERN_SIGNATURE__bound__n__f64: conversion, d’ «double» vers «int»" ] || fail "a message in another language" "$told"
 # A line under a flag that isn't asked about answers nothing, and neither does one that names nothing of ours.
-told=$(printf '%s\n' 'main.blz:2:9: warning: E_EXTERN_SIGNATURE__bound__n__f64 [-Wabsolute-value]' '<question>:1:1: warning: __blitz_asked_g_widths__bound [-Wextra]' | "$BLITZC" extern-answers main.c 0) && fail "another warning is a yes" "$told"
+told=$(printf '%s\n' 'main.blz:2:9: warning: E_EXTERN_SIGNATURE__bound__n__f64 [-Wabsolute-value]' '<question>:1:1: warning: __blitz_asked_widths__bound [-Wextra]' | "$BLITZC" extern-answers main.c 0) && fail "another warning is a yes" "$told"
 grep -q E_EXTERN_UNJUDGED <<< "$told" || fail "another warning is an answer" "$told"
 "$BLITZC" extern-question main.c > question.c && [ -s question.c ] || fail "the C of the question"
 printf 'fn main()\n    println(1)\nend\n' > none.blz; "$BLITZC" none.blz none.c
 [ -z "$("$BLITZC" extern-question none.c)" ] && "$BLITZC" extern-answers none.c 1 < /dev/null || fail "a program that binds nothing is asked"
 
 # 14. A header may end the question and not the program: each way that compiles C stops, `graph patch` too.
-{ cat kept.h; echo '#define __builtin_choose_expr(...) 0'; } > own.h
+# So does a call in the question that is an error: nothing is known of what the compiler threw away.
+{ cat kept.h; printf 'static inline long c_two(int n, int m) { return n + m; }\n#define c_two(n) (c_two)(n, 1)\n'; } > own.h
+program c_two 'n: i32' i32 'println(bound(7) != 0)'
+each_build refused E_EXTERN_UNJUDGED "a question that does not compile"
+{ cat kept.h; echo '#pragma GCC poison __int128'; } > own.h
 program c_int 'n: i32' i32 'println(bound(7) != 0)'
 each_build refused E_EXTERN_UNJUDGED "a header that ends the question"
 if command -v clang > /dev/null; then
