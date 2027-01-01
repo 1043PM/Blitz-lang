@@ -260,8 +260,9 @@ refused too: what is judged is the form.
   `E_DUP_MEMBER`, `E_STANDIN_SIG`, `E_DUP_FN` and `E_DUP_TYPE` now: give the private one another name.
 - **A generic function is a declaration of its name beside what a type has**, in the root too. `generic fn Doc_it<T>`
   beside an `implement` with a method `it`, `Doc_equal<T>` beside a struct that derives `Equal`, `Doc_stop<T>` beside
-  a machine with that event were accepted, and `a.it()` ran one or the other, or didn't come back. They are `E_DUP_FN`
-  and `E_DUP_GENERATED`: give the function another name.
+  a machine with that event were accepted, and then no call of the type's own function was: `Doc_it(&a)` and `a.it()`
+  were refused, as calls that fit the other or with `L021`. The pairs are `E_DUP_FN` and `E_DUP_GENERATED`: give the
+  generic function another name.
 - **A private name of the root, used in a module, is `E_PRIVATE` and nothing else.** It was `E_NOT_IMPORTED`
   too, which advised an import of the root that doesn't help. `Shape.Circel`, beside the root's private
   `fn Shape_Circel`, was accepted in silence, and is `E_UNKNOWN_MEMBER`.

@@ -181,7 +181,7 @@ def answers(rooted, where, pair, form):
 
 # What the compiler does wrong in the root as well, and is no question of a name's: the
 # generated C doesn't compile, or the compiler stops. A generic function that has the
-# name of a function the type has, or may have (#2159, #2160), or whose name ends as a
+# name of the allocator or of a function that the type may have (#2159, #2160), or whose name ends as a
 # deriver's or the allocator, and is taken to return what those do; one whose name begins as another
 # module's private generic struct (#2158); a generic type's name that is called; and a type
 # here beside an imported function of its name.
