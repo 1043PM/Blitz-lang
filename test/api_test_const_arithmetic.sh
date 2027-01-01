@@ -4,7 +4,7 @@
 # Each pair of integer types, at their ends and between, with each operator, and each untyped number against
 # each: Python's integers say what the result is and whether the type that the operands meet in holds the
 # operands and the result. A constant that is accepted prints that result, one that the type doesn't hold is
-# refused, and each is told once. `OFF >= LEN`, of an i64 of -5 and a u64 of 10, folded to true.
+# refused, and each is told once. So for `-` before one of them: `-Z` of a zero was refused as -0. `OFF >= LEN`, of an i64 of -5 and a u64 of 10, folded to true.
 #
 # Receives the compiler binary as $1 (same harness contract as api_test_*.sh).
 set -uo pipefail
@@ -47,7 +47,7 @@ def exact(op, a, b):
         return None
     return {'+': lambda: a + b, '-': lambda: a - b, '*': lambda: a * b, '/': lambda: divide(a, b), '%': lambda: a - b * divide(a, b), '&': lambda: a & b,
             '|': lambda: a | b, '^': lambda: a ^ b, '<<': lambda: a << b, '>>': lambda: a >> b, '<': lambda: a < b, '<=': lambda: a <= b, '>': lambda: a > b,
-            '>=': lambda: a >= b, '==': lambda: a == b, '!=': lambda: a != b}[op]()
+            'neg': lambda: -a, '>=': lambda: a >= b, '==': lambda: a == b, '!=': lambda: a != b}[op]()
 
 
 OPS = ('+', '-', '*', '/', '%', '&', '|', '^', '<<', '>>') + ORDER
@@ -56,6 +56,9 @@ OPS = ('+', '-', '*', '/', '%', '&', '|', '^', '<<', '>>') + ORDER
 def due(op, ta, a, tb, b, declared):
     """'exact', 'refused', or 'either' where two untyped numbers have no type that holds both."""
     r = exact(op, a, b)
+    if op == 'neg':
+        within = declared or ta
+        return 'exact' if fits(r, within) and fits(r, ta) else 'refused'
     if r is None:
         return 'refused'
     if ta is None and tb is None:
@@ -89,8 +92,14 @@ UNTYPED = (low('i64'), -3, 0, 2, high('i64'), 1 << 63, high('u64'))
 cases += [(op, None, a, None, b, d) for a, b, op, d in itertools.product(UNTYPED, UNTYPED, OPS, (None, 'u64', 'i64')) if d is None or op not in ORDER]
 
 
+for (t, v), d in itertools.product(names, (None, *WIDTH)):
+    cases.append(('neg', t, v, t, v, d))
+
+
 def written(c):
     op, ta, a, tb, b, _ = c
+    if op == 'neg':
+        return f'-{names[ta, a]}'
     return f'{names[ta, a] if ta else text(a)} {op} {names[tb, b] if tb else text(b)}'
 
 

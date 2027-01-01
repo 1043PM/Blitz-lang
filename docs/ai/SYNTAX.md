@@ -6406,7 +6406,7 @@ end
 |---|---|---|
 | `E_GLOBAL_MUT` | `mut` at top level | `"global mutable state is rejected by design. State lives in an arena-owned struct passed through parameters — a global \`mut\` would be invisible to the effect system and unsafe under spawn."` |
 | `E_CONST_CYCLE` | initializer references itself (directly or transitively) | `"circular reference detected evaluating const '…'. Const initializers may not form a cycle."` |
-| `E_CONST_NOT_COMPTIME` | function call, or non-const sub-expression in initializer | `"only literals, global const names, and arithmetic/bitwise/comparison operators are allowed in top-level const initializers. Move the computation into a fn, or inline the literal."` |
+| `E_CONST_NOT_COMPTIME` | function call, or non-const sub-expression in initializer | `"only literals, members of an enum, global const names, and arithmetic/bitwise/comparison operators are allowed in top-level const initializers. Move the computation into a fn, or inline the literal."` |
 
 ### Anti-canonical
 

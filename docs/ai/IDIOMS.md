@@ -1526,7 +1526,7 @@ end
 `const k: Level = 7` and `-1` are `E_INT_CONVERT`, which names the members. A float is `T047`,
 as in an integer's slot. `checked(n)`
 asks a value that the run gives, and is an `Error(NumberError.OutOfRange)` where no member has it;
-there is no `wrapping` into an enum. Write the member, `Level.High`, where a constant is one: line
+there is no `wrapping` into an enum, whatever is in it. Write the member, `Level.High`, where a constant is one: line
 0.14 refuses the number (#2055), and an integer that nothing asked. The other way is free,
 `const i: i64 = Level.High`.
 
@@ -4851,6 +4851,12 @@ const ARENA_DEFAULT: i64 = 64 * 1024
 const MAX_RETRIES = 3                      // inferred, like local const
 const RETRY_BUDGET = MAX_RETRIES * 2       // const-ref + folding
 const DEFAULT_HOST: string = "localhost"
+const TOP_LEVEL = Level.High               // an enum's member is a constant: a Level
+
+enum Level
+    Low
+    High
+end
 ```
 
 Consts flow everywhere an expression does — and into three literal-only

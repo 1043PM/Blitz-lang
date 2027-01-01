@@ -229,7 +229,11 @@ refused too: what is judged is the form.
 
 - **A constant that no member has goes into no enum's slot** (`E_INT_CONVERT`, #2055): `const k: Kind = 7`
   held 7, and `-1` held 4294967295. Write the member. A float is `T047` there, as in an integer's slot: `1.9`
-  was cut to the member 1.
+  was cut to the member 1. No `wrapping` makes a member either, whatever is in it: `wrapping(k + 5)` held 6.
+  Write `checked(k + 5)`, which asks the members.
+- **An enum's value is its member's number in every operator** (#2055): C compares and computes an enum as an
+  unsigned number, so `k > n` was false for a local `k` and an `n` of -1, and `k | n` was 4294967295. A member is
+  a constant at the top level now: `const LAST = Kind.B`.
 - **A top-level const has the type that it is declared with** (#2055): `const FIRST: Kind = 1` was an `i64`, and
   printed `1` where one in a body prints the member. A `char` was one too, and what is made of either, and
   `const Y = X << 1` on a `u8`. `const C: char = 200` is `E_CONST_RANGE`, at the top and in a body: a `char`
@@ -240,7 +244,8 @@ refused too: what is judged is the form.
   `wrapping(N + 100)` and `checked(N + 100)`, which were refused, are what they are on a local.
 - **Two constants meet in a type that holds both** (`E_MIXED_SIGN`, or `E_CONST_RANGE` for a number without a
   type; #2055): with `OFF: i64 = -5` and `LEN: u64 = 10`, `const HIT: bool = OFF >= LEN` was true, and `OFF / LEN`
-  1844674407370955161. Declare the two as `i64`. The operation is refused also where its result was right.
+  1844674407370955161. Declare the two as `i64`. The operation is refused also where its result was right. So are
+  two numbers in a body: `-14 <= 9223372036854775808` was false.
 - **A pattern is judged as the right operand of a `==`** (`T044`, `E_CONST_RANGE`, `E_MIXED_SIGN`,
   #2056): another enum's member is refused, in an arm and in a struct pattern's field.
   What `==` takes compiles: `case 3` on a `u64` or an `f64`, which was refused.

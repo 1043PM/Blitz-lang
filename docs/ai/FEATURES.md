@@ -1750,7 +1750,7 @@ Module-scoped immutable constants folded at compile time.
 - **Syntax**: `const NAME: Type = <expr>` or `const NAME = <expr>` (type inferred).
   Reuses the same `const` keyword and `Parser_parseVarDecl` path; the typechecker
   distinguishes top-level placement by position as a direct `Program` child.
-- **Const-expression subset**: literals (i64/f64/bool/string), unary `-`/`not`,
+- **Const-expression subset**: literals (i64/f64/bool/string), members of an enum, unary `-`/`not`,
   binary arithmetic/bitwise/comparison operators, references to other global consts.
   Function calls are rejected with `E_CONST_NOT_COMPTIME`.
 - **Order-independent**: like `fn` declarations; evaluated in a post-`extract_globals`
