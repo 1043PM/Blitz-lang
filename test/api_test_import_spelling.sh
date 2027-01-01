@@ -20,8 +20,8 @@ locked() { for n in "$@"; do printf '[%s]\nversion = "1.0.0"\nsha256 = "00"\nsou
 file() { mkdir -p "$(dirname "$1")"; printf 'pub fn from_%s() -> i64\n    return 1\nend\n' "$2" > "$1"; }
 
 P="$TMP/p"; O="$TMP/other"; mkdir -p "$P/src" "$P/sub" "$O" "$TMP/plain/deep"
-# Three folders `foo` that are no package, one of them another project's.
-for d in "$P/foo" "$P/src/foo" "$O/foo" "$TMP/plain/foo"; do file "$d/a.blz" folder; done
+# Folders `foo` that are no package, one of them another project's.
+for d in "$P/foo" "$P/src/foo" "$O/foo"; do file "$d/a.blz" folder; done
 file "$P/.blitz/pkg/foo-1.0.0/a.blz" package
 manifest foo > "$P/.blitz/pkg/foo-1.0.0/blitz.toml"
 manifest other > "$O/blitz.toml"
@@ -118,6 +118,37 @@ for round in folder link; do
     [ "$round" = link ] || { mv "$AT" "$TMP/kept"; ln -s "$TMP/kept" "$AT"; }
 done
 together
+
+# Up to 0.13.2 a folder of the working directory went before the package where the manifest lay above it. Where that
+# one has another file the line is refused, and each way out is that file.
+Q="$TMP/q"; file "$Q/.blitz/pkg/foo-1.0.0/a.blz" package; manifest foo > "$Q/.blitz/pkg/foo-1.0.0/blitz.toml"
+file "$TMP/qlib/a.blz" package; manifest foo > "$TMP/qlib/blitz.toml"; file "$Q/src/foo/a.blz" folder; file "$Q/src/x/foo/a.blz" folder
+locked foo > "$Q/blitz.lock"; mkdir -p "$Q/src/h" "$Q/sub"; manifest sub > "$Q/sub/blitz.toml"
+inner() { printf 'import "%s"\n\npub fn h() -> i64\n    return from_%s()\nend\n' "$1" "$2" > "$Q/src/h/h.blz"; sed "s/NAME/$2/; s#foo/a.blz#$1#" "$TMP/form" > "$Q/m.blz"; cp "$Q/m.blz" "$Q/src/h/main.blz"; }
+printf 'import "h/h.blz"\n\nfn main()\n    println(h())\nend\n' > "$Q/src/m.blz"
+for how in 'foo = "1.0.0"' '[deps.paths]'; do
+    manifest app "$how" > "$Q/blitz.toml"; [ "$how" != '[deps.paths]' ] || echo 'foo = "../qlib"' >> "$Q/blitz.toml"
+    # the working directory, the path, and the folder's line from the file with the import
+    for w in "$Q/src m.blz ../foo/a.blz" "$Q/src ./m.blz ../foo/a.blz" "$Q/src h/main.blz ../foo/a.blz" "$Q/src h/../m.blz ../foo/a.blz" "$Q/src/x ../m.blz ../x/foo/a.blz" "$Q/src/x ../h/main.blz ../x/foo/a.blz"; do
+        line="${w##* }"; w="${w% *}"
+        inner foo/a.blz package; way "$w"
+        if [ "$RC" = 0 ] || ! grep -qF "E_IMPORT_TWO_FILES: \`foo/a.blz\` is a file of the package" <<< "$OUT" || ! grep -qF "write \`import \"$line\"\`" <<< "$OUT"; then bad "a folder that was read before the package ($how): ${w/ /, }" "$OUT"; fi
+        inner "$line" folder; way "$w"; [ "$RC" = 0 ] || bad "its line $line: ${w/ /, }" "$OUT"
+        inner foo/a.blz package; mv "${w%% *}/foo" "${w%% *}/other"
+        way "$w"; [ "$RC" = 0 ] || bad "the package's, with that folder's name changed: ${w/ /, }" "$OUT"
+        mv "${w%% *}/other" "${w%% *}/foo"
+    done
+    # From the manifest's folder the package always went first, and two folders with no package stay as they were.
+    file "$Q/foo/a.blz" folder; inner foo/a.blz package; way "$Q src/m.blz"; [ "$RC" = 0 ] || bad "from the project's folder" "$OUT"
+    rm -r "$Q/foo"
+done
+manifest app > "$Q/blitz.toml"; rm "$Q/blitz.lock"; inner foo/a.blz folder
+way "$Q/src m.blz"; [ "$RC" = 0 ] || bad "a folder of the working directory, and no package" "$OUT"
+# A project in a project, each with its lock: by its bare name the inner one's was read.
+file "$Q/sub/.blitz/pkg/foo-2.0.0/a.blz" inner; manifest sub 'foo = "1.0.0"' > "$Q/sub/blitz.toml"; locked foo > "$Q/blitz.lock"
+locked foo | sed 's/1\.0\.0/2.0.0/' > "$Q/sub/blitz.lock"; sed 's/NAME/package/' "$TMP/form" > "$Q/sub/m.blz"
+way "$Q/sub m.blz"; grep -qF 'is a file of two projects here' <<< "$OUT" || bad "a project in a project" "$OUT"
+for w in "$Q/sub $Q/sub/m.blz" "$Q sub/m.blz"; do way "$w"; [ "$RC" = 0 ] || bad "a project in a project: ${w/ /, }" "$OUT"; done
 
 # What neither the file's folder nor a package has is looked for in the working directory, as it always was: the one
 # place that goes by where the compiler runs, so another project's folder gives its own file there.

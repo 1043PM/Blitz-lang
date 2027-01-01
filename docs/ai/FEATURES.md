@@ -420,7 +420,8 @@ name). Any other `import "X"` tries four roots in order, first hit wins:
 
 1. **Source-relative** — `<dir(importing-file)>/X`. Default for project-local
    helpers; no CWD dependency. `E_IMPORT_TWO_FILES` where a declared package has
-   another file of that name (`Parser_package_too`), except in an installed package.
+   another file of that name (`Parser_other_file`), except in an installed package.
+   The same for a CWD directory that went before the package up to `0.13.2`.
 2. **Package root** — when `X`'s first segment names a package, resolves to
    `.blitz/pkg/<name>-<locked-version>/<rest>`, or to the path of a path
    dependency. It goes before a CWD directory of the same name

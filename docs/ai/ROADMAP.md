@@ -106,7 +106,8 @@ right form. A wrong one is mended in this line, even where a program with it ran
   program and a package `foo` that its `blitz.toml` declares, `import "foo/x.blz"` was the folder's file where
   the program was compiled by a path (`src/main.blz`) and the package's by its bare name; and from a folder
   below, `main.blz` had no project. The folder goes first, as documented, and where both have the file the
-  line is `E_IMPORT_TWO_FILES`. In an installed package the folder answers. The project is looked for up to
+  line is `E_IMPORT_TWO_FILES`, also for a folder of the working directory that was read before the package
+  where the manifest lay above it. In an installed package the folder answers. The project is looked for up to
   the top of the tree.
 
 **`0.13.2` is the first version released from this repository.** Its language is that of `0.13.1`: a program means the
