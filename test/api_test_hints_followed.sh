@@ -11,7 +11,8 @@
 #
 # Every text of src/ with something in backticks is one of four, whatever the name that holds it. A row reads it.
 # Or it gives no advice: no clause of it begins with a word that can be an order, it speaks of no form, and what it
-# quotes is names. Or another test follows it (FOLLOWED_IN). Or it is in NOT_FOLLOWED, by its mark, so a new text brings its row, and so does one that is changed. In doubt a text is
+# quotes is names. An order INSIDE a clause is not seen: "in this body you must write `pub`" counts as no advice. None
+# of them has one today. Or another test follows it (FOLLOWED_IN). Or it is in NOT_FOLLOWED, by its mark, so a new text brings its row, and so does one that is changed. In doubt a text is
 # there. The conversions of E_ARG_TYPE and E_INT_CONVERT are followed by api_test_advice_followed.sh, and are
 # there all the same. Advice in words alone, with nothing in backticks, is not looked at.
 #
@@ -106,7 +107,7 @@ NOT_FOLLOWED = {
     'tc_closure_types.blz': '0e94fd 2766f0 46ac51 8069e7 de3981',
     'tc_cnames.blz': '07b00e 1fd0ca 4a5208 dc4020',
     'tc_compose.blz': '3744c9 770a6b',
-    'tc_const.blz': 'c06712',
+    'tc_const.blz': '',
     'tc_copy.blz': '9e90bf',
     'tc_effects.blz': '09b8f8 2bfcc8 a97f09 bdad1a db360e',
     'tc_error_judge.blz': '33e4ef 3a9541 45bd5b 76896a 77633b 7fe48e 879759',
@@ -368,6 +369,11 @@ def read_first(one, two, of, more=''):
             of + '.ok': lost(one, two, f'println({of}.ok)', of) + f'  //> true | true{more}'}
 
 
+def top(*lines):
+    """The declarations with top-level constants: there, only what the compiler computes may stand."""
+    return DECLS.replace('fn main()', '\n'.join(lines) + '\nfn main()')
+
+
 def own(change, form):
     """An arena of the body's own: the two lines are in what @change writes, or in @form."""
     return {'*Arena': TYPE, '&arena': PART, 'defer arena.destroy()': PART, 'mut arena = Arena.new(64 * 1024)': (change, form) if change else form}
@@ -403,6 +409,24 @@ OK, FAILED = 'case Ok(w) => println(w)', 'case Error(e) => println(e)'
 # or why it is no form that it orders, `Only('...')`}). A pair in place of a form is a change of the declarations, `old` to `new`, or several,
 # with the form. The third, where there is one, is the program around the statement.
 ROWS = [
+    # A top-level const: no `?`, no `??` and no call may stand in it, and it is declared with a type that holds it.
+    *[('println(X)', dict.fromkeys('+-*/', NAME), top('const HALF: f64 = 2.5', 'const THIN: f32 = 2.5', line)) for line in (
+        'const X = 5.5 % 2.0', 'const X: f64 = HALF % 2.0', 'const X = THIN % 2.0', 'const X = 2 % HALF', 'const X: i64 = HALF & 2', 'const X: i64 = 1 | HALF', 'const X: i64 = HALF << 2', 'const X: i64 = 1 + (HALF >> 1)')],
+    *[('println(1)', {}, top('const YES: bool = true', 'const WORD: string = "ab"', line)) for line in (
+        'const X: i64 = get(1)', 'const X: bool = get(1)', 'const X: string = get(1)', 'const X = get(1)', 'const X: i64 = get(1) + 1', 'const X: bool = YES and get(1)', 'const X: i64 = get(1)?',
+        'const X: i64 = ping(get(1)) ?? 1', 'const X: string = f"{get(1)}"', 'const X: string = WORD.slice(0, 1)', 'const X: i64 = WORD["a"]', 'const X: i64 = WORD.length', 'const X = YES + 1', 'const X = WORD + "b"',
+        'const X: bool = WORD == "b"', 'const X: bool = WORD < 3', 'const X: bool = YES and 5', 'const X: i64 = true', 'const X: Result<i64> = 5', 'const X: Spot = 5', 'const X: i64 = NOPE', 'const X: i64 = NOPE + 1',
+        'const X: u64 = 1 << 70', 'const X: i64 = 1 << 70', 'const X: i64 = -9223372036854775809')],
+    ('println(1)', {'not': NAME}, top('const X: bool = not 5')),
+    *[('println(X)', {f': {wide}': ((f'X: {said}', f'X: {wide}'), f'println(X)  //> {prints}')}, top(f'const X: {said} = {value}')) for said, value, wide, prints in (
+        ('i64', '1 << 63', 'u64', 9223372036854775808), ('u8', '300', 'i64', 300), ('u8', '-1', 'i64', -1), ('u64', '-1', 'i64', -1), ('i32', '-3000000000', 'i64', -3000000000), ('u32', '18446744073709551615', 'u64', 18446744073709551615))],
+    *[('println(X)', {of: SAID, 'i64': ((f'FEW: {said}', 'FEW: i64'), f'println(X)  //> {prints}')}, top(f'const FEW: {said} = 200', f'const X = {of}')) for said, of, prints in (
+        ('u8', 'FEW * 2', 400), ('u8', 'FEW * FEW', 40000), ('u64', 'FEW - 201', -1), ('u64', '-FEW', -200), ('u8', 'FEW << 4', 3200))],
+    ('println(FEW * 2)', {'FEW * 2': SAID, 'i64': (('FEW: u8', 'FEW: i64'), 'println(FEW * 2)  //> 400')}, top('const FEW: u8 = 200')),
+    ('println(X)', {'FEW + OFF': SAID, 'OFF': NAME, 'i64': (('FEW: u64', 'FEW: i64'), 'println(X)  //> 195')}, top('const FEW: u64 = 200', 'const OFF: i64 = -5', 'const X = FEW + OFF')),
+    # No type holds the result, or none holds it and what it is computed from.
+    *[('println(X)', dict.fromkeys(re.findall('`(.*?)`', of), SAID), top('const ALL: u64 = 18446744073709551615', 'const OFF: i64 = -5', 'const X = ' + of.replace('`', '').split(' of ')[-1])) for of in (
+        '`ALL * 3`', '`ALL / 2 - 9999999999999999999`', '`OFF` of `ALL * OFF`', '`OFF - 9223372036854775807`')],
     # A `?` where the body around it has no Result: the text says what it asks first.
     ('println(get(1))', {**some(GET, '??|match|Ok(v)|Error(e)'), '?': (TO_RESULT, GET['?']), '-> Result<T>': TYPE}, IN_NUMBER),
     ('println(ping(true))', {**some(PING, '.ok|const r = <call>|if not r.ok'), '?': (TO_RESULT, 'ping(true)?'), '-> Result<T>': TYPE, 'Result<void>': TYPE, '??': NAME}, IN_NUMBER),
@@ -1271,6 +1295,9 @@ end
 fn hand(n: i64, f: fn(i64))
     f(n)
 end
+fn use_up(n: i64)
+    println(n)
+end
 fn hand_value(n: i64, f: fn(i64) -> i64)
     println(f(n))
 end
@@ -1299,6 +1326,21 @@ BODIES = {
     'a closure that returns a Result': 'fn main()\n    hand_result(1, fn(x: i64) -> Result<i64>\n        HERE\n        return Ok(x)\n    end)\nend\n',
     'a closure with no arena around it': body('fn a(n: i64) -> i64\n    hand(1, fn(x: i64)', '    end)\n' + BACK), 'a closure in a closure': body('fn a(n: i64) -> i64\n    hand(1, fn(x: i64)\n    hand(2, fn(y: i64)', '    end)\n    end)\n' + BACK),
     'a task': 'fn main()\n    spawn(ambient) fn()\n        HERE\n    end\nend\n', 'a closure in a task': 'fn main()\n    spawn(ambient) fn()\n        hand(1, fn(x: i64)\n            HERE\n        end)\n    end\nend\n',
+    'a task in a `test`': 'test "a" performs sync\n    spawn(ambient) fn()\n        HERE\n    end\nend\n', 'a closure in a `test`': 'test "a"\n    hand(1, fn(x: i64)\n        HERE\n    end)\nend\n',
+    'a closure in a task in a `test`': 'test "a" performs sync\n    spawn(ambient) fn()\n        hand(1, fn(x: i64)\n            HERE\n        end)\n    end\nend\n',
+    'a closure in a closure in a task': 'fn main()\n    spawn(ambient) fn()\n        hand(1, fn(x: i64)\n            hand(2, fn(y: i64)\n                HERE\n            end)\n        end)\n    end\nend\n',
+    'a task in a closure': 'fn main()\n    hand(1, fn(x: i64)\n        spawn(ambient) fn()\n            HERE\n        end\n    end)\nend\n',
+    'a closure in a task in a closure': 'fn main()\n    hand(1, fn(x: i64)\n        spawn(ambient) fn()\n            hand(2, fn(y: i64)\n                HERE\n            end)\n        end\n    end)\nend\n',
+    'a closure that returns a Result, in a task': 'fn main()\n    spawn(ambient) fn()\n        hand_result(1, fn(x: i64) -> Result<i64>\n            HERE\n            return Ok(x)\n        end)\n    end\nend\n',
+    'a closure in a `defer`': 'fn main()\n    defer hand(1, fn(x: i64)\n        HERE\n    end)\nend\n', 'a closure in a `defer` of a task': 'fn main()\n    spawn(ambient) fn()\n        defer hand(1, fn(x: i64)\n            HERE\n        end)\n    end\nend\n',
+    # A binding of the function's name hides it where the binding is in scope, and nowhere else.
+    **{f'a function handed over beside {what}': 'fn main()\n' + lines + 'end\nfn a(n: i64) -> i64\n    HERE\n    return n\nend\n' for what, lines in {
+        'a closure with a parameter of its name': '    hand_value(1, a)\n    hand_value(2, fn(a: i64) -> i64 return a + 1 end)\n', 'a later local of its name': '    hand_value(1, a)\n    const a = 3\n    println(a)\n',
+        'a local of its name in a block': '    if get(1).ok\n        const a = 3\n        println(a)\n    end\n    hand_value(1, a)\n', 'a loop over its name': '    for a in 0 .. 2\n        println(a)\n    end\n    hand_value(1, a)\n',
+        'an arm that binds its name': '    if const Ok(a) = get(1)\n        println(a)\n    end\n    hand_value(1, a)\n'}.items()},
+    **{f'a function called beside {what}': 'fn use(n: i64)\n    println(a(n))\nend\n' + lines + 'fn a(n: i64) -> i64\n    HERE\n    return n\nend\n' for what, lines in {
+        'a local of its name, handed over': 'fn main()\n    use(1)\n    const a = 3\n    hand(a, use_up)\nend\n', 'a parameter of its name, handed over': 'fn other(a: i64)\n    hand(a, use_up)\nend\nfn main()\n    use(1)\n    other(2)\nend\n',
+        'a loop over its name, handed over': 'fn main()\n    use(1)\n    for a in 0 .. 2\n        hand(a, use_up)\n    end\nend\n'}.items()},
     'what a `spawn` runs': body('fn a(n: i64)', use='spawn(ambient) a(1)'), 'what a `spawn` runs, with a Result': body('fn a(n: i64) -> Result<void>', '    return Ok()\n', 'spawn(ambient) a(1)'),
     'a stand-in': STEP, 'a stand-in with no return type': body('@derive(Destroy)\nstruct Held\n    n: i64\nend\nfn Held_destroy(self: *Held)', use='mut v: Vec<Held> = Vec.new(ambient, 2)\n    v.push(Held { n: 1 })'),
     'a `with arena`': body('fn a(n: i64) -> i64\n    with arena(64 * 1024) as w', '    end\n' + BACK), 'a loop': body('fn a(n: i64) -> i64\n    for i in 0 .. 2', '    end\n' + BACK), 'a function called above it': 'fn main()\n    println(a(1))\nend\nfn a(n: i64) -> i64\n    HERE\n    return n\nend\n',
@@ -1309,11 +1351,22 @@ def with_allocs(decls):
     return re.sub(r'(?m)^((?:generic )?fn a(?:<T>)?\(.*?\)(?: -> [\w<>]+)?)$', r'\1 allocs', decls)
 
 
+def with_result(decls):
+    """The function of the form declared `-> Result<T>`, and its callers, which then read one."""
+    decls = re.sub(r'(?m)^((?:generic )?fn (?:a|S_go)(?:<T>)?\(.*?\)) -> (\w+)$', r'\1 -> Result<\2>', decls)
+    decls = re.sub(r'(?m)^(    )return (?!Ok)(.+)$', r'\1return Ok(\2)', decls)
+    return re.sub(r'(?<!fn )\b(a(?:<\w+>)?\(\w+\)|s\.go\(\))(?!\?)', r'\1?', decls).replace('fn use(n: i64)\n    println(a(n)?)', 'fn use(n: i64) -> Result<void>\n    println(a(n)?)\n    return Ok()').replace('    use(1)', '    use(1)?')
+
+
 OWN, WITH = 'mut arena = Arena.new(64 * 1024)\n    defer arena.destroy()\n    ', 'with arena(64 * 1024) as w\n    '
+LOST, WIDE = 'mut r = get(1)\n    r = get(2)\n    println(r.ok)', 'const u: u64 = 3\n    const q: i64 = u\n    println(q)'
 TAKEN, SHOWN, MADE = 'const q: i64 = get(1)', 'println(f"{get(1).ok}")', 'println(mk(2))'
 # {what is refused: [(what in its text offers a form, the statement with the form, the change of the declarations)]}
 OFFERS = {
-    TAKEN + '\n    println(q)': [(r'`\?`(?! \(once)', TAKEN + '?\n    println(q)', None), (r'`\?\?`', TAKEN + ' ?? 3\n    println(q)', None)],
+    LOST: [(r'`r\?`(?! \(once)', LOST.replace('r = get(2)', 'println(r?)\n    r = get(2)'), None), (r'`r\?` \(once', LOST.replace('r = get(2)', 'println(r?)\n    r = get(2)'), with_result),
+           (r'`r \?\? …`', LOST.replace('r = get(2)', 'println(r ?? 3)\n    r = get(2)'), None), (r'`r\.ok`', LOST.replace('r = get(2)', 'println(r.ok)\n    r = get(2)'), None)],
+    WIDE: [(r'`\?`(?! \(once)', WIDE.replace('= u\n', '= checked(u)?\n'), None), (r'`\?` \(once', WIDE.replace('= u\n', '= checked(u)?\n'), with_result), (r'`\?\?`', WIDE.replace('= u\n', '= checked(u) ?? 4\n'), None)],
+    TAKEN + '\n    println(q)': [(r'`\?`(?! \(once)', TAKEN + '?\n    println(q)', None), (r'`\?` \(once', TAKEN + '?\n    println(q)', with_result), (r'`\?\?`', TAKEN + ' ?? 3\n    println(q)', None)],
     SHOWN: [(r'mut arena = Arena\.new', OWN + SHOWN, None), (r'with arena\(', WITH + SHOWN + '\n    end', None), (r'add `allocs`', SHOWN, with_allocs)],
     MADE: [(r'with arena\(', WITH + MADE + '\n    end', None), (r'add `allocs`', MADE, with_allocs)],
 }
@@ -1322,8 +1375,9 @@ for where, decls in BODIES.items():
     for statement, forms in OFFERS.items():
         said = refusal(statement, AROUND + decls)
         if not said:
-            if statement.startswith(TAKEN):
-                fail(f'in {where}, `{TAKEN}` is accepted')
+            # (A lost Result in what a `defer` runs is not looked for.)
+            if statement not in (SHOWN, MADE) and not (statement == LOST and 'a `defer`' in where):
+                fail(f'in {where}, `{statement}` is accepted')
             continue
         offers = [(form, change) for sign, form, change in forms if re.search(sign, said)]
         if not offers:
