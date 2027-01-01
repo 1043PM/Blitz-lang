@@ -82,13 +82,15 @@ stub "$S/linux" Linux x86_64
 stub "$S/bsd" FreeBSD riscv64
 
 # install <name> <release-root> <uname-dir> [VAR=value ...] — runs install.sh as
-# `curl … | sh` does, with a private HOME and prefix; sets OUT and RC.
+# `curl … | sh` does, with a private HOME and prefix, or with no prefix at all
+# where NO_PREFIX is set; sets OUT and RC.
 install() {
     local name="$1" root="$2" un="$3"
     shift 3
+    [ -n "${NO_PREFIX:-}" ] || set -- BLITZ_PREFIX="$S/$name/prefix" "$@"
     mkdir -p "$S/$name/home"
     OUT=$(cd "$S/$name" && env -i PATH="$un:/usr/bin:/bin" HOME="$S/$name/home" TMPDIR="$S/$name" \
-              BLITZ_REPO="file://$root" BLITZ_PREFIX="$S/$name/prefix" "$@" \
+              BLITZ_REPO="file://$root" "$@" \
               sh < "$REPO/install.sh" 2>&1) && RC=0 || RC=$?
 }
 nothing_installed() {   # <name> <what>
@@ -141,7 +143,7 @@ named none blz_run
 { [ "$RC" -ne 0 ] && grep -q "one compiler" <<< "$OUT"; } || fail "a tarball with no compiler is not refused" "$OUT"
 
 # ── A clean install of the latest release ────────────────────────────────────
-# EVIDENCE(install-verified): the latest release is verified, unpacked, linked and runs a program, and blz --version is the last line; a tarball whose checksum differs is refused above
+# EVIDENCE(install-verified): the latest release is verified, unpacked, linked and runs a program, under ~/.local where no prefix is given, and blz --version is the last line; a tarball whose checksum differs is refused above
 install clean "$GOOD" "$S/linux"
 [ "$RC" -eq 0 ] || fail "the clean install failed" "$OUT"
 [ "$(tail -n 1 <<< "$OUT")" = "$full" ] || fail "the last line is not blz --version ('$full')" "$OUT"
@@ -152,6 +154,13 @@ BLZ="$S/clean/prefix/bin/blz"
 [ -L "$BLZ" ] || fail "$BLZ is not a link" "$OUT"
 [ "$(readlink "$BLZ")" = "$S/clean/prefix/share/blitz/$V/bin/blz" ] \
     || fail "$BLZ points at $(readlink "$BLZ"), not the installed version" "$OUT"
+
+# With no BLITZ_PREFIX it goes to ~/.local, and nowhere else in the home folder.
+NO_PREFIX=1 install plain "$GOOD" "$S/linux"
+[ "$RC" -eq 0 ] || fail "an install with no BLITZ_PREFIX failed" "$OUT"
+[ "$(readlink "$S/plain/home/.local/bin/blz")" = "$S/plain/home/.local/share/blitz/$V/bin/blz" ] \
+    || fail "with no BLITZ_PREFIX blz is not in ~/.local/bin" "$OUT"
+[ "$(ls -A "$S/plain/home")" = .local ] || fail "an install with no BLITZ_PREFIX left more than ~/.local" "$(ls -A "$S/plain/home")"
 
 # The installed blz, from a directory that is no checkout, with nothing of this
 # one in its environment: the prelude, std/ and lib/ must all come from the install.

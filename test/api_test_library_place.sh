@@ -273,7 +273,11 @@ cp -r "$REPO/std" "$REPO/lib" "$T/"; cp "$BLITZC" "$T/build/blitzc"; cp "$BLITZC
 printf '\npub const OF_THE_TREE: i64 = 1\n' >> "$T/std/io.blz"
 printf 'fn main()\n    println(OF_THE_TREE)\nend\n' > "$P/tree.blz"
 ln -s "$T/build/blitzc" "$TMP/bin/linked"
-for how in "$T/build/blitzc" "$T/blitzc" ../tree/build/blitzc "$TMP/bin/linked"; do
+# (Links: to the compiler, to that link, from a folder by a relative path, to the folder that it lies in, and to the whole tree.)
+ln -s linked "$TMP/bin/twice"; ln -s ../tree/build/blitzc "$TMP/bin/near"; ln -s ../tree/build "$TMP/bin/folder"; ln -s tree "$TMP/alias"
+mkdir -p "$P/tools"; ln -s ../../tree/build/blitzc "$P/tools/cc"
+for how in "$T/build/blitzc" "$T/blitzc" ../tree/build/blitzc "$TMP/bin/linked" "$TMP/bin/twice" "$TMP/bin/near" "$TMP/bin/folder/blitzc" \
+           "$TMP/alias/build/blitzc" ../bin/near tools/cc ./tools/cc; do
     at "$P" - "$how" run tree.blz t.c
     takes "$how, with no BLITZ_HOME, does not find its library"
 done

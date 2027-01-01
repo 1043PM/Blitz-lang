@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# What an import names is asked of the file that it stands in: one project, from
-# any working directory and by any spelling of the file, and in it a package
-# that the manifest declares, before any folder of the same name (#2278).
+# What an import names is asked of the file that it stands in, by any spelling of
+# that file and from any working directory: its own folder, then the package that
+# its project's manifest declares. Where both have the file the line is refused,
+# except in an installed package, whose folder answers (#2278).
 # Receives the compiler binary as $1 (same harness contract as api_test_*.sh).
 set -uo pipefail
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -46,37 +47,80 @@ refused() {
     for w in "${MAIN[@]}" "${SRC[@]}"; do way "$w"; if [ "$RC" = 0 ] || ! grep -qF -- "$2" <<< "$OUT"; then bad "$1: ${w/ /, }" "$OUT"; fi; done
 }
 
+TWO="E_IMPORT_TWO_FILES: \`foo/a.blz\` is a file of the package \`foo\`"
+# (The empty folder that stays is a working directory of the spellings.)
+apart() { for d in "$P/foo" "$P/src/foo"; do mv "$d" "$d.away"; mkdir "$d"; done; }
+together() { for d in "$P/foo" "$P/src/foo"; do rm -r "$d"; mv "$d.away" "$d"; done; }
+
+# Both have the file: refused, and each of the two fixes that the message gives is that file.
 manifest app 'foo = "1.0.0"' > "$P/blitz.toml"; locked foo > "$P/blitz.lock"
-every "a folder stood in for the locked package" package
-every "a path with a dot isn't the file's own" folder ./foo/a
+every "the line before the two files" folder ./foo/a
+for f in "$P/main.blz" "$P/src/main.blz"; do sed 's/NAME/folder/' "$TMP/form" > "$f"; done
+refused "a folder and a package have the file" "$TWO"
+refused "the refusal names the package's file" '.blitz/pkg/foo-1.0.0/a.blz`, and there is'
+refused "the refusal gives no line for the folder's file" 'For the one beside this file write `import "./foo/a.blz"`; for the package'"'"'s, give the folder `foo` beside this file another name.'
+apart; every "the package's file, its folder's name given to no other" package; together
+# A path in another language's form is answered with the same words.
+for f in "$P/main.blz" "$P/src/main.blz"; do sed 's/NAME/folder/; s#foo/a\.blz#foo.a#' "$TMP/form" > "$f"; done
+refused 'the path `foo.a` names two files' "\`foo/a.blz\` is a file of the package \`foo\`"
+
+# The folder alone has it: it isn't in the package, or the package isn't there.
+mv "$P/.blitz/pkg/foo-1.0.0/a.blz" "$TMP/a.kept"
+every "a file that only the folder has" folder
+apart; refused "a file that neither has" N004; together
+mv "$TMP/a.kept" "$P/.blitz/pkg/foo-1.0.0/a.blz"
+mv "$P/blitz.lock" "$TMP/lock"
+every "a folder beside a package that isn't installed" folder
+apart; refused "a package that isn't installed" N003; together
+mv "$TMP/lock" "$P/blitz.lock"
+
+# One file on disk isn't two: the folder's is a link to the package's.
+apart; for d in "$P/foo" "$P/src/foo"; do ln -s "$P/.blitz/pkg/foo-1.0.0/a.blz" "$d/a.blz"; done
+every "a link to the package's file" package
+together
 
 # A name that the lock alone has says nothing about this file: its own folder is its own, and with none it is N005.
 manifest app > "$P/blitz.toml"
 every "a dependency's dependency took the file's own folder" folder
-rm "$P/foo/a.blz" "$P/src/foo/a.blz"
-refused "a phantom dependency" N005
-for d in "$P/foo" "$P/src/foo"; do file "$d/a.blz" folder; done
+apart; refused "a phantom dependency" N005; together
 
-# What stops a declared package isn't passed over for a folder, and the message gives the folder's line.
-manifest app 'foo = "1.0.0"' > "$P/blitz.toml"; rm "$P/blitz.lock"
-refused "a package that isn't installed" "N003"
-refused "a package that isn't installed" '(The file beside this one is `import "./foo/a.blz"`.)'
-locked foo > "$P/blitz.lock"; mv "$P/.blitz/pkg/foo-1.0.0" "$TMP/kept"
-refused "a package that is gone from the cache" "N004"
-
-# The package's folder may be a link: what it imports is asked of the project that installed it.
-manifest foo 'bar = "1.0.0"' > "$TMP/kept/blitz.toml"; locked foo bar > "$P/blitz.lock"
-file "$P/.blitz/pkg/bar-1.0.0/b.blz" bar; file "$TMP/kept/in/bar/b.blz" folder
-printf 'import "in/x.blz"\n\npub fn from_package() -> i64\n    return x()\nend\n' > "$TMP/kept/a.blz"
-printf 'import "../y.blz"\n\npub fn x() -> i64\n    return y()\nend\n' > "$TMP/kept/in/x.blz"
-printf 'import "bar/b.blz"\n\npub fn y() -> i64\n    return from_bar()\nend\n' > "$TMP/kept/y.blz"
-ln -s "$TMP/kept" "$P/.blitz/pkg/foo-1.0.0"
-every "a package whose folder is a link" package
-
-# A folder that the manifest names is the package as well.
+# A path dependency is a package like the others.
 file "$TMP/lib/a.blz" package; manifest foo > "$TMP/lib/blitz.toml"
 manifest app '' '[deps.paths]' 'foo = "../lib"' > "$P/blitz.toml"
-every "a folder stood in for a path dependency" package
+refused "a folder and a path dependency have the file" "$TWO"
+apart; every "a path dependency" package; together
+mv "$TMP/lib/a.blz" "$TMP/a.kept"; every "a file that the path dependency hasn't" folder; mv "$TMP/a.kept" "$TMP/lib/a.blz"
+# ... also where it is the folder itself.
+mv "$P/src/foo/a.blz" "$TMP/a.kept"; ln -s ../../foo/a.blz "$P/src/foo/a.blz"
+manifest app '' '[deps.paths]' 'foo = "foo"' > "$P/blitz.toml"
+every "the path dependency is the folder" folder
+rm "$P/src/foo/a.blz"; mv "$TMP/a.kept" "$P/src/foo/a.blz"
+
+# In an installed package the folder answers, for nobody can mend it there; its folder may be a link.
+apart; manifest app 'foo = "1.0.0"' > "$P/blitz.toml"; locked foo bar > "$P/blitz.lock"
+AT="$P/.blitz/pkg/foo-1.0.0"; manifest foo 'bar = "1.0.0"' > "$AT/blitz.toml"
+bar() { printf 'pub fn whose_bar() -> i64\n    return 1\nend\n\npub fn from_%s() -> i64\n    return 1\nend\n' "$2" > "$1"; }
+mkdir -p "$P/.blitz/pkg/bar-1.0.0" "$AT/bar"; bar "$P/.blitz/pkg/bar-1.0.0/b.blz" dependency; bar "$AT/bar/b.blz" own
+for round in folder link; do
+    for has in both own dependency; do
+        whose=own; [ "$has" != dependency ] || whose=dependency
+        printf 'import "bar/b.blz"\n\npub fn from_package() -> i64\n    return from_%s()\nend\n' "$whose" > "$AT/a.blz"
+        [ "$has" != own ] || mv "$P/.blitz/pkg/bar-1.0.0/b.blz" "$TMP/b.kept"
+        [ "$has" != dependency ] || mv "$AT/bar/b.blz" "$TMP/b.kept"
+        every "in an installed package (a $round) $has has the file" package
+        [ "$has" != own ] || mv "$TMP/b.kept" "$P/.blitz/pkg/bar-1.0.0/b.blz"
+        [ "$has" != dependency ] || mv "$TMP/b.kept" "$AT/bar/b.blz"
+    done
+    [ "$round" = link ] || { mv "$AT" "$TMP/kept"; ln -s "$TMP/kept" "$AT"; }
+done
+together
+
+# What neither the file's folder nor a package has is looked for in the working directory, as it always was: the one
+# place that goes by where the compiler runs, so another project's folder gives its own file there.
+manifest app > "$P/blitz.toml"; file "$P/util/u.blz" here; file "$O/util/u.blz" there
+sed 's/NAME/here/; s#foo/a#util/u#' "$TMP/form" > "$P/src/main.blz"
+way "$P src/main.blz"; [ "$RC" = 0 ] || bad "a file under the working directory isn't found" "$OUT"
+way "$O ../p/src/main.blz"; grep -q from_here <<< "$OUT" || bad "another project's working directory has no say any more: say so in IDIOMS, SYNTAX and FEATURES" "$OUT"
 
 # The manifest says the language line too.
 manifest app | sed 's/0\.13/0.99/' > "$P/blitz.toml"
