@@ -644,7 +644,8 @@ EOF
     faults="$(BUILDERS=plant lint_tree "$REPO")"
     nfault="$(printf '%s\n' "$faults" | grep -c '^red' || true)"
     nfn="$(printf '%s\n' "$faults" | awk -F'\t' '$1 == "red" { print $2 }' | sort -u | grep -c . || true)"
-    if [ "$nfault" -eq 0 ] || printf '%s\n' "$faults" | grep -qv '^red'; then
+    nmissed="$(printf '%s\n' "$faults" | grep -vc '^red' || true)"
+    if [ "$nfault" -eq 0 ] || [ "$nmissed" -ne 0 ]; then
         echo "self-test: FAILED — a fault in a builder of src/ that no site is refused for (GREEN), or none was planted:"
         printf '%s\n' "$faults" | grep -v '^red' | sed 's/^/    /'
         exit 1
