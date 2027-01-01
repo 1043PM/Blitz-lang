@@ -420,6 +420,22 @@ for what, (files, prints) in WITH_TEMPLATE.items():
     if got != ("accepted", prints + (0,)):
         BAD.append(f"{what}: {got}, not {prints}:\n{said}")
 
+# A function that the type has is a declaration of its name, and so is a template: whichever is `pub`, and
+# first in the text, the two don't stand in one module, nor in the root.
+HAS = {
+    "a method": ("protocol Sized\n    fn it(self: *Self) -> i64\nend\n{t}struct Doc\n    n: i64\nend\nimplement Sized for Doc\n    fn it(self: *Doc) -> i64\n        return 300\n    end\nend\n", "it", "a.it()", "E_DUP_FN"),
+    "a derived function": ("@derive(Equal)\n{t}struct Doc\n    n: i64\nend\n", "equal", "a.equal(&a)", "E_DUP_GENERATED"),
+    "an event": ("{t}machine Doc\n    state On\n    state Off terminal\n    on stop: On -> Off\nend\n", "stop", None, "E_DUP_GENERATED"),
+}
+for what, (decl, rest, use, code) in HAS.items():
+    for t, o in itertools.product(("", "pub "), repeat=2):
+        twice = o + f"generic fn Doc_{rest}<T>(x: T) -> i64\n    return 50\nend\n"
+        for text in (decl.format(t=t) + twice, twice + decl.format(t=t)):
+            for files in module(text, "    mut a = Doc { n: 3 }\n" + f"    println({use})\n" if use else "    println(1)\n"):
+                got, said = program(files)
+                if got != ("refused", (code,)):
+                    BAD.append(f"{what} of a {t}type and a {o}template of its name: {got}, not {code}:\n{said}")
+
 # ── 8. A dot of a private type, for a function that another module declares ──
 # (its text, a member of its own and what that prints)
 OWN_KIND = {
@@ -441,6 +457,14 @@ for kind, (decl, own, prints) in OWN_KIND.items():
             got, said = program(files)
             if got != ("accepted", want + (prints, 0)):
                 BAD.append(f"a private {kind} `{name}` and functions of its name's from an import, in {where}: {got}, not {want + (prints,)}:\n{said}")
+    # Whatever types of that name the program's other modules have, and for a file of the prelude, which needs no import.
+    for name, head, uses, far, want in (
+            ("Path", STD, 'Path.join(ambient, "a", "b"); "a" |> Path.join(ambient, "c"); Path_basename(ambient, "a/d")', "pub struct Path\n    z: i64\nend\n", ("a/b", "a/c", "d")),
+            ("File", "", 'File.exists(ambient, "/no/such") ?? true; File_exists(ambient, "/no/such") ?? true', "pub struct Aside\n    z: i64\nend\n", ("false", "false"))):
+        body = "".join(f"    println({u})\n" for u in uses.split("; ") + [own.format(P=name)])
+        got, said = program(module(head + decl.format(P=name), body, "", far + "pub fn far_away()\n    println(99)\nend\n")[0])
+        if got != ("accepted", want + (prints, "99", 0)):
+            BAD.append(f"a private {kind} `{name}` and functions of its name's from std/, beside another module's types: {got}, not {want + (prints,)}:\n{said}")
     # One that the file doesn't import, and one of the module's own first.
     for where, files in zip(("a module", "the root"), module(decl.format(P="Path"), '    println(Path.join(ambient, "a", "b"))\n')):
         got, said = program(files)

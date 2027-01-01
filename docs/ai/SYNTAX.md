@@ -4112,8 +4112,8 @@ where a type stands, a value where one is read or called):
 
 `v.m()` and `T.m()` are the function `T_m`, by the same three steps, and a constant or
 a type of that name is passed over: `Path.join(…)`
-beside a private `struct Path` is the imported `Path_join`, unless a `pub` type `Path`
-of another module has it. A private declaration of another module, the root's too, is
+beside a private `struct Path` is the imported `Path_join`, whatever types other modules
+have. A private declaration of another module, the root's too, is
 never among the answers: a name that only such a one has is `E_PRIVATE`.
 
 Nothing a reader sees names the C spelling: diagnostics, the program's own text
@@ -4124,7 +4124,9 @@ rows of `blz cert` — it writes `<module>/<name>` (`net/http/helper`). Within o
 module the names are one space, `pub` and private alike: a name declared twice
 there is `E_DUP_FN` / `E_DUP_VAR` / `E_DUP_TYPE`, one that a type has already is
 `E_DUP_MEMBER` or `E_DUP_GENERATED`, and a function that stands in for a type's
-helper has the helper's signature (`E_STANDIN_SIG`). Which two may stand together
+helper has the helper's signature (`E_STANDIN_SIG`). A generic function is a
+declaration of its name too: beside a method, an event or a function that a deriver or a
+resource makes, `generic fn Doc_equal<T>` is refused like a plain one. Which two may stand together
 doesn't depend on the module, with these exceptions:
 
 - A private `Doc_toString`, `Doc_equal`, `Doc_hash`, `Doc_destroy` or `Doc_close` of a
@@ -4135,7 +4137,8 @@ doesn't depend on the module, with these exceptions:
   one of the runtime's (`File`, `StringBuilder`), an instance's (`Vec_i64`) — is
   refused in the root, whose names are C names as they are written. A private
   declaration of any other module can have it, for its C name is its own.
-- A call `Doc_alloc(x)` beside both a `struct Doc` and a `generic fn Doc_alloc<T>` is
+- The allocator is the one function of a type that a generic function may stand beside.
+  A call `Doc_alloc(x)` beside both a `struct Doc` and a `generic fn Doc_alloc<T>` is
   the template's in a module where one of the two is `pub` and the other isn't. In
   the root, and where both are alike, a call that could be the allocator's is
   refused too: write `Doc_alloc<i64>(x)`, which is the template's everywhere.

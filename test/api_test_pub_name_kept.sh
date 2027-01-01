@@ -120,7 +120,7 @@ told("and by its name from the root", {"d1/m.blz": MOD + GO, "main.blz": MAIN.fo
 told("another module's member of a type of the same name", {
     "d2/m.blz": "pub struct Load\n    k: i64\nend\npub fn Load_all() -> i64\n    return 5\nend\n",
     "d1/m.blz": 'import "../d2/m.blz"\n' + MOD.replace("pub fn Load_all() -> i64\n    const l = Load { n: 3 }\n    return l.n\nend\n", "") + GO,
-    "main.blz": MAIN.format("")}, ["E_TYPE_UNRESOLVED", "E_UNKNOWN_FN"])
+    "main.blz": MAIN.format("")}, ["accepted"])
 for call in ("take<i64>(1)", "take(1)"):
     told(f"`{call}` from the root", {"d1/m.blz": MOD + GO, "main.blz": MAIN.format(f"    println({call})\n")}, ["E_PRIVATE"])
 told("a name that nothing declares and begins as a private generic's", {"d1/m.blz": MOD + GO, "main.blz": MAIN.format("    println(take_at(1))\n")}, ["E_UNKNOWN_FN"])
@@ -239,11 +239,11 @@ for own in MEMBER:
                 "d1/m.blz": imports + "pub fn go() -> i64\n" + calls + "    return 1\nend\n",
                 "main.blz": 'import "d1/m.blz"\nimport "x/m.blz"\nimport "y/m.blz"\nfn main()\n    x()\n    y()\n    println(go())\nend\n'}
         for where, files in places.items():
-            if own == "method of an implement" and other not in ("fn", "const", "generic struct", "protocol"):
-                continue  # (A type is told of by the C compiler, and a generic function in one order only, as in the root.)
+            if own == "method of an implement" and other in ("struct", "enum", "union"):
+                continue  # (A type is told of by the C compiler, as in the root.)
             c, said = compiled(files)
             codes = set(re.findall(r"Error at [^\n]*?:\d+: (\w+)", said))
-            if other in ("generic struct", "protocol") or other.startswith("generic fn"):
+            if other in ("generic struct", "protocol") or own == "allocator" and other.startswith("generic fn"):
                 # (It has no symbol of its name, and stands beside the type's in the root too.)
                 if codes:
                     BAD.append(f"the {own} of a type and a {other} of its name, {where}: they are two things, and it says:\n{said}")

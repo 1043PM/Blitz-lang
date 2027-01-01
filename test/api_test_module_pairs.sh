@@ -121,7 +121,7 @@ def refused(ty, m, k):
     if (ty, m) in OWED:
         return k != "stand-in"
     if made(ty, m) and m != "alloc":
-        return k not in TPL | {"generic struct"} and not (ty == "struct implement" and k in TY)
+        return k != "generic struct" and not (ty == "struct implement" and k in TY)
     if ty in STRUCT and m in ("alloc", "equal", "hash", "toString", "clone") and k in FN:
         return k != "stand-in"
     return made(ty, m) and k in TY | {"const"}
@@ -142,7 +142,7 @@ def who(ty, m, k, form, args, first=""):
         # (A constant or a type is no function of the other module's type.)
         return "T"
     if k in TPL and has:
-        # A template beside a function that the type has: it answers the calls that fit it alone.
+        # A template beside the allocator that the type has, or a function of a type of another module: it answers the calls that fit it alone.
         return "T-" if first == "type" else "O-"
     if first == "type" and has:
         return "T" if args == "t" else "-"
@@ -162,7 +162,7 @@ def expected(rooted, where, ty, m, k, tp, op):
     if where == "the type far":
         # (A stand-in for the cleanup that the other module's type is owed.)
         return owed and not (op and k == "stand-in") or tp and op and clash, "declaration", bool(tp)
-    return owed or tp and op and (clash or ty == "struct implement" and k in TPL), "type", bool(op)
+    return owed or tp and op and clash, "type", bool(op)
 
 
 def answers(rooted, where, pair, form):
@@ -187,7 +187,7 @@ def answers(rooted, where, pair, form):
 # here beside an imported function of its name.
 def known(where, ty, m, k, form):
     if form == "refused":
-        return ty == "struct derive" and k in TPL or ty == "generic struct" and m == "alloc" and k in FN | TPL or where == "the other far" and m == "" and k in FN
+        return ty == "generic struct" and m == "alloc" and k in FN | TPL or where == "the other far" and m == "" and k in FN
     return k in TPL and (ty in STRUCT or made(ty, m) or m in ("toString", "alloc", "equal") or ty == "generic struct" and where == "the type far") or ty == "generic struct" and m == "alloc" and k in FN or k == "generic struct"
 
 
@@ -418,7 +418,7 @@ for rooted, where in WHERE:
             at = (where, ty, m, k) + ((tp, op) if where != "beside it" else ())
             if rooted:
                 ROOT[at] = letters
-            # (But for a template beside a function that the type has: the root refuses more of its calls.)
+            # (But for a template beside the allocator: the root refuses more of its calls.)
             for form, was in ROOT.get(at, {}).items() if not rooted and not (k in TPL and made(ty, m)) else ():
                 if letters[form] != was and was not in ("gcc", "stops"):
                     say(f"`{form}` is {letters[form]} ({p.said[form]}), and {was} in the root")
