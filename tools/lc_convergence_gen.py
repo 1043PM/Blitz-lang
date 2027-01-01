@@ -3097,7 +3097,8 @@ def scenario(row, forms=None, other=False):
             out = out + [opened.twin_free if opened and opened.twin == T and opened.twin_free else method(T, "reset()")]
         if beside == "overwritten":
             ls, e = make(P, kind, "direct", K, K)
-            out += ls + put(e)
+            # A Result that is written over before it is read is refused (E_UNUSED_RESULT), so the first one is dropped by name.
+            out += ls + ([f"_ = {x}"] if kind in ("result", "error") else []) + put(e)
         return out
 
     def early_twin():
