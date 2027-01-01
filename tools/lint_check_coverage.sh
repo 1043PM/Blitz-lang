@@ -1059,14 +1059,20 @@ end'
 # `case` arm, an or-alternative, `if const`, `while const`), and each could
 # miss the rule on its own. So every pattern position is asked every way a
 # pattern can name a member wrongly: its flat C spelling, and a member
-# the type does not declare. The control is the canonical `GridU.B`.
+# the type does not declare; and every kind of value that is of another type
+# than the one matched (#2056). The control is the canonical `GridU.B`.
 PDEFECTS="flat-variant:always:E_MEMBER_SPELLING:GridU_B
 flat-payload-variant:always:E_MEMBER_SPELLING:GridU_A
 flat-state:always:E_MEMBER_SPELLING:GridM_On
 flat-enum:always:E_MEMBER_SPELLING:GridE_X
 unknown-variant:always:E_UNKNOWN_MEMBER:GridU.Nope
 unknown-state:always:E_UNKNOWN_MEMBER:GridM.Nope
-unknown-enum:always:E_UNKNOWN_MEMBER:GridE.Nope"
+unknown-enum:always:E_UNKNOWN_MEMBER:GridE.Nope
+other-enum:always:T044:GridE.X
+other-state:always:T044:GridM.On
+other-const:always:T044:KNOWN
+other-number:always:T044:3
+other-null:always:T044:null"
 
 ppos() { printf '%s' "$2" > "$WORK/pat_pos_$1"; printf 'pat' > "$WORK/pat_slot_$1"; PPOSITIONS="$PPOSITIONS $1"; }
 PPOSITIONS=""
@@ -1281,8 +1287,10 @@ run_pos() {
                 # Does this position SUPPLY a type argument? Read off the
                 # template: a declared slot the hole is the whole value of
                 # (supplies_targ), the deduction source CLAUDE.md names first.
+                # The value is an i64 all the same, and a slot of another type
+                # refuses it for that.
                 if supplies_targ "$tmpl"; then
-                    expect="accept"
+                    if slot_takes "$slot" i64; then expect="accept"; else dcode="TYPE"; fi
                 fi
             elif [ "$dkind" = "ambient" ]; then
                 # Legal exactly where an ambient arena is in scope — and the

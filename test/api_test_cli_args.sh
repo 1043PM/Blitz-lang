@@ -218,6 +218,11 @@ printf '%s\n' "$STALE" > "$STUB/build/test_c/cli_args_b.single.c"
 OUT="$(BLITZ_HOME="$STUB" "$STUB/blitz.sh" run cli_args_b.blz 2>&1)" && fail "stub: blz run exited 0" "$OUT"
 grep -qF "STALE PROGRAM" <<< "$OUT" && fail "stub: blz run linked C the compiler never wrote" "$OUT"
 grep -qF "wrote no C" <<< "$OUT" || fail "stub: blz run did not say the compiler wrote nothing" "$OUT"
+# With --json that is a document, from build/blz_run and from the script alike.
+OUT="$(BLITZ_HOME="$STUB" "$STUB/blitz.sh" run cli_args_b.blz --json 2>/dev/null)" && fail "stub: blz run --json exited 0" "$OUT"
+python3 -c 'import json, sys; assert "wrote no C" in json.loads(sys.argv[1])["error"]' "$OUT" || fail "stub: blz run --json gave no document saying that the compiler wrote nothing" "$OUT"
+OUT="$(BLITZ_HOME="$STUB" "$STUB/blitz.sh" run cli_args_b.blz --json --target=wasm32-wasi 2>/dev/null)" && fail "stub: blz run --target --json exited 0" "$OUT"
+python3 -c 'import json, sys; json.loads(sys.argv[1])' "$OUT" || fail "stub: blz run --target --json gave no document" "$OUT"
 
 OUT="$(BLITZ_HOME="$STUB" "$STUB/blitz.sh" test cli_args_b.blz 2>&1)" && fail "stub: blz test exited 0" "$OUT"
 grep -qF "STALE PROGRAM" <<< "$OUT" && fail "stub: blz test linked C the compiler never wrote" "$OUT"

@@ -444,8 +444,15 @@ and one walk judges the pair.
 255` and `const b: u8 = BYTE_MAX` (a `const BYTE_MAX: i64 = 255`) are legal
 because 255 fits, and `const b: u8 = 300` is **`E_CONST_RANGE`**. A constant
 expression that overflows is `E_CONST_RANGE` wherever it is — a local
-`const x: i64 = 9223372036854775807 + 1` included. An untyped constant expression is evaluated exactly and only its
-result has to fit (the rule Go uses for constants).
+`const x: i64 = 9223372036854775807 + 1` included. An expression of literals has one exact value, in a body as at the
+top level, and only that value has to fit where it goes (the rule Go uses for constants): `(1 << 63) - 1` is an `i64`.
+Its type is that of the place: the slot, or the other operand, so `x < 18446744073709551615 - 1` is a comparison of two
+`u64` on a `u64`, and `x + (1 << 3)` an addition of two `u8` on a `u8`. Where no place gives one, it is an `i64`, or a
+`u64` where only that holds it. A value is worked out in up to 512 bits. An operation on a const
+that has a type is performed in it: after `const N: u8 = 200`, `N * 2` is
+`E_CONST_RANGE`, into an `i64` too. Two that have types are computed in the wider
+one, the unsigned one where they are as wide, and one that it doesn't hold, as -5
+in a `u64`, is **`E_MIXED_SIGN`**.
 
 **Mixed signedness.** An arithmetic, bitwise or comparison operator whose
 integer operands meet in a type that cannot hold both is **`E_MIXED_SIGN`**: a
@@ -728,36 +735,36 @@ const SMALL: u8   = 300                  // E_CONST_RANGE — max magnitude 255
 const NEG: u32    = 0 - 5                // unsigned holds no negative values
 ```
 
-An unannotated `const` defaults to `i64`, so `const X = 0xFFFFFFFFFFFFFFFF`
-needs an explicit `: u64`.
+An unannotated `const` is an `i64`, or a `u64` where only that holds its value:
+`const X = 0xFFFFFFFFFFFFFFFF` is a `u64`, as it is in a body.
 
-Const-expression **arithmetic** folds as 64-bit patterns under the declared
-type's signedness, so the whole range is reachable and overflow is a diagnostic
-rather than a wrapped value:
+The **arithmetic** of literals is exact, whatever a step on the way gives, and the
+value is judged once, in the declared type:
 
 ```blitz
 const HIGH_BIT: u64  = 1 << 63                       // 9223372036854775808
 const TOP_BYTE: u64  = 0xFF << 56
 const LOW: u64       = 0xFFFFFFFFFFFFFFFF & 0xFF     // 255
 const LOGICAL: u64   = 0xFFFFFFFFFFFFFFFF >> 32      // logical shift
-const ARITH: i64     = (0 - 16) >> 2                 // -4, sign preserved
+const ARITH: i64     = (0 - 16) >> 2                 // -4, rounds down
+const TOP: i64       = (1 << 63) - 1                 // 9223372036854775807
 ```
 
-Overflow is a diagnostic, not a wrapped value:
+A value that the type does not hold is a diagnostic, not a wrapped value:
 
 ```blitz,fails
 const XOVER: i64 = 9223372036854775807 + 1   // E_CONST_RANGE
 const BNEG: u32  = 0 - 5                     // unsigned holds no negatives
-const SWIDE: u64 = 1 << 64                   // shift must be < 64
+const SWIDE: u64 = 1 << 64                   // E_CONST_RANGE: 2^64 is not a u64
 const SSIGN: i64 = 1 << 63                   // E_CONST_RANGE: 2^63 is not an i64
 const QMIN: i64  = (0 - 9223372036854775807 - 1) / (0 - 1)   // E_CONST_RANGE
 ```
 
-`& | ^` produce the same bits either way; `+ - *` and `<<` overflow by the
-declared type's range (a `<<` that shifts a set bit out — in a signed const the
-sign bit included — is an overflow, `1 << 63` is fine as a `u64` and not as an
-`i64`); `/`, `%`, `>>` and the ordering comparisons follow the declared type —
-so `>>` is arithmetic on a signed const and logical on an unsigned one.
+`/` and `%` round towards 0, `>>` rounds down, and `& | ^` are those of the two's
+complement, as they are at every width. So no answer depends on a sign that a
+literal does not have: `-1 < 18446744073709551615` is true. An operation with a
+typed const in it is performed in that type, where a count has to be under its
+width.
 
 ### Runtime integer arithmetic — the default, and the two forms that change it
 
@@ -859,7 +866,7 @@ parentheses*:
 An operation has **the type of its operands**, and is checked or reduced at
 that width — `a + b` on two `u8` is a `u8` addition, checked in 8 bits, never in
 C's promoted `int`. An untyped literal adapts to the typed side (`x + 1` on a
-`u8` is a `u8` addition).
+`u8` is a `u8` addition), and so does an expression of literals (`x + (1 << 3)`).
 
 **Why a shift by the width is `0` under `wrapping`, not a masked count.**
 `wrapping` is defined in one sentence — *the exact result, reduced modulo
@@ -2348,7 +2355,26 @@ a binding that is never read consumes nothing. The rule is the binding's own:
 a `const`/`mut` declaration (a destructured field included) or a `match` arm's
 binding whose type is a Result — `Result<void>` like any `Result<T>` — and whose
 name is never read as a value in its scope. Assigning to it is a write, not a
-read. The count is flow-insensitive: one read anywhere in scope satisfies it.
+read.
+
+Each write is asked too: a Result that a call gave and that no path reads before its name is
+written again, or ends, is `E_UNUSED_RESULT` at the write, with the line that drops it. A call
+that was handed something with a Result in it is not asked, for what it gives can be a copy
+(IDIOMS "`Result<T>` consumption").
+
+```blitz,fails
+fn save(n: i64) -> Result<void>
+    if n > 2 return Error(NumberError.OutOfRange, "too many") end
+    return Ok()
+end
+
+fn main() -> i64
+    mut r = save(5)                  // ❌ E_UNUSED_RESULT: line 8 writes over it
+    r = save(1)
+    if r.ok return 0 end
+    return 1
+end
+```
 
 ```blitz,fails
 fn divide(a: i64, b: i64) -> Result<i64>
@@ -2782,6 +2808,23 @@ The underscore spelling `Color_Red` is the emitted C name, not Blitz: it is
 **`E_MEMBER_SPELLING`**, naming `Color.Red`. A member the enum does not declare
 (`Color.Nope`) is **`E_UNKNOWN_MEMBER`**.
 
+An enum flows into an integer's slot and compares with an integer. The other way, a constant
+that is no member's value is **`E_INT_CONVERT`** in every slot of the enum's type, a template's `T`
+among them. `checked(n)`, a Result, compares an integer with the members and is
+an Error where it is none of them: an integer that nothing asked still flows in, and line 0.14
+refuses it (#2055).
+
+```blitz
+enum Volume
+    Low
+    High
+end
+
+fn volume_of(n: i64) -> Volume
+    return checked(n) ?? Volume.Low
+end
+```
+
 ---
 
 ## 10. Tagged Unions
@@ -3039,7 +3082,7 @@ Exhaustiveness rules:
 - Struct patterns that compare a field, at any depth, cover the struct between them only by the members of its enum fields and the states of its machines: `case Lamp { mode: Mode.Off } =>` with `case Lamp { mode: Mode.On } =>`, or an arm for each combination of two fields. A machine's value, and a composition's, are matched and covered in the same way: `case Door { state: Door.Open } =>` with an arm for each other state. Where the arms name members of so many fields that their combinations are too many to look through, the message says so, and the `match` needs its `case _`. A number or a string compared leaves the rest open. A pattern that only binds (`case Point { x, y } =>`) takes every value, as `case _` does; a field given `_` is not asked.
 - What the other arms leave out and needs nothing done is an empty last arm, `case _ =>`. A null check is an `if`: `if p == null … end`.
 
-A pattern holds values and names, and nothing that runs: a call, an f-string, `?`, an element `v[i]` in a field is **`E_PATTERN_CALL`**. Bind the field and ask in the guard: `case Point { x } if x == least() =>`.
+A pattern holds values and names, and nothing that runs: a call, an f-string, `?`, an element `v[i]`, in an arm or a field, is **`E_PATTERN_CALL`**. Bind the field and ask in the guard: `case Point { x } if x == least() =>`.
 
 What an arm binds is made once, before its guard: the guard and the body read the same names. The match is on the value it was given: a guard that writes the scrutinee changes neither what its arm bound nor what the arms after it are asked of.
 
@@ -3054,6 +3097,21 @@ Codegen shape:
 - Struct bindings → emitted as `__auto_type <name> = scrutinee.<field>;` after the `if {` opens.
 
 Rest `..`, `@` binding, and string/f64 range patterns are **by design, not gaps**: a struct pattern already ignores unlisted fields (`case Point { x: 0 }` matches a 3-field Point without testing `y`/`z` — Blitz patterns are non-exhaustive, so `..` is never required), and to name the whole scrutinee you bind it before the match (`const p = expr` then `match p`). Adding either would be a redundant second way (Golden Rule #6). **Range patterns stay integer-only**: Rust *removed* float patterns (NaN/precision footgun) and no mainstream language has string-range patterns. The canonical form is a **guarded wildcard arm** — `case _ if String_cmp(s, "a") >= 0 and String_cmp(s, "n") < 0 =>` for strings (`String_cmp`: lexicographic memcmp semantics, `std/string.blz`), `case _ if score >= 0.9 =>` for floats. See [test/test_string_cmp.blz](../../test/test_string_cmp.blz).
+
+What a value pattern may be, in an arm and in a struct pattern's field:
+
+| Pattern | Stands on a value of |
+|---|---|
+| a whole number, a const that is one | an integer that can hold it; an enum; a float |
+| a fraction, a const that is one | a number (beside an integer it is no equal, as with `==`) |
+| `K.A`, a member | the enum `K`; a number |
+| `M.On`, a state | the machine `M`'s state; a number |
+| `"text"`, a string const | `string` |
+| `true`, `false`, a bool const | `bool` |
+| `null` | a pointer |
+| `lo ..= hi` (an arm alone) | an integer |
+
+A pattern is judged as the right operand of the `==` that its arm makes: **`T044`** for a type that never equals the value's or that `==` isn't defined on (**`T055`** where an arm's value is a pointer or a struct), **`E_CONST_RANGE`** and **`E_MIXED_SIGN`** as for any two integers. A range's bounds are asked the same of `>=` and `<=`. In a field a bare name is a binding, a top-level const's name too (as in `Ok(MAX)`), and it takes every value: ask in the guard, which reads every name that the arm binds, `case Point { x } if x == MAX =>`. A name alone in parentheses, `{ a: (n) }`, is refused: it is no comparison, and no plainer binding. `U.X(v)`, `Ok(v)` and `Error(e)` are arms, not a field's test: **`E_PATTERN_CALL`**; bind the field and `match` it.
 
 A range written with an operator Blitz's patterns do not have — `case 400 ... 499` (Swift, Ruby, GCC), Rust's exclusive `case 400 .. 500`, Pascal's `case 400 to 499` — is **`E_RANGE_PATTERN`**, naming `case 400 ..= 499 =>`.
 
@@ -6370,7 +6428,7 @@ end
 |---|---|---|
 | `E_GLOBAL_MUT` | `mut` at top level | `"global mutable state is rejected by design. State lives in an arena-owned struct passed through parameters — a global \`mut\` would be invisible to the effect system and unsafe under spawn."` |
 | `E_CONST_CYCLE` | initializer references itself (directly or transitively) | `"circular reference detected evaluating const '…'. Const initializers may not form a cycle."` |
-| `E_CONST_NOT_COMPTIME` | function call, or non-const sub-expression in initializer | `"only literals, global const names, and arithmetic/bitwise/comparison operators are allowed in top-level const initializers. Move the computation into a fn, or inline the literal."` |
+| `E_CONST_NOT_COMPTIME` | function call, or non-const sub-expression in initializer | `"only literals, members of an enum, global const names, and arithmetic/bitwise/comparison operators are allowed in top-level const initializers. Move the computation into a fn, or inline the literal."` |
 
 ### Anti-canonical
 

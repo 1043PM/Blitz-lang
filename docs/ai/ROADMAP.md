@@ -92,6 +92,14 @@ right form. A wrong one is mended in this line, even where a program with it ran
 - **`result` in an `ensure` is the returned value in every module** (#2174). In a module with a private
   `const result` of its own it was that constant, so a false clause passed there and stops now.
 
+**What `0.13.3` mends:**
+
+- **A Result that is written over before anything reads it is lost, and refused** (`E_UNUSED_RESULT`,
+  #2263), as one that nothing reads is: `mut r = save(5)` … `r = save(1)` … `r?` passed the failure of
+  `save(5)` in silence. So is one whose name ends first, in a loop's turn too. Read it before, or write
+  `_ = r`. A write that is read on one path only is accepted, and so is a copy, or what a call gives that
+  was handed something with a Result in it (#2286).
+
 **`0.13.2` is the first version released from this repository.** Its language is that of `0.13.1`: a program means the
 same in both. `v0.13.1` is a tag with no release, because its check failed on GitHub's machine, in a test that took the
 order of a folder's names for granted. A release tag is never moved ([09_github.md](skills/09_github.md)).
@@ -234,12 +242,53 @@ refused too: what is judged is the form.
   call: `bool` for a `_Bool`, and for a parameter that is an enum `u32`, or `i32` where a member is negative. A program
   that only passed values which fit ran right, and is refused too. And where the C compiler gives no answer the program isn't
   built either (`E_EXTERN_UNJUDGED`), which is so with a `BLITZ_CC` that adds a `-w`: take it out.
+**What the patch after `0.13.2` mends.** As in `0.13.1`, some of these programs ran right, and what is judged is the form.
+
+- **A constant that no member has goes into no enum's slot** (`E_INT_CONVERT`, #2055): `const k: Kind = 7`
+  held 7, and `-1` held 4294967295. Write the member. A float is `T047` there, as in an integer's slot: `1.9`
+  was cut to the member 1. No `wrapping` makes a member either, whatever is in it: `wrapping(k + 5)` held 6.
+  Write `checked(k + 5)`, which asks the members.
+- **An enum's value is its member's number in every operator** (#2055): C compares and computes an enum as an
+  unsigned number, so `k > n` was false for a local `k` and an `n` of -1, and `k | n` was 4294967295. A member is
+  a constant at the top level now: `const LAST = Kind.B`.
+- **A top-level const has the type that it is declared with** (#2055): `const FIRST: Kind = 1` was an `i64`, and
+  printed `1` where one in a body prints the member. A `char` was one too, and what is made of either, and
+  `const Y = X << 1` on a `u8`. `const C: char = 200` is `E_CONST_RANGE`, at the top and in a body: a `char`
+  holds -128 to 127, and 200 was -56. A `char` const beside a `u8` is `E_MIXED_SIGN`, as in a body: declare it `u8`.
+- **An operation on a top-level const is performed in the type of its operands** (`E_CONST_RANGE`, #2055), as one on a
+  local is, which stops: after `const N: u8 = 200`, `const M: i64 = N * 2` was 400. Declare `N` an `i64`. A `u64`
+  was read as signed there where the new const had no annotation, so of the greatest one `W / 2` was 0. And
+  `wrapping(N + 100)` and `checked(N + 100)`, which were refused, are what they are on a local.
+- **Two constants meet in a type that holds both** (`E_MIXED_SIGN`, or `E_CONST_RANGE` for a number without a
+  type; #2055): with `OFF: i64 = -5` and `LEN: u64 = 10`, `const HIT: bool = OFF >= LEN` was true, and `OFF / LEN`
+  1844674407370955161. Declare the two as `i64`. The operation is refused also where its result was right.
+- **An expression of literals has one exact value**, in a body as at the top level (#2055), and its type is that of
+  the place where it goes: `5 > -9223372036854775808` was false in a body. A program that compiled changes in these
+  ways. Beside a narrower value a shift of literals is of that type, as a lone literal is, under every
+  operator: `c + (1 << 6)` on a `u8` of 200 stops, as `c + 64` does, where it was 264, and `n - (1 << 3)` on a `u32`
+  of 3, which was -5; `const w: i64 = c + (1 << 6)` is `E_WIDENED_OP`; and one that the type does not hold is
+  `E_CONST_RANGE`, in `c | (1 << 8)`, `n < (1 << 40)` and `n & (1 << 31)` on an `i32` alike. For the wide result,
+  widen the value first (`const d: i64 = c`, then `d + (1 << 6)`).
+  `v.iter().fold(1 + 2, fn(a, b) return a / 2 end)` into an `f64` is worked out in `f64`, as `fold(3, …)` is, and was
+  in `i64`. So its `%`, which was 3 for `fold(10 + 1, …)`, is `T044`. And a template's instance whose type does not
+  hold the constant beside it is refused, as `x < 18446744073709551615 - 1` on an `i64`. And a number that no integer
+  type holds is refused wherever no float takes it: `println(18446744073709551616)` printed 0. So is
+  `max(18446744073709551615 - 1, 3)`, whose `T` is the `i64` of the 3, and which was 3: write `max<u64>(…)`.
+- **A pattern is judged as the right operand of a `==`** (`T044`, `E_CONST_RANGE`, `E_MIXED_SIGN`,
+  #2056): another enum's member is refused, in an arm and in a struct pattern's field.
+  What `==` takes compiles: `case 3` on a `u64` or an `f64`, which was refused.
+  `true`, `false` and `null` in a field are compared (#2250), and a name alone in parentheses there,
+  `H { f: (n) }`, is refused: `case (n)` compares, and that one bound `n`.
+- **An arm's own pattern holds nothing that runs** (`E_PATTERN_CALL`): the end of a range, `case 1 ..= most() =>`,
+  and an element, `case (v[0]) =>`, ran, where `case (most()) =>` and a field's `(v[0])` were refused. Ask in a guard.
 
 What is wrong is mended in this line's patches (`09_github.md`, "The language line"). Line 0.14 is
 opened by the first right form that is retired, or the first mend that has to change a frozen entry of
-`std/`. Three wait for it, since each asks another form of programs that are right: one release of each
-handle of a program's own types (#1954), writes judged by the place that they reach (#1892), and an
-enum's value that is always written as one of its members (#2055), where `const k: K = 1` runs today.
+`std/`. Four wait for it, since each asks another form of programs that are right: one release of each
+handle of a program's own types (#1954); writes judged by the place that they reach (#1892); an
+enum's value that is always written as one of its members (#2055), where `const k: K = 1` runs today;
+and a top-level const's name in a field or in `Ok(…)` of a pattern (#2056), where `H { f: MAX }` binds a
+new `MAX`, which takes every value.
 
 Line 0.12 was frozen for the `v0.12.0` release (2026-12-27; opened 2026-12-11, #1161). **What
 0.12 broke:**
@@ -287,12 +336,17 @@ entry to "Closed slugs" below in the same commit.
   train's image has no 32-bit C library until its gate installs one, so the units cannot be compared
   there by hand. Closing it: give the image the multilib package, let the two calls in the lint be
   asked like the others (drop the empty `BLZ_PCH_USED=` and `BLZ_PCH_UNITS=`), and record its rows.
-- `DEBT(hints-not-followed)` (`test/api_test_hints_followed.sh`): 79 refusals have their text read, and
-  each form that it names written and compiled. The test looks at the texts of `src/` with a form in
-  backticks that stand on a line which names a hint or a fix, or in a function named for one: 268, of which
-  210 have no such row, so one of them may name what the compiler refuses. It doesn't look at every
-  advice: about 1,960 other texts have something in backticks, and at least 330 of those say what to
-  write. Closing it: every text with a form in backticks has a row, or gives no advice, and the count goes.
+<<<<<<< ours
+- `DEBT(hints-not-followed)` (`test/api_test_hints_followed.sh`): 81 refusals have their text read,
+  and each form that it names written and compiled. The test looks at the texts of `src/` with a
+  form in backticks that stand on a line which names a hint or a fix, in a function named for one,
+  or in the hint that a call hands over: 293, of which 227 have no such row, so one of them may
+  name what the compiler refuses. 50 of the typechecker's calls hand over a hint by a name that
+  doesn't say it is one (codegen's hand over none), and what those hold is not looked at. Nor is
+  every advice: about 1,960 other texts have something in backticks, and at least 330 of those say
+  what to write. Closing it: every text with a form in backticks has a row, or gives no advice, and
+  both counts go.
+>>>>>>> theirs
 - `DEBT(owner-marks-unjudged)` (`src/parser.blz`, `ASTAnnex`): `@owner`, `@owner(noclone)`,
   `@takes(p)`, `displace` and std/'s `__move_out` are parsed and recorded, and no check reads the
   record, so a program that marks a container `@owner` is not yet held to one holder. Closing it is
