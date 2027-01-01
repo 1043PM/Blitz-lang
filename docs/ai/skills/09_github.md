@@ -516,12 +516,18 @@ for it compiles on every later compiler of it, unless it has a wrong form that a
   one is a break, and so is a private function of `std/` bound to C (`E_FFI_REDECL`), a macro of
   `lib/` (`T046`), a keyword: `tools/std_names.py` reads the new names off the difference with
   the line's first tag, and asks the compiler which of them a program can't declare. What a frozen
-  line can have more is a new module, a private function in Blitz, and one bound to C whose name
+  line can have more is a new module (below), a private function in Blitz, and one bound to C whose name
   begins with `__`, which no program can write (`E_RESERVED_NAME`). The change that freezes a line
   has no tag to compare with, and the check says that it judged no names; one on top of it is
   refused until the tag is there. The gate and the merge train fetch it by its name
   (`tools/std_surface.sh --fetch-tag`); a train that starts before the release has made it stops
   without judging anyone, and has to be run again.
+- **A new module takes one name from programs: its path.** A program that has a `std/geo.blz` of its
+  own and imports it as `std/geo.blz` is `E_IMPORT_TWO_FILES` from the version whose library has
+  that module. The message gives the line to write, `./std/geo.blz`, and no later module changes
+  what that line means. An installed package's own `std/geo.blz` stays the package's, without a
+  word, for nobody can mend it there. So a module more is no break of a frozen line, and its ROADMAP entry says
+  which path it takes. On line 0.14 a bare `std/…` names the library alone, and nothing is taken.
 - **A line under construction may break.** When `Blitz_version()` has moved past the
   baseline's line (`line 0.14`, `baseline 0.13`), breaks are what the line is for;
   the check counts the baseline entries that are gone or changed and passes. The line stays

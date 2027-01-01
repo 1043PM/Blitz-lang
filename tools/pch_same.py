@@ -33,6 +33,7 @@ the checkout and the units mounted at the paths they have here:
     tools/pch_same.py --only shadow,ptr-grid ...       # some gates alone
     tools/pch_same.py --check | --used FILE | --self-test
 """
+# own tree: every gate is started by blitz.sh, which names it.
 import argparse
 import datetime
 import os

@@ -415,21 +415,26 @@ its AST into the current program. A shared `parsed_files` set, keyed on the
 no separate cycle-error pass — while every `import` still leaves an edge in the
 importing file's own declaration stream, which is what its scope is read from.
 
-**Path resolution.** `import "X"` tries four roots in order, first hit wins:
+**Path resolution.** `import "std/X"` is the library's module of that name
+(`Parser_std_import`; [SYNTAX.md §16](SYNTAX.md) has its rules for a program with a file of that
+name). Any other `import "X"` tries four roots in order, first hit wins:
 
 1. **Source-relative** — `<dir(importing-file)>/X`. Default for project-local
-   helpers; no CWD dependency.
-2. **Package root** — when `X`'s first segment matches a package name
-   in `blitz.lock`, resolves to `.blitz/pkg/<name>-<locked-version>/<rest>`. A
-   locked package name beats an incidental CWD directory of the same name
-   (dependency-confusion guard).
+   helpers; no CWD dependency. `E_IMPORT_TWO_FILES` where a declared package has
+   another file of that name (`Parser_other_file`), except in an installed package.
+   The same for a CWD directory that went before the package up to `0.13.2`.
+2. **Package root** — when `X`'s first segment names a package, resolves to
+   `.blitz/pkg/<name>-<locked-version>/<rest>`, or to the path of a path
+   dependency. It goes before a CWD directory of the same name
+   (dependency-confusion guard). `N005` for a name that the lock alone has.
 3. **CWD-relative** — `X` as written. Matches the Blitz repo's own self-imports
    when invoked from the repo root.
-4. **`$BLITZ_HOME`-relative** — `<$BLITZ_HOME>/X` when the env var is set. Lets
-   stdlib imports work from any user project without `cd`-ing into the Blitz
-   checkout.
+   The one root that goes by where the compiler runs.
+4. **`$BLITZ_HOME`-relative** — `<$BLITZ_HOME>/X` when the env var is set and `X`
+   has no `.` or `..` in it.
 
-Roots 1/3/4 are `Parser_resolve_import_path`; the package root is
+`Parser_import_resolution` is the one place that decides, and a copy of a module of the
+library is the library's file by any root (`Parser_module_itself`). The package root is
 `Pkg_resolve_import` ([src/pkg.blz](../../src/pkg.blz)), which walks up from the
 importing file to the nearest `blitz.toml` (CWD-free project-root discovery) and
 emits `N003`/`N004`/`N005`/`N006` for a declared-but-uninstalled dep, a stale

@@ -13,6 +13,7 @@
 # can see from inside.
 set -uo pipefail
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+export BLITZ_HOME="$REPO"
 . "$REPO/tools/cflags.sh"     # BLZ_CSEM: flags every compile of emitted C carries
 BLITZC="${1:-$REPO/build/blitzc}"
 [ -f "$REPO/build/blitzc.exe" ] && BLITZC="$REPO/build/blitzc.exe"

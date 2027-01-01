@@ -9,6 +9,7 @@
 # are large on purpose, so that a machine half as fast still tells the two apart.
 set -uo pipefail
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+export BLITZ_HOME="$REPO"
 BLITZC="$(realpath "${1:-$REPO/build/blitzc}")"
 . "$REPO/tools/unchecked.sh"
 command -v python3 > /dev/null 2>&1 || { blz_unchecked "api_test_shape_growth.sh" "python3, which writes its programs"; }

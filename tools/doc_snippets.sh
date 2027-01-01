@@ -137,6 +137,7 @@
 set -uo pipefail
 
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+export BLITZ_HOME="$REPO_ROOT"
 cd "$REPO_ROOT" || exit 1
 # shellcheck source=cflags.sh
 . "$REPO_ROOT/tools/cflags.sh"

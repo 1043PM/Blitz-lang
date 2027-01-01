@@ -28,6 +28,7 @@
 # EVIDENCE(ast-types-again): each kept type is worked out again and a differing one told
 set -uo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
+export BLITZ_HOME="$REPO"
 cd "$REPO" || exit 2
 BIN="$(realpath "${1:-build/blitzc}")" || exit 2
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/types_again.XXXXXX")"

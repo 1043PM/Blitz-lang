@@ -16,6 +16,7 @@
 set -euo pipefail
 BLITZC="$(cd -- "$(dirname -- "$1")" && pwd)/$(basename -- "$1")"
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+export BLITZ_HOME="$REPO"
 . "$REPO/tools/unchecked.sh"
 if [ "$(uname -s)" != "Linux" ]; then blz_not_here "api_test_units.sh" "Linux, and this is $(uname -s)"; fi
 command -v clang > /dev/null 2>&1 || { echo "FAIL: clang is not installed: a program of several units is compiled with it"; exit 1; }

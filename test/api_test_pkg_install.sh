@@ -4,6 +4,7 @@
 # into .blitz/pkg/, compile-after-install, tamper refusal (byte-pinned lock),
 # path-traversal refusal, name-mismatch refusal, .gitignore append.
 set -euo pipefail
+BLITZ_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"; export BLITZ_HOME
 
 BLITZC="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
 REPO="$(pwd)"

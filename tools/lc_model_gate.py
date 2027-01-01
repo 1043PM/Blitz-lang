@@ -710,7 +710,7 @@ end
 def fill_without_copy(compiler, tmp):
     """Whether what a call is handed leads to the buffer before, of a fill that doesn't copy it: the failures."""
     home, bad = os.path.join(tmp, "no_copy"), []
-    shutil.copytree(os.path.join(REPO, "std"), os.path.join(home, "std"))
+    for d in ("std", "lib"): shutil.copytree(os.path.join(REPO, d), os.path.join(home, d))
     with open(os.path.join(home, "std", "vec.blz"), "a") as fh:
         fh.write(NO_COPY)
     for read, want in (("x.p.p.n", "REJECTED"), ("x.p.n", "ACCEPTED")):

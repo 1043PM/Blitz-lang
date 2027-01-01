@@ -74,6 +74,7 @@
 set -euo pipefail
 
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+export BLITZ_HOME="$REPO"
 BUDGET="$REPO/tools/work_budget.txt"
 PROFILE="$REPO/tools/work_budget_profile.txt"
 # Ratchet: the gate's tolerance; a wider one rises only with a `Ratchet-raised:` trailer.

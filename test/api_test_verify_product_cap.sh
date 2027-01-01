@@ -13,6 +13,7 @@
 # Rows: past i64 (10 x 100 states), past the cap but inside i64 (5 x 100),
 # and exactly AT the cap (4 x 100 then 1 x 10 = 10^9), which must be admitted.
 set -uo pipefail
+BLITZ_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"; export BLITZ_HOME
 BLITZC="${1:?usage: api_test_verify_product_cap.sh <blitzc>}"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT

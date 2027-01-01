@@ -40,6 +40,7 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+os.environ["BLITZ_HOME"] = REPO  # The library of this tree, whatever the caller's shell says.
 sys.path.insert(0, os.path.join(REPO, "tools"))
 import asan_truth  # noqa: E402
 

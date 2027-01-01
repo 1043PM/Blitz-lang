@@ -13,6 +13,7 @@
 #   the declaring file sits in a subdirectory so a path read relative to the
 #   wrong place cannot pass.
 set -euo pipefail
+BLITZ_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"; export BLITZ_HOME
 
 BLITZC="$1"
 export BLITZC

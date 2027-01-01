@@ -303,6 +303,7 @@ fi
 # The effect set is READ OFF THE COMPILER, not off the source text: an effect
 # arrives through a call chain, so no pattern over a declaration line can see it.
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export BLITZ_HOME="$REPO_ROOT"
 BLITZC="$REPO_ROOT/build/blitzc"
 [ -f "$REPO_ROOT/build/blitzc.exe" ] && BLITZC="$REPO_ROOT/build/blitzc.exe"
 # Compare directory IDENTITY, not spelling: `tools/lint_stdlib.sh std` and the

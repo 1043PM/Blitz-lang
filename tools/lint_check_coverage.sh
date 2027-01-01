@@ -57,6 +57,7 @@
 set -uo pipefail
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
+export BLITZ_HOME="$REPO"
 cd "$REPO" || exit 1
 BLITZC="${BLITZC:-$REPO/build/blitzc}"
 [ -x "$BLITZC" ] || BLITZC="$REPO/build/blitzc.exe"

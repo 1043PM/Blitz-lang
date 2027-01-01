@@ -4,6 +4,7 @@ import "src/edit_distance.blz"
 import "src/foreign_prior.blz"
 import "std/hashset.blz"
 import "std/os.blz"
+import "std/process.blz"
 import "src/error_collector.blz"
 import "src/diag_ablate.blz"
 import "src/pkg.blz"   // package import resolution — pkg.blz must never import parser.blz back
@@ -4306,9 +4307,7 @@ fn Parser_inject_prelude(p: *Parser, program: *ASTNode)
         return
     end
     if p.prelude.std_dir.length == 0
-        const arena: *Arena = p.arena
-        const names: string = String.join(arena, Prelude_modules(arena, p.prelude.line, false), ", ")
-        Parser_errorLine(p, f"E_PRELUDE_MISSING: the prelude ({names}) is imported by every file, and no std/ directory was found — neither `std/` in the working directory nor `$BLITZ_HOME/std`. Run from the Blitz checkout, or set BLITZ_HOME to it (`blz` sets it for you).", 1)
+        Parser_errorLine(p, Parser_no_library(p.arena), 1)
         return
     end
     const mods: Vec<string> = Prelude_modules(p.arena, p.prelude.line, p.has_test)
@@ -6032,89 +6031,323 @@ fn Parser_last_path_sep(path: string) -> i64
     return last
 end
 
-// Resolve an `import "X"` path against a cascade of search roots, picking
-// the FIRST one whose file actually exists on disk:
-//
-//   1. Source-relative — `<dir(importer)>/X`. Conventional behavior for
-//      most modern languages; lets a project lay out files relative to the
-//      importing module without depending on the user's CWD.
-//   2. CWD-relative — `X` as written. Matches the Blitz repo's own
-//      self-imports (`import "src/lexer.blz"` from `src/parser.blz`).
-//   3. `$BLITZ_HOME`-relative — `<BLITZ_HOME>/X`. Lets stdlib imports
-//      resolve from anywhere when the env var is set.
-//
-// Package imports do NOT go through this function: parseImport
-// tries source-relative itself, then the package root (Pkg_resolve_import,
-// src/pkg.blz — lock-gated, with N003/N004/N005 diagnostics), and only
-// falls back here on NotPkg — so the full order is source-relative →
-// package-root → CWD → $BLITZ_HOME.
-//
-// On total miss, returns the original raw_path so the caller's error
-// message names the path the user actually wrote.
-@doc(
-    purpose: "Resolve an import path against source-relative, CWD, then $BLITZ_HOME roots."
-    why: "First-existing-file wins in that fixed order so a project can lay out "
-         "helpers relative to the importing module (source-relative) while the "
-         "repo's own CWD-relative self-imports and env-anchored stdlib imports keep "
-         "working — no per-invocation CWD dependency. @field(raw_path)"
-    why: "On total miss it returns raw_path unchanged so the downstream File_read "
-         "error names exactly what the user wrote, not a mangled candidate. @field(importer_path)"
-)
-@path(raw_path)
-fn Parser_resolve_import_path(arena: *Arena, importer_path: string, raw_path: string) -> string
-    // Each root is a candidate (Parser_candidate_exists): one that cannot be
-    // examined is passed over for the next.
-    // (1) Source-relative — only when the importer has a directory component.
-    if importer_path.length > 0
-        const last_sep: i64 = Parser_last_path_sep(importer_path)
-        if last_sep >= 0
-            const dir: string = importer_path.slice(arena, 0, last_sep + 1)
-            const candidate: string = dir.concat(arena, raw_path)
-            if Parser_candidate_exists(arena, candidate) return candidate end
-        end
-    end
-    // (2) CWD-relative — the legacy behavior.
-    if Parser_candidate_exists(arena, raw_path) return raw_path end
-    // (3) $BLITZ_HOME-relative.
-    const home: string = OS.getenv(arena, "BLITZ_HOME")
-    if home.length > 0
-        // Ensure trailing separator before concatenating.
-        mut prefix: string = home
-        const tail: *u8 = home.data + (home.length - 1)
-        if raw(tail[0]) != 47 and raw(tail[0]) != 92
-            prefix = home.concat(arena, "/")
-        end
-        const candidate: string = prefix.concat(arena, raw_path)
-        if Parser_candidate_exists(arena, candidate) return candidate end
-    end
-    // None worked — let File_read emit the standard error against raw_path.
-    return raw_path
+// The file that the import path @raw names in the folder of the file at @importer, or "". A bare name lies in the
+// working directory, as `./name` does.
+@path(importer, raw)
+fn Parser_beside(arena: *Arena, importer: string, raw: string) -> string
+    const sep: i64 = Parser_last_path_sep(importer)
+    const candidate: string = importer.slice(arena, 0, sep + 1).concat(arena, raw)
+    if Parser_candidate_exists(arena, candidate) return candidate end
+    return ""
+end
+
+// The folder of the file at @importer, as its path is written, canonical: a link lies in the folder that holds the link.
+@path(importer)
+fn Parser_folder(arena: *Arena, importer: string) -> string
+    mut dir: string = Pkg_dirname(arena, importer)
+    if dir.length == 0 dir = "." end
+    return Path_canonical(arena, dir) ?? dir
+end
+
+// Is the folder @folder the folder @root, or in it? Both canonical.
+fn Parser_lies_in(folder: string, root: string) -> bool
+    if folder.startsWith(root) == false return false end
+    // `/` is the one root that ends in its separator.
+    return folder.length == root.length or root.endsWith("/") or folder[root.length] == 47
 end
 
 @doc(
-    purpose: "The `std/` directory actually on disk for THIS invocation, or \"\" when neither candidate exists."
-    why: "Mirrors the two roots Parser_resolve_import_path itself tries for a stdlib import — CWD-relative `std` (the repo-root invocation) and `$BLITZ_HOME/std` (a user project) — so the module LISTING below is read from the exact place a successful `import \"std/...\"` would have resolved against, never a hardcoded location that could drift from it."
+    purpose: "Is the file at @field(importer), whose folder is @field(folder) (Parser_folder), an installed package's: does it lie in the folder `.blitz/pkg/<package>` that its path, or its folder's, goes through?"
+    why: "`.blitz`, or the package's folder, may be a link to a folder of another name, which only the written path tells. It gives no right: it says which file a line means."
+)
+@path(importer)
+fn Parser_is_packaged(arena: *Arena, importer: string, folder: string) -> bool
+    if folder.concat(arena, "/").contains("/.blitz/pkg/") return true end
+    const parts: Vec<string> = importer.split(arena, "/")
+    mut at: string = ""
+    for i in 0 .. parts.length - 1
+        at = at.concat(arena, parts[i])
+        if i >= 2 and parts[i - 1].eq("pkg") and parts[i - 2].eq(".blitz")
+            // (A `..` in the path may have left that folder.)
+            if const Ok(package) = Path_canonical(arena, at)
+                if Parser_lies_in(folder, package) return true end
+            end
+        end
+        at = at.concat(arena, "/")
+    end
+    return false
+end
+
+@doc(
+    purpose: "The file that @field(raw) names in the working directory, else in `$BLITZ_HOME`; where neither has it, @field(raw) itself, so that the read's error names what was written."
+    why: "A path with a `.` or `..` in it is the program's own way to a file, and isn't looked for in the library's tree: what it finds there would be another program's code."
+)
+@path(raw)
+fn Parser_in_roots(arena: *Arena, raw: string) -> string
+    if Parser_candidate_exists(arena, raw) return raw end
+    const home: string = OS.getenv(arena, "BLITZ_HOME")
+    if home.length == 0 or Parser_is_dotted(arena, raw) return raw end
+    const candidate: string = Pkg_path_join(arena, home, raw)
+    if Parser_candidate_exists(arena, candidate) return candidate end
+    return raw
+end
+
+// Is a part of the import path @raw `.` or `..`?
+fn Parser_is_dotted(arena: *Arena, raw: string) -> bool
+    const parts: Vec<string> = raw.split(arena, "/")
+    for i in 0 .. parts.length
+        if parts[i].eq(".") or parts[i].eq("..") return true end
+    end
+    return false
+end
+
+@doc(
+    purpose: "The path of this compiler's own executable, or \"\" when it cannot be found."
+    why: "An argv[0] with no `/` in it was found on the PATH, and one with it is read from the working directory, which no compile changes."
+)
+fn Parser_self(arena: *Arena) -> string performs env, fs
+    const a0: string = OS.getArg(arena, 0)
+    mut path: string = a0
+    if a0.contains("/") == false path = Command.find(arena, a0) ?? "" end
+    // By its own path: a link to it lies beside no library.
+    return Path_canonical(arena, path) ?? ""
+end
+
+@doc(
+    purpose: "The library's `std/` directory: `$BLITZ_HOME/std`, or, where that variable is unset, the `std/` of the tree that this compiler's own folder is, or lies in. \"\" where that is no tree of the runtime (Parser_is_tree)."
+    why: "The library is the compiler's, from any working directory. A program is checked against it, and the files under it have rights that no other file has, so a folder that somebody's project calls `std` never stands in for it."
+    why: "A BLITZ_HOME that holds none is answered with none, not with the other place: the variable names the tree that lib/ is read from as well, and one that is wrong has to be heard of."
 )
 fn Parser_std_dir(arena: *Arena) -> string
-    // The same two roots, as candidates: one that cannot be examined is passed
-    // over, and "" — no std/ found — is what the caller already handles.
-    if File.isDir(arena, "std") ?? false return "std" end
     const home: string = OS.getenv(arena, "BLITZ_HOME")
     if home.length > 0
-        mut prefix: string = home
-        const tail: *u8 = home.data + (home.length - 1)
-        if raw(tail[0]) != 47 and raw(tail[0]) != 92
-            prefix = home.concat(arena, "/")
-        end
-        const cand: string = prefix.concat(arena, "std")
-        if File.isDir(arena, cand) ?? false return cand end
+        if Parser_is_tree(arena, home) return Pkg_path_join(arena, home, "std") end
+        return ""
     end
+    const own: string = Parser_self(arena)
+    if own.length == 0 return "" end
+    // `<tree>/blitzc`, or `<tree>/build/blitzc`, as a checkout and a release hold it. The compiler's own
+    // folder is asked first: the one around it may be a project's that the compiler was put into.
+    const folder: string = Pkg_dirname(arena, own)
+    if Parser_is_tree(arena, folder) return Pkg_path_join(arena, folder, "std") end
+    const around: string = Pkg_dirname(arena, folder)
+    if Parser_is_tree(arena, around) return Pkg_path_join(arena, around, "std") end
+    return ""
+end
+
+// Does @field(folder) hold the two halves of the runtime, std/ and lib/'s preamble? A folder std/ alone is anybody's.
+@path(folder)
+fn Parser_is_tree(arena: *Arena, folder: string) -> bool
+    return Parser_tree_lacks(arena, folder).length == 0
+end
+
+// The half of the runtime that @field(folder) doesn't hold, or "".
+@path(folder)
+fn Parser_tree_lacks(arena: *Arena, folder: string) -> string
+    if (File.isDir(arena, Pkg_path_join(arena, folder, "std")) ?? false) == false return "std/" end
+    if Parser_candidate_exists(arena, Pkg_path_join(arena, folder, "lib/preamble.h")) == false return "lib/preamble.h" end
+    return ""
+end
+
+// The report of a compile that has no library.
+fn Parser_no_library(arena: *Arena) -> string
+    return f"E_PRELUDE_MISSING: every program is compiled with the library, `std/` and `lib/`, and it was not found: {Parser_no_library_why(arena)}. Set BLITZ_HOME to the Blitz checkout or install (`blz` sets it for you)."
+end
+
+fn Parser_no_library_why(arena: *Arena) -> string
+    const home: string = OS.getenv(arena, "BLITZ_HOME")
+    if home.length > 0 return f"BLITZ_HOME is `{home}`, which holds no {Parser_tree_lacks(arena, home)}" end
+    const own: string = Parser_self(arena)
+    if own.length == 0 return "BLITZ_HOME is unset, and this compiler can't tell its own folder: it was started by a name that no absolute entry of PATH holds" end
+    return f"BLITZ_HOME is unset, and neither the folder of this compiler, `{Pkg_dirname(arena, own)}`, nor the one around it holds std/ and lib/"
+end
+
+@doc(
+    purpose: "The directory of the runtime's C headers, `lib/`, beside the library's std/ (Parser_std_dir), or \"\" where there is no library (Parser_no_library)."
+    why: "One tree gives both halves of the runtime. It is the folder that the driver hands the C compiler."
+)
+fn Parser_lib_dir(arena: *Arena) -> string
+    const sd: string = Parser_std_dir(arena)
+    if sd.length == 0 return "" end
+    return Pkg_path_join(arena, Pkg_dirname(arena, sd), "lib")
+end
+
+// The library's file that the import path @field(raw) names, or "": it is written
+// `std/<module>.blz`, and the library has that file. (`./std/x.blz` is never one, nor is the folder `std/`.)
+@path(raw)
+fn Parser_std_file(arena: *Arena, raw: string) -> string
+    if raw.startsWith("std/") == false or raw.endsWith(".blz") == false or Parser_is_dotted(arena, raw) return "" end
+    const sd: string = Parser_std_dir(arena)
+    if sd.length == 0 return "" end
+    const file: string = Pkg_path_join(arena, sd, raw.slice(arena, 4, raw.length))
+    if Parser_candidate_exists(arena, file) return file end
+    return ""
+end
+
+@doc(
+    purpose: "The file at @field(path), or, where that is a copy of a module of the library, the module: it lies in a folder `std/` under the module's name, and has the same bytes."
+    why: "Which of the two is read makes no difference, and a program that reached both would have each declaration twice. So a checkout of Blitz compiles under an installed compiler of the same library, however its files write the path."
+)
+@path(path)
+fn Parser_module_itself(arena: *Arena, path: string) -> string
+    const canon: string = Path_canonical(arena, path) ?? path
+    const parts: Vec<string> = canon.split(arena, "/std/")
+    if parts.length < 2 return path end
+    const library: string = Parser_std_file(arena, "std/".concat(arena, parts[parts.length - 1]))
+    if library.length == 0 or canon.eq(Path_canonical(arena, library) ?? library) return path end
+    if const Ok(mine) = File.read(arena, canon)
+        if const Ok(theirs) = File.read(arena, library)
+            if mine.eq(theirs) return library end
+        end
+    end
+    return path
+end
+
+@doc(
+    purpose: "The file that `import \"@field(raw)\"` names in the file at @field(importer), where the library has the module @field(library) of that name; or the refusal, where the program has another file of that name (E_IMPORT_TWO_FILES)."
+    why: "Either one, taken in silence, would give the author the other's code. It is asked of the file beside the importer, and of the one under the working directory where the importer lies there too: what a program means may not hang on the folder that a file from elsewhere is compiled in."
+    why: "In an installed package the file beside the importer is the package's own. Nobody can mend a package that they installed, and it has to mean the same when the library gains a module of that name. It has no right of the library's, for those go by the path. And a module of the library means the library's by every `std/`."
+)
+@path(importer, raw, library)
+fn Parser_std_import(arena: *Arena, importer: string, raw: string, library: string) -> PkgImportOutcome
+    if (Path_canonical(arena, importer) ?? importer).startsWith(Parser_std_prefix(arena)) return PkgImportOutcome.Resolved(library) end
+    const folder: string = Parser_folder(arena, importer)
+    const packaged: bool = Parser_is_packaged(arena, importer, folder)
+    mut own: string = Parser_beside(arena, importer, raw)
+    // The line that reaches the program's file, from the importer's folder.
+    mut line: string = "./".concat(arena, raw)
+    const here: string = Path_canonical(arena, ".") ?? "."
+    if own.length == 0 and packaged == false and Parser_lies_in(folder, here) and Parser_candidate_exists(arena, raw)
+        own = raw
+        line = raw
+        const down: Vec<string> = folder.slice(arena, here.length, folder.length).split(arena, "/")
+        for i in 0 .. down.length
+            if down[i].length > 0 line = "../".concat(arena, line) end
+        end
+    end
+    if own.length == 0 return PkgImportOutcome.Resolved(library) end
+    const file: string = Parser_module_itself(arena, own)
+    if packaged or (Path_canonical(arena, file) ?? file).eq(Path_canonical(arena, library) ?? library) return PkgImportOutcome.Resolved(file) end
+    return PkgImportOutcome.Bad(f"E_IMPORT_TWO_FILES: {Parser_two_files(arena, raw, own, line)}.")
+end
+
+@doc(
+    purpose: "The text that refuses `import \"@field(raw)\"` in the file at @field(importer), for which @field(file) was found, where the line has another file too; \"\" where it has none. Without its last full stop. @field(beside): the file next to the importing one, or \"\"."
+    why: "The folder of the importing file is the first place that an import is looked for, and a declared package the second. But up to 0.13.2 which of the two was read went by how the importing file was spelled and where the compiler ran, and a folder of the working directory went first where the manifest lay above it. So where a package and a folder both have the file, either one, taken in silence, is another program for somebody: the one that 0.13.2 read here (Parser_read_before) and the one found now have to be the same. A package that isn't there, or can't be read, has no such file."
+    why: "Nobody can mend a package that they installed: in it the folder answers, as it always did."
+)
+@path(importer, raw, beside, file)
+fn Parser_other_file(arena: *Arena, importer: string, raw: string, beside: string, file: string) -> string
+    // (A file's name alone is in no package.)
+    if raw.contains("/") == false or Parser_candidate_exists(arena, file) == false return "" end
+    mut other: string = ""
+    if beside.length > 0
+        match Pkg_resolve_import(arena, importer, raw)
+            case PkgImportOutcome.Resolved(theirs) =>
+                other = theirs
+            case _ =>
+                other = ""
+        end
+    end
+    if Parser_is_other(arena, other, file) == false other = Parser_read_before(arena, importer, raw, beside) end
+    if Parser_is_other(arena, other, file) == false return "" end
+    const folder: string = Parser_folder(arena, importer)
+    if Parser_is_packaged(arena, importer, folder) return "" end
+    const name: string = raw.slice(arena, 0, raw.indexOf("/"))
+    if beside.length > 0 return f"`{raw}` is a file of the package `{name}`, which blitz.toml declares, `{other}`, and there is a file of that name beside this one too, `{beside}`. For the one beside this file write `import \"./{raw}\"`; for the package's, give the folder `{name}` beside this file another name" end
+    if other.eq(raw)
+        const here: string = Path_canonical(arena, ".") ?? "."
+        return f"`{raw}` is a file of the package `{name}`, which blitz.toml declares, `{file}`, and there is a file of that name in the working directory too, `{Pkg_path_join(arena, here, raw)}`. For that one write `import \"{Parser_line_to(arena, folder, here, raw)}\"`; for the package's, give the folder `{name}` of the working directory another name"
+    end
+    return f"`{raw}` is a file of two projects here, by the way the path of the importing file is written: `{file}` and `{other}`. Compile the program by its whole path, and it is the first"
+end
+
+// Is there a file @field(other), and is it not the file @field(file)?
+fn Parser_is_other(arena: *Arena, other: string, file: string) -> bool
+    if other.length == 0 or Parser_candidate_exists(arena, other) == false return false end
+    return (Path_canonical(arena, other) ?? other).eq(Path_canonical(arena, file) ?? file) == false
+end
+
+// The file that the import path @field(raw) was up to 0.13.2 in the file at @field(importer), by the spelling of that one
+// and the working directory; or "", where it was refused. (`$BLITZ_HOME` is the same then and now.)
+@path(importer, raw, beside)
+fn Parser_read_before(arena: *Arena, importer: string, raw: string, beside: string) -> string
+    if beside.length > 0 and importer.contains("/") return beside end
+    match Pkg_resolve_in(arena, PkgWalk.Written, importer, raw)
+        case PkgImportOutcome.Resolved(theirs) =>
+            return theirs
+        case PkgImportOutcome.Bad(_) =>
+            return ""
+        case PkgImportOutcome.NotPkg =>
+            return raw
+    end
+end
+
+// The import path that reaches the file @field(rest) of the folder @field(root) from the folder @field(folder), both canonical.
+fn Parser_line_to(arena: *Arena, folder: string, root: string, rest: string) -> string
+    const from: Vec<string> = folder.split(arena, "/")
+    const to: Vec<string> = root.split(arena, "/")
+    mut same: i64 = 0
+    loop
+        if same >= from.length or same >= to.length break end
+        if from[same].eq(to[same]) == false break end
+        same = same + 1
+    end
+    mut line: string = rest
+    for i in 0 .. to.length - same
+        line = Pkg_path_join(arena, to[to.length - 1 - i], line)
+    end
+    if from.length == same return "./".concat(arena, line) end
+    for i in same .. from.length
+        line = "../".concat(arena, line)
+    end
+    return line
+end
+
+// Why `import "@field(raw)"` in the file at @field(importer) names two files, or "" where it doesn't.
+@path(importer, raw)
+fn Parser_two_meanings(arena: *Arena, importer: string, raw: string) -> string
+    const code: string = "E_IMPORT_TWO_FILES: "
+    match Parser_import_resolution(arena, importer, raw)
+        case PkgImportOutcome.Bad(why) =>
+            if why.startsWith(code) return why.slice(arena, code.length, why.length - 1) end
+            return ""
+        case _ =>
+            return ""
+    end
+end
+
+// The text that refuses `import "@field(raw)"` where it could mean the library's module or the program's @field(own),
+// which @field(line) reaches; without its last full stop.
+// In a checkout of Blitz the module is that tree's own, and so is the compiler that reads it. Whether this is the
+// reader's checkout only the reader knows: a project that looks like one may be anybody's, and its script their code.
+@path(own)
+fn Parser_two_files(arena: *Arena, raw: string, own: string, line: string) -> string
+    const said: string = f"`{raw}` is a module of the standard library, and this program has a file of that name too, `{own}`. For the program's own write `import \"{line}\"`; for the library's, give the program's file another name"
+    const canon: string = Path_canonical(arena, own) ?? own
+    if canon.endsWith("/".concat(arena, raw)) == false return said end
+    const tree: string = canon.slice(arena, 0, canon.length - raw.length - 1)
+    const driver: string = Pkg_path_join(arena, tree, "blitz.sh")
+    if Parser_is_tree(arena, tree) == false or Parser_candidate_exists(arena, driver) == false return said end
+    return f"{said}. If this is your checkout of Blitz, its own driver, `{driver}`, reads its own library"
+end
+
+@doc(
+    purpose: "The module of the library that @field(raw), a path with a `.` or `..` in it, reaches from the library's tree, or \"\"."
+    why: "Asked in an installed package alone, whose author can't be told: up to `0.13.2` such a path was looked for in the library's tree too, so a package may write `./std/x.blz` for the library's module."
+)
+@path(raw)
+fn Parser_std_dotted(arena: *Arena, raw: string) -> string
+    const sd: string = Parser_std_dir(arena)
+    if sd.length == 0 or Parser_is_dotted(arena, raw) == false return "" end
+    const file: string = Path_canonical(arena, Pkg_path_join(arena, Pkg_dirname(arena, sd), raw)) ?? ""
+    if file.startsWith(Parser_std_prefix(arena)) return file end
     return ""
 end
 
 @doc(
     purpose: "The name a report gives the file a declaration came from: `std/<module>.blz` for a file of the std/ directory, the path as the program spelled it (its FileBoundary) for any other."
-    why: "A std/ module reaches the program under its resolved path — under $BLITZ_HOME, or the working directory's std/ — so its absolute spelling names the machine the compiler ran on, not the module. The module spelling is the one an import line writes, and the same on every machine. @field(path)"
+    why: "A std/ module reaches the program under its resolved path — where the library lies — so its absolute spelling names the machine the compiler ran on, not the module. The module spelling is the one an import line writes, and the same on every machine. @field(path)"
 )
 @path(path)
 fn Parser_file_label(arena: *Arena, std_prefix: string, path: string) -> string
@@ -6226,7 +6459,13 @@ end
     why: "Two readings, both checked against the disk rather than guessed: the path as a FILE (`std/iter` → `std/iter.blz`, `std.io` → `std/io.blz`), and the path as the NAME of a declaration, most specific segment first (`std.collections.HashMap` → std/hashmap.blz declares `HashMap`). A module the prelude already imports is answered with deletion, since writing it is E_PRELUDE_IMPORT. Quoting the author's own foreign path back as the fix — what E_IMPORT_UNQUOTED used to do — only moved the failure to an uncoded \"Failed to read imported file\" one round later."
 )
 fn Parser_import_fix(p: *Parser, raw_path: string) -> string
-    const as_file: string = Parser_import_as_file(p.arena, raw_path)
+    mut as_file: string = Parser_import_as_file(p.arena, raw_path)
+    // `./std/math.blz` where the program has no such file, and the library has the module.
+    if Parser_is_dotted(p.arena, raw_path)
+        const parts: Vec<string> = raw_path.split(p.arena, "/std/")
+        const module: string = "std/".concat(p.arena, Parser_import_as_file(p.arena, parts[parts.length - 1]))
+        if parts.length > 1 and Parser_std_file(p.arena, module).length > 0 as_file = module end
+    end
     // A parse without generics (a fragment) never ran the prescan.
     mut is_test: bool = p.has_test
     if p.generics == null is_test = Prelude_source_has_test(p.arena, p.lexer.source) end
@@ -6236,6 +6475,8 @@ fn Parser_import_fix(p: *Parser, raw_path: string) -> string
         end
         return "write `import \"".concat(p.arena, as_file).concat(p.arena, "\"`")
     end
+    const twice: string = Parser_two_meanings(p.arena, p.file_path, as_file)
+    if twice.length > 0 return twice end
     const segs: Vec<string> = raw_path.replace(p.arena, "::", "/").replace(p.arena, ".", "/").split(p.arena, "/")
     for k in 0 .. segs.length
         const seg: string = segs[segs.length - 1 - k]
@@ -6312,11 +6553,11 @@ fn Parser_parseImport(p: *Parser) -> *ASTNode
 
     const line = p.current.line
     Parser_advance(p)
-    // Resolve the raw import path against source-relative / package-root /
-    // CWD / $BLITZ_HOME, in that order. Source-relative first: a package's
-    // own files always win inside that package. Package root second: a
-    // locked package name beats an incidental CWD directory of the same
-    // name (deterministic-by-lock, not by working directory). Dedup on the
+    // Resolve the raw import path against the library / source-relative / the
+    // package root / CWD / $BLITZ_HOME, in that order.
+    // The library first: what `std/x.blz` means is one thing in every program.
+    // A locked package goes before an incidental folder of the working
+    // directory. Dedup on the
     // RESOLVED path so two syntactic forms pointing at the same file
     // collapse to one import.
     mut resolved: string = path
@@ -6345,26 +6586,37 @@ fn Parser_candidate_exists(arena: *Arena, path: string) -> bool performs fs
 end
 
 @doc(
-    purpose: "The file `import \"@field(raw)\"`, written in the file at @field(importer), names: source-relative first, then the package root, then the working directory, then `$BLITZ_HOME` — Resolved with the path (the raw spelling when no root has it, so the read error names what was written), or Bad with a package diagnostic. Never NotPkg."
-    why: "The one definition of the four roots. The parser resolves every import through it, and the typechecker asks it whether an `import` line it offers as a fix really reaches the file it names (TC_imports_spelling) — so a suggested line cannot resolve differently from how the line, once pasted, is read."
+    purpose: "The file `import \"@field(raw)\"`, written in the file at @field(importer), names: the library's module of that name (Parser_std_import), else source-relative (refused where a declared package, or a folder that 0.13.2 read before it, has another file of that name, Parser_other_file), then the package root, then, in an installed package, the library's by a path with a dot in it (Parser_std_dotted), then the working directory, then `$BLITZ_HOME`; and the library's own file for a copy of it, by whatever path (Parser_module_itself) — Resolved with the path (the raw spelling when no root has it, so the read error names what was written), or Bad with a package diagnostic. Never NotPkg."
+    why: "The one definition of the roots. The parser resolves every import through it, and the typechecker asks it whether an `import` line it offers as a fix really reaches the file it names (TC_imports_spelling) — so a suggested line cannot resolve differently from how the line, once pasted, is read."
 )
 @path(raw)
 fn Parser_import_resolution(arena: *Arena, importer: string, raw: string) -> PkgImportOutcome
-    if importer.length > 0
-        const src_last_sep: i64 = Parser_last_path_sep(importer)
-        if src_last_sep >= 0
-            const src_cand: string = importer.slice(arena, 0, src_last_sep + 1).concat(arena, raw)
-            if Parser_candidate_exists(arena, src_cand) return PkgImportOutcome.Resolved(src_cand) end
+    const library: string = Parser_std_file(arena, raw)
+    if library.length > 0
+        return Parser_std_import(arena, importer, raw, library)
+    end
+    const beside: string = Parser_beside(arena, importer, raw)
+    mut file: string = beside
+    if beside.length == 0
+        match Pkg_resolve_import(arena, importer, raw)
+            case PkgImportOutcome.Resolved(theirs) =>
+                file = theirs
+            case PkgImportOutcome.Bad(why) =>
+                return PkgImportOutcome.Bad(why)
+            case PkgImportOutcome.NotPkg =>
+                file = Parser_std_dotted(arena, raw)
+                if file.length > 0 and Parser_is_packaged(arena, importer, Parser_folder(arena, importer)) return PkgImportOutcome.Resolved(file) end
+                file = Parser_in_roots(arena, raw)
         end
     end
-    const pk: PkgImportOutcome = Pkg_resolve_import(arena, importer, raw)
-    if pk.tag != PkgImportOutcome.NotPkg return pk end
-    return PkgImportOutcome.Resolved(Parser_resolve_import_path(arena, importer, raw))
+    const two: string = Parser_other_file(arena, importer, raw, beside, file)
+    if two.length > 0 return PkgImportOutcome.Bad(f"E_IMPORT_TWO_FILES: {two}.") end
+    return PkgImportOutcome.Resolved(Parser_module_itself(arena, file))
 end
 
 @doc(
     purpose: "Whether `import \"@field(raw)\"`, written in the file at @field(importer), reaches a file: Parser_import_resolution resolves it and the candidate it resolves to is there."
-    why: "A diagnostic that offers an import line as the fix (E_IMPORT_EXT, Parser_import_fix) asks this of the line it offers, so the offer is judged by the four roots the line, once pasted, is read with — never by one of them. Probing the raw spelling against the working directory made the verdict depend on where the compiler ran: `import \"std/iter\"` was E_IMPORT_EXT from a Blitz checkout and E_IMPORT_NOT_FOUND from anywhere else, though `$BLITZ_HOME` resolves it in both."
+    why: "A diagnostic that offers an import line as the fix (E_IMPORT_EXT, Parser_import_fix) asks this of the line it offers, so the offer is judged by the roots the line, once pasted, is read with — never by one of them. Probing the raw spelling against the working directory made the verdict depend on where the compiler ran: `import \"std/iter\"` was E_IMPORT_EXT from a Blitz checkout and E_IMPORT_NOT_FOUND from anywhere else, though `$BLITZ_HOME` resolves it in both."
 )
 @path(raw)
 fn Parser_import_reaches(arena: *Arena, importer: string, raw: string) -> bool
@@ -6428,6 +6680,11 @@ fn Parser_import_file(p: *Parser, raw_path: string, resolved: string, line: i64,
         // imported file" dump (which, for `std/iter`, wrongly suggested
         // std/io.blz as the nearest spelling).
         if path.endsWith(".blz") == false
+            const twice: string = Parser_two_meanings(p.arena, p.file_path, path.concat(p.arena, ".blz"))
+            if twice.length > 0
+                Parser_errorLine(p, "E_IMPORT_EXT: import path '".concat(p.arena, path).concat(p.arena, "' is missing its `.blz` extension, and with it names two files: ").concat(p.arena, twice).concat(p.arena, "."), line)
+                return null
+            end
             if Parser_import_reaches(p.arena, p.file_path, path.concat(p.arena, ".blz"))
                 Parser_errorLine(p, "E_IMPORT_EXT: import path '".concat(p.arena, path).concat(p.arena, "' is missing its `.blz` extension — write `import \"").concat(p.arena, path).concat(p.arena, ".blz\"`."), line)
                 return null
@@ -6443,7 +6700,9 @@ fn Parser_import_file(p: *Parser, raw_path: string, resolved: string, line: i64,
         end
         // Nothing on disk answers it: the report still carries a code, and
         // for a std/ path the real modules follow it.
-        mut not_found: string = "E_IMPORT_NOT_FOUND: no file `".concat(p.arena, path).concat(p.arena, "` — an import path is a `.blz` file, found relative to this file, the project's packages, the working directory, or $BLITZ_HOME (`import \"std/math.blz\"`, `import \"helpers.blz\"`).")
+        mut places: string = "an import path is a `.blz` file, found in the library (`std/`), relative to this file, in the project's packages, the working directory, or $BLITZ_HOME"
+        if Parser_is_dotted(p.arena, path) places = "an import path with a `.` or `..` in it is a `.blz` file found relative to this file or to the working directory" end
+        mut not_found: string = "E_IMPORT_NOT_FOUND: no file `".concat(p.arena, path).concat(p.arena, "` — ").concat(p.arena, places).concat(p.arena, " (`import \"std/math.blz\"`, `import \"helpers.blz\"`).")
         // `std/X` misspelled or renamed: list the real modules (read live
         // off the directory, never a hand-kept name list — see
         // Parser_std_import_hint) and name the closest one, instead of

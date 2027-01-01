@@ -94,6 +94,21 @@ right form. A wrong one is mended in this line, even where a program with it ran
 
 **What `0.13.3` mends:**
 
+- **The library is the compiler's own, from any working directory** (#2278). A folder `std/` where a
+  program was compiled stood in for it: an empty one refused every program, and a changed one was compiled
+  with the rights that only the library has. A program with a file that a module of the library is named
+  like, `std/math.blz`, imports it as `./std/math.blz` (`E_IMPORT_TWO_FILES`), and a path with a
+  `.` or `..` in it is never looked for under `$BLITZ_HOME`. In an installed package the file beside the
+  importing one is the package's own, and `./std/x.blz` with no such file is the library's, as before. A
+  `BLITZ_HOME` counts only with both `std/` and `lib/`. A checkout's own `./blitz.sh` works on that checkout's `std/`,
+  whatever `BLITZ_HOME` says, and so does each of its scripts (`tools/lint_own_tree.py`).
+- **What an import names doesn't depend on how its file is spelled** (#2278). With a folder `foo` beside a
+  program and a package `foo` that its `blitz.toml` declares, `import "foo/x.blz"` was the folder's file where
+  the program was compiled by a path (`src/main.blz`) and the package's by its bare name; and from a folder
+  below, `main.blz` had no project. The folder goes first, as documented, and where both have the file the
+  line is `E_IMPORT_TWO_FILES`, also for a folder of the working directory that was read before the package
+  where the manifest lay above it. In an installed package the folder answers. The project is looked for up to
+  the top of the tree.
 - **A Result that is written over before anything reads it is lost, and refused** (`E_UNUSED_RESULT`,
   #2263), as one that nothing reads is: `mut r = save(5)` … `r = save(1)` … `r?` passed the failure of
   `save(5)` in silence. So is one whose name ends first, in a loop's turn too. Read it before, or write
@@ -284,6 +299,11 @@ refused too: what is judged is the form.
 
 What is wrong is mended in this line's patches (`09_github.md`, "The language line"). Line 0.14 is
 opened by the first right form that is retired, or the first mend that has to change a frozen entry of
+`std/`. Three wait for it, since each asks another form of programs that are right: one release of each
+handle of a program's own types (#1954), writes judged by the place that they reach (#1892), and an
+enum's value that is always written as one of its members (#2055), where `const k: K = 1` runs today.
+On it `import "std/…"` names the library alone (#2278), so that no later module takes a path that a
+program uses.
 `std/`. Four wait for it, since each asks another form of programs that are right: one release of each
 handle of a program's own types (#1954); writes judged by the place that they reach (#1892); an
 enum's value that is always written as one of its members (#2055), where `const k: K = 1` runs today;

@@ -7,6 +7,7 @@
 # own — the root module's to the output path, another module's beside it, named
 # by its qualifier — and every file compiles and runs.
 set -euo pipefail
+BLITZ_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"; export BLITZ_HOME
 BLITZC="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
 REPO="$(pwd)"
 DIR=$(mktemp -d "${TMPDIR:-/tmp}/blitz_testgen_mods.XXXXXX")

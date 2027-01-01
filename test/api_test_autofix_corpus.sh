@@ -23,6 +23,7 @@
 set -uo pipefail
 BLITZC="${1:?usage: api_test_autofix_corpus.sh <blitzc>}"
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+export BLITZ_HOME="$REPO"
 . "$REPO/tools/cflags.sh"     # BLZ_CSEM: flags every compile of emitted C carries
 SRC="$REPO/benchmark/autofix/autofix.blz"
 TMP="$(mktemp -d)"

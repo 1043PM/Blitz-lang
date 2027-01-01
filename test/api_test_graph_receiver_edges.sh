@@ -17,6 +17,7 @@
 #   machine event, a container op, a string method, and a generic called three
 #   ways.
 set -euo pipefail
+BLITZ_HOME="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"; export BLITZ_HOME
 
 BLITZC="$1"
 DIR=$(mktemp -d "${TMPDIR:-/tmp}/blitz_graph_receiver_edges.XXXXXX")

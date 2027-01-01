@@ -59,6 +59,7 @@
 #                                              #   an .err line it does not match is a report
 set -uo pipefail
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
+export BLITZ_HOME="$REPO"
 cd "$REPO" || exit 2
 
 # A line every channel writes is one of these shapes; any other line is the

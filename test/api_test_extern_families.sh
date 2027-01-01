@@ -27,6 +27,7 @@
 # its own `__BLZ_SYS_`, and a `test` block's table reads the same declaration.
 set -uo pipefail
 REPO="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+export BLITZ_HOME="$REPO"
 BLITZC="${1:-$REPO/build/blitzc}"
 BLITZC="$(cd "$(dirname "$BLITZC")" && pwd)/$(basename "$BLITZC")"
 . "$REPO/tools/unchecked.sh"

@@ -19,6 +19,7 @@ import os, resource, statistics, subprocess, sys, tempfile, time
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
+os.environ["BLITZ_HOME"] = str(REPO)
 BLITZC = REPO / "build" / "blitzc"
 # EVIDENCE(perf-scaling): the worker counts are 1, 2, 4 and 8
 WORKERS = [1, 2, 4, 8]

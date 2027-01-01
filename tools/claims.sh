@@ -9,6 +9,7 @@
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+export BLITZ_HOME="$ROOT"
 # A path of its own: build/programs/claims is any claims.blz that was compiled.
 BIN="$ROOT/build/claims_tool/claims"
 

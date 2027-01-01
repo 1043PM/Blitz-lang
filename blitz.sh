@@ -11,11 +11,10 @@ BUILD_DIR="$SCRIPT_DIR/build"
 # a program is called what its file is, and blitzc.blz is a file's name too.
 PROGRAMS_DIR="$BUILD_DIR/programs"
 LIB_DIR="$SCRIPT_DIR/lib"
-# The prelude every program imports (R66) resolves in a std/ directory:
-# the working directory's, else $BLITZ_HOME/std. `bin/blz` exports BLITZ_HOME;
-# the engine does the same when run directly, so `./blitz.sh run` on a file
-# outside the checkout still finds it. A BLITZ_HOME already set is kept.
-export BLITZ_HOME="${BLITZ_HOME:-$SCRIPT_DIR}"
+# std/ is read from $BLITZ_HOME, from any working directory. It is this tree's,
+# whatever the caller has set: the compiler, lib/ and the tools that this script
+# runs are this tree's too, and a library of another one is not theirs.
+export BLITZ_HOME="$SCRIPT_DIR"
 
 # The C flags that define what emitted C MEANS (-fwrapv -ffp-contract=off). Every gcc invocation
 # below passes "$BLZ_CSEM"; tools/lint_cflags.sh enforces it. Missing is fatal:
@@ -319,15 +318,13 @@ blz_wasm_preopens() {
 
 # ── A command about this checkout reads THIS checkout ──
 # The compiler resolves an import against the importing file's directory, then
-# the WORKING directory, then $BLITZ_HOME, and takes the prelude from the
-# working directory's std/ before $BLITZ_HOME's. For a user's program that is
-# right: its relative paths and CWD-relative imports are the user's. For a
-# command whose subject is this checkout it is wrong — src/main.blz imports
-# "src/lexer.blz", a test file imports "std/...", and a working directory that
-# is ANOTHER checkout (a worktree under .claude/worktrees/) answers both. The
-# self-compile then paired this checkout's main.blz with that one's src/, and
-# the suite compiled against that one's std/: loudly where the two trees'
-# private names differed (60 E_PRIVATE), silently wherever they did not.
+# the WORKING directory. For a user's program that is right: its relative paths
+# and CWD-relative imports are the user's. For a command whose subject is this
+# checkout it is wrong — src/main.blz imports "src/lexer.blz", and a working
+# directory that is ANOTHER checkout (a worktree under .claude/worktrees/)
+# answers it. The self-compile then paired this checkout's main.blz with that
+# one's src/: loudly where the two trees' private names differed
+# (60 E_PRIVATE), silently wherever they did not.
 #
 # So such a command runs INSIDE the checkout, with BLITZ_HOME pointing at it:
 # every root that can answer is this tree's — for the compiler, and for every
@@ -354,7 +351,6 @@ blz_enter_tree() {
         d="$(dirname "$d")"
     done
     cd "$SCRIPT_DIR" || exit 1
-    export BLITZ_HOME="$SCRIPT_DIR"
 }
 
 # build/ is git-ignored, so a fresh clone has none — and ten command branches
@@ -2196,6 +2192,14 @@ if $IS_LINT_STDLIB; then
         "$SCRIPT_DIR/tools/lint_cflags.sh" || exit 1
     else
         echo -e "\033[31m✗ tools/lint_cflags.sh is missing or not executable\033[0m"
+        exit 1
+    fi
+    echo -e "\033[36mChecking every script that starts the compiler names its tree...\033[0m"
+    if [ -x "$SCRIPT_DIR/tools/lint_own_tree.py" ]; then
+        "$SCRIPT_DIR/tools/lint_own_tree.py" --self-test || exit 1
+        "$SCRIPT_DIR/tools/lint_own_tree.py" || exit 1
+    else
+        echo -e "\033[31m✗ tools/lint_own_tree.py is missing or not executable\033[0m"
         exit 1
     fi
     # rebuild's bootstrap dance sets std/ + lib/ aside with tools/stdlib_aside.sh;

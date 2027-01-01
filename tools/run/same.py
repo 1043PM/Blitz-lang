@@ -9,6 +9,7 @@ Compared are the status or the signal, stdout, stderr, the line of BLITZ_UNITS_L
 what is left in build/. Each launcher has a checkout, a cache and a working folder of its own. This file goes when
 the shell's `run` does.
 """
+# own tree: it makes a tree for each run, and blitz.sh and bin/blz name the one they lie in.
 import concurrent.futures
 import glob
 import json
