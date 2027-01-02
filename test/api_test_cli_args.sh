@@ -97,14 +97,23 @@ expect_refused() {  # expect_refused <code> <needle> <blitzc args...>
 B=cli_args_b.blz
 for cmd in "graph query $B grant main" "graph query $B callers main" "graph dump $B" "graph patch $B" \
            "graph surface $B" "cert $B" "cert diff a.json b.json" "spec status $B" "mutate $B" \
-           "fleet m.json" "version" "--version" "gcc-report" "api" "doc $B"; do
+           "fleet m.json" "version" "--version" "gcc-report" "extern-question" "extern-answers" "api" "doc $B"; do
     # shellcheck disable=SC2086
     expect_refused E_UNKNOWN_FLAG "'--bogus' is not a" $cmd --bogus
 done
 for cmd in "graph query $B grant main" "graph dump $B" "graph patch $B" "cert diff a.json b.json" \
-           "spec status $B" "mutate $B" "fleet m.json" "version" "gcc-report g.log" "pkg sha256 $B"; do
+           "spec status $B" "mutate $B" "fleet m.json" "version" "gcc-report g.log" "extern-question g.c" "extern-answers g.c 0" "pkg sha256 $B"; do
     # shellcheck disable=SC2086
     expect_refused E_EXTRA_ARG "unexpected argument 'extra'" $cmd extra
+done
+# EVIDENCE(arch-entry): each subcommand is dispatched: a word that is none is taken for the name of a file.
+for cmd in run api verify testgen doc graph cert mutate spec version fleet pkg gcc-report extern-question extern-answers mutant nosuch; do
+    out=$("$BLITZC" $cmd nofile.blz < /dev/null 2>&1) || true
+    if [ $cmd = nosuch ]; then
+        grep -qF "cannot read input 'nosuch'" <<< "$out" || fail "a word that is no command isn't taken for a file" "$out"
+    elif grep -qF "cannot read input '$cmd'" <<< "$out"; then
+        fail "blitzc $cmd is not a command" "$out"
+    fi
 done
 # The list a refusal names is the command's own, read off the same table.
 expect_refused E_UNKNOWN_FLAG "The flags are: --target=<triple>" graph query $B grant main --bogus

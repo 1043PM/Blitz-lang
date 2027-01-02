@@ -221,7 +221,9 @@ def plain(c):
 
 
 def compilers(c):
-    """The words that the C hands to the C compiler: in each `__attribute__((…))` and each `#pragma`, but the runtime's names."""
+    """The words that the C hands to the C compiler: in each `__attribute__((…))` and each `#pragma`, but the runtime's names.
+    What it asks about a binding is a C text too, as comments (tools/cflags.sh, blz_extern_ask)."""
+    c = re.sub(r"^//\? ", "", c, flags=re.M)
     c = re.sub(r'"(?:\\.|[^"\\\n])*"', '""', c)
     text = " ".join([*re.findall(r"^\s*#\s*pragma\b(.*)", c, re.M), *re.findall(r"__attribute__\s*\(\((.*?)\)\)", c)])
     return {w for w in re.findall(r"[A-Za-z_]\w*", text) if not w.startswith("__")}

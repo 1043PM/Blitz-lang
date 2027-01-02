@@ -1491,6 +1491,9 @@ if $IS_LINT_DOCS; then
     # tools/changed_here.py: what a quick check's samples take beside what they
     # draw, the programs that the branch changed (#1732).
     lint_step lint_quiet "$SCRIPT_DIR/tools/changed_here.py" --self-test
+    # tools/units_attack.py --mutants plants each weakness in a driver by the text of
+    # a line, for hours at night. A line that was edited is found here, without a build.
+    lint_step lint_quiet "$SCRIPT_DIR/tools/units_attack.py" --self-test
     # tools/closing_issues.py: an issue this branch's commits close is closed for
     # every check of the branch, so no manifest row may still wait on it (#1256).
     # The commits are the ones that would land: those not on the ref the tree is
@@ -3627,14 +3630,23 @@ fi
 # into the binary, which is what lets the chain under a stop name .blz lines,
 # and -DBLITZ_STOP_CHAIN builds the runtime half that records it (R70
 # R1). Debug information changes no instruction.
+# What the C asks about the program's bindings is asked beside it (blz_extern_asks in
+# tools/cflags.sh), and without a yes there is no binary.
 blz_cc() {                      # blz_cc <src.c> <out-bin>
-    local src="$1" out="$2"
+    local src="$1" out="$2" rc=0
     # The precompiled preamble (tools/pch.sh) — not under ccache, which hashes
     # the preprocessed source and would need its PCH sloppiness to take one.
     local pch=""
     if [ -z "${BLZ_CCACHE:-}" ] && declare -F blz_pch_args > /dev/null; then
         pch=$(BLZ_PCH_USED= BLZ_PCH_UNITS= blz_pch_args "$BLZ_EDIT_CC" "$LIB_DIR" "$BUILD_DIR" "$src" $BLZ_CSEM $BLZ_CSIZE -O0 $BLZ_CCHAIN $BLZ_CRETIRE)
     fi
+    blz_extern_asks "$pch" "$BLZ_EDIT_CC" "$src" ${BLZ_CSEM:?tools/cflags.sh was not sourced} $BLZ_CSIZE -I "$LIB_DIR" -O0 $BLZ_CCHAIN $BLZ_CRETIRE
+    blz_cc_made "$src" "$out" "$pch" || rc=1
+    blz_extern_answered $rc || { rm -f "$out"; rc=1; }
+    return $rc
+}
+blz_cc_made() {                 # blz_cc_made <src.c> <out-bin> <pch>
+    local src="$1" out="$2" pch="$3"
     if [ -n "${BLZ_CCACHE:-}" ]; then
         "$BLZ_CCACHE" "$BLZ_EDIT_CC" ${BLZ_CSEM:?tools/cflags.sh was not sourced} $BLZ_CSIZE -I "$LIB_DIR" -c "$src" -o "$out.o" -O0 $BLZ_CCHAIN $BLZ_CRETIRE -pipe -w || return 1
         "$BLZ_EDIT_CC" $BLZ_CSEM $BLZ_CSIZE "$out.o" -o "$out" -lm $(blz_extern_libs "$src") || { rm -f "$out.o"; return 1; }
@@ -3704,6 +3716,8 @@ blz_golden_is() {
 # blz_let_interrupts, where the program starts and it is the program's to answer.
 blz_interrupted() {
     trap - INT TERM HUP
+    # The question that runs beside the compile (blz_extern_asks) ends first, as the compile did.
+    blz_extern_stopped
     kill -"$1" "$$"
 }
 blz_hold_interrupts() {
@@ -4146,7 +4160,7 @@ if $IS_TEST; then
         UNITS_SAID="$RESULTS_DIR/units"; mkdir "$UNITS_SAID"
     fi
     export UNITS_SAID
-    export -f run_one_native run_one_test blz_cc blz_emit blz_emit_lost blz_golden_of blz_golden_is
+    export -f run_one_native run_one_test blz_cc blz_cc_made blz_emit blz_emit_lost blz_golden_of blz_golden_is
     # (All of tools/stop_chain.sh: a worker with a part of it named no call of any stop.)
     export -f $(compgen -A function blz_chain_) $(compgen -A function blz_stop_chain)
     # (All that a build from units is asked by: a worker that missed one of them built each test as one unit.)
@@ -4825,11 +4839,21 @@ else
     BLZ_CC_LINE=("${BLZ_CC[@]}" $BLZ_CSEM $BLZ_CSIZE -I "$LIB_DIR" "$C_WORK" -o "$BIN_WORK" "$OPT_LEVEL" $BLZ_CDEBUG -lm $(blz_extern_libs "$C_WORK"))
     if $HAS_JSON; then BLZ_CC_LINE+=($BLZ_CWARN); else BLZ_CC_LINE+=(-w); fi
     [ -z "$BLZ_PCH" ] || BLZ_CC_LINE=(blz_pch_compile "$BLZ_PCH" "${BLZ_CC_LINE[@]}")
+    # What the C asks about the program's bindings is asked beside it, and without a yes there
+    # is no binary (tools/cflags.sh).
+    blz_extern_asks "$BLZ_PCH" "${BLZ_CC[0]}" "$C_WORK" "${BLZ_CC[@]:1}" $BLZ_CSEM $BLZ_CSIZE -I "$LIB_DIR" "$OPT_LEVEL" $BLZ_CDEBUG
     if $HAS_JSON; then
         GCC_LOG="$BUILD_DIR/user_gcc.$$.log"
         "${BLZ_CC_LINE[@]}" > "$GCC_LOG" 2>&1 || GCC_RC=$?
+        if [ -n "$BLZ_ASKING" ]; then
+            # What is told of a binding goes before gcc's warnings of the call of it.
+            GCC_SAID=$(cat "$GCC_LOG")
+            blz_extern_answered $GCC_RC 2> "$GCC_LOG" || GCC_RC=1
+            printf '%s\n' "$GCC_SAID" >> "$GCC_LOG"
+        fi
     else
         "${BLZ_CC_LINE[@]}" || GCC_RC=$?
+        blz_extern_answered $GCC_RC || GCC_RC=1
     fi
 fi
 # What a module is handed is read off this run's own C, before the shared name

@@ -67,6 +67,93 @@ blz_extern_libs() {
 }
 export -f blz_extern_libs
 
+# blz_extern_ask <pch> <cc> <file.c> <flags...>: whether the C compiler takes the numbers of
+# the program's `@extern` bindings as they are declared (src/extern_ask.blz); <pch> and <flags>
+# are those that the program is compiled with. It prints what the author is told, and fails for
+# anything but a yes to each question: a compile that didn't answer is no yes. Nothing to ask
+# is one.
+#
+# The question is a text of its own, so the program is compiled as if there were none. Its
+# compile has no `-w`, under which it is not answered, and makes no file. What it prints is
+# judged by the names and the flags in it, and not by a word: so the flags are printed, in no
+# colour and unbroken, and no error ends it before the last answer. clang's own limit of 20 has
+# no spelling that gcc takes too, and a compiler may have any name (BLITZ_CC), so it is told by
+# clang's variable, which gcc doesn't read. So it is that the source is not drawn under each report:
+# nobody reads it, and it was most of what the question took. A precompiled header that the compiler
+# won't take is no reason to have no answer: it is asked again without. EXPORTED, as above, with the
+# path of the judge.
+# own tree: the judge is this tree's compiler by its path, and it reads the emitted C and no library.
+case "${BASH_SOURCE[0]}" in
+    /*) BLZ_JUDGE="${BASH_SOURCE[0]%/*}/../build/blitzc" ;;
+    */*) BLZ_JUDGE="$PWD/${BASH_SOURCE[0]%/*}/../build/blitzc" ;;
+    *) BLZ_JUDGE="$PWD/../build/blitzc" ;;
+esac
+export BLZ_JUDGE
+export BLZ_CASKS="-fsyntax-only -fno-diagnostics-color -fdiagnostics-show-option -fmessage-length=0 -fmax-errors=0 -Wno-fatal-errors"
+blz_extern_ask() {
+    local pch="$1" cc="$2" src="$3" f said told="" rc judged by asked flags=(); shift 3
+    grep -q '^//? ' "$src" || return 0
+    for f in "$@"; do [ "$f" = -w ] || flags+=("$f"); done
+    while :; do
+        exec {asked}< <(
+            export CCC_OVERRIDE_OPTIONS="${CCC_OVERRIDE_OPTIONS:-#} +-ferror-limit=0 +-fno-caret-diagnostics +-Qunused-arguments"
+            # shellcheck disable=SC2086
+            exec "$cc" $pch "${flags[@]}" $BLZ_CASKS -x c - < <("$BLZ_JUDGE" extern-question "$src") 2>&1   # cflags: not Blitz-emitted C (a question; <flags> has them)
+        )
+        by=$!
+        [ -z "${BLZ_ASKS_BESIDE:-}" ] || echo "asked $by"
+        said=$(cat <&"$asked")
+        exec {asked}<&-
+        wait "$by" && rc=0 || rc=$?
+        told=$("$BLZ_JUDGE" extern-answers "$src" "$rc" <<< "$said") && judged=0 || judged=$?
+        [ $judged != 0 ] || return 0
+        if [ -z "$pch" ] || [[ "$told" == *"E_EXTERN_SIGNATURE__"* ]]; then break; fi
+        pch=""
+    done
+    printf '%s\n' "${told:-error: E_EXTERN_UNJUDGED: $BLZ_JUDGE did not judge what the C compiler said of the bindings, so the program is not built: it ended with $judged}"
+    return 1
+}
+export -f blz_extern_ask
+
+# blz_extern_asks <the same>: start that question beside the program's compile, and
+# blz_extern_answered <status of that compile>: wait for the answer, say it on stderr, and fail
+# for anything but a yes. A program that C doesn't take has its own errors, and of the question
+# only a no is said beside them. blz_extern_stopped: end it, for a build that was stopped; when
+# this returns it runs no more. Nothing of it is on the disk. BLZ_ASKING is where the answer
+# comes from, while there is one to wait for: a line `asked <process>` for each compile, and then
+# what is told, or `yes`. EXPORTED, as above.
+blz_extern_asks() {
+    BLZ_ASKING=""
+    grep -q '^//? ' "$3" || return 0
+    exec {BLZ_ASKING}< <(BLZ_ASKS_BESIDE=1 blz_extern_ask "$@" 2>&1 && echo yes)
+}
+blz_extern_answered() {
+    local told
+    [ -n "${BLZ_ASKING:-}" ] || return 0
+    told=$(cat <&"$BLZ_ASKING")
+    exec {BLZ_ASKING}<&-
+    BLZ_ASKING=""
+    while [[ "$told" == "asked "*$'\n'* ]]; do told=${told#*$'\n'}; done
+    [ "$told" != yes ] || return 0
+    [ "$1" = 0 ] || [[ "$told" == *"E_EXTERN_SIGNATURE__"* ]] || return 1
+    case "$told" in
+        "" | "asked "*) told="error: E_EXTERN_UNJUDGED: the question about the bindings was ended before it had an answer, so the program is not built. Build again" ;;
+    esac
+    printf '%s\n' "$told" >&2
+    return 1
+}
+blz_extern_stopped() {
+    local what by
+    [ -n "${BLZ_ASKING:-}" ] || return 0
+    while read -r what by; do
+        # (One that more is said after is over, and its number may be another's.)
+        if [[ "$what" = asked && "$by" =~ ^[1-9][0-9]+$ ]] && ! read -t 0 -u "$BLZ_ASKING"; then kill "$by" 2> /dev/null || true; fi
+    done <&"$BLZ_ASKING"
+    exec {BLZ_ASKING}<&-
+    BLZ_ASKING=""
+}
+export -f blz_extern_asks blz_extern_answered blz_extern_stopped
+
 # blz_lto_flags <cc>: the flags that make ONE compile+link of a whole emitted
 # unit use every core, or nothing when <cc> cannot (an older clang reads
 # `-flto=auto` as an error; a gcc without the LTO plugin fails the probe link).
