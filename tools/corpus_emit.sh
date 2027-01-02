@@ -133,14 +133,15 @@ BLZ_PEAK_TOOL="$(blz_peak_tool "$OUT")"; export BLZ_PEAK_TOOL
 # holds — tools/fanout.sh. A worker is one compile. The largest of the corpus is
 # src/main.blz, the whole compiler, 1,411 MB: it runs first, alone, and divides
 # nothing. The rest is divided by a figure of its own, since the next largest
-# held 1,001 MB (src/graph_uses_test.blz, 2026-12-29; 885 on 2026-12-25, before the
-# kinds of an Error and the reading of std/ in part), and all but the compiler's own
+# held 1,105 MB (src/graph_uses_test.blz, 2027-01-01; 885 on 2026-12-25, before the
+# kinds of an Error and the reading of std/ in part, 1,001 on 2026-12-29 and 1,099
+# before the advised forms: each time the compiler's own source), and all but the compiler's own
 # modules and one test under 105.
 # That figure is checked below, not trusted: an input that holds more fails the
 # pass. The compiler's modules, each compiled with most of the compiler, go
 # first, so the largest inputs meet at the start of every run and never at the
 # end of one: what the pass holds at most is seen each time.
-REST_MB=1100
+REST_MB=1200
 main_src="$(tr '\0' '\n' < "$OUT/files" | awk '$0 == "src/main.blz" || $0 == "./src/main.blz" {print; exit}')"
 if [ -z "$main_src" ]; then
     echo "✗ corpus_emit: src/main.blz is not in the corpus (tools/blz_corpus.sh all)" >&2

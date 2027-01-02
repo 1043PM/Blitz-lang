@@ -266,7 +266,8 @@ SAVED = 'mut f = File.openWrite(ambient, "out/a")?\n    f.close()?'
 SAVED_X = 'mut f = File.openWrite(ambient, OS.getenv(ambient, "X"))?\n    f.close()?'
 SAVED_STAR = SAVED.replace('out/a', 'a*b')
 STARTED = 'mut run = Command.new(ambient, "/usr/bin/ls")\n    const out = run.run(ambient)?\n    println(out.stdout.length > 0)'
-STARTED_X = STARTED.replace('"/usr/bin/ls"', 'OS.getenv(ambient, "LS")')
+# (A distribution may have `ls` as a link out of /usr/bin, and a grant follows it. `locale` is the C library's own.)
+STARTED_X = STARTED.replace('"/usr/bin/ls"', 'OS.getenv(ambient, "RUN")')
 PUT = with_fn('fn put(x: *i64)', '    *x = 3', 'end')
 # What the program names of a std/ file, and the file.
 IMPORTS = {r'\bv\.(map|sort|filter)\(': 'std/iter.blz', r'\.fmod\(|\bx\.toInt\(|toInt_f64|\bn\.toFloat\(': 'std/math.blz'}
@@ -974,7 +975,7 @@ ROWS = [
     (SAVED_X, {'path(...)': Only('the grant in general'), 'allow fs path("**")': (allowing('allow fs path("**")'), SAVED_X),
                'path("<directory>/**")': (allowing('allow fs path("out/**")'), SAVED_X)}, OS + 'allow env, fs\n' + DECLS),
     (STARTED, {'exec(...)': Only('the grant in general'), 'command -v': Only('a command of the shell'), 'allow proc exec("/usr/bin/ls")': (allowing('allow proc exec("/usr/bin/ls")'), STARTED + '  //> true')}, PROCESS + DECLS),
-    (STARTED_X, {'exec(...)': Only('the grant in general'), 'command -v <program>': Only('a command of the shell'), 'allow env, proc exec("/usr/bin/<program>")': (allowing('allow env, proc exec("/usr/bin/ls")'), STARTED_X + '  //> true'),
+    (STARTED_X, {'exec(...)': Only('the grant in general'), 'command -v <program>': Only('a command of the shell'), 'allow env, proc exec("/usr/bin/<program>")': (allowing('allow env, proc exec("/usr/bin/locale")'), STARTED_X + '  //> true'),
                  'exec("/usr/lib/gcc/**")': (allowing('allow env, proc exec("/usr/bin/**")'), STARTED_X + '  //> true')}, OS + PROCESS + DECLS),
     ('println(1)', {'x': NAME}, PROCESS + with_fn(
         'fn both(x: string) -> Result<void> allocs', '    println(File.read(ambient, x)?)', '    mut run = Command.new(ambient, x)', '    println(run.program)', '    return Ok()', 'end')),
@@ -1282,7 +1283,7 @@ def outputs(decls, forms):
         return 'the C compiler: ' + p.stderr
     out = []
     for k, form in enumerate(forms):
-        p = subprocess.run(['./p.x'], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL, env={**os.environ, 'FORM': str(k), 'X': 'out/x', 'LS': '/usr/bin/ls'})
+        p = subprocess.run(['./p.x'], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL, env={**os.environ, 'FORM': str(k), 'X': 'out/x', 'RUN': '/usr/bin/locale'})
         prints = p.stdout.split('#\n', 1)[-1]
         # (What a task prints is there when the program ends.)
         prints = prints.replace('#\n', '') if 'spawn(' in form else prints.split('#\n')[0]
