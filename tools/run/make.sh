@@ -27,6 +27,8 @@ made() { sha256sum < build/blz_run; }
 if [ -x build/blz_run ] && { cat "$work.key"; made; } | cmp -s - build/blz_run.key; then exit 0; fi
 # shellcheck disable=SC2086
 gcc $BLZ_CSEM $BLZ_CSIZE -I lib "$work.c" -o "$work.new" -O1 -w -lm -DBLITZ_UNCONTAINED
+# shellcheck disable=SC2086
+blz_extern_ask "" gcc "$work.c" $BLZ_CSEM $BLZ_CSIZE -I lib -O1 -DBLITZ_UNCONTAINED >&2
 mv -f "$work.new" build/blz_run
 made >> "$work.key"
 mv -f "$work.key" build/blz_run.key
