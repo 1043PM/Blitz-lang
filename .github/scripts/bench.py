@@ -301,7 +301,7 @@ def measure_all(work, blitzc, out_json, baseline, progs, wall_gate):
         if name in INPUT_FROM:
             feeder = work / f"run_{INPUT_FROM[name]}" / "stdout.txt"
             if feeder.is_file():
-                (run_dir / "input.txt").writeBytes(feeder.read_bytes())
+                (run_dir / "input.txt").write_bytes(feeder.read_bytes())
         results[name] = best_of(helper, [str(exe)], run_dir, stdout_path=run_dir / "stdout.txt",
                                 two_levels=known.get(name, False))
 
