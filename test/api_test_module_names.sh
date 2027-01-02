@@ -459,6 +459,20 @@ for own, lit in (("struct Bx\n    k: i64\nend\n", "Bx { k: 3 }"), ("generic stru
     got, said = program(module(own, uses, imported=FAR_BX)[0])
     if got != ("accepted", ("3", "4", "6", "6", "3", 0)):
         BAD.append(f"a private `{own.split(chr(10))[0]}` and an import's templates on its own `Bx<T>`: {got}:\n{said}")
+# And of whoever calls a template: the root, and a module that has nothing private.
+for kind in ("generic struct Bx<T>", "struct Bx"):
+    far = f"{kind}\n    k: {'T' if '<' in kind else 'i64'}\nend\npub generic fn Bx_mk<T>(x: T) -> T\n    return x\nend\n"
+    calls = "    println(Bx_mk<i64>(3))\n    println(Bx_mk(4))\n    println(Bx.mk(5))\n"
+    for files in ({"d1/m.blz": far, "main.blz": f'import "d1/m.blz"\nfn main()\n{calls}end\n'},
+                  {"d1/m.blz": far, "d2/m.blz": f'import "../d1/m.blz"\npub fn go()\n{calls}end\n', "main.blz": 'import "d2/m.blz"\nfn main()\n    go()\nend\n'}):
+        got, said = program(files)
+        if got != ("accepted", ("3", "4", "5", 0)):
+            BAD.append(f"a template that is named after a module's private `{kind}`, called from {'the root' if len(files) == 2 else 'another module'}: {got}:\n{said}")
+# (#2158: the template is the root's, and the struct that its name begins with a module's private one.)
+got, said = program({"d1/m.blz": "generic struct Gate<T>\n    v: T\nend\npub fn go() -> i64\n    const g = Gate<i64> { v: 1 }\n    return g.v\nend\n",
+                     "main.blz": 'import "d1/m.blz"\ngeneric fn Gate_mk<T>(x: T, n: i64) -> i64\n    return n + 1\nend\nfn main()\n    println(go() + Gate_mk<i64>(5, 1))\nend\n'})
+if got != ("accepted", ("3", 0)):
+    BAD.append(f"the root's template that is named after a module's private generic struct: {got}:\n{said}")
 for name, head, put, out in (("Vec", "", "v.push(4)", "v[0]"), ("Deque", 'import "std/deque.blz"\n', "v.pushBack(4)", "v.length")):
     got, said = program(module(f"{head}generic struct {name}<T>\n    k: T\nend\n", f"    const d = {name}<i64> {{ k: 3 }}\n    mut v = {name}_new<i64>(ambient, 2)\n    {put}\n    println({out})\n    println(d.k)\n")[0])
     if got != ("accepted", ("4" if name == "Vec" else "1", "3", 0)):

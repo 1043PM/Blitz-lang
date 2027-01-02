@@ -261,6 +261,8 @@ refused too: what is judged is the form.
 - **A call with a dot never runs a generic function for the type's own of that name.** In a module with `generic fn
   Doc_hash<T>` beside a `pub struct Doc` that derives `Hash`, `a.hash()` and `Doc.hash(&a)` could run the generic one in
   silence. They are `E_TARG_CTX` there, as the root refuses them (it said `L021`). `Doc_hash<i64>(7)` runs as before.
+- **A call of a generic function is named from its declaration** (#2158). `Gate_mk<i64>(…)` reached the C compiler under a name
+  that nothing emits, where another module has a private `generic struct Gate`.
 - **A private name of the root, used in a module, is `E_PRIVATE` and nothing else.** It was `E_NOT_IMPORTED`
   too, which advised an import of the root that doesn't help. `Shape.Circel`, beside the root's private
   `fn Shape_Circel`, was accepted in silence, and is `E_UNKNOWN_MEMBER`.

@@ -185,13 +185,12 @@ def answers(rooted, where, pair, form):
 # What the compiler does wrong in the root as well, and is no question of a name's: the
 # generated C doesn't compile, or the compiler stops. A generic function that has the
 # name of a function the type has, or may have (#2159, #2160), or whose name ends as a
-# deriver's or the allocator, and is taken to return what those do; one whose name begins as another
-# module's private generic struct (#2158); a generic type's name that is called; and a type
+# deriver's or the allocator, and is taken to return what those do; a generic type's name that is called; and a type
 # here beside an imported function of its name.
 def known(where, ty, m, k, form):
     if form == "refused":
         return ty == "struct derive" and k in TPL or ty == "generic struct" and m == "alloc" and k in FN | TPL or where == "the other far" and m == "" and k in FN
-    return k in TPL and (ty in STRUCT or made(ty, m) or m in ("toString", "alloc", "equal") or ty == "generic struct" and where == "the type far") or ty == "generic struct" and m == "alloc" and k in FN or k == "generic struct"
+    return k in TPL and (ty in STRUCT or made(ty, m) or m in ("toString", "alloc", "equal")) or ty == "generic struct" and m == "alloc" and k in FN or k == "generic struct"
 
 
 def unasked(rooted, where, ty, m, k, tp, op):
