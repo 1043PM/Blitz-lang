@@ -1,0 +1,156 @@
+// =========================================================================
+// body_at.blz — what the body around an expression can take
+// =========================================================================
+// A message that orders `allocs`, a caller's arena, `?` or a `-> Result<T>`
+// orders something of the BODY that the expression is in, and not every body
+// can have it. A closure's signature is the callee's to say. What a `spawn`
+// runs has no caller. A function that stands in for a generated one is called
+// with the generated signature. Each message asked on its own, or didn't ask,
+// and the form it named was refused there (#2265). They ask here, once.
+//
+// Defines: BodyAt, BodyAt_find, BodyAt_is_closure, BodyAt_is_task,
+//          BodyAt_in_task, BodyAt_has_no_caller, BodyAt_may_return_result
+// Inbound: the typechecker (tc_valuepos.blz, tc_callform.blz), codegen and the
+//          lifetime checker, by way of arena_hint.blz. Asked on error paths
+//          alone: each question walks the program.
+// =========================================================================
+
+import "src/parser.blz"
+import "src/ast_flow.blz"
+
+struct BodyAt
+    // The function, method or `test` block, null where none holds the node.
+    root: *ASTNode
+    // The innermost body: a closure's literal, or the root.
+    body: *ASTNode
+    // Is the node in what a `defer` of the body runs?
+    deferred: bool
+end
+
+@doc(
+    purpose: "The body that the node @field(n) is in, or, where @field(n) is itself a function or a closure literal, that one."
+)
+fn BodyAt_find(program: *ASTNode, n: *ASTNode) -> BodyAt allocs
+    mut at: BodyAt = BodyAt { root: null, body: null, deferred: false }
+    if program == null or n == null return at end
+    mut fns: ASTWalk = ASTWalk.new(ambient, AST_kind_bit(NodeType.FunctionDef) | AST_kind_bit(NodeType.TestDef) | AST_kind_bit(NodeType.TransitionDef))
+    fns.from(program)
+    loop
+        const f: *ASTNode = fns.next()
+        if f == null return at end
+        fns.skip()
+        if AST_contains(f, n)
+            at.root = f
+            break
+        end
+    end
+    at.body = at.root
+    // (In the order that they are written, so the last one that holds it is the innermost.)
+    mut inner: ASTWalk = ASTWalk.new(ambient, AST_kind_bit(NodeType.FunctionLiteral) | AST_kind_bit(NodeType.DeferStmt))
+    inner.from(at.root)
+    loop
+        const f: *ASTNode = inner.next()
+        if f == null return at end
+        if AST_contains(f, n)
+            at.deferred = f.type == NodeType.DeferStmt
+            if at.deferred == false at.body = f end
+        end
+    end
+end
+
+fn BodyAt_is_closure(at: *BodyAt) -> bool
+    return at.body != null and at.body.type == NodeType.FunctionLiteral
+end
+
+// Is the body @field(at) what a `spawn` runs, so that it is the task's to return an Error? A closure handed over in the task isn't.
+fn BodyAt_is_task(at: *BodyAt) -> bool allocs
+    const task: *ASTNode = BodyAt_task_around(at)
+    return task != null and task == at.body
+end
+
+// Does a `spawn` that is written in the function run the body @field(at), however deep in the task it is?
+fn BodyAt_in_task(at: *BodyAt) -> bool allocs
+    return BodyAt_task_around(at) != null
+end
+
+// The innermost literal that a `spawn` runs and that holds the body @field(at), or null.
+fn BodyAt_task_around(at: *BodyAt) -> *ASTNode allocs
+    if BodyAt_is_closure(at) == false return null end
+    mut task: *ASTNode = null
+    mut walk: ASTWalk = ASTWalk.new(ambient, AST_kind_bit(NodeType.SpawnExpr))
+    walk.from(at.root)
+    loop
+        const s: *ASTNode = walk.next()
+        if s == null return task end
+        if s.right != null and s.right.type == NodeType.FunctionLiteral and AST_contains(s.right, at.body) task = s.right end
+    end
+end
+
+@doc(
+    purpose: "Is there no caller of @field(at)'s function, or of the task that it is in, that could hand it an arena: does a `spawn` run it, or does the compiler call it in the place of a function that it generates (ASTAnnex.stands_in)?"
+    why: "`allocs` on a function that a `spawn` names is L011, and on a stand-in it is E_STANDIN_SIG."
+)
+fn BodyAt_has_no_caller(program: *ASTNode, at: *BodyAt) -> bool allocs
+    if BodyAt_in_task(at) return true end
+    if at.root == null or at.root.type != NodeType.FunctionDef return false end
+    if at.root.annex != null and at.root.annex.stands_in return true end
+    mut walk: ASTWalk = ASTWalk.new(ambient, AST_kind_bit(NodeType.SpawnExpr))
+    walk.from(program)
+    loop
+        const s: *ASTNode = walk.next()
+        if s == null return false end
+        if s.right == null or s.right.type == NodeType.FunctionLiteral continue end
+        const call: *ASTNode = s.right
+        for i in 0 .. ASTNode_callees_n(call)
+            if ASTNode_callees_at(call, i).eq(at.root.lexeme) return true end
+        end
+        // (A call that is read after this one names nothing yet. `spawn` takes a function by its name.)
+        if ASTNode_callees_n(call) == 0 and at.root.lexeme.eq(call.lexeme) return true end
+    end
+end
+
+@doc(
+    purpose: "Can the author declare @field(at)'s body `-> Result<T>`, and change nothing but its own callers?"
+    why: "A closure's return type is the parameter's that it fills. A stand-in's is the generated function's, a method's of an `implement` the protocol's, and that of a function handed over by its name is, again, the parameter's."
+)
+fn BodyAt_may_return_result(program: *ASTNode, at: *BodyAt) -> bool allocs
+    const f: *ASTNode = at.root
+    if f == null or BodyAt_is_closure(at) or f.type != NodeType.FunctionDef return false end
+    if f.annex != null and f.annex.stands_in return false end
+    for i in 0 .. program.children.length
+        if BodyAt_hands_over(program.children[i], f) return false end
+    end
+    return true
+end
+
+// Is the type of the function @field(f) somebody else's to say in the declaration @field(d): is @field(f) an `implement`'s method there, or
+// handed to a call by its name?
+fn BodyAt_hands_over(d: *ASTNode, f: *ASTNode) -> bool allocs
+    mut walk: ASTWalk = ASTWalk.new(ambient, AST_kind_bit(NodeType.ImplementDef) | AST_kind_bit(NodeType.FunctionLiteral) | AST_kind_bit(NodeType.FunctionCall) | AST_kind_bit(NodeType.MethodCall))
+    walk.from(d)
+    loop
+        const n: *ASTNode = walk.next()
+        if n == null return false end
+        if n.type == NodeType.FunctionLiteral
+            if ASTNode_named_fn(n).eq(f.lexeme) return true end
+            continue
+        end
+        for i in 0 .. n.children.length
+            const c: *ASTNode = n.children[i]
+            if c == null continue end
+            if n.type == NodeType.ImplementDef
+                if c == f return true end
+            elif c.type == NodeType.Identifier
+                if c.lexeme.eq(f.lexeme) and BodyAt_is_bound(d, c) == false return true end
+            elif c.type == NodeType.BinaryOp and c.lexeme.eq(".") and c.left != null and c.right != null
+                if c.left.lexeme.concat(ambient, "_").concat(ambient, c.right.lexeme).eq(f.lexeme) and BodyAt_is_bound(d, c.left) == false return true end
+            end
+        end
+    end
+end
+
+// Does the name @field(used), written in the declaration @field(d), refer to a parameter, a local or another binding of @field(d)?
+fn BodyAt_is_bound(d: *ASTNode, used: *ASTNode) -> bool allocs
+    mut found: Vec<*ASTNode> = Vec.new(ambient, 4)
+    return AST_scope_walk(d, used, null, used.lexeme, &found) and found.length > 0
+end

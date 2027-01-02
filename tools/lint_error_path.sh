@@ -68,11 +68,13 @@ if [ -z "$LABELS" ]; then
     exit 1
 fi
 
-# control <label> — the broken program on stdin must fail and trace <label>.
-declare -A CONTROL_OF=()
+# control <label> [<codes>] — the broken program on stdin must fail and trace <label>,
+# with the diagnostics <codes> switched off where another check answers first.
+declare -A CONTROL_OF=() OFF_OF=()
 control() {
     local label="$1" slug="c$(( ${#CONTROL_OF[@]} + 1 ))"
     CONTROL_OF["$label"]="$slug"
+    OFF_OF["$label"]="${2:-}"
     cat > "$WORK/$slug.blz"
 }
 
@@ -162,6 +164,20 @@ fn main()
     println(1)
 end
 EOF
+# (Codegen's own report has another code, E_COALESCE_UNTYPED: a switch takes a code from every stage.)
+control "defect of the compiler" E_TYPE_UNRESOLVED <<'EOF'
+struct P
+    n: i64
+end
+
+fn show(f: fn(i64))
+    println(f(1)?.n ?? 2)
+end
+
+fn main()
+    show(println)
+end
+EOF
 
 # Control 4: a compilation that judges a `rejects` block writes `reports:`, which
 # is what files it with the reporting compilations and not the clean ones.
@@ -189,7 +205,7 @@ while IFS= read -r label; do
         CFAIL=1
         continue
     fi
-    if "$BLITZC" "$WORK/$slug.blz" "$WORK/$slug.c" > /dev/null 2> "$WORK/$slug.err"; then
+    if BLITZ_ABLATE="${OFF_OF[$label]:+quiet,${OFF_OF[$label]}}" "$BLITZC" "$WORK/$slug.blz" "$WORK/$slug.c" > /dev/null 2> "$WORK/$slug.err"; then
         echo "✗ the control for '$label' compiled — it must be a program the compiler rejects." >&2
         CFAIL=1
     elif ! grep -qxF "error-path: $label" "$WORK/$slug.err"; then
@@ -243,6 +259,28 @@ while IFS=$'\t' read -r key rc f; do
         printf 'clean\t%s\t\n' "$f"
     fi
 done < "$PASS/index.tsv" > "$WORK/results.tsv"
+
+# ── 3. No program of the repository gets to what only a hole of the typechecker lets through. ──
+# Codegen reports there what the typechecker was to refuse (CodeGen_defect, CodeGen_unsettled), and the
+# author is told that the compiler is at fault. Read off every input's trace, a refused one's and a
+# `rejects` block's included. HOLES are the files that get there through a hole already filed: a file
+# not in it is a new hole, and one that no longer gets there leaves it.
+HOLES="test/test_coalesce_rejects.blz test/test_fstring_rejects.blz"   # each is #2277
+matching "$WORK/holes" -lxF -e 'error-path: defect of the compiler' --
+FOUND=$(while IFS=$'\t' read -r key rc f; do grep -qxF "u/$key.err" "$WORK/holes" && printf '%s\n' "${f#./}"; done < "$PASS/index.tsv" | sort)
+NEW=$(comm -23 <(printf '%s\n' "$FOUND") <(tr ' ' '\n' <<< "$HOLES" | sort))
+GONE=$(comm -13 <(printf '%s\n' "$FOUND") <(tr ' ' '\n' <<< "$HOLES" | sort))
+if [ -n "$NEW" ]; then
+    echo "✗ the typechecker let a program through to a diagnostic of codegen that only its hole can reach (CodeGen_defect). File it, or close the hole:" >&2
+    printf '%s\n' "$NEW" | sed 's/^/    /' >&2
+    exit 1
+fi
+if [ -n "$GONE" ]; then
+    echo "✗ no hole of the typechecker is met any more in these — take them out of HOLES in tools/lint_error_path.sh:" >&2
+    printf '%s\n' "$GONE" | sed 's/^/    /' >&2
+    exit 1
+fi
+
 n_clean=$(grep -c '^clean' "$WORK/results.tsv" || true)
 n_entered=$(grep -c '^entered' "$WORK/results.tsv" || true)
 n_reported=$(grep -c '^reported' "$WORK/results.tsv" || true)
