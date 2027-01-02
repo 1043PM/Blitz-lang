@@ -4217,7 +4217,9 @@ doesn't depend on the module, with these exceptions:
   the root, and where both are alike, a call that could be the allocator's is
   refused too: write `Doc_alloc<i64>(x)`, which is the template's everywhere. So it is
   with `Doc_hash(x)` and `Doc.hash(x)` beside a derived `hash` that `x` doesn't fit. And
-  `Doc_equal(&a, &b)`, which fits both, is the template's there, and the derived one's in the root.
+  `Doc_equal(&a, &b)`, which fits both, is the template's there. In the root it runs the
+  template too, and reads what that returns as the derived function's `bool`, a defect
+  ([#2433](https://github.com/1043PM/Blitz-lang/issues/2433)).
 
 ### Diagnostics
 
