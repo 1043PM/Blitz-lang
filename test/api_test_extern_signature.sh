@@ -252,7 +252,7 @@ while IFS='|' read -r symbol params answer marks call; do
         if [ $cc = units ]; then by=${ccs[0]}; out=$(BLITZ_CC=$by BLITZ_UNITS=1 BLITZ_UNIT_CACHE="$WORK/cache" run) || out="refused $out"; else by=$cc; out=$(BLITZ_CC=$cc run) || out="refused $out"; fi
         wrong=$((wrong + 1))
         if [[ "$params" == *"*i64"* || "$params" == *"*f64"* ]] && [[ "$lax" == *" $by "* ]]; then
-            [[ "$out" != *E_EXTERN_* && "$out" != *": error:"* ]] || fail "$cc: $symbol($params) -> $answer: $by takes such a pointer, and the build didn't" "$out"
+            [[ "$out" != "refused "* && "$out" != *E_EXTERN_* ]] || fail "$cc: $symbol($params) -> $answer: $by takes such a pointer, and the build didn't" "$out"
             continue
         fi
         [[ "$out" == "refused "* ]] || fail "$cc: $symbol($params) -> $answer, a wrong pointer, was built" "$out"
