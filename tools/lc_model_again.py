@@ -126,6 +126,7 @@ UNSHOWN = {
     "event": "asked only while the graph behind `goes` and `unseen` is made, whose answers a walk notes whole",
     "reaches": "asked only by the pass over the program's ways (src/lcm_ways.blz), after the walks: no part of what one says",
     "called": "asked only by the pass over the program's ways (src/lcm_ways.blz), after the walks: no part of what one says",
+    "leaves": "asked only by the walk that writes a refused program's texts, which isn't replayed (src/lcm_again.blz)",
     # Of all the programs of the gate (tools/lc_model_gate.py) none shows these two.
     "table sets_meet": "kept by the numbers of the lists of types, which are emptied, so it is too: a number of it would mean another list",
     "keeps two of one name": "the lowering names each body apart (VirClo_run), and that it did is asked: where it fails nothing may be kept",

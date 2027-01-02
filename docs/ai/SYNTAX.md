@@ -3462,7 +3462,7 @@ the block plus an automatic `a.destroy()` at the block's `end`.
   `test`, or an arena a closure captures — so the function must have one: a
   function without one whose message may lie in an arena it frees (a local
   arena, a `with arena` block, a parameter it resets in a `defer`) is L015,
-  naming `allocs` or an `arena: *Arena` parameter as the fix. A literal message
+  naming `allocs` as the fix. A literal message
   needs no owner; `?` in `main` hands the text to the exit report. An exit is
   judged only against the frees that PRECEDE it in program order: a `defer`
   frees at the exits after its registration, so a `return`, `?`, `break` or
@@ -4166,17 +4166,58 @@ to the one every module sees. So two modules may each add a private `Vec_total`
 and each calls its own; a module that declares none gets `E_PRIVATE`. A
 template's body resolves in the template's own module, whichever module
 instantiates it. A name whose C symbol is bound outside the program keeps it:
-`main`, and a function the runtime implements. A `pub` name is never qualified: it is API, and two modules exporting
-one `pub` name are `E_DUP_FN`.
+`main`, and a function the runtime implements. A `pub` name is never qualified,
+whatever private name it begins with (`pub fn Load_at` beside a private `Load`):
+it is API, and two modules exporting one `pub` name are `E_DUP_FN`.
+
+**What a name denotes.** In every module, the root or another, a name that a scope
+binds — a parameter, a local, a `for` variable, a payload, a composition's
+participant, `result` in an `ensure` — is that binding for as long as it holds. Any
+other name is the first of these that has it, of a kind that its place takes (a type
+where a type stands, a value where one is read or called):
+
+1. **a declaration of its own module**, `pub` or private. One in a file of the module
+   that this file doesn't import is `E_NOT_IMPORTED`, whatever else has the name;
+2. **what a type of its module has without a declaration**: an event, a method of an
+   `implement` block, a function that a deriver makes, the allocator;
+3. **a `pub` declaration that the file imports**, or what its type has. The prelude's
+   files are like any other import. Two files with a `pub` name of one kind are
+   `E_DUP_FN` / `E_DUP_TYPE`.
+
+`v.m()` and `T.m()` are the function `T_m`, by the same three steps, and a constant or
+a type of that name is passed over: `Path.join(…)`
+beside a private `struct Path` is the imported `Path_join`, whatever types other modules
+have. A private declaration of another module, the root's too, is
+never among the answers: a name that only such a one has is `E_PRIVATE`.
 
 Nothing a reader sees names the C spelling: diagnostics, the program's own text
 (`@derive(Show)`, a contract stop, a machine's refusal, a trace), `blz graph`,
 `blz verify --json`, `blz doc` and `blz mutate` name the declaration as written.
 Where a tool must tell two modules' privates apart by name alone — the effect
 rows of `blz cert` — it writes `<module>/<name>` (`net/http/helper`). Within one
-module the namespace is still one: a name declared twice there is `E_DUP_FN` /
-`E_DUP_VAR` / `E_DUP_TYPE` as before, and whether a declaration is accepted
-never depends on which module it is in (`fn socket` is `T046` in every one).
+module the names are one space, `pub` and private alike: a name declared twice
+there is `E_DUP_FN` / `E_DUP_VAR` / `E_DUP_TYPE`, one that a type has already is
+`E_DUP_MEMBER` or `E_DUP_GENERATED`, and a function that stands in for a type's
+helper has the helper's signature (`E_STANDIN_SIG`). A generic function may stand
+beside a type's method, event or derived function of its name, and is called by its own
+name, `Doc_hash<i64>(7)`. A call with a dot that fits the type's function, `a.hash()`,
+is `E_TARG_CTX`, for it could mean either. Which two may stand together
+doesn't depend on the module, with these exceptions:
+
+- A private `Doc_toString`, `Doc_equal`, `Doc_hash`, `Doc_destroy` or `Doc_close` of a
+  `pub struct Doc` is the type's helper in the root. In any other module it is a
+  function like another, and what needs the helper, an f-string or an owed cleanup,
+  is refused (`E_SHOW_REQUIRED`, `E_STANDIN_MISSING`): make it `pub`.
+- A name that the C output has already — `main` (for anything but the entry point),
+  one of the runtime's (`File`, `StringBuilder`), an instance's (`Vec_i64`) — is
+  refused in the root, whose names are C names as they are written. A private
+  declaration of any other module can have it, for its C name is its own.
+- A call `Doc_alloc(x)` beside both a `struct Doc` and a `generic fn Doc_alloc<T>` is
+  the template's in a module where one of the two is `pub` and the other isn't. In
+  the root, and where both are alike, a call that could be the allocator's is
+  refused too: write `Doc_alloc<i64>(x)`, which is the template's everywhere. So it is
+  with `Doc_hash(x)` and `Doc.hash(x)` beside a derived `hash` that `x` doesn't fit. And
+  `Doc_equal(&a, &b)`, which fits both, is the template's there, and the derived one's in the root.
 
 ### Diagnostics
 
@@ -5136,7 +5177,7 @@ parameter it computes from, say — and that mark is held like any other.
 
 **Enforcement rules.** Every argument that reaches a marked parameter is judged by where its value comes from:
 1. **Known at compile time** — a **string literal**, or a top-level `const` string no local shadows — is checked against the grants of the file the call is written in: **`E003`** outside them. The message names each grant it tried and why that grant refuses the value, in the matcher's own terms (`path("out/*") admits the entries under out/, not out itself`), and its fix is an `allow` line the matcher admits the value under.
-2. **A parameter of the enclosing function, passed on as it came in,** carries its caller's value, so it carries the mark of the parameter it reaches, and the obligation moves to that function's callers, who are judged by these same rules. On a private function the mark is inferred; on a `pub` function it is written, and unwritten it is **`E_GRANT_UNMARKED`** at the call (`a \`pub\` function's marks are its published surface, so they are written — mark \`t\` with @path(t)`) — in every file, because the caller whose grant it would launder past may be in another. A parameter the body assigns is judged as rule 3. A closure that captures a parameter passes it on; a closure's own parameter is rule 3.
+2. **A parameter of the enclosing function, passed on as it came in,** carries its caller's value, so it carries the mark of the parameter it reaches, and the obligation moves to that function's callers, who are judged by these same rules. On a private function the mark is inferred; on a `pub` function it is written, and unwritten it is **`E_GRANT_UNMARKED`** at the call (`a \`pub\` function's marks are its published surface, so they are written — mark \`t\` with \`@path(t)\``) — in every file, because the caller whose grant it would launder past may be in another. A parameter the body assigns is judged as rule 3. A closure that captures a parameter passes it on; a closure's own parameter is rule 3.
 3. **Any other value** — a local, a call result, a concatenation — is known only at run time. The std leaf that takes it judges it, before its system call, by the same rule as rule 1 (`test/api_test_grant_matchers.sh` pins the two agreeing), and a mismatch is an **`Error`** that names the grant — a value the caller handles, as a missing file is (R73 §3.4, §3.5).
 4. **The grant travels with the call.** The value must satisfy every grant of its kind on the call path — each granted file whose code is on the stack below the call, whichever file the call is written in. So a helper in a file with no grant, or a wider one, cannot do for a granted caller what the caller's grant refuses: a value it derives, a literal its own file admits, a closure it calls back, a task it spawns (the task carries its creator's path). The Error names the value, the grant and the file that declares it: `remove 'secret/k2': outside this program's grant (allow fs path("data/*") in main.blz)`. Rules 1 and 2 still report early what the compiler can see; rule 4 is what makes them unnecessary for safety and leaves them as diagnostics (`test/api_test_grant_travel.sh`).
 5. A file without a constraint of a kind adds nothing to the path for that kind (basic `allow fs` is unrestricted; `allow net host("x")` constrains hosts and leaves paths free). With no grant of the kind anywhere on the path the value is unconstrained, and a program that declares no grant emits no grant table at all. **Between the check and the use**, a path a grant narrows — any pattern but `**` / `/**` — is opened beneath the pattern's directory through no link (`openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` on Linux 5.6 and later, a walk of `O_NOFOLLOW` opens elsewhere), so neither a `..` nor a link swapped in after the check leaves what was checked; a link below a narrowing grant is refused, `a symbolic link, which this program's grant does not follow (allow fs path("data/*") in main.blz)`, even one that points back inside it. Remove and rename act on the link itself and take it.
@@ -5154,7 +5195,7 @@ E003: path 'data' not allowed by the grants of 'main.blz' (allow fs path("data/*
   hint: Add `allow fs path("data")` on a line of its own — it admits 'data', and a file's `allow` lines combine. Keep the whitelist as tight as the task allows.
 E003: host '0.0.0.0' not allowed by the grants of 'main.blz' (allow net host("localhost")) — host("localhost") names only localhost
 E_GRANT_EFFECT: `path("out/*")` is a grant of the effect `fs`, written where an effect is expected. A grant follows the effect it narrows (`allow fs path("out/*")`) and holds one pattern: write one `allow` line per pattern — `allow fs path("out")`, `allow fs path("out/*")`
-E_GRANT_UNMARKED: `t` is a parameter of the `pub` function 'wipe' and reaches the path parameter of 'File_remove' as it came in; a `pub` function's marks are its published surface, so they are written — mark `t` with @path(t), so the callers of 'wipe' are checked
+E_GRANT_UNMARKED: `t` is a parameter of the `pub` function 'wipe' and reaches the path parameter of 'File_remove' as it came in; a `pub` function's marks are its published surface, so they are written — mark `t` with `@path(t)`, so the callers of 'wipe' are checked
 remove 'secret/b.txt': outside this program's grant (allow fs path("data/*") in f.blz)
 E_GRANT_REQUIRED: main writes a file through save, and no `path(...)` grant covers the call: main → save → File_write. A program that writes says where (R73 D1)
   hint: Add `allow fs path("out/*")` to main.blz: it admits the path save is passed here (a pattern is matched against the path as it resolves, `.` and `..` taken), and a grant in the file that declares main covers every call it makes.
@@ -5857,13 +5898,13 @@ F-strings allocate via the ambient `*Arena` in scope (convention-arena rule). Th
 2. Otherwise, first declared with type `Arena` is used with `&` for address-of.
    In both, only a binding **in scope where the f-string is written**: an arena an `if`, a loop or a match arm declared is not one after that block's `end` ([`test_fstring_scope_ok.blz`](../../test/test_fstring_scope_ok.blz), [`test_fstring_scope_rejects.blz`](../../test/test_fstring_scope_rejects.blz)).
 3. `mut arena = Arena.new(…)` (the canonical no-annotation form) is inferred as `Arena` automatically.
-4. If none of the above match, codegen emits a hard `CodegenError`, **`E_FSTRING_ARENA`**, and `blitzc run` exits non-zero before the C compile is attempted. The fix it names is read off the enclosing declaration ([src/arena_hint.blz](../../src/arena_hint.blz)): a function whose declared return can carry the text (a `string`, a pointer, a struct, a container, a `Result`) must take its **caller's** arena — `allocs`, which a `test` block and every `allocs` function supply as `ambient` with no argument and `main` through `with arena`, or an `arena: *Arena` parameter — because an arena it creates is destroyed at its return (L015). Only a function whose results cannot carry it (no return type, a scalar, `main`) is told to create its own. Sample:
+4. If none of the above match, codegen emits a hard `CodegenError`, **`E_FSTRING_ARENA`**, and `blitzc run` exits non-zero before the C compile is attempted. The fix it names is read off what leaves the enclosing body, and off who runs it ([src/arena_hint.blz](../../src/arena_hint.blz)). A function whose declared return can carry the text (a `string`, a pointer, a struct, a container, a `Result`), or that declares none, so that an Error can leave it with the text, takes its **caller's** arena by `allocs`, because an arena it creates is destroyed at its return (L015). A function whose results cannot carry it (a scalar, `main`) creates its own. What has no caller to take one from (a `spawn` target, a task, a stand-in such as `Spot_equal`) works in an arena of its own and handles its Errors there. A closure that returns the text takes the arena of the scope it is written in. Sample:
 
    ```
    CodegenError at fizz.blz:5: E_FSTRING_ARENA: f-string used but no Arena is in scope.
      hint: an f-string allocates its text (via StringBuilder), so it needs an arena: 'fizz' returns what it allocates,
        so the arena must outlive it — one it creates is destroyed at its return (L015). Take the caller's: add `allocs`
-       after its return type … or give it an `arena: *Arena` parameter …
+       after its return type … A `test` block, `main` and every function that has an arena supply it with no argument
    ```
 
    The same advice ends L015 (a returned value in an arena the function destroys), L004 when the unconsumed arena
