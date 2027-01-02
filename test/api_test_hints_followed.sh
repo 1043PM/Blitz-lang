@@ -11,10 +11,11 @@
 #
 # Every text of src/ with something in backticks is one of four, whatever the name that holds it. A row reads it.
 # Or it gives no advice: no clause of it begins with a word that can be an order, it speaks of no form, and what it
-# quotes is names. An order INSIDE a clause is not seen: "in this body you must write `pub`" counts as no advice. None
-# of them has one today. Or another test follows it (FOLLOWED_IN). Or it is in NOT_FOLLOWED, by its mark, so a new text brings its row, and so does one that is changed. In doubt a text is
-# there. The conversions of E_ARG_TYPE and E_INT_CONVERT are followed by api_test_advice_followed.sh, and are
-# there all the same. Advice in words alone, with nothing in backticks, is not looked at.
+# quotes is names. An order INSIDE a clause is seen by its `must`, and by nothing else: "in this body you write `pub`"
+# counts as no advice. Or another test follows it (FOLLOWED_IN). Or it is in NOT_FOLLOWED, by its mark, so a new text
+# brings its row, and so does one that is changed. In doubt a text is there. The conversions of E_ARG_TYPE and
+# E_INT_CONVERT are followed by api_test_advice_followed.sh, and are there all the same. Advice in words alone, with
+# nothing in backticks, is not looked at.
 #
 # Receives the compiler binary as $1 (same harness contract as api_test_*.sh).
 set -uo pipefail
@@ -40,7 +41,7 @@ NOT_FOLLOWED = {
     'codegen_function.blz': '27c26d 397ee6 edcba0',
     'codegen_generics.blz': 'c7d350',
     'codegen_invariant.blz': '2533af 50dd52 5e025e ca0cdf e79a84',
-    'codegen_order.blz': 'f2f785',
+    'codegen_order.blz': '348083 f2f785',
     'codegen_schemata.blz': 'f312be',
     'codegen_spawn.blz': '40d9a1 993116 9ee395',
     'codegen_testblock.blz': '0d0153',
@@ -154,6 +155,7 @@ NOT_FOLLOWED = {
 FOLLOWED_IN = {
     'test/api_test_import_spelling.sh': ['For the one beside this file write `import "./', ' is a file of the package `', 'is a file of two projects here'],
     'test/api_test_library_place.sh': ['is a module of the standard library', "is missing its `.blz` extension", 'E_PRELUDE_MISSING', 'neither the folder of this compiler, `'],
+    'test/api_test_extern_signature.sh': ['Take the `-w` out of BLITZ_CC'],
 }
 DECLS = '''enum PingError
     No
@@ -267,7 +269,7 @@ STARTED = 'mut run = Command.new(ambient, "/usr/bin/ls")\n    const out = run.ru
 STARTED_X = STARTED.replace('"/usr/bin/ls"', 'OS.getenv(ambient, "LS")')
 PUT = with_fn('fn put(x: *i64)', '    *x = 3', 'end')
 # What the program names of a std/ file, and the file.
-IMPORTS = {r'\bv\.(map|sort|filter)\(': 'std/iter.blz', r'\.fmod\(|\bx\.toInt\(|toInt_f64': 'std/math.blz'}
+IMPORTS = {r'\bv\.(map|sort|filter)\(': 'std/iter.blz', r'\.fmod\(|\bx\.toInt\(|toInt_f64|\bn\.toFloat\(': 'std/math.blz'}
 
 
 # Files of two other modules: a directory is one.
@@ -278,6 +280,8 @@ NEAR = {
     'far/tidy.blz': TIDY,
     'far/tidied.blz': TIDY.replace('fn Gone_destroy', 'pub fn Gone_destroy'),
     'near/own.h': 'static inline i64 own_go(i64 n) { return __blitz_go(n); }\n',
+    'near/num.h': 'typedef enum { Low, High } level;\ntypedef enum { Under = -1, Even } side;\n' + ''.join(
+        f'static inline {c} own_{c.strip("_").lower()}({c} n) {{ return n; }}\n' for c in ('int', 'unsigned', 'long', 'ssize_t', 'size_t', 'float', 'double', '_Bool', 'level', 'side')),
 }
 for name, text in NEAR.items():
     os.makedirs(os.path.dirname(name), exist_ok=True)
@@ -290,6 +294,9 @@ def refusal(statement, decls=DECLS):
     needed = [path for name, path in IMPORTS.items() if re.search(name, text)]
     open('p.blz', 'w').write(''.join(f'import "{path}"\n' for path in needed) + text)
     p = subprocess.run([COMPILER, 'run', 'p.blz', 'p.c'], capture_output=True, text=True)
+    if not p.returncode and '\n//? ' in open('p.c').read():
+        # (A number that crosses to C is asked of the C compiler, as each build does.)
+        p = subprocess.run(['bash', '-c', '. "$1/tools/cflags.sh"; BLZ_JUDGE="$2"; blz_extern_ask "" gcc p.c $BLZ_CSEM -I "$1/lib" -I .', 'ask', REPO, COMPILER], capture_output=True, text=True)
     out = re.sub(r'\x1b\[[0-9;]*m', '', p.stdout + p.stderr)
     out = '\n'.join(l for l in out.split('\n') if l.strip() and not l.startswith('note'))
     return out if p.returncode else ''
@@ -392,6 +399,7 @@ SPEAKER = ('protocol Speaks', '    fn say(self: *Self) -> string', 'end', 'imple
 ROOMS = ('struct Room', '    n: i64', '    door: Door', 'end')
 ROOM = with_fn(*ROOMS).replace('HERE', 'const its = Room { n: 1, door: Door { state: Door.Closed } }\n    const q: *Room = &its\n    HERE')
 MAKES = 'fn make(arena: *Arena) -> *Room'
+C_TYPES = 'int', 'unsigned', 'long', 'ssize_t', 'size_t', 'float', 'double', '_Bool'
 HANDLE = with_fn('struct Handle', '    fd: i64', '    tries: i64', 'end', '@release(h)', 'fn Handle_close(h: Handle)', '    println(h.fd)', 'end',
                  'fn make(n: i64) -> Handle', '    return Handle { fd: n, tries: 0 }', 'end')
 
@@ -416,8 +424,10 @@ ROWS = [
         'const X: i64 = get(1)', 'const X: bool = get(1)', 'const X: string = get(1)', 'const X = get(1)', 'const X: i64 = get(1) + 1', 'const X: bool = YES and get(1)', 'const X: i64 = get(1)?',
         'const X: i64 = ping(get(1)) ?? 1', 'const X: string = f"{get(1)}"', 'const X: string = WORD.slice(0, 1)', 'const X: i64 = WORD["a"]', 'const X: i64 = WORD.length', 'const X = YES + 1', 'const X = WORD + "b"',
         'const X: bool = WORD == "b"', 'const X: bool = WORD < 3', 'const X: bool = YES and 5', 'const X: i64 = true', 'const X: Result<i64> = 5', 'const X: Spot = 5', 'const X: i64 = NOPE', 'const X: i64 = NOPE + 1',
+        'const X = ambient', 'const X: i64 = 1 + ambient', 'const X = i64', 'const X = -i64', 'const X = Vec', 'const X = Spot', 'const X = get', 'const X = println', 'const X = Ok', 'const X = printf',
         'const X: u64 = 1 << 70', 'const X: i64 = 1 << 70', 'const X: i64 = -9223372036854775809')],
     ('println(1)', {'not': NAME}, top('const X: bool = not 5')),
+    ('println(X > 3.1)', {'import "std/math.blz"': (('const X', 'import "std/math.blz"\nconst X'), 'println(X > 3.1)  //> true'), 'test': NAME}, 'const X = MATH_PI\n' + DECLS),
     *[('println(X)', {f': {wide}': ((f'X: {said}', f'X: {wide}'), f'println(X)  //> {prints}')}, top(f'const X: {said} = {value}')) for said, value, wide, prints in (
         ('i64', '1 << 63', 'u64', 9223372036854775808), ('u8', '300', 'i64', 300), ('u8', '-1', 'i64', -1), ('u64', '-1', 'i64', -1), ('i32', '-3000000000', 'i64', -3000000000), ('u32', '18446744073709551615', 'u64', 18446744073709551615))],
     *[('println(X)', {of: SAID, 'i64': ((f'FEW: {said}', 'FEW: i64'), f'println(X)  //> {prints}')}, top(f'const FEW: {said} = 200', f'const X = {of}')) for said, of, prints in (
@@ -809,6 +819,16 @@ ROWS = [
         '@extern': NAME, '__blitz_': NAME, '__BLZ_': NAME, '__clo_': NAME, 'pub': NAME, 'Result': NAME, 'ch.send(v)': ((binding + ' performs unsafe\nend\n', 'import "std/concurrency.blz"\n'), 'mut ch: Channel<i64> = Channel.new(ambient, 2)\n    _ = ch.send(3)\n    println(ch.recv(ambient)?)  //> 3'), 'File.openWrite(arena, path)': ((binding + ' performs unsafe\nend\n', 'allow fs path("near/*")\n'), 'mut f = File.openWrite(ambient, "near/written")?\n    f.close()?\n    println(File_exists(ambient, "near/written")?)  //> true'),
         'Arena': NAME, 'arena_alloc': NAME, 'string': NAME, 'String_from': NAME, 'BLZ_LEN': NAME}, binding + ' performs unsafe\nend\n' + DECLS)
       for binding in ('@extern(header: "<stdio.h>", symbol: "__blitz_arena_reset")\nfn channel_send(n: i64) -> i64', '@extern(header: "near/own.h")\nfn own_go(n: i64) -> i64')],
+    ('println(s.toInt() ?? "a")', {'??': 'println(s.toInt() ?? 7)  //> 7'}),
+    # A number between Blitz and C: the binding takes C's type, and the call converts.
+    *[(use.replace('@', f'bound({arg})'), {**dict.fromkeys(C_TYPES, NAME), c if c in C_TYPES else '_Bool': ((f'bound(n: {said}', f'bound(n: {right}'), use.replace('@', f'bound({form})') + f'  //> {prints}')},
+       f'@extern(header: "near/num.h", symbol: "own_{c.strip("_").lower()}")\nfn bound(n: {said}) -> {gives} performs unsafe\nend\n' + DECLS)
+      for use, c, said, right, gives, arg, form, prints in (
+          ('const at = -7.9\n    println(@)', 'int', 'f64', 'i32', 'i32', 'at', 'checked(toInt_f64(at)?)?', '-7'), ('println(@)', 'int', 'i64', 'i32', 'i32', 'n', 'checked(n)?', '1'),
+          ('println(@)', 'unsigned', 'i32', 'u32', 'u32', '5', '5', '5'), ('println(@)', 'long', 'u64', 'i64', 'i64', '5', '-5', '-5'), ('println(@)', 'ssize_t', 'u64', 'i64', 'i64', '5', '-5', '-5'),
+          ('println(@)', 'size_t', 'i64', 'u64', 'u64', 'n', 'checked(n)?', '1'), ('println(@)', 'float', 'f64', 'f32', 'f32', '1.5', '1.5', '1.5'), ('println(@)', 'double', 'i64', 'f64', 'f64', 'n', 'n.toFloat()', '1'),
+          ('println(@)', '_Bool', 'i32', 'bool', 'bool', '3', 'n < 2', 'true'), ('println(@)', '_Bool', 'f64', 'bool', 'bool', '3.5', 'n < 2', 'true'),
+          ('println(@)', 'level', 'f64', 'u32', 'u32', '1.0', '1', '1'), ('println(@)', 'side', 'u32', 'i32', 'i32', '1', '-1', '-1'))],
     ('const got = Command.new(ambient, "/usr/bin/cat")\n    println(got.program)', {
         'allow': NAME, 'command -v': Only('a command of the shell'), 'allow proc exec("/usr/bin/cat")': (('allow stdio\n', 'allow stdio\nallow proc exec("/usr/bin/cat")\n'), 'const got = Command.new(ambient, "/usr/bin/cat")\n    println(got.program)  //> /usr/bin/cat')},
      PROCESS + 'allow stdio\nallow proc exec("/usr/bin/ls")\n' + DECLS),
@@ -1429,6 +1449,9 @@ def advises(text):
     parts = text.split('`')
     prose, quoted = ' ` '.join(parts[closes::2]), parts[1 - closes::2]
     if any(not re.fullmatch(r'[\w@\0*&?:]*', q) for q in quoted) or re.search(r'\b(forms?|written|spell(ed|s)?)\b', prose):
+        return True
+    # (An order may stand inside a clause: "this method must have the signature".)
+    if re.search(r'\bmust\b', prose):
         return True
     for clause in re.split(r'[.;:,()\n—]|\s-\s|\b(?:or|and|then|so|but)\b', prose, flags=re.I):
         word = re.match(r"[\s'\"]*([A-Za-z@]+)", clause)
