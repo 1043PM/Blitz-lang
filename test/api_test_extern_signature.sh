@@ -241,7 +241,7 @@ static inline long c_add(const int *p, int n) { long sum = 0; for (int i = 0; i 
 C
 printf 'static void set(int *p) { *p = 7; }\nint main(void) { long n = 0; set(&n); return (int)n; }\n' > pointer.c
 lax=" "
-for cc in "${ccs[@]}"; do if "$cc" -w -fsyntax-only pointer.c 2>/dev/null; then lax="$lax$cc "; fi; done
+for cc in "${ccs[@]}"; do if "$cc" -w -fsyntax-only pointer.c 2>/dev/null; then lax="$lax$cc "; fi; done   # cflags: not Blitz-emitted C (two lines of its own)
 wrong=0
 while IFS='|' read -r symbol params answer marks call; do
     program "$symbol" "$params" "$answer" "mut whole: i64 = -1
