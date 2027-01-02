@@ -176,7 +176,7 @@ Blitz: [`docs/ai/CARD.md`](docs/ai/CARD.md) is the whole language as one program
 - **`Channel<T>` transit-safety rule — L007** — `Channel<T>` requires T to be **transit-safe**. Codes: `L007`
 - **`spawn` + `Channel<T>` — never capture `mut` outer bindings** — **Import:** `import "std/concurrency.blz"` for `Channel<T>` (NOT `std/channel.blz` — that file doesn't exist). Codes: `L003`, `E_READONLY_FIELD`, `E001`, `R001`, `R002`, `E_UNUSED_RESULT`, `E_TARG_CTX`, `E_SPAWN_TYPE` (+2)
 - **Capability grants — `allow` limits what a file may touch; `@path` / `@host` / `@exec` mark the parameter** — A file narrows what its code may do with an `allow` line: the effects it may perform, and, through a **grant**, which paths and hosts it may touch and which programs it may start. Codes: `E003`, `E_GRANT_UNMARKED`, `E_GRANT_PARAM`, `E_GRANT_EFFECT`, `E002`, `E_UNKNOWN_EFFECT`, `E_WRITES_PARAM`, `E_GRANT_REQUIRED` (+2)
-- **Calling a C library — `@extern`** — A C function is bound by a declaration with no body. Codes: `E_EXTERN_MACRO`, `E_EXTERN_TYPE`, `E_EXTERN_ATTR`, `E_ASSIGN_CONST`, `E_WRITES_PARAM`, `L015`, `E_KEEPS_PARAM`, `E_UNTIL_PARAM` (+12)
+- **Calling a C library — `@extern`** — A C function is bound by a declaration with no body. Codes: `E_EXTERN_SIGNATURE`, `E_EXTERN_UNJUDGED`, `E_EXTERN_MACRO`, `E_EXTERN_TYPE`, `E_EXTERN_ATTR`, `E_ASSIGN_CONST`, `E_WRITES_PARAM`, `L015` (+14)
 <!-- idioms-digest:end -->
 
 ## Token-Saving Rules

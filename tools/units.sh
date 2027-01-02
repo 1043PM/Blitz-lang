@@ -351,6 +351,8 @@ blz_units_build() {
     blz_units_find "$U_ENTRY" "${own[@]}"
     blz_units_compile "${own[@]}"
     for k in "${U_RUN[@]}"; do blz_units_over "$k"; done
+    # Anything but a yes is said by the one unit, which asks for itself.
+    [ -z "$U_BINDS" ] || blz_extern_answered 0 2> /dev/null || U_REFUSED="${U_REFUSED:-the C compiler does not say yes to a binding}"
     if [ -n "$U_REFUSED" ] && [ $U_BAD = 0 ]; then
         # An error in a C header is not the runtime's, which the next build is to find,
         # unless clang does not take it in a program that holds nothing either.
@@ -359,7 +361,7 @@ blz_units_build() {
         elif ! blz_units_makes "$U_DIR/nothing.o" blz_units_clang -DBLITZ_UNIT_PROGRAM -include-pch "$U_RT/pch" -x c -c /dev/null -o "$U_DIR/nothing.o"; then
             rm -rf "$U_ENTRY"
         fi
-        blz_units_say "one unit: the unit of the C headers does not compile"; return 1
+        blz_units_say "one unit: $U_REFUSED"; return 1
     fi
     if [ $U_BAD != 0 ] || { [ -n "$U_NEW" ] && ! wait "$U_OWN"; }; then
         # A precompiled runtime clang will not take is not to be found again.
@@ -498,6 +500,8 @@ blz_units_end() {
     # (By a file, not by `$(…)`: bash drops a Ctrl-C that comes while it waits for one.)
     # (By their numbers: in a bash that a signal has ended, a `wait` for all may ask for one that is gone, for ever.)
     { jobs -pr > "$U_DIR/jobs"; mapfile -t left < "$U_DIR/jobs"; [ ${#left[@]} -eq 0 ] || { kill "${left[@]}"; wait "${left[@]}"; }; } 2> /dev/null || true
+    # The question beside the bindings' compile is no job of bash's.
+    blz_extern_stopped
     rm -rf -- "$U_DIR" ${U_STAGE:+"$U_STAGE"}
     BLZ_UNITS_DIR=""; U_DIR=""; U_STAGE=""
     [ -z "${U_STOPPED:-}" ] || return 0
@@ -632,6 +636,9 @@ blz_units_bindings() {
     U_OBJ[U_BINDS]="$U_DIR/$U_BINDS.o"
     blz_units_here -DBLITZ_UNIT_PROGRAM -include-pch "$U_RT/pch" -x c -c - -o "${U_OBJ[U_BINDS]}" < "$BLZ_UNITS_DIR/u$U_BINDS.c" 2> /dev/null & U_BOUND=$!
     U_RUN+=("$U_BOUND"); U_MADE+=("$U_BINDS")
+    # What it asks of the program's bindings is asked beside it, where it reads what it does. It is a job
+    # of 20 ms, and not counted.
+    blz_extern_asks "" "$U_CC" "$BLZ_UNITS_DIR/u$U_BINDS.c" "${U_FLAGS[@]}" -DBLITZ_UNIT_PROGRAM -include-pch "$U_RT/pch"
 }
 # blz_units_here <flags...>: the C compiler as the one unit has it, in place of this shell.
 blz_units_here() { exec "$U_CC" "${U_FLAGS[@]}" "$@"; }
@@ -639,7 +646,7 @@ blz_units_here() { exec "$U_CC" "${U_FLAGS[@]}" "$@"; }
 # blz_units_over <process>: wait for a compile, and note whose failed.
 blz_units_over() {
     wait "$1" && return
-    if [ "$1" = "$U_BOUND" ]; then U_REFUSED=1; else U_BAD=1; fi
+    if [ "$1" = "$U_BOUND" ]; then U_REFUSED="the unit of the C headers does not compile"; else U_BAD=1; fi
 }
 
 # blz_units_compile <k>...: start those with no object, as many at once as the

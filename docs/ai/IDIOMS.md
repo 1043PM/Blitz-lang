@@ -5579,9 +5579,31 @@ end
 ```
 
 - **The declaration is the binding.** Every call is checked against the Blitz
-  signature written here, like any call. C converts a number type
-  that differs from the header's prototype in silence (#2310). There is no list to register
-  the name in and nothing to edit under `lib/`.
+  signature written here, like any call, and the C compiler checks that signature against the header's
+  prototype. There is no list to register the name in and nothing to edit under `lib/`.
+- **A number crosses as it is, or the binding is refused: `E_EXTERN_SIGNATURE`.** Write the prototype's own type: `int` is
+  `i32`, `unsigned` `u32`, `long` and `ssize_t` `i64`, `size_t` `u64`, `float` `f32`, `double` `f64`. C itself converts
+  between any two of them and says nothing (`abs(4294967291)`, bound with an `i64`, was 5), so where that could change
+  the value the C compiler refuses the declaration, at its line, and names both types. An answer declared wider than C's, an
+  `int` as `i64`, is the same number and is accepted. Convert in Blitz, at the call: `checked(v.length)?` where a `u64` is
+  asked.
+  - A parameter that is a C enum is a Blitz enum with the same members, or the integer that the C compiler makes of it: a
+    `u32`, and an `i32` where a member is negative. An answer that is one is an `i32` too, where its members fit.
+  - C's `_Bool` takes a `bool` and nothing else, since any number but 0 arrives as 1. A Blitz `char` is one byte, and crosses
+    to C's `char`, `signed char` and `unsigned char`.
+  - For `--target=wasm32-wasip1`, C's `long` and `size_t` have 32 bits. A parameter `u32` and an answer `u64` build for both
+    targets where C has a `size_t`.
+  - Blitz has no `long double`: a function that takes or answers one (`sqrtl`) is bound through a small C function with a
+    `double`, in a header of your program's own.
+  - Not checked: a macro with no function behind it, and a C function without a prototype; what a variadic function takes in
+    its `...`; and what a macro does that has the function's name, one that hands a `long` on as an `int`: the function is
+    asked. So `<tgmath.h>`'s `sqrt` takes an `f64`, and not an `f32`, which is `sqrtf`.
+  - It is the C compiler's answer, so `blz run`, `blz test`, a build and `graph patch` have it, for each binding that the
+    program calls. `blz verify` and `blz cert`, which compile no C, don't.
+- **No answer is no yes: `E_EXTERN_UNJUDGED`.** Where the C compiler was stopped before it could say, was told to say
+  nothing, or can't compile the question (a macro of the function's name that adds an argument), the program isn't built, and the message has what it said. Build again; if it stays, look at `BLITZ_CC` (one that
+  adds `-w` answers nothing) and at the header. A gcc for 32 bits before 14 can't tell whether an enum of 8 bytes has a
+  sign: declare such a parameter `u32`.
 - **`header:` is required.** `"<stdlib.h>"` is the toolchain's; a quoted
   `"wrap.h"` is the program's own, found next to the file that declares the
   function — a header written for the program sees the runtime's `string` and
@@ -6032,7 +6054,7 @@ leads, and the body that calls it is then not judged: L021, #1792.)
 ```blitz
 @extern(header: "<stdio.h>", symbol: "fmemopen")
 @writes(none) @keeps(buf) @frees(none)
-fn c_fmemopen(buf: *u8, size: i64, mode: *u8) -> ptr performs unsafe
+fn c_fmemopen(buf: *u8, size: u64, mode: *u8) -> ptr performs unsafe
 end
 
 @extern(header: "<stdio.h>", symbol: "fgetc")
@@ -6053,7 +6075,7 @@ fn main() performs unsafe
     const made: string = "id=".concat(&scratch, "42")
     const text: string = made.clone(&held)            // copied out of `scratch` before its reset
     scratch.reset()
-    mut f: ptr = c_fmemopen(text.data, text.length, "r".data)   // the C keeps `text`
+    mut f: ptr = c_fmemopen(text.data, checked(text.length)?, "r".data)   // the C keeps `text`
     println(c_fgetc(f))                               // 105: the C reads what it kept
     println(c_fclose(f))                              // 0
 end

@@ -658,7 +658,7 @@ jobs:
     runs-on: ${{ fromJSON(vars.BLITZ_RUNS_ON || '["ubuntu-latest"]') }}
     steps:
       - run: |
-          frobnicate --all
+          exec {held}< /dev/null; { frobnicate --all; } {said}> /dev/null
           if command -v plugh >/dev/null; then plugh; fi
   hosted:
     runs-on: windows-latest
