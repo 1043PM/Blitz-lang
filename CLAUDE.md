@@ -38,6 +38,7 @@ Agents write it; no human has to read it.
     ```
 
     Where each shape shipped here, and what the gates do not check: [fix-shape.md](.claude/rules/fix-shape.md), loaded on those same paths.
+9. **Look before you write; share only what is one idea.** Before you write a function, look for what does it already: `std/` first, then the module. What names only the language's and the library's types belongs in `std/`; if it isn't there, that is a gap to file, not a helper to write again. What belongs to one module is called through its `pub` functions, never through another's private helper. Two pieces that look alike but change for different reasons stay two.
 
 ## Current State
 
