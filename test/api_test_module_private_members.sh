@@ -6,7 +6,7 @@
 # module's calls — `bx.peek()`, `Box_peek(&bx)`, `Box.peek(&bx)`, `s.shout()`,
 # `n.double()`, `v.total()`, `Vec_total<i64>(&v)`, `n.twice2()` — reach its own.
 # A receiver call builds its symbol from the receiver's type, so resolution asks
-# for the calling module's member (TC_module_member); codegen asks the same
+# for the calling module's member (PkgQ_member); codegen asks the same
 # question only where the checker records no callee — a receiver typed by a
 # template's parameter (`peek_any<T>`), resolved in the TEMPLATE's module even
 # when another module instantiates it (`a_peek_pub<Box>` from the root).

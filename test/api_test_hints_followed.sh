@@ -279,6 +279,8 @@ NEAR = {
     'near/gone.blz': '@derive(Destroy)\npub struct Gone\n    n: i64\nend\n',
     'far/tidy.blz': TIDY,
     'far/tidied.blz': TIDY.replace('fn Gone_destroy', 'pub fn Gone_destroy'),
+    'deep/maker.blz': 'pub fn Doc_alloc(n: i64) -> i64\n    return n\nend\n',
+    **{f'far/{kind.lower()}.blz': f'import "deep/maker.blz"\nstruct {kind}\n    n: i64\nend\npub fn made_up() -> i64\n    const d = {kind} {{ n: 4 }}\n    return Doc_alloc(d.n)\nend\n' for kind in ('Doc', 'Page')},
     'near/own.h': 'static inline i64 own_go(i64 n) { return __blitz_go(n); }\n',
     'near/num.h': 'typedef enum { Low, High } level;\ntypedef enum { Under = -1, Even } side;\n' + ''.join(
         f'static inline {c} own_{c.strip("_").lower()}({c} n) {{ return n; }}\n' for c in ('int', 'unsigned', 'long', 'ssize_t', 'size_t', 'float', 'double', '_Bool', 'level', 'side')),
@@ -860,6 +862,12 @@ ROWS = [
     ('hidden(1)', {'blz doc': Only('a command'), 'pub': 'seen(1)  //> 1'}, 'import "near/other.blz"\n' + DECLS),
     ('println(made().n)', {'pub': NAME, 'fn Gone_destroy(self: *Gone)': Only('what the module wrote'), 'pub fn Gone_destroy(self: *Gone)': (('far/tidy.blz', 'far/tidied.blz'), 'println(made().n)  //> 1')},
      'import "far/tidy.blz"\n' + DECLS),
+    # A type of the module has the name that an import's function has, and a generic function that of one that the type has.
+    ('println(made_up())', {'Doc': NAME, 'Doc.alloc': NAME, 'Doc_alloc': (('far/doc.blz', 'far/page.blz'), 'println(made_up())  //> 4')}, 'import "far/doc.blz"\n' + DECLS),
+    *[('const a = Doc { n: 3 }\n    println(a.hash())', {'Doc_hash': follows},
+       with_fn('@derive(Hash)', 'struct Doc', '    n: i64', 'end', 'generic fn Doc_hash<T>(x: T) -> T', '    return x', 'end')) for follows in (
+        (('generic fn Doc_hash', 'generic fn same'), 'const a = Doc { n: 3 }\n    const b = Doc { n: 3 }\n    println(a.hash() == b.hash())  //> true'),
+        'const a = Doc { n: 3 }\n    println(Doc_hash<Doc>(a).n)  //> 3')],
     (NUMBERED, {'case _ =>': (('    end\nend\nfn main', '        case _ => return 9999\n    end\nend\nfn main'), NUMBERED + '  //> 8')}, PIGEONS),
     # What needs an arena, or a value that a thread can carry.
     *[('helper(1)?', {

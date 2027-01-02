@@ -259,6 +259,22 @@ refused too: what is judged is the form.
   built either (`E_EXTERN_UNJUDGED`), which is so with a `BLITZ_CC` that adds a `-w`: take it out.
 **What the patch after `0.13.2` mends.** As in `0.13.1`, some of these programs ran right, and what is judged is the form.
 
+- **A name denotes in a module what it denotes in the root** (#2135, #2173). A `pub` name that begins as a
+  private one of its module was `E_PRIVATE` for whoever imports it. A local or a parameter with the name
+  of an import's function or constant was the import's, in silence. A composition's participant, the name
+  of a `with arena`, and an import's type in a pattern or in a set of errors were refused.
+- **So two declarations clash in a module where they clash in the root.** A `pub` type and a private declaration
+  with a name that the type has or makes were both taken there: `@derive(Equal) pub struct Doc` with
+  `const Doc_equal`, `pub machine Doc` with a state `On` and `fn Doc_On`. They are `E_DUP_GENERATED`,
+  `E_DUP_MEMBER`, `E_STANDIN_SIG`, `E_DUP_FN` and `E_DUP_TYPE` now: give the private one another name.
+- **A call with a dot never runs a generic function for the type's own of that name.** In a module with `generic fn
+  Doc_hash<T>` beside a `pub struct Doc` that derives `Hash`, `a.hash()` and `Doc.hash(&a)` could run the generic one in
+  silence. They are `E_TARG_CTX` there, as the root refuses them (it said `L021`). `Doc_hash<i64>(7)` runs as before.
+- **A call of a generic function is named from its declaration** (#2158). `Gate_mk<i64>(…)` reached the C compiler under a name
+  that nothing emits, where another module has a private `generic struct Gate`.
+- **A private name of the root, used in a module, is `E_PRIVATE` and nothing else.** It was `E_NOT_IMPORTED`
+  too, which advised an import of the root that doesn't help. `Shape.Circel`, beside the root's private
+  `fn Shape_Circel`, was accepted in silence, and is `E_UNKNOWN_MEMBER`.
 - **A constant that no member has goes into no enum's slot** (`E_INT_CONVERT`, #2055): `const k: Kind = 7`
   held 7, and `-1` held 4294967295. Write the member. A float is `T047` there, as in an integer's slot: `1.9`
   was cut to the member 1. No `wrapping` makes a member either, whatever is in it: `wrapping(k + 5)` held 6.
@@ -356,10 +372,10 @@ entry to "Closed slugs" below in the same commit.
   train's image has no 32-bit C library until its gate installs one, so the units cannot be compared
   there by hand. Closing it: give the image the multilib package, let the two calls in the lint be
   asked like the others (drop the empty `BLZ_PCH_USED=` and `BLZ_PCH_UNITS=`), and record its rows.
-- `DEBT(hints-not-followed)` (`test/api_test_hints_followed.sh`): 451 refusals have their text read, and
+- `DEBT(hints-not-followed)` (`test/api_test_hints_followed.sh`): 454 refusals have their text read, and
   each form that it orders is written there, compiled and run, with what it prints in the row. Of the
-  1,959 texts of `src/` with something in backticks, wherever they stand, 537 are read by a row, 8 are
-  followed by three other tests, and 423 give no advice: no clause of theirs begins with an order, and none
+  1,965 texts of `src/` with something in backticks, wherever they stand, 542 are read by a row, 8 are
+  followed by three other tests, and 424 give no advice: no clause of theirs begins with an order, and none
   has a `must`. Any other order inside a clause is not seen. The other 991 have a mark each in
   `NOT_FOLLOWED`: a text that is new or changed has no mark there and asks for its row. The two tables of forms (`construct.blz`, `foreign_prior.blz`)
   and the parser have a third of them. Closing it: a row for each, and the list goes.

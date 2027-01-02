@@ -9,8 +9,8 @@
 #   4. a name of its own, and the C function's own name, a command too;
 #   5. a macro with no function behind it has no prototype: it is as it was;
 #   6. a program built from units is asked too, and is built from them; so is one that `graph patch` makes;
-#   7. with the question, the C compiler refuses what it refused without: a wrong pointer, by each
-#      compiler and from units. A header's warnings are not shown, and refuse nothing;
+#   7. with the question, the C compiler refuses what it refused without, and takes what it took: a wrong
+#      pointer, by each compiler and from units. A header's warnings are not shown, and refuse nothing;
 #   8. a binding that the program never calls is not asked, as its C is not compiled;
 #   9. a function that the header has as a macro too is asked, and each build answers the same;
 #  10. a byte crosses to any of C's three types of one, and a C enum's member that the type can't hold is found;
@@ -230,12 +230,18 @@ grep -q "E_EXTERN_SIGNATURE__mag__n__f64" <<< "$out" && cmp -s app.blz before.bl
 out=$(patch right.blz) || fail "graph patch refused a right binding" "$out"
 
 # 7. <C function>|<parameters>|<answer>|<its marks>|<call>
+# What the C compiler refuses of a binding besides its numbers, it refuses still, and as its own error. A pointer to another
+# type is such a one for gcc from 14 on and for a newer clang; clang 21 warns of it, and a build asks for no warning. So each
+# compiler is asked that by itself first, and one that takes it takes it with the question too.
 cat > pointers.h <<'C'
 #include <string.h>
 static inline void c_scale(double *out, const long *by) { *out = *out * (double)*by; }
 static inline void c_set(int *p) { *p = 7; }
 static inline long c_add(const int *p, int n) { long sum = 0; for (int i = 0; i < n; i++) sum += p[i]; return sum; }
 C
+printf 'static void set(int *p) { *p = 7; }\nint main(void) { long n = 0; set(&n); return (int)n; }\n' > pointer.c
+lax=" "
+for cc in "${ccs[@]}"; do if "$cc" -w -fsyntax-only pointer.c 2>/dev/null; then lax="$lax$cc "; fi; done   # cflags: not Blitz-emitted C (two lines of its own)
 wrong=0
 while IFS='|' read -r symbol params answer marks call; do
     program "$symbol" "$params" "$answer" "mut whole: i64 = -1
@@ -243,10 +249,14 @@ while IFS='|' read -r symbol params answer marks call; do
     $call"
     sed -i "s/^fn bound/$marks\nfn bound/; s/own\\.h/pointers.h/" main.blz
     for cc in "${ccs[@]}" units; do
-        if [ $cc = units ]; then out=$(BLITZ_UNITS=1 BLITZ_UNIT_CACHE="$WORK/cache" run) || out="refused $out"; else out=$(BLITZ_CC=$cc run) || out="refused $out"; fi
+        if [ $cc = units ]; then by=${ccs[0]}; out=$(BLITZ_CC=$by BLITZ_UNITS=1 BLITZ_UNIT_CACHE="$WORK/cache" run) || out="refused $out"; else by=$cc; out=$(BLITZ_CC=$cc run) || out="refused $out"; fi
+        wrong=$((wrong + 1))
+        if [[ "$params" == *"*i64"* || "$params" == *"*f64"* ]] && [[ "$lax" == *" $by "* ]]; then
+            [[ "$out" != "refused "* && "$out" != *E_EXTERN_* ]] || fail "$cc: $symbol($params) -> $answer: $by takes such a pointer, and the build didn't" "$out"
+            continue
+        fi
         [[ "$out" == "refused "* ]] || fail "$cc: $symbol($params) -> $answer, a wrong pointer, was built" "$out"
         [[ "$out" == *"main.blz:3:"*error* ]] && [[ "$out" != *E_EXTERN_SIGNATURE* ]] || fail "$cc: $symbol($params) -> $answer: another finding" "$out"
-        wrong=$((wrong + 1))
     done
 done <<'T'
 c_scale|by: *i64, out: *f64||@writes(out) @keeps(none)|bound(&whole, &part)
@@ -269,7 +279,10 @@ program c_int 'n: i32' i32 'println(bound(7))'
 cp own.h kept.h
 printf 'static inline int c_len(double *p) { return (int)__builtin_strlen(p); }
 ' >> own.h
-for cc in "${ccs[@]}"; do ! out=$(BLITZ_CC=$cc run) || fail "$cc: a header whose own C hands on a wrong pointer was built" "$out"; done
+for cc in "${ccs[@]}"; do
+    if [[ "$lax" == *" $cc "* ]]; then out=$(BLITZ_CC=$cc run) || fail "$cc takes such a pointer, and the build didn't" "$out"; continue; fi
+    ! out=$(BLITZ_CC=$cc run) || fail "$cc: a header whose own C hands on a wrong pointer was built" "$out"
+done
 { cat kept.h; printf '#warning a header may say so
 #pragma GCC diagnostic error "-Wunused-variable"
 static inline int c_idle(void) { int unused; return 1; }
