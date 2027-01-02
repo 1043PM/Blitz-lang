@@ -219,6 +219,8 @@ run_entry() {
     else
         if ! gcc $BLZ_CSEM $BLZ_CSIZE -I "$REPO/lib" "$w/main.c" -o "$w/main.bin" -O0 ${BLZ_ROSETTA_CDEFS:-} -lm $(blz_extern_libs "$w/main.c") $BLZ_CWARN > "$w/gcc.err" 2>&1; then
             fail "gcc rejects the emitted C:"; head -n 8 "$w/gcc.err" | sed 's/^/      /' >> "$out/log"
+        elif ! BLZ_JUDGE="$BLITZC" blz_extern_ask "" gcc "$w/main.c" $BLZ_CSEM $BLZ_CSIZE -I "$REPO/lib" -O0 > "$w/gcc.err" 2>&1; then
+            fail "a binding of a C function is refused:"; head -n 8 "$w/gcc.err" | sed 's/^/      /' >> "$out/log"
         else
             local rc
             (cd "$rundir" && timeout 60 "$w/main.bin" > "$w/stdout.txt" 2> "$w/stderr.txt")
@@ -347,8 +349,10 @@ run_entry() {
         # EVIDENCE(ros-mode-build): under MODE: build the C is compiled by the C compiler
         # EVIDENCE(readme-rosetta-covers): a counterexample that compiles fails
         if (cd "$rcdir" && env "${renv_args[@]}" "$BLITZC" "${rargs[@]}") > "$w/reject.err" 2>&1 && {
-            [ "$mode" != build ] ||
-                gcc $BLZ_CSEM $BLZ_CSIZE -I "$REPO/lib" "$w/reject.c" -o "$w/reject.bin" -O0 -lm $(blz_extern_libs "$w/reject.c") $BLZ_CWARN > "$w/reject.err" 2>&1
+            [ "$mode" != build ] || {
+                gcc $BLZ_CSEM $BLZ_CSIZE -I "$REPO/lib" "$w/reject.c" -o "$w/reject.bin" -O0 -lm $(blz_extern_libs "$w/reject.c") $BLZ_CWARN > "$w/reject.err" 2>&1 &&
+                    BLZ_JUDGE="$BLITZC" blz_extern_ask "" gcc "$w/reject.c" $BLZ_CSEM $BLZ_CSIZE -I "$REPO/lib" -O0 >> "$w/reject.err" 2>&1
+            }
         }; then
             fail "$rn: COMPILES — it claims a rejection ($code) the compiler does not make"
             continue

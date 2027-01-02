@@ -38,7 +38,7 @@ The stages and their files are in [`src/README.md`](../../src/README.md), and th
 
 | File | Role |
 |------|------|
-| `src/main.blz` | Entry point: dispatches the subcommands (`run`, `api`, `verify`, `testgen`, `doc`, `graph`, `cert`, `mutate`, `spec`, `version`, `fleet`) and three that the launcher and `mutate` call for themselves (`pkg`, `gcc-report`, `mutant`).<!-- CLAIM(arch-entry) --> |
+| `src/main.blz` | Entry point: dispatches the subcommands (`run`, `api`, `verify`, `testgen`, `doc`, `graph`, `cert`, `mutate`, `spec`, `version`, `fleet`) and five that the launcher and `mutate` call for themselves (`pkg`, `gcc-report`, `extern-question`, `extern-answers`, `mutant`).<!-- CLAIM(arch-entry) --> |
 | `src/verifier.blz` | State machine verification (V001–V004).<!-- CLAIM(arch-verifier) --> |
 | `src/lifetime_checker.blz`, `src/lc_model.blz` | Arena lifetimes: `lifetime_checker.blz` holds local rules, such as the one for a `spawn` capture (L003), and `lc_model.blz` is the lifetime model, which judges a read after a free (L015).<!-- CLAIM(arch-lifetime) --> |
 | `src/contract_verifier.blz` | Function contracts: each clause is proven (C001), checked at run time (C002) or, for a `require`, enforced at each call.<!-- CLAIM(arch-contracts) --> |

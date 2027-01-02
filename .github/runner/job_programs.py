@@ -225,6 +225,8 @@ def commands(text):
         if blanked == code:
             break
         code = blanked
+    # `{name}<` and `{name}>` have bash pick the redirection's number and keep it in a variable: a group's `{` stands alone
+    code = re.sub(r"\{[A-Za-z_]\w*\}(?=[<>])", lambda m: " " * len(m.group(0)), code)
     # [[ ... ]] holds a test (a =~ regex may look like code), not commands
     code = re.sub(r"\[\[.*?\]\](?=\s|$|;|&|\|)", " % ", code)
     # an array literal's elements are words, not commands: a=(x y), a+=(z)

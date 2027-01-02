@@ -248,6 +248,15 @@ refused too: what is judged is the form.
   is its letter, and a `u64` above the greatest `i64` was negative and is itself. The compile says nothing
   of it, so look where a program compares or parses such a text.
 
+**What the next patch mends:**
+
+- **An `@extern` binding crosses its numbers as they are** (`E_EXTERN_SIGNATURE`, #2310). `abs` bound as
+  `fn(n: f64) -> i64` gave 7 for -7.9, and `toupper` with an `i64` another letter than it was handed: C converted in
+  silence what Blitz refuses everywhere else (`E_INT_CONVERT`, `T053`). The C compiler is asked about each binding that the
+  program calls, and where it could change a number the program isn't built. Write the prototype's type and convert at the
+  call: `bool` for a `_Bool`, and for a parameter that is an enum `u32`, or `i32` where a member is negative. A program
+  that only passed values which fit ran right, and is refused too. And where the C compiler gives no answer the program isn't
+  built either (`E_EXTERN_UNJUDGED`), which is so with a `BLITZ_CC` that adds a `-w`: take it out.
 **What the patch after `0.13.2` mends.** As in `0.13.1`, some of these programs ran right, and what is judged is the form.
 
 - **A constant that no member has goes into no enum's slot** (`E_INT_CONVERT`, #2055): `const k: Kind = 7`
