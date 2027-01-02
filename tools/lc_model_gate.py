@@ -2121,13 +2121,13 @@ def check_summary_by_halves():
     text = "".join(open(os.path.join(src, n)).read() for n in sorted(os.listdir(src)) if re.fullmatch(r"(lc_model|lcm_\w+)\.blz", n))
     before = len(summary_by_halves(text))
     hand = "fn on(t: *Arena, v: *Vec<i64>) -> bool\n    return Lcm_in(v, 0)\nend\nfn further(w: *Vec<i64>, t: *Arena) -> bool\n    return on(t, w)\nend\n"
-    for line, want in (("Lcm_in(&sum.hdead, 0)", 1), ("Lcm_ins(&to.hnone, x)", 1), ("Lcm_lower(&sh.sums[bi].uses, x)", 1), ("Lcm_listed(&sum.hdead, 0)", 0), ("Lcm_ins(&f.ran, k)", 0), ("Lcm_has(&st.kn, c)", 0),
-                       ("on(t, &sum.hdead)", 1), ("further(&sum.hdead, t)", 1), ("further(&st.kn, t)", 0), ("Lcm_listed(&sum.hdead, on(t, &st.kn))", 0),
+    for line, want in (("Lcm_in(&sum.hdead, 0)", 1), ("Lcm_ins(&to.hnone, x)", 1), ("Lcm_lower(&sh.sums[bi].uses, x)", 1), ("VecHas_i64(&sum.hdead, 0)", 0), ("Lcm_ins(&f.ran, k)", 0), ("Lcm_has(&st.kn, c)", 0),
+                       ("on(t, &sum.hdead)", 1), ("further(&sum.hdead, t)", 1), ("further(&st.kn, t)", 0), ("VecHas_i64(&sum.hdead, on(t, &st.kn))", 0),
                        ("const d: Vec<i64> = sum.hdead\n    Lcm_in(&d, 0)", 1), ("const d: Vec<i64> = Lcm_sorted_set(t, &sum.hdead)\n    Lcm_in(&d, 0)", 0)):
         got = len(summary_by_halves(f"{text}\n{hand}fn probe()\n    {line}\nend\n")) - before
         if got != want:
             fail(f"self-test: summary_by_halves finds {got}, not {want}, in `{line}`")
-    return [f"src/: `{x}, …)` asks a summary's list by halves, and the list is not in the order of its numbers: use Lcm_listed or Lcm_add_uniq" for x in summary_by_halves(text)]
+    return [f"src/: `{x}, …)` asks a summary's list by halves, and the list is not in the order of its numbers: use VecHas_i64 or Lcm_add_uniq" for x in summary_by_halves(text)]
 
 
 def check_heap_readers():
